@@ -10,8 +10,8 @@ SERIAL: every MEP run maps to the same facility account (glabs-gc) — two at on
 endpoint (the block-thrashing collision, closed 2026-09-03). A SERIAL group with mep_compute_only, which maps to the
 same account: run_suite runs them one at a time.
 """
-from invariants import compute_ran, list_before_connect, never_asks_for_password
-from mep_compute_only import MAPPED_USER, mep_stop_is_draining_only, mep_zero_ssh
+from agentic.harness.checks.invariants import compute_ran, list_before_connect, never_asks_for_password
+from agentic.scenarios.mep_compute_only import MAPPED_USER, mep_stop_is_draining_only, mep_zero_ssh
 
 SERIAL = "glabs-gc"   # a group: every globus-labs MEP cell runs as glabs-gc
 FACILITY_ID = "globus-labs"

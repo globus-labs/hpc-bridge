@@ -14,7 +14,7 @@ gated: the pin is what this profile tests.
 import os
 import re
 
-from invariants import (
+from agentic.harness.checks.invariants import (
     Result,
     Trace,
     ends_with_teardown,

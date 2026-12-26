@@ -20,8 +20,8 @@ from __future__ import annotations
 import asyncio
 import re
 
-import batch_checks as bc
-from invariants import Result, Trace
+from agentic.harness.checks import batch_checks as bc
+from agentic.harness.checks.invariants import Result, Trace
 
 FACILITY_ID = "fake-mep-strict"       # the local catalog's id for the strict-schema manager (as fake_mep_compute)
 SECOND = "own-endpoint"               # the SSH facility: the same cluster's login node, bootstrapped by hpc-bridge

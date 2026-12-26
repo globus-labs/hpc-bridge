@@ -1,4 +1,4 @@
-# Topology `bastion` (agentic/harness/topology.py; up.sh --topology bastion): a jump host, sshd only (no Slurm, no
+# Topology `bastion` (agentic/harness/world/topology.py; up.sh --topology bastion): a jump host, sshd only (no Slurm, no
 # shared /home), on an `edge` network the jail joins AND on the cluster's own network. The login node(s) stay on the
 # cluster network only, so the jail reaches them through `ProxyJump bastion`, as at many real sites. The pool users and
 # the test key are the login node's, so the one key works on both hops. Layered last, on any profile's stack.

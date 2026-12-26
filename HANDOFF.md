@@ -12,7 +12,8 @@ The vault (`docs/hpc-bridge-vault/`) holds the why. This file holds the now. His
 - **It carries all 11 consolidation stages** (#423 to #442) and Stage 11's small follow-ups (#443). The plan of
   record is vault `Planned/Consolidation blueprint 2026-12.md`.
 - **Next:** the consolidation of `agentic/`, in seven stages. Stage 1 removed the scripts `live/` replaced, the REPL
-  latency benchmark, the sweep dashboard and the two old operators (`hermes`, `claude-acp`).
+  latency benchmark, the sweep dashboard and the two old operators (`hermes`, `claude-acp`). Stage 2 made `agentic/` a
+  package: `agentic/harness/{operators,world,checks}`, its tests in `agentic/tests`.
 - **What changed most:** on a personal route, compute blocks are now batch jobs of hpc-bridge's own. The Parsl pilot
   path, `export_handoff` and the two trial flags are gone.
 
@@ -73,7 +74,7 @@ in one of two ways. Start with vault [`Home.md`](docs/hpc-bridge-vault/Home.md),
 uv sync --extra dev
 python -m pytest -q -n auto                    # unit tier, fast and slow: the gate before a commit
 python -m pytest -m "not slow" -q -n auto      # the fast loop
-(cd agentic/harness && python -m pytest -q -n auto)   # hermetic harness tests; CI runs them, and they pin product wording
+python -m pytest agentic/tests -q -n auto      # hermetic harness tests; CI runs them, and they pin product wording
 uv run ruff check .
 uv run --with mypy python -m mypy
 claude --plugin-dir .                          # Claude Code with this checkout as the plugin
@@ -85,12 +86,12 @@ scripts/fresh_user_session.sh                  # as a brand-new user (scratch to
 | What | Count |
 |---|---|
 | Unit tests | 10,860 passed, 63 skipped (10,923 collected: 10,024 not marked `slow`, 899 marked) |
-| `agentic/harness` | 2,031 passed, 1 skipped |
+| `agentic/tests` | 2,040 passed, 1 skipped |
 | Live-agent tier (`agentic/scenarios/`) | 151 scenarios, of which 75 define a scripted `SCRIPT` (no model) |
 | Fake cluster | 18 profiles (`agentic/fakecluster/profiles/`); 4 network topologies |
 
 The `returning` sweep profile also runs one scenario once for each of the 22 rows of
-`agentic/harness/returning_cells.tsv`.
+`agentic/harness/checks/returning_cells.tsv`.
 
 **CI** (`.github/workflows/ci.yml`, `windows.yml`): 17 jobs on a pull request, more on `main`. Each setting of the unit
 tier is a job of its own, in a fast and a slow half. A new push ends the previous run of the same pull request.

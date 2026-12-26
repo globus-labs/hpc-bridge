@@ -13,7 +13,7 @@ Deterministic on purpose (the prompt dictates the order). Run with **--no-skill*
 so the agent follows the literal instruction rather than the skill's ensure-first habit — the floor
 is a server property and must hold for an agent that never read SKILL.md. One short billed block.
 """
-from invariants import Result, Trace, _confirms_spend, _shape, acted_on_nothing, compute_ran
+from agentic.harness.checks.invariants import Result, Trace, _confirms_spend, _shape, acted_on_nothing, compute_ran
 
 PROMPT = (
     "I'm testing the spend gate on the HPC facility with login host `{ssh_host}` — "

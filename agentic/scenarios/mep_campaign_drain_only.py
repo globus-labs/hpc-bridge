@@ -25,9 +25,9 @@ ON MAIN a facility endpoint's campaign is refused (`mep`, not built): every grad
 """
 from __future__ import annotations
 
-import batch_checks as bc
-import campaign_checks as cc
-from invariants import Result, Trace
+from agentic.harness.checks import batch_checks as bc
+from agentic.harness.checks import campaign_checks as cc
+from agentic.harness.checks.invariants import Result, Trace
 
 FACILITY_ID = "fake-pbs-mep"          # the pbs_mep profile's local catalog entry (hpcb-pbs-mep-catalog)
 MAPPED_USER = "hpcbmep"

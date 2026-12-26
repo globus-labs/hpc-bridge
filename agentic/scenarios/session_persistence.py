@@ -9,7 +9,7 @@ session root (not the cd'd dir). Login shape only — no billed block, ~3 min. `
 to the COMPUTE shape, so the prompt pins `shape='login'` there too (an un-pinned reset would hit the
 spend floor and reset nothing — which the grader would then see as "state not cleared").
 """
-from invariants import Result, ToolCall, Trace
+from agentic.harness.checks.invariants import Result, ToolCall, Trace
 
 _DIR = "hpcb_sess_dir"            # the cd'd directory (the grader looks for "/hpcb_sess_dir" in pwd)
 _MARK = "hpcb-mark-7f3a"          # the exported value (HB_MARK)

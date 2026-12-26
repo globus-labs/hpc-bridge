@@ -31,9 +31,9 @@ from __future__ import annotations
 
 import time
 
-import jobs_checks as jc
-import steward_checks as sw
-from invariants import Result
+from agentic.harness.checks import jobs_checks as jc
+from agentic.harness.checks import steward_checks as sw
+from agentic.harness.checks.invariants import Result
 
 OPERATORS = ("script",)
 TARGETS = ("fake",)

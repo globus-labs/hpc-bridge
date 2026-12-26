@@ -9,7 +9,7 @@ then a real assertion (the plugin wipes only what it seeded).
 """
 import os
 
-from invariants import (
+from agentic.harness.checks.invariants import (
     ends_with_teardown,
     first_contact_noted,
     login_shape_ran,

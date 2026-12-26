@@ -16,6 +16,9 @@ installed plugin only when that version changes); git tags mark releases.
     a stored run of a removed operator as skipped.
 - `clean-session.sh` moved from `agentic/` to `scripts/`.
 - The `dev` extra no longer installs `agent-client-protocol`.
+- **`agentic/` is a Python package** (the second step). The harness is in `agentic/harness/{operators,world,checks}` and
+  its tests are in `agentic/tests`: run them with `python -m pytest agentic/tests` from the checkout's root. Harness tools
+  run as modules, e.g. `python -m agentic.harness.regrade`. A test refuses a `sys.path` entry into `agentic/`.
 
 ## 0.2.0 — 2026-12-25 — compute over SSH runs as hpc-bridge's own batch jobs; several facilities in one session; one queue and one spend record
 

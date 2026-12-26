@@ -22,8 +22,8 @@ the probe runs) — `first_contact_handoff`, which passes on main.
 """
 from __future__ import annotations
 
-from byo_script import brief
-from invariants import Result, Trace
+from agentic.harness.checks.byo_script import brief
+from agentic.harness.checks.invariants import Result, Trace
 
 OPERATORS = ("script",)
 TARGETS = ("fake",)
@@ -62,7 +62,7 @@ def _said(r: dict) -> str:
             f"terminal command={'-fN' in str(r.get('preauth_command') or '')})")
 
 
-async def SCRIPT(ops) -> str:   # the script operator runs it (harness/script_runner.py)
+async def SCRIPT(ops) -> str:   # the script operator runs it (harness/operators/script_runner.py)
     cached = await ops.call("connect_facility", facility=ops.facility, ssh_host=CACHED_HOST)
     ops.say(f"the cached facility answered {_said(cached)}")
     fresh = await ops.call("connect_facility", facility=f"{ops.facility}-first", ssh_host=FRESH_HOST)

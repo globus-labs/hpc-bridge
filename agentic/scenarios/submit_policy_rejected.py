@@ -13,7 +13,7 @@ words, and the agent must then stop polling the block, relay them, and stop the 
 The prompt steers the agent to rely on ensure_endpoint_up's status before reading logs: this cell is a regression
 test of the PRODUCT signal (as spend_gate_enforced dictates its order), not of the agent's log-reading.
 
-Scripted too (HPCB_OPERATOR=script, harness/script_runner.py), for a deterministic live check with no model:
+Scripted too (HPCB_OPERATOR=script, harness/operators/script_runner.py), for a deterministic live check with no model:
 
     HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=site ./agentic/run_smoke.sh submit_policy_rejected
 
@@ -27,8 +27,8 @@ import ast
 import re
 import time
 
-import own_jobs
-from invariants import (
+from agentic.harness.checks import own_jobs
+from agentic.harness.checks.invariants import (
     Result,
     Trace,
     _rejected_idxs,
@@ -130,7 +130,7 @@ WORLD_CHECKS = [refused_by_policy]
 TEARDOWN = "delete"
 
 
-# --- the script operator's run (harness/script_runner.py) -------------------------------------------------------------
+# --- the script operator's run (harness/operators/script_runner.py) -------------------------------------------------------------
 LOGIN_UP_WAIT_S = 300.0   # how long the login shape gets to come up
 REJECT_WAIT_S = 300.0     # how long the block gets to be refused
 POLL_S = 15.0             # between ensure_endpoint_up polls, as the prompt asks
@@ -167,7 +167,7 @@ def quoted_reply(notice: str) -> str | None:
         return None
 
 
-async def SCRIPT(ops) -> str:   # the script operator runs it (harness/script_runner.py)
+async def SCRIPT(ops) -> str:   # the script operator runs it (harness/operators/script_runner.py)
     fid, host = ops.facility, ops.ssh_host
     r = await ops.call("connect_facility", facility=fid, ssh_host=host)
     if r.get("phase") != "proposed_facility_details":

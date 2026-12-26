@@ -15,14 +15,14 @@ GRADED: `swarm_one_job`, `swarm_handles_scoped`, `swarm_release_free_billed`, `s
 
 It runs on the `aurora` profile (three PBS nodes, Academy's exchange server for the cell), the user's confirmation
 through the sign-in stand-in (SIGN_IN), each agent's `_meta` sent as its request's own — a script_cell of the sweep's
-script-only pass (sweep_profiles.sh). The hermetic tests drive it too (agentic/harness/test_swarm_phase3_scenarios.py).
+script-only pass (sweep_profiles.sh). The hermetic tests drive it too (agentic/tests/test_swarm_phase3_scenarios.py).
 
 ON MAIN `assign_node` is not a tool and the open swarm submits nothing: every grader fails.
 """
 from __future__ import annotations
 
-import batch_checks as bc
-import swarm_checks as sc
+from agentic.harness.checks import batch_checks as bc
+from agentic.harness.checks import swarm_checks as sc
 
 OPERATORS = ("script",)
 TARGETS = ("fake",)

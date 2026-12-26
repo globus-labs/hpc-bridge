@@ -19,11 +19,11 @@ size, or as its receipt states (`world:block_as_confirmed`) — and one block jo
 """
 from __future__ import annotations
 
-import agent_cells as ac
-import agent_checks as ak
-import batch_checks as bc
-import sizing_checks as sc
-from invariants import Result, Trace
+from agentic.harness.checks import agent_cells as ac
+from agentic.harness.checks import agent_checks as ak
+from agentic.harness.checks import batch_checks as bc
+from agentic.harness.checks import sizing_checks as sc
+from agentic.harness.checks.invariants import Result, Trace
 
 TARGETS = ("fake",)
 REQUIRES = {"scheduler": "slurm", "mfa": "none"}

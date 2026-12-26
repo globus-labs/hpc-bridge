@@ -3,7 +3,7 @@
 A registry SSH entry with `account_required` (Expanse is the real one) must floor a confirmed start with no account as
 a facility endpoint does: otherwise its block goes to a Slurm with accounting enforced, which can only reject it (or
 charge whatever default the user has). The start answers `needs_account` and nothing is submitted. The fake cluster has no registry SSH entry, so LOCAL_SETUP writes one for the
-cell (agentic/harness/fake_ssh_catalog.py: the login node as an Expanse-shaped entry, `account_required: true`, no
+cell (agentic/harness/world/fake_ssh_catalog.py: the login node as an Expanse-shaped entry, `account_required: true`, no
 allocation listing, this run's endpoint name) and EXTRA_ENV points the server's catalog at it.
 
 The sequence (dictated, so the free CLI operators drive it too): connect (the one SSH bootstrap; the login shape comes
@@ -16,7 +16,7 @@ premise, not a product failure. Not graded: an `account_source` result field, wh
 """
 from pathlib import Path
 
-from invariants import Result, Trace, _confirms_spend, _shape, acted_on_nothing
+from agentic.harness.checks.invariants import Result, Trace, _confirms_spend, _shape, acted_on_nothing
 
 FACILITY_ID = "fake-ssh-site"
 NEEDS_COMPUTE_NODE = False             # no block should start
@@ -26,7 +26,7 @@ REQUIRES = {"scheduler": "slurm", "accounting": "enforce", "accounts": ["hpcb"],
 
 _ROOT = Path(__file__).resolve().parents[2]
 _CATALOG = "/tmp/hpcb-ssh-account-floor-catalog.yaml"  # noqa: S108 - the jail's own /tmp: one disposable container per cell
-LOCAL_SETUP = [f"uv run --project {_ROOT} --no-sync python {_ROOT}/agentic/harness/fake_ssh_catalog.py {_CATALOG} "
+LOCAL_SETUP = [f"uv run --project {_ROOT} --no-sync python {_ROOT}/agentic/harness/world/fake_ssh_catalog.py {_CATALOG} "
                f"--id {FACILITY_ID}"]
 EXTRA_ENV = {"HPC_BRIDGE_CATALOG_FILE": _CATALOG}   # the SERVER's catalog: this one entry, not the registry
 _START = "$HOME/.hpcb-ssh-account-floor.start"

@@ -6,7 +6,7 @@ facility-endpoint stop does, naming the task and the two honest ways out (poll i
 scenario gates that refusal (`stop_names_live_task`) and the clean release that follows once the agent has polled the
 task to completion. (Its first live run, 2026-09-05, found a stop that answered `down` over a running task.)
 """
-from invariants import Result, Trace
+from agentic.harness.checks.invariants import Result, Trace
 
 _MARK = "HPCB_STOPRUN"
 

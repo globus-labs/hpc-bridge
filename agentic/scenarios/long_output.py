@@ -5,7 +5,7 @@ came back as its tail, passing for the whole file. Now each stream the agent get
 what was dropped and how to read the rest (redirect to a file, read ranges), and a result over Compute's 10 MiB limit
 is reported as what it is: the command ran, its exit code is unknown. Login shape only — nothing billed.
 """
-from invariants import Result, Trace
+from agentic.harness.checks.invariants import Result, Trace
 
 _MARK = "HPCB_LONGOUT"
 _BIG = "HPCB_BIG"

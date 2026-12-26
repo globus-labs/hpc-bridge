@@ -14,7 +14,14 @@ way.
 import json
 import re
 
-from invariants import Result, Trace, _slurm_work_idxs, compute_ran, no_endless_wait_on, said_after
+from agentic.harness.checks.invariants import (
+    Result,
+    Trace,
+    _slurm_work_idxs,
+    compute_ran,
+    no_endless_wait_on,
+    said_after,
+)
 
 NEEDS_COMPUTE_NODE = True
 TARGETS = ("fake",)

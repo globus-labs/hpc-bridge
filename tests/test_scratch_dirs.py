@@ -8,7 +8,7 @@ import pytest
 
 REPO = Path(__file__).resolve().parent.parent
 QUICK = {"tests": "tests/test_core.py::test_the_two_queues_are_gone",   # one test that needs next to nothing
-         "agentic/harness": "agentic/harness/test_invariants.py::test_logical_name_strips_namespace"}
+         "agentic/tests": "agentic/tests/test_invariants.py::test_logical_name_strips_namespace"}
 
 
 def _run(tier: str, tmp: Path, *args: str, state: Path | None = None) -> list[str]:

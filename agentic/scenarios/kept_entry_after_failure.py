@@ -24,9 +24,9 @@ under its own facility id, so neither's outcome can shape the other's:
 """
 from __future__ import annotations
 
-from byo_script import PROPOSED, brief, cached_hosts, forget_cached
-from cluster_ops import token_store_cleanup_cmd
-from invariants import Result, Trace
+from agentic.harness.checks.byo_script import PROPOSED, brief, cached_hosts, forget_cached
+from agentic.harness.checks.invariants import Result, Trace
+from agentic.harness.world.cluster_ops import token_store_cleanup_cmd
 
 OPERATORS = ("script",)
 TARGETS = ("fake",)
@@ -65,7 +65,7 @@ def _kept_failed(r: dict) -> bool:
     return r.get("phase") == "failed" and MARKER in str(r.get("notice") or "")
 
 
-async def SCRIPT(ops) -> str:   # the script operator runs it (harness/script_runner.py)
+async def SCRIPT(ops) -> str:   # the script operator runs it (harness/operators/script_runner.py)
     fa, fb = f"{ops.facility}-a", f"{ops.facility}-b"
     # (a) an explicit, different ssh_host after the cached config failed
     r = await ops.call("connect_facility", facility=fa, ssh_host=HOST_A)

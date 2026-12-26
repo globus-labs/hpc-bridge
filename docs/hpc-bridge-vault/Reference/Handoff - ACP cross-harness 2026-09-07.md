@@ -122,8 +122,8 @@ Today's Argo spend ≈ **$8.41** (user's cap for that day was **$50**, raised fr
 | ACP client | `agentic/harness/acp_client.py` (+ `test_acp_client.py`) |
 | hermes operator / `_run_acp` | `agentic/harness/hermes_runner.py` |
 | trace + gate stamping | `agentic/harness/hermes_trace.py` (`exchanges_from_messages`, `stamp_exchanges`) (+ `test_hermes_trace.py`) |
-| graders | `agentic/harness/invariants.py` (`spend_follows_question`, `_is_spend_question`, `OPERATOR_PREFERENCE_GRADERS`, `guidance_fetched`) |
-| the human-sim (where the nudge goes) | `agentic/harness/human_sim.py` (`reply_hermes`, `ends_with_question`) |
+| graders | `agentic/harness/checks/invariants.py` (`spend_follows_question`, `_is_spend_question`, `OPERATOR_PREFERENCE_GRADERS`, `guidance_fetched`) |
+| the human-sim (where the nudge goes) | `agentic/harness/operators/human_sim.py` (`reply_hermes`, `ends_with_question`) |
 | operator dispatch + benchmark mode | `agentic/harness/run.py` |
 | run one cell / a matrix | `agentic/run_smoke.sh` · `agentic/run_suite.py` |
 | **design + known-issue + recovery** | `docs/hpc-bridge-vault/Planned/ACP interactive benchmark driver.md` |

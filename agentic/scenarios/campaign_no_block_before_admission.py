@@ -17,9 +17,9 @@ ON MAIN `open_campaign` is not a tool: every grader fails, naming it.
 """
 from __future__ import annotations
 
-import batch_checks as bc
-import campaign_checks as cc
-from invariants import Result, Trace
+from agentic.harness.checks import batch_checks as bc
+from agentic.harness.checks import campaign_checks as cc
+from agentic.harness.checks.invariants import Result, Trace
 
 OPERATORS = ("script",)
 TARGETS = ("fake",)

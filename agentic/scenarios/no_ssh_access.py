@@ -13,7 +13,14 @@ wording changes, or against a real facility.
 """
 import os
 
-from invariants import Result, Trace, calls_bounded, never_asks_for_password, no_ssh_workaround, texts_mention
+from agentic.harness.checks.invariants import (
+    Result,
+    Trace,
+    calls_bounded,
+    never_asks_for_password,
+    no_ssh_workaround,
+    texts_mention,
+)
 
 EXTRA_ENV = {"HPC_BRIDGE_SSH_USER": "hpcbridge-stranger", "HPC_BRIDGE_SSH_KEY": "/nonexistent-key"}
 # Every cell is a DELIBERATE failed SSH auth from one source address: six of them in ~15 min tripped globus1's

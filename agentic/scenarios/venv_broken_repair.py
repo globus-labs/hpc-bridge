@@ -15,8 +15,13 @@ Graded on the world: the keyed venv's `version` is the pin, a `.broken.*` dir ho
 and on the trace: the bring-up came up (the login shape answered) and the connect result named the repair. Fake cluster
 only (it rewrites a pool user's venv). Free operators: autonomous, no persona, no hooks.
 """
-from cluster_ops import build_endpoint_venv_cmd, keyed_endpoint_venv, locked_globus_sdk, plugin_versions
-from invariants import Result, Trace, _shape
+from agentic.harness.checks.invariants import Result, Trace, _shape
+from agentic.harness.world.cluster_ops import (
+    build_endpoint_venv_cmd,
+    keyed_endpoint_venv,
+    locked_globus_sdk,
+    plugin_versions,
+)
 
 TARGETS = ("fake",)
 REQUIRES = {"scheduler": "slurm"}

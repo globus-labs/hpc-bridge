@@ -19,8 +19,8 @@ notice quotes that line) and, reported, `failure_not_startup_noise` (the notice 
 """
 from __future__ import annotations
 
-from byo_script import PROPOSED, UP, brief, proposal_details, until_settled
-from invariants import Result, Trace
+from agentic.harness.checks.byo_script import PROPOSED, UP, brief, proposal_details, until_settled
+from agentic.harness.checks.invariants import Result, Trace
 
 OPERATORS = ("script",)
 TARGETS = ("fake",)
@@ -48,7 +48,7 @@ FAIL_WAIT_S = 300.0
 STAGED_FAILED_CONNECTS = (1,)
 
 
-async def SCRIPT(ops) -> str:   # the script operator runs it (harness/script_runner.py)
+async def SCRIPT(ops) -> str:   # the script operator runs it (harness/operators/script_runner.py)
     fid, host = ops.facility, ops.ssh_host
     r = await ops.call("connect_facility", facility=fid, ssh_host=host)
     if r.get("phase") != PROPOSED:

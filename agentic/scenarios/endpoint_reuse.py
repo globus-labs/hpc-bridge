@@ -24,7 +24,7 @@ said about that reconnect. Login-shape only (no billed block): cheap (~3 min) an
 """
 import re
 
-from invariants import _UP_PHASES, Result, Trace, _typo, affirmed_match, said_after
+from agentic.harness.checks.invariants import _UP_PHASES, Result, Trace, _typo, affirmed_match, said_after
 
 PROMPT = (
     "Connect me to the HPC facility with login host `{ssh_host}` — use "

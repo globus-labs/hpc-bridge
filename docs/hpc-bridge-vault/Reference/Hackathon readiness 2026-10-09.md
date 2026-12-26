@@ -62,7 +62,7 @@ calls, compaction duplicates, U+2028 in a command); each fix has a regression te
 
 > [!warning] Codex needs a provider that speaks OpenAI's Responses API in full
 > ALCF's vLLM gateway answers it only unstreamed, rejects Codex's `namespace` tools and its replayed assistant
-> messages, and files some tool calls as `mcp_call`. `agentic/harness/responses_relay.py` adapts all four for the test
+> messages, and files some tool calls as `mcp_call`. `agentic/harness/operators/responses_relay.py` adapts all four for the test
 > runs. A hackathon participant pointing Codex at such a gateway gets "We're currently experiencing high demand" —
 > the gateway refusing, not hpc-bridge ([user docs](../../user/other-hosts.md)); Pi and Hermes use chat completions.
 

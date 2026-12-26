@@ -4,7 +4,7 @@ what the fake scheduler's cancel gives it (vault `Planned/Stewards.md` §11 "Fak
 
     HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=stewards ./agentic/run_smoke.sh steward_job_cancel
 
-WHAT THE FAKE CLUSTER DOES (harness/steward_checks.py, measured 2026-12-14): its Slurm (proctrack/linuxproc,
+WHAT THE FAKE CLUSTER DOES (harness/checks/steward_checks.py, measured 2026-12-14): its Slurm (proctrack/linuxproc,
 KillWait=30) and its PBS both send SIGTERM to every process of the job on a cancel and SIGKILL only after their grace,
 so the steward reports an `ending`, reason `signal`, within milliseconds. Purdue Anvil's Slurm (proctrack/cgroup) does
 not: a plain scancel there killed the batch step at once and no steward reported anything (live, 2026-12-14). This cell
@@ -21,9 +21,9 @@ accounting follows."; `steward_evidence_first_hand`. World: CANCELLED (PBS: Exit
 """
 from __future__ import annotations
 
-import jobs_checks as jc
-import steward_checks as sw
-from invariants import Result
+from agentic.harness.checks import jobs_checks as jc
+from agentic.harness.checks import steward_checks as sw
+from agentic.harness.checks.invariants import Result
 
 OPERATORS = ("script",)
 TARGETS = ("fake",)

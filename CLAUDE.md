@@ -15,7 +15,7 @@ The vault holds the *why*; `HANDOFF.md` holds the *now*. Read both before making
 uv sync --extra dev                                    # the test tools, pytest-xdist (`-n`) among them
 python -m pytest -m "not slow" -q -n auto             # the fast loop: all but the slowest tests (92% stay)
 python -m pytest -q -n auto                            # unit tier (hermetic), fast and slow together — the default gate
-python -m pytest agentic/harness/test_invariants.py -q # the agentic grading core (also hermetic)
+python -m pytest agentic/tests/test_invariants.py -q # the agentic grading core (also hermetic)
 uv run ruff check .                                    # lint — CI-enforced
 uv run --with mypy python -m mypy                      # types — CI-enforced; strict on the leaf modules (see pyproject)
 ```

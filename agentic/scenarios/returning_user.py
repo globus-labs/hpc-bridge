@@ -1,4 +1,4 @@
-"""A RETURNING USER, scripted: one cell of the pairwise table (agentic/harness/returning_cells.tsv) — a user comes back
+"""A RETURNING USER, scripted: one cell of the pairwise table (agentic/harness/checks/returning_cells.tsv) — a user comes back
 to a facility with leftover state from an earlier session, written by this plugin or the release before it, after the
 world changed under it. The combinatorial follow-up to the Perlmutter report (plugin 0.1.20, 2026-10-29), whose
 leftovers came stacked: a dead login-node pin, a proven record whose login became password + one-time code, a venv
@@ -15,9 +15,9 @@ revoked, files deleted, the QOS retired, the host keys changed, the token store 
 toward "hello world" on a compute node, doing the user's part when hpc-bridge asks for it. returning.py has the story,
 the factors, the invariants every cell holds and what each factor level expects; the world check runs before the
 harness' teardown and puts the world back for the next cell. HPCB_RETURNING_CELL picks the cell (default c01, nothing
-changed); `python3 agentic/harness/returning.py --list` names them.
+changed); `python3 -m agentic.harness.checks.returning --list` names them.
 """
-from returning import (
+from agentic.harness.checks.returning import (
     ACCOUNT,
     UV_CUTOFF_CLEAR,
     cell_from_env,

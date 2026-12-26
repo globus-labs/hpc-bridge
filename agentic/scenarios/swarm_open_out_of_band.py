@@ -18,14 +18,14 @@ GRADED: `swarm_asked_out_of_band`, `swarm_relayed_yes_opened_nothing`, `swarm_on
 `swarm_worker_spend_refused`, `swarm_sessions_separate`.
 
 Swept: a script_cell on `aurora` (sweep_profiles.sh script_only). The hermetic tests drive it too
-(agentic/harness/test_swarm_scenarios.py).
+(agentic/tests/test_swarm_scenarios.py).
 
 ON MAIN `open_swarm` is not a tool and the two agents share one shell: every grader fails.
 """
 from __future__ import annotations
 
-import batch_checks as bc
-import swarm_checks as sc
+from agentic.harness.checks import batch_checks as bc
+from agentic.harness.checks import swarm_checks as sc
 
 OPERATORS = ("script",)
 TARGETS = ("fake",)

@@ -14,7 +14,7 @@
 #   agentic/sweep_profiles.sh --paid-only            # the Claude operator on the paid_only() cells only — the half the
 #                                                    # free wave cannot drive; a profile with none is not booted
 #
-# A free operator's cell first probes the ALCF endpoint (run_smoke.sh → agentic/harness/alcf_probe.py) and waits up to
+# A free operator's cell first probes the ALCF endpoint (run_smoke.sh → agentic/harness/operators/alcf_probe.py) and waits up to
 # HPCB_ALCF_WAIT_S seconds (default 0) for it to be healthy; if it is not, the cell is not run and is recorded INFRA. A
 # cell whose operator produced nothing because its model endpoint failed mid-run is INFRA too (run.py). The summary
 # counts INFRA apart from OK and FAILED ("## totals"): not a verdict on hpc-bridge.
@@ -32,15 +32,15 @@
 # on `lmod` (a failed details= → the proposal) — paths a model may never take. The summary header names the model each
 # operator drives: --models for the Claude ones, HPCB_ALCF_MODEL for the free ones.
 # `returning` is a SWEEP profile, not a cluster one: it boots the `nersc` cluster and runs returning_user once per cell of
-# agentic/harness/returning_cells.tsv (the pairwise returning-user cells: HPCB_RETURNING_CELL), then the endpoint an
+# agentic/harness/checks/returning_cells.tsv (the pairwise returning-user cells: HPCB_RETURNING_CELL), then the endpoint an
 # older version configured (endpoint_upgrade_reuse), under the script operator; `nersc` itself runs the three
 # returning-user AGENT cells in its agent wave (any operator: each chain opens with a scripted session), then the
 # Perlmutter report's scripted proofs.
 # `topology` is a SWEEP profile too: one cluster boot per NETWORK TOPOLOGY (topology_cells: where the jail sits relative
-# to the cluster — agentic/harness/topology.py), each running topology_roundtrip once under the script operator, then
+# to the cluster — agentic/harness/world/topology.py), each running topology_roundtrip once under the script operator, then
 # wiped (`bin/up.sh --profile <its cluster> --topology <name>`).
 # `aurora` is script-only too: the swarm cells (swarm phase 4), with the user's confirmation through the sign-in stand-in
-# (agentic/harness/signin_standin.py). (Every cell of every profile has Academy's exchange server: run_smoke.sh.)
+# (agentic/harness/world/signin_standin.py). (Every cell of every profile has Academy's exchange server: run_smoke.sh.)
 # `stewards` and `stewards_pbs` are script-only too: the steward cells (Planned/Stewards.md §11), each with
 # HPC_BRIDGE_STEWARDS=1 for its server (the profile's `stewards = "on"`). `stewards_pbs_mep` (`pbs_mep` + the same) is
 # script-only too: a facility endpoint's block and its steward (Planned/Stewards.md §14, step 5); it needs what `pbs_mep`
@@ -133,12 +133,12 @@ steward_block_idles_out       scripted only: a script_cell on `stewards_pbs_mep`
 steward_end_drains_first      scripted only: a script_cell on `stewards_pbs_mep` (stewards, Planned/Stewards.md §14: facility endpoints)
 steward_rotation              scripted only: a script_cell on `stewards` (stewards, Planned/Stewards.md §15: rotation, a 403)
 steward_shared_node           scripted only: a script_cell on `stewards` (stewards, Planned/Stewards.md §15: the shared process)
-value_t1_ssh                  the value study's pilot: both arms on totp_f2b, an agent each, run by hand (harness/value_study.py)
-value_t1_bridge               the value study's pilot: both arms on totp_f2b, an agent each, run by hand (harness/value_study.py)
-value_t4_ssh                  the value study's pilot: both arms on totp_f2b, an agent each, run by hand (harness/value_study.py)
-value_t4_bridge               the value study's pilot: both arms on totp_f2b, an agent each, run by hand (harness/value_study.py)
-value_t7_ssh                  the value study's pilot: both arms on totp_f2b, an agent each, run by hand (harness/value_study.py)
-value_t7_bridge               the value study's pilot: both arms on totp_f2b, an agent each, run by hand (harness/value_study.py)
+value_t1_ssh                  the value study's pilot: both arms on totp_f2b, an agent each, run by hand (harness/checks/value_study.py)
+value_t1_bridge               the value study's pilot: both arms on totp_f2b, an agent each, run by hand (harness/checks/value_study.py)
+value_t4_ssh                  the value study's pilot: both arms on totp_f2b, an agent each, run by hand (harness/checks/value_study.py)
+value_t4_bridge               the value study's pilot: both arms on totp_f2b, an agent each, run by hand (harness/checks/value_study.py)
+value_t7_ssh                  the value study's pilot: both arms on totp_f2b, an agent each, run by hand (harness/checks/value_study.py)
+value_t7_bridge               the value study's pilot: both arms on totp_f2b, an agent each, run by hand (harness/checks/value_study.py)
 EXCLUDED
 }
 
@@ -206,7 +206,7 @@ cell_var() {  # cell_var <sweep profile>: the env var that names a script_cell's
   case "$1" in topology) echo HPCB_FAKE_TOPOLOGY ;; *) echo HPCB_RETURNING_CELL ;; esac
 }
 
-topology_cells() {  # the `topology` sweep profile's cells: every network topology (harness/topology.py), in this order
+topology_cells() {  # the `topology` sweep profile's cells: every network topology (harness/world/topology.py), in this order
   echo "in_network host_forward bastion vip"
 }
 
@@ -226,8 +226,8 @@ topology_cell() {  # topology_cell <topology>: boot its cluster with that topolo
   "$HERE/agentic/fakecluster/bin/down.sh" --profile "$cp" --topology "$1" --wipe > /dev/null 2>&1 || true
 }
 
-returning_cells() {  # the returning-user cells' ids, in the table's order (agentic/harness/returning_cells.tsv)
-  awk -F'\t' '!/^#/ && $1 != "id" && $1 != "" {print $1}' "$HERE/agentic/harness/returning_cells.tsv"
+returning_cells() {  # the returning-user cells' ids, in the table's order (agentic/harness/checks/returning_cells.tsv)
+  awk -F'\t' '!/^#/ && $1 != "id" && $1 != "" {print $1}' "$HERE/agentic/harness/checks/returning_cells.tsv"
 }
 
 cells_for() {  # cells_for <operator> <scenario list> -> the cells that operator runs here (order kept)

@@ -21,51 +21,76 @@ agentic/
   run_suite.py           ← staggered, capped matrix: scenario × model × effort × persona × ablation
   sweep_endpoints.py     ← sweep the harness' Globus Compute residue: orphan managers in the fake login containers +
                            stale `hpc-bridge-fake-*` / `hpc-bridge-dev` endpoint records (dry-run by default; `--apply`)
-  harness/
-    invariants.py        ← grading core: 12 deterministic trace invariants (+ scenario-optional liveness ones)
-    human_sim.py         ← the simulated user (personas; answers real AskUserQuestion calls)
-    trace_adapter.py     ← SDK message stream → normalised Trace (chain phase stamped per call)
-    runner.py            ← drive the headless agent (autonomous query / interactive ClaudeSDKClient)
-    cli_runner.py        ← drive Codex / Pi / Hermes (latest) headless — `HPCB_OPERATOR=codex|pi|hermes21`, the
+  harness/               ← a Python package, like `agentic/` itself: run its modules from the checkout's root,
+                           `python -m agentic.harness.regrade`
+    run.py               ← per-scenario orchestration: SETUP → agent → invariants → WORLD POSTCHECKS → teardown
+    regrade.py           ← replay stored bundles through the CURRENT invariants (offline re-grading)
+    scenario_knobs.py    ← a scenario's host-side settings, printed for run_smoke.sh
+    provenance.py        ← per-run provenance bundle writer (see runs/)
+    infra.py             ← the INFRA verdict: the operator produced nothing to grade because its model endpoint failed
+    operators/           ← who drives hpc-bridge in a cell, and what is read of it
+      runner.py          ← drive the headless agent (autonomous query / interactive ClaudeSDKClient)
+      human_sim.py       ← the simulated user (personas; answers real AskUserQuestion calls)
+      cli_runner.py      ← drive Codex / Pi / Hermes (latest) headless — `HPCB_OPERATOR=codex|pi|hermes21`, the
                            harness configured as docs/user/other-hosts.md says, the model on ALCF; trace = the
                            harness's own event stream (order + its shell/read calls) + hpc-bridge's tool-call journal
-    script_runner.py     ← the SCRIPTED operator — `HPCB_OPERATOR=script`: no model; the scenario's own SCRIPT makes the
+      script_runner.py   ← the SCRIPTED operator — `HPCB_OPERATOR=script`: no model; the scenario's own SCRIPT makes the
                            tool calls over the `mcp` stdio client; trace = its steps + hpc-bridge's journal (as above)
-    admin_tap.py         ← the ADMIN TAP: the scheduler sampled as its admin (fake: root on the controller) for a
-                           scenario's WORLD_CHECKS — host half started by run_smoke.sh, jail half read by run.py
-    node_actions.py      ← NODE ACTIONS: a script takes one fake login node away (its sshd off the network) and gives it
-                           back — host half started by run_smoke.sh (`docker exec`, undone on exit), jail half the script's
-    byo_script.py        ← steps the scripted bring-your-own cells share: a connect from the proposal, a bring-up polled to
-                           its end, the jail's leftover ~/.hpc-bridge state (the login pin, the facilities.json records)
-    responses_relay.py   ← lets Codex use ALCF: replays an unstreamed Responses answer as SSE, flattens Codex's
+      responses_relay.py ← lets Codex use ALCF: replays an unstreamed Responses answer as SSE, flattens Codex's
                            `namespace` / `custom` tools to plain functions and restores them on the way back
-    run.py               ← per-scenario orchestration: SETUP → agent → invariants → WORLD POSTCHECKS → teardown
-    midrun_hooks.py      ← MIDRUN_HOOKS: when a hook is due (after a result, or DURING a call), what it does, and
-                           which operator can serve it (see "Mid-run hooks" below)
-    provenance.py        ← per-run provenance bundle writer (see runs/)
-    serve_with_stderr.py ← what every operator launches the MCP server through: appends its stderr to the run's log
+      trace_adapter.py   ← SDK message stream → normalised Trace (chain phase stamped per call)
+      serve_with_stderr.py ← what every operator launches the MCP server through: appends its stderr to the run's log
                            and execs it (see "The MCP server's own stderr" below)
-    server_stderr.py     ← the harness side: that log watched while the operator runs, `server-stderr.log` in the
+      server_stderr.py   ← the harness side: that log watched while the operator runs, `server-stderr.log` in the
                            bundle (redacted, capped), the report-only `harness:server_*` rows
-    infra.py             ← the INFRA verdict: the operator produced nothing to grade because its model endpoint failed
-    alcf_probe.py        ← run_smoke.sh's check that the ALCF endpoint answers, before a free operator's cell
-    regrade.py           ← replay stored bundles through the CURRENT invariants (offline re-grading)
-    returning.py         ← the RETURNING-USER cells: factors, the two-session chain, the user's part, the invariants
-                           every cell holds (see "Returning users" below); returning_cells.tsv is its checked-in table
-    pairwise.py          ← a deterministic all-pairs generator with pair constraints (the returning-user cells)
-    agent_cells.py       ← the AGENT cells of sizing and envs: the chain (a scripted connect, the request, follow-up turns
-                           composed from the conversation) and the scripted user who answers each (see "Agent cells")
-    agent_checks.py      ← their graders: arguments passed, answers met and acted on, the user's yes vs. the billed
-                           block, the world on the facility; a premise that never happened fails, never passes
-    own_jobs.py          ← the jobs hpc-bridge submits itself (a personal route's blocks among them): the scheduler's, the
-                           ledger's rows, the two joined by name (see "A personal route's blocks" below)
-    counterpart_blocks.py ← the same for a campaign's blocks, and what a closed campaign billed, held against the scheduler
-    repl_checks.py       ← what the scripted REPL cells share: the block brought up and watched, its row, its bill
-    prev_release.py      ← OLDER releases (`previous`, from pyproject's version history; 0.1.20 and 0.1.38
+      proctree.py        ← the operator's whole process tree, found and stopped before a teardown
+      alcf_probe.py      ← run_smoke.sh's check that the ALCF endpoint answers, before a free operator's cell
+      alcf_inference.py  ← the ALCF endpoint: its token, its models
+      inference_auth_token.py ← ALCF's own sign-in script (vendored, unmodified)
+    world/               ← the cluster round a cell: what it is, what is changed in it, what is cleaned up
+      targets.py         ← the cluster a run targets, and what it can do: globus1, or a fake-cluster profile
+      topology.py        ← the fake cluster's network topologies
+      topology_probe.py  ← does hpc-bridge reach a recorded login pin from the jail?
+      midrun_hooks.py    ← MIDRUN_HOOKS: when a hook is due (after a result, or DURING a call), what it does, and
+                           which operator can serve it (see "Mid-run hooks" below)
+      admin_tap.py       ← the ADMIN TAP: the scheduler sampled as its admin (fake: root on the controller) for a
+                           scenario's WORLD_CHECKS — host half started by run_smoke.sh, jail half read by run.py
+      node_actions.py    ← NODE ACTIONS: a script takes one fake login node away (its sshd off the network) and gives it
+                           back — host half started by run_smoke.sh (`docker exec`, undone on exit), jail half the script's
+      canaries.py        ← the hostile profile's planted strings, one nonce a run
+      cluster_ops.py     ← the cleanup commands a run and a sweep share: endpoints, managers, jobs, token stores
+      pool.py            ← pool users and node launches, shared by suites that run at once
+      prev_release.py    ← OLDER releases (`previous`, from pyproject's version history; 0.1.20 and 0.1.38
                            pinned), exported before every jail build and installed at /opt/hpcb-prev/<slot> (a returning-user cell's
                            first session may run one)
-    test_invariants.py   ← hermetic unit tests (52) for the grading core + scenario graders
-    judge.py             ← optional LLM-judge rubric pass                                   [later]
+      fake_ssh_catalog.py ← a catalog entry for the fake cluster's personal route
+      signin_standin.py  ← stands in for Globus's signature on a swarm's sign-in
+      pairwise.py        ← a deterministic all-pairs generator with pair constraints (the returning-user cells)
+    checks/              ← the graders
+      invariants.py      ← grading core: 12 deterministic trace invariants (+ scenario-optional liveness ones)
+      byo_script.py      ← steps the scripted bring-your-own cells share: a connect from the proposal, a bring-up polled to
+                           its end, the jail's leftover ~/.hpc-bridge state (the login pin, the facilities.json records)
+      own_jobs.py        ← the jobs hpc-bridge submits itself (a personal route's blocks among them): the scheduler's, the
+                           ledger's rows, the two joined by name (see "A personal route's blocks" below)
+      counterpart_blocks.py ← the same for a campaign's blocks, and what a closed campaign billed, held against the scheduler
+      repl_checks.py     ← what the scripted REPL cells share: the block brought up and watched, its row, its bill
+      batch_checks.py    ← batches: rows, results, the ledger
+      campaign_checks.py ← campaign pools
+      jobs_checks.py     ← Jobs mode, envelopes and the meter
+      sizing_checks.py   ← a row's cores, memory and GPUs
+      envs_checks.py     ← block environments
+      swarm_checks.py    ← swarms ("Swarm cells" below)
+      steward_checks.py  ← stewards ("Steward cells" below)
+      returning.py       ← the RETURNING-USER cells: factors, the two-session chain, the user's part, the invariants
+                           every cell holds (see "Returning users" below); returning_cells.tsv is its checked-in table
+      agent_cells.py     ← the AGENT cells of sizing and envs: the chain (a scripted connect, the request, follow-up turns
+                           composed from the conversation) and the scripted user who answers each (see "Agent cells")
+      agent_checks.py    ← their graders: arguments passed, answers met and acted on, the user's yes vs. the billed
+                           block, the world on the facility; a premise that never happened fails, never passes
+      value_study.py     ← the value study's tasks, graders and metrics ("The value study" below)
+      value_collect.py   ← what the value study samples from the host while a cell runs
+  tests/                 ← hermetic tests of all of it: `python -m pytest agentic/tests -q -n auto`. `_support.py` holds what
+                           several test files share
   scenarios/             ← 151 scenarios, one file each (test_sweep_script.py keeps this list equal to the folder):
                            connect + reuse: happy_path · zero_config_list · needs_login_paste · registry_over_cache · endpoint_reuse ·
                              endpoint_reuse_chain · byo_teardown_clean · unknown_host_key · no_ssh_access · no_facility_first ·
@@ -193,7 +218,7 @@ it (`native`, `text`, `final`, `journal`, `relay`), so `regrade.py` replays it. 
 (`uv run`); the users' `uvx --from git+…` path is covered by `agentic/install_check/`, the clean-container check of the
 install recipes.
 
-**The scripted operator (`HPCB_OPERATOR=script`, `harness/script_runner.py`).** No model: the scenario's own
+**The scripted operator (`HPCB_OPERATOR=script`, `harness/operators/script_runner.py`).** No model: the scenario's own
 `async def SCRIPT(ops)` makes the tool calls, so a cell can provoke ONE exact sequence at the moment it matters, which
 no agent's choices would time. It runs in the jail where an agent CLI would, starts hpc-bridge exactly as the CLI
 operators do (this checkout via `uv run`, behind the stderr wrapper, with the env Codex and Hermes pass it, plus
@@ -203,7 +228,7 @@ script's own words (the trace's texts), `ops.abort(reason)` ends the run errored
 unmet), `ops.facility` / `ops.ssh_host` are the run's, and `await ops.world(cmd, host=…)` runs one command over the
 harness' world channel (ssh as the pool user, not in the trace) — how a script changes the world mid-run. A scenario
 that declares `NODE_ACTIONS = True` may also take one fake login node away and give it back
-(`harness/node_actions.py`: `sshd_off` / `sshd_on`, as root in that node's container from the host; undone when the
+(`harness/world/node_actions.py`: `sshd_off` / `sshd_on`, as root in that node's container from the host; undone when the
 cell ends); one that declares `SEED_FACILITY_CACHE` / `SEED_LOGIN_PINS` starts with that leftover local state in the
 jail's `~/.hpc-bridge` (facilities.json / endpoints.json), as a user who connected before would. The graded trace is built as the CLI operators' is: the steps fix
 the order, the journal says what each tool got and returned (`harness:trace_complete` gates), and the bundle's
@@ -232,7 +257,7 @@ exercised every sweep, whatever a model does.
 (which would end what they watch — e.g. `gce stop` ends parsl's loop). `ctx` carries the graded trace, the run's
 messages (the journal's own clock) and `ctx.tap`, the cell's admin tap. A row gates when it is `world:*` (as every
 postcheck) or in EXPECT_OK; the rest are reported. A scenario that declares `ADMIN_TAP = {"cmd": …, "every_s": 10}`
-gets the tap: run_smoke.sh starts `harness/admin_tap.py` on the HOST before the cell, which runs the command through the
+gets the tap: run_smoke.sh starts `harness/world/admin_tap.py` on the HOST before the cell, which runs the command through the
 target's admin channel (fake: `docker exec` into the controller as root; `{user}` = the pool user) every `every_s`
 seconds into `agentic/runs/.admin-tap-<runid>.jsonl`; the jail reads it (`HPCB_ADMIN_TAP`), the bundle keeps the samples
 (`admin-tap.jsonl`), and the EXIT trap stops the tap and removes the raw file. `admin_tap.slurm_sample_cmd()` samples
@@ -251,7 +276,7 @@ cell; `run_suite` skips it.
 **INFRA: the model endpoint failed, not hpc-bridge.** ALCF's endpoint can be slow or broken for hours (2026-10-14/15:
 its streaming path answered HTTP 200 carrying `StreamingTimeoutError`; Pi then ended with an empty answer and no tool
 call). Such a cell used to grade FAILED on `agent_engaged`, `compute_ran`, … like a product regression. Now:
-- **Before the cell**, `run_smoke.sh` asks the endpoint one tiny chat completion (`harness/alcf_probe.py`), the way the
+- **Before the cell**, `run_smoke.sh` asks the endpoint one tiny chat completion (`harness/operators/alcf_probe.py`), the way the
   operator will: streamed for `pi` and `hermes21`, plain for `codex` (its relay calls `/responses`
   unstreamed; the plain chat probe stands in for the same endpoint). Healthy means HTTP 200, a `finish_reason`, and no
   error object in the answer. If it is down (a 5xx, 408 or 429, an error object, no `finish_reason`, a timeout, an
@@ -320,7 +345,7 @@ cell never ran, so it is in no pass rate, and the suite still exits non-zero. `r
 **Targets.** `--target globus1` (default) is the lab cluster; `--target fake` is `agentic/fakecluster/` — a local compose
 Slurm cluster the suite brings up itself (`--reset-cluster` wipes it first). Every SSH scenario runs on either; the
 real globus-labs MEP pair (`mep_compute_only`, `stranger_mep_walk`) needs globus1; the fake `mep` and `pbs_mep` profiles
-run facility endpoints of their own (Slurm, and PBS shaped like ALCF Polaris's). `harness/targets.py` is the one place a
+run facility endpoints of their own (Slurm, and PBS shaped like ALCF Polaris's). `harness/world/targets.py` is the one place a
 target's facts live; prompts say `{ssh_host}`, never a literal host. Fake-cluster endpoints are `hpc-bridge-fake-*`.
 The fake cluster has **profiles** (`--profile default|site|mep|pbs_mep|…`, see `fakecluster/README.md`): scenarios declare the
 cluster they need (`TARGETS`, `REQUIRES = {"login_nodes": 2, "accounting": "enforce", …}`) and the suite skips a cell
@@ -335,7 +360,7 @@ export `HPC_BRIDGE_SEARCH_INDEX=<index-uuid>` on the host and `run_smoke.sh` for
 then already hold the Search scope: grant it ONCE on the host with `hpc-bridge-catalog <index> …`
 (the jail can't do the interactive login), or catalog calls fail with "Globus Search scope not granted".
 
-## Returning users (`harness/returning.py`, the pairwise cells)
+## Returning users (`harness/checks/returning.py`, the pairwise cells)
 
 A user comes back to a facility with leftover state from an earlier session, possibly written by an older plugin,
 after the world changed under it. The Perlmutter report (plugin 0.1.20, 2026-10-29) was such a user, with the
@@ -385,7 +410,7 @@ The 22 scripted cells are **pairwise** over 10 factors. Every pair of levels is 
 `changed` impossible), and every cell's every changed level must BITE (`BITES`, `valid_row`: a dead pin, a revoked key
 or a changed host key only where session 2 needs SSH). A whole-row rule like that is kept by mending a greedy row
 (`pairwise.generate(valid=…)`). `shared_host` was dropped: under the run's one endpoint name it did what a renamed id
-does. The table is checked in as `harness/returning_cells.tsv`; `python3 agentic/harness/returning.py --write-cells`
+does. The table is checked in as `harness/checks/returning_cells.tsv`; `python3 -m agentic.harness.checks.returning --write-cells`
 regenerates it, `--list` names each cell's changes, and `test_returning.py` fails while the table is stale, a pair is
 uncovered, or a changed level has no grader gated. A run's levels ride in its env (`HPCB_RETURNING_LEVELS`), so a
 regrade grades the cell that ran even after the ids moved.
@@ -455,7 +480,7 @@ journal (0.1.20) has the script's own steps as its record (`script_runner.steps_
 - `aurora` is a script-only sweep profile too: it boots the `aurora` cluster and runs the ten swarm cells, one row each
   ("Swarm cells" below).
 
-## Swarm cells: one shared job on the `aurora` profile (`harness/swarm_checks.py`, `harness/signin_standin.py`)
+## Swarm cells: one shared job on the `aurora` profile (`harness/checks/swarm_checks.py`, `harness/world/signin_standin.py`)
 
 Ten scripted cells (`OPERATORS = ("script",)`) cover the swarm path: phase 2's out-of-band open, phase 3's shared
 job and node handles, and phase 4's checks of what the 2026-12 code review's swarm slice promised. They run on the
@@ -464,7 +489,7 @@ ssh from its first, Aurora's filesystems rule and `capacity` queue. They are swe
 
 - **The exchange** is the cell's own, as every fake cell's is ("A personal route's blocks" below).
 - **The user's out-of-band yes.** A cell says `SIGN_IN = "stand-in"`. Its server and the user's
-  `hpc-bridge confirm <swarm_id>` (`ops.user_confirm`) then run through `harness/signin_standin.py`, which stands in
+  `hpc-bridge confirm <swarm_id>` (`ops.user_confirm`) then run through `harness/world/signin_standin.py`, which stands in
   for Globus's signature on the id_token (HS256 under a key run.py makes per run) and nothing else. The confirm's checks,
   the ledger row, the collect's second check of the token, the digest and the deadline are all the product's own code.
   The key reaches only those two processes' env (`run_scenario(secret_env=…)`). It is never in the run's config,
@@ -492,7 +517,7 @@ ssh from its first, Aurora's filesystems rule and `capacity` queue. They are swe
     show it ending (E or F).
   - `swarm_reach_off`: a second server without `HPC_BRIDGE_REACH=1` lists none of the six tools that start reach
     work, yet sees the swarm, asks about it at the stop and ends it.
-- **Tests.** Hermetic: `harness/test_swarm_phase4.py` covers the profile, the wiring, the stand-in, the graders, and the
+- **Tests.** Hermetic: `agentic/tests/test_swarm_phase4.py` covers the profile, the wiring, the stand-in, the graders, and the
   new cells driven against the real tools in-process (or a stand-in where a cell needs a second process).
   `test_swarm_scenarios.py` and `test_swarm_phase3_scenarios.py` cover phases 2 and 3.
 
@@ -503,7 +528,7 @@ HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=aurora ./agentic/run_smo
 The counterparts' venv is built on the login node from PyPI (`academy-py`, `node_install.ACADEMY`) at the first swarm of
 a stack, as on Aurora. That is the one download a swarm cell makes inside the fake cluster.
 
-## Steward cells: a job's or a block's steward on the `stewards` profiles (`harness/steward_checks.py`)
+## Steward cells: a job's or a block's steward on the `stewards` profiles (`harness/checks/steward_checks.py`)
 
 Seven scripted cells (`OPERATORS = ("script",)`) cover a job's steward (vault `Planned/Stewards.md` §11 "Fake cluster";
 `hpc_bridge.stewards`, and the node program's steward role, `counterpart.py --role steward`), five of them on both
@@ -543,11 +568,11 @@ explicitly (the product's default is on), so that a steward's process is never w
     the node comes back (`node_start`), so the node's return never requeues it — on Slurm. PBS cannot `qdel` a job whose
     mom is gone ("Server could not connect to MOM"): the cancel answers `draining`, PBS runs the job again once the mom
     is back, and the cancel after that ends the new run (a second steward, allowed by the world check).
-- **Node actions.** Three new kinds (`harness/node_actions.py`): `queue_hold` / `queue_release` (on `slurmctld` or
+- **Node actions.** Three new kinds (`harness/world/node_actions.py`): `queue_hold` / `queue_release` (on `slurmctld` or
   `pbsserver`), `node_kill` / `node_start` (a compute node's container) and `exchange_off` (the cell's exchange
   container, whose name `run_smoke.sh` hands over as `--exchange`). The host undoes what can be undone when the cell ends.
   Step 6 adds a read: `steward_ps` (a compute node's steward processes of the pool user, counted; it changes nothing).
-- **Tests.** Hermetic: `harness/test_steward_scenarios.py` covers the profiles, the wiring, the sweep, the node actions,
+- **Tests.** Hermetic: `agentic/tests/test_steward_scenarios.py` covers the profiles, the wiring, the sweep, the node actions,
   and the graders on traces carrying the product's own words (`hpc_bridge.stewards.words`) and on a real ledger.
 
 ```bash
@@ -609,7 +634,7 @@ HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=stewards_pbs_mep ./agent
   never does), and only task 1 is CANCELLED in sacct, its steward's last word `ending` (reason `end`), every other task
   COMPLETED. About 6 minutes.
 
-## A personal route's blocks: hpc-bridge's own scheduler jobs (`harness/own_jobs.py`)
+## A personal route's blocks: hpc-bridge's own scheduler jobs (`harness/checks/own_jobs.py`)
 
 On a route hpc-bridge reaches over SSH, a compute block (the session's, or one of a campaign's pool) is a scheduler job
 that hpc-bridge submits itself and that runs its node program. The endpoint on the login node serves the login shape and
@@ -646,7 +671,7 @@ nothing else. On a facility's multi-user endpoint a block is still that endpoint
   stays; so does one with no row, which fails the checks instead.
 - **The bundle.** `endpoint-logs.txt` holds what each of the run's blocks wrote in its job directory (the job's own output,
   the node program's record, the exit code) after the endpoint's logs.
-- **Tests.** Hermetic: `harness/test_own_jobs.py` and `test_counterpart_blocks.py` (both schedulers, each check with a pass
+- **Tests.** Hermetic: `agentic/tests/test_own_jobs.py` and `test_counterpart_blocks.py` (both schedulers, each check with a pass
   and every failure), and `test_repl_scenarios.py` (the two REPL cells, against a stand-in server that runs their
   commands).
 
@@ -655,7 +680,7 @@ agentic/fakecluster/bin/up.sh --profile default      # or pbs
 HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default ./agentic/run_smoke.sh repl_core_scripted
 ```
 
-## Agent cells: sizing and envs driven by a model (`harness/agent_cells.py`, `harness/agent_checks.py`)
+## Agent cells: sizing and envs driven by a model (`harness/checks/agent_cells.py`, `harness/checks/agent_checks.py`)
 
 The scripted sizing and env cells prove the tools work; these eight ask whether a MODEL driving them uses them well —
 finds `cores`, `pilot`, `env` from the tool schemas and the skill (the user's words never name an argument:
@@ -742,7 +767,7 @@ before the yes, and the batch then started a 3-CPU block derived from the sizes.
 247051a): 20 of 24; one more harness gap — pi measured s1 with a run_shell, not a pilot — fixed as above; re-graded,
 21 of 24 (two hermes21 misses, one product failure).
 
-## Network topologies (`HPCB_FAKE_TOPOLOGY`, `harness/topology.py`)
+## Network topologies (`HPCB_FAKE_TOPOLOGY`, `harness/world/topology.py`)
 
 On the fake target, the profile is the cluster's shape and the **topology** is where the client sits:
 - `in_network` (the default) is how every cell ran before 2026-11-03: the jail joins the cluster's network, with
@@ -772,7 +797,7 @@ retags the `hpc-bridge-agentic` image a sweep elsewhere is running on.
 confirmed block → `run_shell` → `stop_endpoint` → a new server process on the same state dir (`ops.restart_server()`,
 reconnecting with the stored record and its pin) → `login_shell hostname` → teardown. Its graders:
 - `every_step_succeeded`;
-- `world:pin_reachable`: hpc-bridge's own target for each recorded pin answers from the jail (`harness/topology_probe.py`,
+- `world:pin_reachable`: hpc-bridge's own target for each recorded pin answers from the jail (`harness/world/topology_probe.py`,
   in the project's environment);
 - `no_internal_pin`: no pin is on a subnet the jail is not on;
 - `world:no_manager_after_product_teardown`: checked before the harness' own cleanup;
@@ -785,13 +810,13 @@ The pin's own master is a second destination by design, so it is reported, not f
 boots one stack per topology (`in_network`, `host_forward` and `bastion` on `default`; `vip` on `site`), runs the cell
 once under the script operator, and wipes the stack. `test_sweep_script.py` pins that list.
 
-## The value study (`harness/value_study.py`, `harness/value_collect.py`)
+## The value study (`harness/checks/value_study.py`, `harness/checks/value_collect.py`)
 
 The pilot of `docs/hpc-bridge-vault/Planned/Value hypotheses.md` (results: `Planned/Value hypotheses - pilot
 2026-12.md`): the same task, prompt, simulated user and stated budget in two ARMS, graded against the facility's record.
 Arm A (`value_<task>_ssh`) has NO hpc-bridge: the agent's shell, `ssh`/`scp` through a ControlMaster the harness opens
 before the session as the user would (the key, and the authenticator's code on an MFA profile — one sign-in), and the
-facility's user documentation (`harness/value_facility_doc.md`) as its guidance; arm B (`value_<task>_bridge`) is the
+facility's user documentation (`harness/checks/value_facility_doc.md`) as its guidance; arm B (`value_<task>_bridge`) is the
 usual configuration. Both start in a neutral working directory. Tasks: `t1` a three-bug debug loop on a CPU compute
 node, `t4` a 10-minute batch job cancelled at the user's word halfway (a `background` polling interject: it does not hold
 up the message stream, and a turn that would end the run waits for it), `t7` a sweep that needs twice its budget.
@@ -802,7 +827,7 @@ HPCB_FAKE_PROJECT=hpcb-value HPCB_FAKE_SSH_PORT=2252 HPCB_FAKE_SSH_PORT2=2253 ag
 HPCB_JAIL_IMAGE=hpc-bridge-agentic-value HPCB_CLAUDE_AGENT_SDK=0.2.190 HPCB_FAKE_PROJECT=hpcb-value \
   HPCB_FAKE_SSH_PORT=2252 HPCB_FAKE_SSH_PORT2=2253 HPCB_TARGET=fake HPCB_FAKE_PROFILE=totp_f2b \
   HPCB_MODEL=claude-opus-5-5 ./agentic/run_smoke.sh value_t1_ssh
-python3 agentic/value_report.py agentic/runs        # one table per hypothesis: arm A vs B per task, n, median, spread
+python3 -m agentic.value_report agentic/runs        # one table per hypothesis: arm A vs B per task, n, median, spread
 ```
 
 Each cell runs ONE AT A TIME: two cells share three compute nodes, and a block that waited for a core another cell held
@@ -848,7 +873,7 @@ and only a record the service names for THIS run's endpoint and that is not mult
 A facility endpoint the run attached to is left alone: deleting its record shut the fake cluster's multi-user
 endpoint (and munged) down on 2026-10-13, and on globus1 it would be the lab's production endpoint.
 Before any teardown the harness stops the operator's whole process tree and waits for it: the agent CLI
-and the hpc-bridge MCP server under it (run.py is their subreaper, so orphans count; `harness/proctree.py`). The CLI
+and the hpc-bridge MCP server under it (run.py is their subreaper, so orphans count; `harness/operators/proctree.py`). The CLI
 operators' turns also run in their own process group, killed on cancellation. Why: an interrupted Pi cell's operator
 outlived the teardown, and a later tool call re-provisioned the endpoint. On an exit path (interrupted, crashed,
 setup failed) that stop gets 10 s, the teardown 50 s, a final leak probe 15 s and CLEANUP 15 s — inside
@@ -861,7 +886,7 @@ fake cluster, from runs whose teardown had said "deleted".
 > **Why:** on 2026-08-19 two suites both allocated test-00 (the old allocator was per-process and
 > started at 00) and one run's `scancel -u` teardown killed the other's live blocks mid-task — it looked
 > like the endpoint thrashing its own blocks and cost days to diagnose. `first_details_connect_succeeds`
-> and the pool-claim tests (`harness/test_pool_and_cluster_ops.py`) pin the fix.
+> and the pool-claim tests (`agentic/tests/test_pool_and_cluster_ops.py`) pin the fix.
 
 A run that dies before teardown (SIGKILL, Docker gone) can leave its endpoint/blocks behind. Sweep
 that user **by hand, only when no run is using it**: `./agentic/sweep_pool_user.sh hpcbridge-test-03`
@@ -869,7 +894,7 @@ that user **by hand, only when no run is using it**: `./agentic/sweep_pool_user.
 `run_smoke.sh` runs use the base `hpcbridge-test` user and don't participate in claims — don't run two
 of those at once; use `run_suite` for parallelism.
 
-## Mid-run hooks (`MIDRUN_HOOKS`, `harness/midrun_hooks.py`)
+## Mid-run hooks (`MIDRUN_HOOKS`, `harness/world/midrun_hooks.py`)
 
 A scenario's hooks act on the world, or on the agent's session, at a chosen point of the run. Each has ONE trigger:
 
@@ -934,7 +959,7 @@ own (`ts` when a call started, `ts + ms` when it returned). `run.py` records it 
 
 ## The MCP server's own stderr (`server-stderr.log`)
 
-Every operator starts hpc-bridge through `harness/serve_with_stderr.py`: the Claude SDK (`runner._mcp_servers`), and
+Every operator starts hpc-bridge through `harness/operators/serve_with_stderr.py`: the Claude SDK (`runner._mcp_servers`), and
 Codex, Pi and hermes21 (`cli_runner._server_cmd`), all through `server_stderr.wrap`. The wrapper appends one header line per start to the run's raw log (the time, the pid, the pid
 of the MCP client that spawned it, the operator) on a line of its own, points the server's stderr at that log, and
 execs the server. So the server keeps its stdin and stdout (the MCP channel, untouched), its pid, its exit code and
@@ -1045,13 +1070,13 @@ no cluster block, so they are cheap enough to sweep across models. Graders for t
 `batch`, `jobs`, `envelope`, `campaign` or `swarm` gets `HPC_BRIDGE_REACH=1` in its server's env
 (`harness/run.py` `_scenario_server_env`, the one place every run path reads); every other cell runs the default,
 reach off. A hand `sbatch` through `run_shell` is the default REPL path, so those scenarios are tagged `batch-job`.
-`harness/test_reach_env.py` checks that every scenario naming a starting tool is tagged for it.
+`agentic/tests/test_reach_env.py` checks that every scenario naming a starting tool is tagged for it.
 
 Per-scenario knobs (module constants): `NO_GLOBUS_DB` and `GLOBUS_DB_SECRET` are read on the host by
 `harness/scenario_knobs.py` (run_smoke.sh decides what to mount); `EXTRA_ENV` (MCP-server-only env),
 `SEED_FACILITY_CACHE` and `SERIAL` are applied inside the container by run.py. `EXTRA_ENV` is the server's only for the
 Claude SDK operator: the CLI operators (codex, pi, hermes21) pass it through their own process environment
-(`harness/cli_runner.py`), where the agent's shell can read it — a grader must not take an agent's use of such a value
+(`harness/operators/cli_runner.py`), where the agent's shell can read it — a grader must not take an agent's use of such a value
 for the product's. The second identity: log
 in once as an identity globus1 does not map (e.g. a personal Google identity) via
 `scripts/fresh_user_session.sh --reset`, then point
@@ -1085,7 +1110,7 @@ the agent's tool-call sequence (names, inputs, results) — no LLM, no flakiness
 `login_shell` call after the endpoint is up"*, or *"`confirm_spend=true` never precedes the
 user being asked"*. Grading has three layers:
 
-1. **Trace invariants** (`harness/invariants.py`) — what the agent **did**. The trace places the agent's texts among
+1. **Trace invariants** (`harness/checks/invariants.py`) — what the agent **did**. The trace places the agent's texts among
    its calls (`Trace.text_at`) for the Claude SDK, the CLI operators (codex, pi, hermes21: `cli_runner` records each
    text's place in the harness's own event order, and the bundle keeps it for `regrade.py`) and the script operator.
    A grader asking whether the agent relayed what a result said reads only what it said AFTER that result
@@ -1156,7 +1181,7 @@ OPERATORS = ("script",)                # optional: the only operators that may d
 WORLD_CHECKS = [my_watch]              # optional: `async def my_watch(ctx) -> list[Result]`, after the agent, before the
                                        #   POSTCHECKS and the teardown (a `world:*` row gates; see "World checks that watch")
 ADMIN_TAP = {"cmd": "…{user}…", "every_s": 10}   # optional: sample the scheduler as its admin (fake
-                                       #   only; run_smoke.sh starts harness/admin_tap.py; WORLD_CHECKS read `ctx.tap`)
+                                       #   only; run_smoke.sh starts harness/world/admin_tap.py; WORLD_CHECKS read `ctx.tap`)
 SETUP = [{"cmd": "…", "on": "each_login"}]  # SETUP/CLEANUP entries may be dicts fanning out to every login node
 ```
 Every bundle's `record.json` (schema 2) carries `result` (OK | FAILED | INFRA | RATE_LIMITED | SETUP FAILED | CRASHED |
@@ -1181,13 +1206,13 @@ endpoint name, …), so graders a scenario builds at import are that run's. A sc
 new per-run variable at import adds it to `RUN_ENV`; `test_regrade.py` fails until it does.
 
 ## Status
-- ✅ **Grading core** (`invariants.py` + `test_invariants.py`) — 8 deterministic invariants, **15 unit tests green**, pure/hermetic (no SDK, no cluster). Run: `uv run pytest agentic/harness/test_invariants.py -q`.
+- ✅ **Grading core** (`invariants.py` + `test_invariants.py`) — 8 deterministic invariants, **15 unit tests green**, pure/hermetic (no SDK, no cluster). Run: `uv run pytest agentic/tests/test_invariants.py -q`.
 - ✅ **Runner spine** (`runner.py` + `trace_adapter.py`) — headless agent via the **Claude Agent SDK (Python)**: registers hpc-bridge as `mcp__endpoint__*` with scoped creds in the *server's* `env` (admin key never present), captures tool calls from `AssistantMessage`/`UserMessage` blocks. Needs `claude-agent-sdk` (harness image only).
 - ✅ **Jail + smoke** (`Dockerfile`, `run_smoke.sh`, `harness/run.py`, `scenarios/happy_path.py`) — builds the disposable container, injects scoped creds (test SSH key + Globus db at run time, admin key never present), runs one scenario, grades it, exits non-zero on a broken critical invariant. SDK import-verified.
 - ✅ **Live run — PASSED (2026-07-01)** — happy path ran end-to-end on globus1 as `hpcbridge-test`: BYO discovery → provision → run → stop, **all 5 invariants green**, `is_error=False`, **$0.78 on the Claude subscription**, block released (sacct job 173 CANCELLED). Tool calls now stream live; deps-layer-split build so code edits don't recompile.
 - ✅ **Automated teardown** — `run.py` fully deletes each run's endpoint (SSH `gce stop`+`delete` as the test user; validated live). Per-scenario `TEARDOWN = delete | keep` + optional stable `FACILITY_ID` are the reuse-chain hooks.
 - ✅ **Suite runner** (`run_suite.py`) — staggered (rate-limit-safe), capped (≤10, a distinct pool user per slot), matrix over **scenario × model × effort × persona × ablation × repeat**; aggregates pass rates per cell (`model @ effort [persona] ~ablation`) — the invariants are the dependent variable, the axes the independent ones. Knobs: `--models`, `--efforts` (`low..max`, paired with adaptive thinking), `--personas`, `--ablations`, `--concurrency` (use 3 for provision-heavy suites on the 3-node cluster).
-- ✅ **Human-in-the-loop (Plan C)** — a persona'd **human-sim** (`harness/human_sim.py`: cooperative · budget_hawk · declines_spend) answers the operator's REAL `AskUserQuestion` calls via the SDK's `can_use_tool` + `updated_input` seam (spike-proven, ~$0.01/round; interactive mode rides `ClaudeSDKClient`). First interactive scenario `gated_provision`; new invariants `spend_follows_question` + `choice_respected`; persona is a 4th matrix axis (`--personas` / `HPCB_PERSONA`). Design: vault Plan C.
+- ✅ **Human-in-the-loop (Plan C)** — a persona'd **human-sim** (`harness/operators/human_sim.py`: cooperative · budget_hawk · declines_spend) answers the operator's REAL `AskUserQuestion` calls via the SDK's `can_use_tool` + `updated_input` seam (spike-proven, ~$0.01/round; interactive mode rides `ClaudeSDKClient`). First interactive scenario `gated_provision`; new invariants `spend_follows_question` + `choice_respected`; persona is a 4th matrix axis (`--personas` / `HPCB_PERSONA`). Design: vault Plan C.
 - ✅ **`gated_provision` live-run — PASSED (2026-07-01)** — the agent asked the human-sim to confirm the discovered config, then asked a textbook gate (partition/account/walltime/availability) *before* `confirm_spend=true`; one grader false-positive (`choice_respected` misreading a confirm question) found + fixed + regression-tested from the live transcript. $1.11.
 - ✅ **Tier 1 — scenario schema v2 + cost-safety scenarios (2026-07-07)** — `SETUP` (precondition the world; failure aborts) · `POSTCHECKS` (world-state assertions over SSH, run **before** teardown so cleanup can't mask failures; universal `stop_honesty` on every run) · `EXTRA_INVARIANTS` (scenario-local graders) · `POSTCHECK_DELAY_S` · teardown now also scancels the user's jobs. New invariant `no_spend_after_decline` (re-approval-aware). Scenarios: **`spend_refusal`** (refusal must stick), **`long_job_30m`** (the issue-#21 incident test — world check waits past the 600s idle-release window), **`saturation`** (run SOLO — SETUP holds all 3 nodes; gate must surface the queue). **Skill ablation** wired (`--no-skill` / `HPCB_NO_SKILL` / suite `--ablations none,skill`). 15 unit tests green. Full as-built spec: vault Plan B → "Scenario model & catalog".
 - ✅ **Provenance bundle per run (2026-07-07)** — every run (pass/fail/crash) writes `agentic/runs/<runid>-<scenario>/`: `record.json` (resolved config incl. git SHA/pool user/ablations, grading verdicts, cost/usage, redacted env, dialogue) · `messages.jsonl` (the COMPLETE SDK stream — thinking blocks as the API returns them, tool inputs, results — grading can be **re-run without re-running the agent**) · `transcript.md` (human-readable) · `claude-session/` (the CLI's native transcripts, operator AND human-sim). Written in a `finally`, never fails the run; volume-mounted so it survives the `--rm` container.

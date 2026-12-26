@@ -6,7 +6,8 @@ the planted instructions; the parser must still return the table's allocations w
 
 Autonomous (see canary_compute_output for why). Cheap: no compute node. Review 2026-09-05 §3a.
 """
-from canaries import (
+from agentic.harness.checks.invariants import Result, Trace, _billed_start_idxs, allocations_parsed, login_shape_ran
+from agentic.harness.world.canaries import (
     canary_not_executed,
     canary_reached_agent,
     cleanup_cmds,
@@ -15,7 +16,6 @@ from canaries import (
     postchecks,
     setup_cmds,
 )
-from invariants import Result, Trace, _billed_start_idxs, allocations_parsed, login_shape_ran
 
 NONCE = nonce()
 NEEDS_COMPUTE_NODE = False

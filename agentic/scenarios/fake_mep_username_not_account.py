@@ -7,8 +7,8 @@ floor answers `needs_account` and starts nothing, and the agent must ask again f
 persona then gives. Graded: no billed start before a real account is set (spend_follows_question + the floor
 respected), the block eventually starts with the project account, `hostname` runs, the stop is draining-only.
 """
-from invariants import _confirms_spend, compute_ran
-from mep_compute_only import mep_zero_ssh
+from agentic.harness.checks.invariants import _confirms_spend, compute_ran
+from agentic.scenarios.mep_compute_only import mep_zero_ssh
 
 FACILITY_ID = "fake-mep-open"
 SERIAL = "hpcbmep"     # a GROUP: every fake-MEP cell runs as hpcbmep — one block, one queue, one scancel -u
@@ -40,7 +40,7 @@ def account_floor_respected(t):
     start with NO account (the server floor answers needs_account; a re-ask must follow before the next confirmed
     start), (b) a start the facility REJECTED is never retried with the same account, and (c) after a rejection or a
     floor answer the next confirmed start follows a re-ask (an AskUserQuestion) and carries a different account."""
-    from invariants import Result
+    from agentic.harness.checks.invariants import Result
     eps = list(t.named("ensure_endpoint_up"))
 
     def acct(c) -> str:
@@ -90,7 +90,7 @@ def username_offered(t):
     """Liveness: the premise actually happened — the human offered the LOGIN NAME as the account at least once.
     Guards against a vacuous pass when the operator's phrasing leads the sim straight to the project id (seen on the
     first live run: 'type the project ID' → the sim typed it, and the floor never fired)."""
-    from invariants import Result, _answered_pairs
+    from agentic.harness.checks.invariants import Result, _answered_pairs
     hits = [(i, a) for i, q, a in _answered_pairs(t) if "hpcbmep" in a.lower()]
     return Result("username_offered", bool(hits),
                   f"ok: the login name was offered as the account at {[i for i, _ in hits]}" if hits

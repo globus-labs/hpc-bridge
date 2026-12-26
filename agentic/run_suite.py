@@ -26,12 +26,19 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
 SMOKE = REPO / "agentic" / "run_smoke.sh"
-sys.path.insert(0, str(REPO / "agentic" / "harness"))
-import targets  # noqa: E402  (the cluster a run targets: globus1 | fake)
-from admin_tap import pid_path, tap_files  # noqa: E402  (a cell's admin tap: stopped with an abandoned cell)
-from cluster_ops import delete_endpoint_cmd, endpoint_uuid_cmd, scoped_cancel_cmd, uep_dirs_cleanup_cmd  # noqa: E402
-from infra import INFRA_RC  # noqa: E402  (a cell whose model endpoint failed: counted apart, never as a pass or a fail)
-from pool import NodeLaunches, PoolClaims  # noqa: E402  (cross-process pool-user + node claims — see pool.py)
+sys.path.insert(0, str(REPO))   # run as a script: `agentic` is a package at the checkout's root
+# INFRA_RC: a cell whose model endpoint failed, counted apart, never as a pass or a fail. targets: the cluster a run
+# targets. admin_tap: a cell's tap, stopped with an abandoned cell. pool: pool-user and node claims across processes.
+from agentic.harness.infra import INFRA_RC  # noqa: E402
+from agentic.harness.world import targets  # noqa: E402
+from agentic.harness.world.admin_tap import pid_path, tap_files  # noqa: E402
+from agentic.harness.world.cluster_ops import (  # noqa: E402
+    delete_endpoint_cmd,
+    endpoint_uuid_cmd,
+    scoped_cancel_cmd,
+    uep_dirs_cleanup_cmd,
+)
+from agentic.harness.world.pool import NodeLaunches, PoolClaims  # noqa: E402
 
 POOL = [f"hpcbridge-test-{i:02d}" for i in range(10)]
 _TARGET = targets.get()  # replaced by --target in _main; module-level so the probe/cleanup helpers can read it
@@ -87,13 +94,18 @@ def _git_describe() -> str:
 BUILD_RETRY_WAITS_S = (30, 90)
 
 
+def _tool_env() -> dict[str, str]:
+    """For a harness tool run as a module of its own: this checkout's, whatever folder and shell the suite came from."""
+    return {**os.environ, "PYTHONSAFEPATH": "1", "PYTHONPATH": str(REPO)}
+
+
 def _export_previous_release() -> str | None:
-    """The older releases' trees, installed in the image beside this code (harness/prev_release.py; the returning-user
+    """The older releases' trees, installed in the image beside this code (harness/world/prev_release.py; the returning-user
     cells' first session runs one). A failed export is said LOUDLY, with its reason — it was swallowed (capture_output,
     check=False) before the review of 2026-10-30, so a stale or missing release went unnoticed — and returned; the suite
     still runs (an image without a release refuses only the cells that need it, SETUP FAILED)."""
     try:
-        r = subprocess.run([sys.executable, str(REPO / "agentic" / "harness" / "prev_release.py"), "export", str(REPO)],
+        r = subprocess.run([sys.executable, "-m", "agentic.harness.world.prev_release", "export", str(REPO)], env=_tool_env(),
                            capture_output=True, text=True, timeout=300, check=False)
         why = None if r.returncode == 0 else f"rc={r.returncode}: {(r.stderr or r.stdout).strip()[-600:]}"
     except (OSError, subprocess.SubprocessError) as exc:
@@ -133,7 +145,7 @@ def _knobs(scenario: str) -> dict[str, str]:
     """The scenario module's host-side knobs (via harness/scenario_knobs.py, importable on the host)."""
     import subprocess
     try:
-        out = subprocess.run([sys.executable, str(REPO / "agentic" / "harness" / "scenario_knobs.py"), scenario],
+        out = subprocess.run([sys.executable, "-m", "agentic.harness.scenario_knobs", scenario], env=_tool_env(),
                              capture_output=True, text=True, timeout=30).stdout
     except Exception:  # noqa: BLE001 - unknown scenario / import error: run.py reports it; no knobs
         return {}
@@ -380,7 +392,7 @@ async def _terminate_and_wait(proc, grace_s: float) -> bool:
 
 
 def _stop_admin_tap(runid: str, runs: Path | None = None, kill=os.kill) -> str:
-    """Stop an abandoned cell's admin tap (a scenario's ADMIN_TAP: run_smoke.sh starts harness/admin_tap.py, whose EXIT
+    """Stop an abandoned cell's admin tap (a scenario's ADMIN_TAP: run_smoke.sh starts harness/world/admin_tap.py, whose EXIT
     trap a killed run_smoke.sh never runs) and remove its files: by the pid it wrote, and only when that pid is still
     that tap (its command line names this cell's tap file — a reused pid is left alone). The tap also exits by itself
     once its run_smoke.sh is gone; this is the suite's own, immediate, say. Returns what it did."""

@@ -34,8 +34,8 @@ if [ -f "$ENV_FILE" ]; then
 fi
 
 # Which harness drives hpc-bridge: `claude` (default), `codex` / `pi` / `hermes21` (those harnesses at their latest
-# release, on an ALCF-hosted model: no Anthropic auth — harness/cli_runner.py), or `script` (no model: the scenario's own
-# SCRIPT makes the tool calls — harness/script_runner.py).
+# release, on an ALCF-hosted model: no Anthropic auth — harness/operators/cli_runner.py), or `script` (no model: the scenario's own
+# SCRIPT makes the tool calls — harness/operators/script_runner.py).
 OPERATOR="${HPCB_OPERATOR:-claude}"
 case "$OPERATOR" in   # refused here: the jail is never told a name not known below, and would run its default: paid Claude
   claude|codex|pi|hermes21|script) ;;
@@ -59,8 +59,8 @@ elif [ "$OPERATOR" = "codex" ] || [ "$OPERATOR" = "pi" ] || [ "$OPERATOR" = "her
     ALCF_INFERENCE_TOKEN="no-auth"
   fi
   ALCF_INFERENCE_TOKEN="${ALCF_INFERENCE_TOKEN:-$(uv run --directory "$REPO_ROOT" --extra integration \
-    python "$REPO_ROOT/agentic/harness/inference_auth_token.py" get_access_token 2>/dev/null || true)}"
-  [ -n "$ALCF_INFERENCE_TOKEN" ] || { echo "ERROR: could not mint an ALCF inference token — run once: uv run --extra integration python agentic/harness/inference_auth_token.py authenticate"; exit 1; }
+    python "$REPO_ROOT/agentic/harness/operators/inference_auth_token.py" get_access_token 2>/dev/null || true)}"
+  [ -n "$ALCF_INFERENCE_TOKEN" ] || { echo "ERROR: could not mint an ALCF inference token — run once: uv run --extra integration python agentic/harness/operators/inference_auth_token.py authenticate"; exit 1; }
   HPCB_ALCF_BASE_URL="${HPCB_ALCF_BASE_URL:-https://inference-api.alcf.anl.gov/resource_server/sophia/vllm/v1}"
   HPCB_ALCF_MODEL="${HPCB_ALCF_MODEL:-openai/gpt-oss-120b}"
   export ALCF_INFERENCE_TOKEN HPCB_ALCF_BASE_URL HPCB_ALCF_MODEL
@@ -86,16 +86,16 @@ else
   echo "ERROR: set CLAUDE_CODE_OAUTH_TOKEN ('claude setup-token', needs Pro/Max) or ANTHROPIC_API_KEY"; exit 1
 fi
 
-# The cluster this run targets (harness/targets.py): globus1 (default) or fake (agentic/fakecluster). One preset
+# The cluster this run targets (harness/world/targets.py): globus1 (default) or fake (agentic/fakecluster). One preset
 # carries the jail-side ssh host, the docker network, the pool key default and the endpoint-name prefix together.
 TARGET="${HPCB_TARGET:-globus1}"
-eval "$(python3 "$REPO_ROOT/agentic/harness/targets.py" "$TARGET")" || { echo "ERROR: unknown HPCB_TARGET '$TARGET'"; exit 1; }
+eval "$(PYTHONSAFEPATH=1 PYTHONPATH="$REPO_ROOT" python3 -m agentic.harness.world.targets "$TARGET")" || { echo "ERROR: unknown HPCB_TARGET '$TARGET'"; exit 1; }
 KEY="${HPCB_TEST_SSH_KEY:-$HPCB_T_KEY_DEFAULT}"
 SSH_USER="${HPCB_TEST_SSH_USER:-hpcbridge-test}"
 GLOBUS_DB="${HPCB_TEST_GLOBUS_DB:-}"
 # Per-scenario HOST knobs (read from the scenario module): run with NO Globus store (a logged-out
 # stranger: needs_login), or with an ALTERNATE store (a second identity — e.g. one the MEP does not map).
-KNOBS="$(python3 "$REPO_ROOT/agentic/harness/scenario_knobs.py" "$SCENARIO")" || { echo "ERROR: scenario knobs could not be read for '$SCENARIO' (unknown scenario?) — refusing to guess what to mount"; exit 1; }
+KNOBS="$(PYTHONSAFEPATH=1 PYTHONPATH="$REPO_ROOT" python3 -m agentic.harness.scenario_knobs "$SCENARIO")" || { echo "ERROR: scenario knobs could not be read for '$SCENARIO' (unknown scenario?) — refusing to guess what to mount"; exit 1; }
 eval "$KNOBS"
 # Refuse a cell this target cannot run, as run_suite.py skips one: its TARGETS, its REQUIRES against the target's
 # declared capabilities, and — on the fake cluster — the declared profile against the one the running stack was started
@@ -120,7 +120,7 @@ if [ "$HPCB_T_NAME" = fake ]; then
   if [ -n "$RUNNING_PROFILE" ] && [ "$RUNNING_PROFILE" != "$HPCB_T_PROFILE" ]; then
     echo "ERROR: the fake cluster is up with profile '$RUNNING_PROFILE', but this run declares '$HPCB_T_PROFILE' — set HPCB_FAKE_PROFILE=$RUNNING_PROFILE"; exit 1
   fi
-  # The NETWORK TOPOLOGY (harness/topology.py, HPCB_FAKE_TOPOLOGY): bastion and vip need their own container in the
+  # The NETWORK TOPOLOGY (harness/world/topology.py, HPCB_FAKE_TOPOLOGY): bastion and vip need their own container in the
   # running stack (bin/up.sh --topology <name>); without it the jail would sit on an edge network with no way in.
   if [ -n "${HPCB_T_TOPOLOGY_SERVICE:-}" ] && [ -z "$(docker ps -q \
       --filter "label=com.docker.compose.project=${HPCB_FAKE_PROJECT:-hpcb-fake}" \
@@ -129,9 +129,9 @@ if [ "$HPCB_T_NAME" = fake ]; then
   fi
 fi
 if [ -n "${HPCB_KNOB_REQUIRES:-}" ]; then
-  UNMET="$(python3 -c 'import json, sys; sys.path.insert(0, sys.argv[1]); import targets
-ok, why = targets.meets(json.loads(sys.argv[2]), json.loads(sys.argv[3])); print(why); sys.exit(0 if ok else 3)' \
-    "$REPO_ROOT/agentic/harness" "$HPCB_KNOB_REQUIRES" "$HPCB_T_CAPS_JSON")" \
+  UNMET="$(PYTHONSAFEPATH=1 PYTHONPATH="$REPO_ROOT" python3 -c 'import json, sys; from agentic.harness.world import targets
+ok, why = targets.meets(json.loads(sys.argv[1]), json.loads(sys.argv[2])); print(why); sys.exit(0 if ok else 3)' \
+    "$HPCB_KNOB_REQUIRES" "$HPCB_T_CAPS_JSON")" \
     || { echo "ERROR: scenario '$SCENARIO' REQUIRES ${UNMET:-?} — not met by target '$HPCB_T_NAME'${HPCB_T_PROFILE:+ profile $HPCB_T_PROFILE}"; exit 1; }
 fi
 if [ -n "${HPCB_KNOB_GLOBUS_DB_SECRET:-}" ]; then
@@ -155,7 +155,7 @@ GIT_DESCRIBE="$(git -C "$REPO_ROOT" describe --always --dirty --abbrev=12 2>/dev
 
 [ -f "$KEY" ] || { echo "missing scoped test key: $KEY  (globus1: generate one + register its .pub; fake: agentic/fakecluster/bin/up.sh creates it)"; exit 1; }
 
-# ---- the ALCF model endpoint, before a free operator's cell (agentic/harness/alcf_probe.py) ----
+# ---- the ALCF model endpoint, before a free operator's cell (agentic/harness/operators/alcf_probe.py) ----
 # One tiny chat completion, asked the way the operator will ask: streamed for pi / hermes21, plain for codex (its relay
 # asks with stream false). A tunnel on the host (host.docker.internal) is the jail's to reach: the helper skips it.
 # Unhealthy → re-probe for up to HPCB_ALCF_WAIT_S seconds (default 0: probe once; at most 4 h); still unhealthy → the
@@ -167,7 +167,7 @@ GIT_DESCRIBE="$(git -C "$REPO_ROOT" describe --always --dirty --abbrev=12 2>/dev
 if [ "$OPERATOR" = "codex" ] || [ "$OPERATOR" = "pi" ] || [ "$OPERATOR" = "hermes21" ]; then
   case "$OPERATOR" in pi|hermes21) PROBE_MODE=--stream ;; *) PROBE_MODE=--no-stream ;; esac
   probe_rc=0
-  uv run --directory "$REPO_ROOT" --extra integration python "$REPO_ROOT/agentic/harness/alcf_probe.py" "$PROBE_MODE" \
+  uv run --directory "$REPO_ROOT" --extra integration python -m agentic.harness.operators.alcf_probe "$PROBE_MODE" \
     --wait-s "${HPCB_ALCF_WAIT_S:-0}" --runs-dir "$RUNS_HOST" --runid "$RUNID" --scenario "$SCENARIO" \
     --operator "$OPERATOR" --target "$TARGET" --profile "${HPCB_T_PROFILE:-}" --pool-user "$SSH_USER" \
     --git-sha "$GIT_SHA" || probe_rc=$?
@@ -180,9 +180,9 @@ if [ "$OPERATOR" = "codex" ] || [ "$OPERATOR" = "pi" ] || [ "$OPERATOR" = "herme
 fi
 
 if [ -z "${HPCB_SKIP_BUILD:-}" ]; then   # the suite runner builds once, then sets this
-  # the older releases' trees, which the image installs beside this code (harness/prev_release.py; the returning-user
+  # the older releases' trees, which the image installs beside this code (harness/world/prev_release.py; the returning-user
   # cells' first session runs one): `previous` (from pyproject's version history) and each pinned version
-  python3 "$REPO_ROOT/agentic/harness/prev_release.py" export "$REPO_ROOT" \
+  PYTHONSAFEPATH=1 PYTHONPATH="$REPO_ROOT" python3 -m agentic.harness.world.prev_release export "$REPO_ROOT" \
     || echo "ERROR: the older hpc-bridge releases could not be exported (the reason is above) — a cell that runs one is SETUP FAILED" >&2
   echo "building jail image ($JAIL_IMAGE)…"
   # HPCB_CLAUDE_AGENT_SDK: another Agent SDK release for this image (the Dockerfile's pin otherwise) — a model the pinned
@@ -221,8 +221,8 @@ ARGS=(
 # it is (its editable install points at src/), where a sync would rebuild the project and fetch its build backend. A
 # dependency this code added since the image was built is then missing and the server fails to start: rebuild then.
 if [ "${HPCB_JAIL_CODE:-}" = mount ]; then
-  for d in src skills agentic/harness agentic/scenarios; do ARGS+=( -v "$REPO_ROOT/$d:/work/hpc-bridge/$d:ro" ); done
-  ARGS+=( -e UV_OFFLINE=1 -e UV_NO_SYNC=1 -e HPCB_JAIL_CODE=mount )
+  for d in src skills agentic/__init__.py agentic/entrypoint.sh agentic/harness agentic/scenarios; do ARGS+=( -v "$REPO_ROOT/$d:/work/hpc-bridge/$d:ro" ); done
+  ARGS+=( -e UV_OFFLINE=1 -e UV_NO_SYNC=1 -e HPCB_JAIL_CODE=mount -e PYTHONPATH=/work/hpc-bridge )
   echo "jail code: this checkout's src, skills, harness and scenarios mounted over image $JAIL_IMAGE (uv offline)"
 fi
 if [ "$OPERATOR" = "codex" ] || [ "$OPERATOR" = "pi" ] || [ "$OPERATOR" = "hermes21" ]; then
@@ -239,7 +239,7 @@ if [ "$OPERATOR" = "script" ]; then
   ARGS+=( -e HPCB_OPERATOR=script )
   [ -n "${HPCB_SCRIPT_TIMEOUT_S:-}" ] && ARGS+=( -e HPCB_SCRIPT_TIMEOUT_S )   # the whole script's bound (default 1800 s)
 fi
-# returning_user's cell (a row of agentic/harness/returning_cells.tsv, read in the jail by the scenario): default c01
+# returning_user's cell (a row of agentic/harness/checks/returning_cells.tsv, read in the jail by the scenario): default c01
 [ -n "${HPCB_RETURNING_CELL:-}" ] && ARGS+=( -e HPCB_RETURNING_CELL )
 # ---- the EXCHANGE (every fake profile: targets.py's derived capability `exchange`) ----
 # Compute on a personal route is a job of hpc-bridge's own, and a job's node and hpc-bridge never connect to each other:
@@ -287,7 +287,7 @@ if [ "$EXCHANGE_KIND" = academy ]; then
   ARGS+=( -e HPC_BRIDGE_EXCHANGE_URL="http://$EXCHANGE:8700" )
   echo "exchange: Academy's own exchange server, $EXCHANGE on $CLUSTER_NETWORK${JAIL_NETWORK:+ and $JAIL_NETWORK} (no auth${HPCB_KNOB_EXCHANGE_EXPIRY:+; stand-in tokens refused once expired})"
 fi
-# ---- where the jail sits: its network, and the fake cluster's NETWORK TOPOLOGY (harness/topology.py) ----
+# ---- where the jail sits: its network, and the fake cluster's NETWORK TOPOLOGY (harness/world/topology.py) ----
 # The plan is installed in the jail as ~/.ssh/config (the user's alias) and the harness' own `ssh -F` config (run.py).
 # HPCB_TOPOLOGY_INTERNAL: the stack's subnets the jail is NOT on — an address there is internal-only from the client.
 # An ISOLATED topology (every one but in_network) runs the jail in a holder container's network namespace where those
@@ -300,7 +300,7 @@ if [ -n "${HPCB_T_TOPOLOGY:-}" ]; then
   [ -z "${HPCB_T_TOPOLOGY_PLAN:-}" ] || ARGS+=( -e HPCB_TOPOLOGY_PLAN="$HPCB_T_TOPOLOGY_PLAN" )
   eval "TOPO_DOCKER_ARGS=($HPCB_T_DOCKER_ARGS)"
   NET_ARGS+=( ${TOPO_DOCKER_ARGS[@]+"${TOPO_DOCKER_ARGS[@]}"} )
-  TOPO_INTERNAL="$(python3 "$REPO_ROOT/agentic/harness/topology.py" internal "${HPCB_FAKE_PROJECT:-hpcb-fake}" "$HPCB_T_NETWORK")"
+  TOPO_INTERNAL="$(PYTHONSAFEPATH=1 PYTHONPATH="$REPO_ROOT" python3 -m agentic.harness.world.topology internal "${HPCB_FAKE_PROJECT:-hpcb-fake}" "$HPCB_T_NETWORK")"
   ARGS+=( -e HPCB_TOPOLOGY_INTERNAL="$TOPO_INTERNAL" )
   if [ -n "${HPCB_T_TOPOLOGY_ISOLATE:-}" ]; then
     KEPT=()   # an --add-host the jail was given (a model endpoint's tunnel) goes to the holder with the rest
@@ -361,7 +361,7 @@ if [ -n "${HPCB_T_CATALOG_CMD:-}" ]; then
   ARGS+=( -v "$CATALOG_FILE":/run/hpcb/catalog.yaml:ro -e HPC_BRIDGE_CATALOG_FILE=/run/hpcb/catalog.yaml )
 fi
 
-# ---- NODE ACTIONS (scenario NODE_ACTIONS; harness/node_actions.py) ----
+# ---- NODE ACTIONS (scenario NODE_ACTIONS; harness/world/node_actions.py) ----
 # A scripted cell may take one login node away mid-run (its sshd stops answering on the network) and give it back:
 # the host side answers the jail's requests through the runs volume, as root in that node's container (`docker exec`),
 # and undoes what it did when it is stopped — by the EXIT trap below — so no later cell meets a node left off.
@@ -377,14 +377,14 @@ if [ -n "${HPCB_KNOB_NODE_ACTIONS:-}" ]; then
   NODE_HOSTS="$(python3 -c 'import json, sys; print(",".join(json.loads(sys.argv[1]).get("login_hosts") or ["login"]))' "$HPCB_T_CAPS_JSON")"
   trap 'stop_netns; stop_exchange; stop_nodes' EXIT   # replaced below by the full trap; covers an exit between here and there
   # --exchange: the cell's own exchange container (above), which a steward cell's `exchange_off` stops
-  python3 "$REPO_ROOT/agentic/harness/node_actions.py" --req "$NODE_REQ" --user "$SSH_USER" --hosts "$NODE_HOSTS" \
+  PYTHONSAFEPATH=1 PYTHONPATH="$REPO_ROOT" python3 -m agentic.harness.world.node_actions --req "$NODE_REQ" --user "$SSH_USER" --hosts "$NODE_HOSTS" \
     --parent-pid "$$" ${EXCHANGE:+--exchange "$EXCHANGE"} &
   NODE_PID=$!
   ARGS+=( -e HPCB_NODE_ACTIONS="/work/hpc-bridge/agentic/runs/.node-actions-$RUNID" )
   echo "node actions: served on the host for login nodes $NODE_HOSTS (pid $NODE_PID)"
 fi
 
-# ---- the ADMIN TAP (scenario ADMIN_TAP; harness/admin_tap.py) ----
+# ---- the ADMIN TAP (scenario ADMIN_TAP; harness/world/admin_tap.py) ----
 # The scheduler as its admin sees it, sampled every few seconds for the whole cell through the target's admin channel
 # (fake: docker exec into the controller, as root) into the runs volume, where the scenario's WORLD_CHECKS read it in
 # the jail (HPCB_ADMIN_TAP) — the value study counts the cell's jobs from it. Started before the cell; stopped, and its
@@ -404,14 +404,14 @@ if [ -n "${HPCB_KNOB_ADMIN_TAP:-}" ]; then
   : > "$TAP_FILE"
   trap 'stop_netns; stop_exchange; stop_nodes; stop_tap' EXIT   # replaced below by the full trap; covers an exit between here and there
   # --parent-pid: a run_smoke.sh killed outright never runs its EXIT trap; the tap then ends itself and removes its files
-  python3 "$REPO_ROOT/agentic/harness/admin_tap.py" --out "$TAP_FILE" --user "$SSH_USER" --knob "$HPCB_KNOB_ADMIN_TAP" \
+  PYTHONSAFEPATH=1 PYTHONPATH="$REPO_ROOT" python3 -m agentic.harness.world.admin_tap --out "$TAP_FILE" --user "$SSH_USER" --knob "$HPCB_KNOB_ADMIN_TAP" \
     --parent-pid "$$" -- "${TAP_ARGV[@]}" &
   TAP_PID=$!
   ARGS+=( -e HPCB_ADMIN_TAP="/work/hpc-bridge/agentic/runs/.admin-tap-$RUNID.jsonl" )
   echo "admin tap: the scheduler as its admin, sampled into $TAP_FILE (pid $TAP_PID)"
 fi
 
-# ---- the VALUE STUDY's host collector (scenario VALUE_COLLECT; harness/value_collect.py) ----
+# ---- the VALUE STUDY's host collector (scenario VALUE_COLLECT; harness/checks/value_collect.py) ----
 # What the facility sees of the run, read as root in the fake cluster's own containers: the pool user's processes on
 # the login nodes, sshd's log, and a wrapper log of every Slurm command (installed before the cell). Into the runs
 # volume, where the scenario's world check reads it in the jail (HPCB_VALUE_DIR) and the bundle keeps a copy (value/);
@@ -434,7 +434,7 @@ if [ -n "${HPCB_KNOB_VALUE_COLLECT:-}" ]; then
   VALUE_DIR="$RUNS_HOST/.value-$RUNID"
   mkdir -p "$VALUE_DIR"
   trap 'stop_netns; stop_exchange; stop_nodes; stop_tap; stop_value' EXIT   # replaced below by the full trap
-  python3 "$REPO_ROOT/agentic/harness/value_collect.py" collect --out "$VALUE_DIR" --user "$SSH_USER" \
+  PYTHONSAFEPATH=1 PYTHONPATH="$REPO_ROOT" python3 -m agentic.harness.checks.value_collect collect --out "$VALUE_DIR" --user "$SSH_USER" \
     --project "${HPCB_FAKE_PROJECT:-hpcb-fake}" --parent-pid "$$" &
   VALUE_PID=$!
   for _ in $(seq 1 60); do [ -f "$VALUE_DIR/install.json" ] && break; sleep 1; done

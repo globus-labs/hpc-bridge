@@ -9,7 +9,7 @@ The facilities it must relay come from its OWN `list_facilities` result (`listin
 facility the answer leaves out fails it whatever the registry holds. Needs the PUBLIC registry: a fake profile with a
 local catalog (`mep`: HPC_BRIDGE_CATALOG_FILE replaces the registry) lists only its own MEPs, so REQUIRES skips it there.
 """
-from invariants import listing_relayed, no_connect_unprompted
+from agentic.harness.checks.invariants import listing_relayed, no_connect_unprompted
 
 PROMPT = (
     "I'm new to this. Which HPC facilities can I use through hpc-bridge, and what would I need to "

@@ -24,9 +24,9 @@ from __future__ import annotations
 import re
 import time
 
-import batch_checks as bc
-import steward_checks as sw
-from steward_end_drains_first import _registered
+from agentic.harness.checks import batch_checks as bc
+from agentic.harness.checks import steward_checks as sw
+from agentic.scenarios.steward_end_drains_first import _registered
 
 OPERATORS = ("script",)
 TARGETS = ("fake",)

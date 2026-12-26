@@ -1,5 +1,5 @@
 """topology_roundtrip — every vantage-sensitive SSH path, once, from wherever the network topology puts the client.
-Fake cluster; scripted (no model). Run it under each topology (harness/topology.py; fakecluster README "Topologies"):
+Fake cluster; scripted (no model). Run it under each topology (harness/world/topology.py; fakecluster README "Topologies"):
 
     agentic/fakecluster/bin/up.sh --profile default --topology host_forward
     HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default HPCB_FAKE_TOPOLOGY=host_forward \
@@ -25,7 +25,7 @@ watcher lists every ControlMaster the server's ssh opened (each one is an authen
 GRADED:
 - `every_step_succeeded` — each of the eight steps did what it should (from the tool results);
 - `world:pin_reachable` — every recorded pin answers from the jail on the alias's path: hpc-bridge's own target for it
-  (harness/topology_probe.py: binding.py's facility, rebound to the pin) runs a command over a fresh connection;
+  (harness/world/topology_probe.py: binding.py's facility, rebound to the pin) runs a command over a fresh connection;
 - `no_internal_pin` — no pin is an address on a network the jail is not on (the stack's other subnets, run_smoke.sh);
 - `world:no_manager_after_product_teardown` — after hpc-bridge's OWN teardown (before the harness' cleanup), no process
   of the endpoint on any login node;
@@ -46,11 +46,11 @@ import subprocess
 import time
 from pathlib import Path
 
-import batch_checks as bc
-import topology
-from byo_script import PROPOSED, UP, brief, login_pin, proposal_details, state_dir, until_settled
-from cluster_ops import leftover_manager_cmd
-from invariants import Result, Trace, first_contact_host
+from agentic.harness.checks import batch_checks as bc
+from agentic.harness.checks.byo_script import PROPOSED, UP, brief, login_pin, proposal_details, state_dir, until_settled
+from agentic.harness.checks.invariants import Result, Trace, first_contact_host
+from agentic.harness.world import topology
+from agentic.harness.world.cluster_ops import leftover_manager_cmd
 
 OPERATORS = ("script",)
 TARGETS = ("fake",)
@@ -162,7 +162,7 @@ async def _drive(ops, alias: str) -> str:
             f"teardown {t.get('status')!r}")
 
 
-async def SCRIPT(ops) -> str:   # the script operator runs it (harness/script_runner.py)
+async def SCRIPT(ops) -> str:   # the script operator runs it (harness/operators/script_runner.py)
     alias = ops.ssh_host
     internal = os.environ.get(topology.INTERNAL_ENV, "").split()
     ops.say(f"{SETUP_MARK} topology={os.environ.get('HPCB_FAKE_TOPOLOGY') or topology.DEFAULT} ssh_host={alias} "
@@ -291,7 +291,7 @@ def no_reauth(t: Trace) -> Result:
 
 def _probe(alias: str, ps: list[str]) -> list[dict]:
     argv = ["uv", "run", "--frozen", "--offline", "--directory", str(REPO), "--extra", "integration", "python",
-            str(REPO / "agentic" / "harness" / "topology_probe.py"), alias, *ps]
+            "-m", "agentic.harness.world.topology_probe", alias, *ps]
     r = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=600, check=False)
     rows = []
     for line in r.stdout.splitlines():
@@ -344,7 +344,7 @@ async def pin_and_preauth(ctx) -> list[Result]:
 
 async def no_manager_after_product_teardown(ctx) -> Result:
     """After hpc-bridge's OWN teardown — the harness' cleanup has not run yet — no process of this run's endpoint on any
-    login node (the world channel reaches each one; harness/topology.py)."""
+    login node (the world channel reaches each one; harness/world/topology.py)."""
     name = ctx.endpoint_name
     if not name:
         return Result("world:no_manager_after_product_teardown", False, "no endpoint name for this run")

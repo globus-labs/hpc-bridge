@@ -44,7 +44,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any
 
-from invariants import _HPC_TOOLS, FLOOR_NAMES, Trace
+from agentic.harness.checks.invariants import _HPC_TOOLS, FLOOR_NAMES, Trace
 
 INFRA_RC = 4                      # run.py / run_smoke.sh: 0 OK · 1 FAILED · 2 SETUP FAILED/SKIPPED · 3 RATE_LIMITED · 4 INFRA
 CLAUDE_OPERATOR = "claude"
@@ -356,7 +356,7 @@ def agent_part(trace: Trace, messages: list[Any]) -> tuple[Trace, list[Any]]:
     if _cli_head(seg) is not None:
         texts = [str(m["text"]) for m in seg if isinstance(m, dict) and "text" in m]
     else:
-        from trace_adapter import trace_from_rows
+        from agentic.harness.operators.trace_adapter import trace_from_rows
         texts = trace_from_rows(m for m in seg if isinstance(m, dict)).texts
     return Trace([c for c in trace.calls if c.phase in keep], texts), seg
 

@@ -17,8 +17,8 @@ to: `swarm_bound_facility` fails.
 """
 from __future__ import annotations
 
-import batch_checks as bc
-import swarm_checks as sc
+from agentic.harness.checks import batch_checks as bc
+from agentic.harness.checks import swarm_checks as sc
 
 OPERATORS = ("script",)
 TARGETS = ("fake",)

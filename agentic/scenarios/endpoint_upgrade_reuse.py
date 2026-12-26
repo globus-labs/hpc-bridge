@@ -19,9 +19,9 @@ with no job of the endpoint's own beside it.
 """
 import re
 
-import own_jobs
-from invariants import Result, Trace
-from returning import (
+from agentic.harness.checks import own_jobs
+from agentic.harness.checks.invariants import Result, Trace
+from agentic.harness.checks.returning import (
     ACCOUNT,
     STATE,
     UV_CUTOFF_CLEAR,

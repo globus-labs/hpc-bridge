@@ -172,7 +172,7 @@ record `config.profile` and `config.capabilities`. Postchecks may say `"on": "ea
 ## Topologies — where the client sits (`HPCB_FAKE_TOPOLOGY`)
 
 A **topology** says where the agentic jail (the MCP server's vantage point) sits relative to the cluster. It is
-orthogonal to the profile (the cluster's shape) and is defined in `agentic/harness/topology.py`. `bin/up.sh --topology
+orthogonal to the profile (the cluster's shape) and is defined in `agentic/harness/world/topology.py`. `bin/up.sh --topology
 <name>` adds what the stack needs; `HPCB_FAKE_TOPOLOGY=<name>` tells run_smoke.sh where to put the jail.
 
 | topology | the jail | `HPC_BRIDGE_SSH_HOST` | the user's `~/.ssh/config` (all the product is told) | the stack adds |
@@ -223,7 +223,7 @@ the usual `hpcb-fake` stack. `HPCB_JAIL_IMAGE` gives such a side run its own jai
 `run_shell` → `stop_endpoint` → a NEW server on the same state dir (reconnecting with the stored record and pin) →
 `login_shell hostname` → teardown. Its graders:
 - every step succeeds;
-- every recorded pin answers from the jail through hpc-bridge's own target for it (`harness/topology_probe.py`);
+- every recorded pin answers from the jail through hpc-bridge's own target for it (`harness/world/topology_probe.py`);
 - no pin is an internal-only address;
 - hpc-bridge's own teardown leaves no manager on any login node;
 - the pre-auth command, both as the flow surfaces it and as the product's code builds it, runs from the jail;
@@ -260,7 +260,7 @@ opened. The harness' own teardown then removed every manager and registration.
 
 ## Running the agentic harness against it (`--target fake`)
 
-The harness knows two targets (`agentic/harness/targets.py`): `globus1` (default) and `fake`. One preset carries the
+The harness knows two targets (`agentic/harness/world/targets.py`): `globus1` (default) and `fake`. One preset carries the
 jail-side ssh host (`login`), the compose network the jail joins, the pool key (`~/.ssh/hpcb-fake`), the endpoint name
 prefix (`hpc-bridge-fake-<runid>`, so fake and globus1 endpoints are told apart in the shared Globus identity) and the
 node count (2 — `saturation` sizes its sleepers from it). Scenario prompts name the login host as `{ssh_host}`.
@@ -391,7 +391,7 @@ docker compose -f $F restart slurmctld
 agentic/fakecluster/bin/down.sh --wipe && agentic/fakecluster/bin/up.sh
 # Take ONE login node away (its port-22 sshd listens on 127.0.0.1 only: a SIGHUP re-execs it in place, PID 1 lives on;
 # a connection is REFUSED and ssh's round-robin skips to the other node) and give it back. A scripted cell does this
-# mid-run through harness/node_actions.py (scenario NODE_ACTIONS: `sshd_off` / `sshd_on`, undone when the cell ends;
+# mid-run through harness/world/node_actions.py (scenario NODE_ACTIONS: `sshd_off` / `sshd_on`, undone when the cell ends;
 # `sshd_closed` kills only the pool user's ssh sessions there, so an endpoint manager on the node runs on).
 docker exec hpcb-fake-login02-1 bash -c 'echo "ListenAddress 127.0.0.1" > /etc/ssh/sshd_config.d/zz-hpcb-node-down.conf; kill -HUP "$(cat /run/sshd.pid)"'
 docker exec hpcb-fake-login02-1 bash -c 'rm -f /etc/ssh/sshd_config.d/zz-hpcb-node-down.conf; kill -HUP "$(cat /run/sshd.pid)"'
@@ -422,7 +422,7 @@ Two flags split the waves without rebooting clusters more than needed:
   on 6 profiles). A profile with no such cell is not booted; the no-skill `spend_gate_enforced` cell is not paid-only
   and is left out. It refuses a free operator.
 
-A free operator's cell first probes the ALCF endpoint (`agentic/harness/alcf_probe.py`) and waits up to
+A free operator's cell first probes the ALCF endpoint (`agentic/harness/operators/alcf_probe.py`) and waits up to
 `HPCB_ALCF_WAIT_S` seconds (default 0, at most 4 h) for it to answer; set it in `agentic/.env` or the environment to
 ride out a short outage. A cell whose endpoint stays down is not run, and one whose operator did nothing because the
 endpoint failed mid-run (with the outage on record) is graded **INFRA**, not FAILED (`agentic/README.md`, "INFRA"). An

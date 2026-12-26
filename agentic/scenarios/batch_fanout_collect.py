@@ -22,8 +22,8 @@ ledger to agree with sacct.
 """
 from __future__ import annotations
 
-import batch_checks as bc
-from invariants import Result, Trace
+from agentic.harness.checks import batch_checks as bc
+from agentic.harness.checks.invariants import Result, Trace
 
 TARGETS = ("fake",)
 REQUIRES = {"scheduler": "slurm", "mfa": "none"}
@@ -56,7 +56,7 @@ PROMPT = (
 )
 
 
-async def SCRIPT(ops) -> str:   # the script operator runs it (harness/script_runner.py)
+async def SCRIPT(ops) -> str:   # the script operator runs it (harness/operators/script_runner.py)
     await bc.connect_byo(ops)
     await bc.block_up(ops)
     r, main = await bc.fanout(ops, COMMAND, ROWS, TASK_WALLTIME_S)

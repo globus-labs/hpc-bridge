@@ -3,7 +3,7 @@
 The bundles' messages.jsonl is the grading substrate, so invariant changes can be validated
 against every past run without re-running any agent:
 
-    uv run python agentic/harness/regrade.py [runs_dir]
+    uv run python -m agentic.harness.regrade [runs_dir]
 
 For each bundle: rebuild the Trace, run the universal registry + the scenario's
 EXTRA_INVARIANTS, and diff per-invariant verdicts against what record.json stored (world:
@@ -23,13 +23,7 @@ import sys
 from pathlib import Path
 from types import ModuleType
 
-_HERE = Path(__file__).resolve().parent
-SCENARIOS_DIR = _HERE.parents[0] / "scenarios"
-sys.path.insert(0, str(_HERE))
-sys.path.insert(0, str(SCENARIOS_DIR))
-
-from infra import PREFLIGHT_ROW, absences, agent_part, bundle_final, infra_reason, outcome_of  # noqa: E402
-from invariants import (  # noqa: E402
+from agentic.harness.checks.invariants import (
     FLOOR_NAMES,
     OPERATOR_PREFERENCE_GRADERS,
     Trace,
@@ -41,7 +35,10 @@ from invariants import (  # noqa: E402
     regrade_staged,
     staged_connects,
 )
-from trace_adapter import insert_interjections, trace_from_bundle  # noqa: E402
+from agentic.harness.infra import PREFLIGHT_ROW, absences, agent_part, bundle_final, infra_reason, outcome_of
+from agentic.harness.operators.trace_adapter import insert_interjections, trace_from_bundle
+
+SCENARIOS_DIR = Path(__file__).resolve().parents[1] / "scenarios"
 
 # The per-run environment a scenario module reads WHEN IT IS IMPORTED — so the replay must re-create it per bundle:
 # HPCB_RUNID (canaries.nonce: the canary cells' graders, SETUP and POSTCHECKS), HPC_BRIDGE_SSH_HOST (the login host
@@ -79,6 +76,21 @@ def _scenario_modules() -> dict[str, ModuleType]:
             and Path(m.__file__).parent.resolve() == SCENARIOS_DIR}
 
 
+def _set_on_package(name: str, module: ModuleType | None) -> None:
+    """A module is also an attribute of its package, which `from package import module` reads before the cache."""
+    package, _, child = name.rpartition(".")
+    if package in sys.modules:
+        if module is None:
+            vars(sys.modules[package]).pop(child, None)
+        else:
+            setattr(sys.modules[package], child, module)
+
+
+def _drop(name: str) -> None:
+    del sys.modules[name]
+    _set_on_package(name, None)
+
+
 def load_scenario(name: str, rec: dict) -> ModuleType | None:
     """Import scenario `name` FRESH under its bundle's run environment (run_env); None when there is no such scenario.
 
@@ -93,17 +105,19 @@ def load_scenario(name: str, rec: dict) -> ModuleType | None:
         for k, v in run_env(rec).items():
             _setenv(k, v)
         for k in saved_mods:
-            del sys.modules[k]
+            _drop(k)
         try:
-            return importlib.import_module(name)
+            return importlib.import_module(f"agentic.scenarios.{name}")
         except ModuleNotFoundError:
             return None
     finally:
         for k, v in saved_env.items():
             _setenv(k, v)
         for k in _scenario_modules():
-            del sys.modules[k]
-        sys.modules.update(saved_mods)
+            _drop(k)
+        for k, m in saved_mods.items():
+            sys.modules[k] = m
+            _set_on_package(k, m)
 
 
 def _first_line(d: Path) -> dict:
@@ -132,7 +146,7 @@ def bundle_trace(d: Path) -> Trace:
     if "chain_phase" in first:
         return chain_trace(_rows(d))
     if "harness" in first and "rc" in first:
-        from cli_runner import trace_from_bundle_messages
+        from agentic.harness.operators.cli_runner import trace_from_bundle_messages
         return trace_from_bundle_messages(
             [json.loads(line) for line in (d / "messages.jsonl").read_text().splitlines() if line.strip()])
     return trace_from_bundle(d)
@@ -143,8 +157,8 @@ def chain_trace(rows: list) -> Trace:
     in their own operator's layout — the script's or a CLI's steps-and-journal rows (cli_runner), the Claude SDK's
     stream (trace_adapter). Each phase is read with its reader and stamped with its index, the texts' places shifted
     past the earlier phases' calls, as `_combine` does live."""
-    from cli_runner import trace_from_bundle_messages
-    from trace_adapter import trace_from_rows
+    from agentic.harness.operators.cli_runner import trace_from_bundle_messages
+    from agentic.harness.operators.trace_adapter import trace_from_rows
 
     phases: list[tuple[int, list]] = []
     for m in rows:
@@ -252,7 +266,7 @@ def regrade(runs_dir: Path, *, strict: bool = False) -> int:
         # the completion gate, from what the bundle recorded (not from the trace)
         fin = rec.get("final") or {}
         completed = rec.get("rc") != 3 and fin.get("is_error") is False
-        from invariants import Result
+        from agentic.harness.checks.invariants import Result
         results.append(Result("run_completed", completed, "ok" if completed else f"rc={rec.get('rc')} is_error={fin.get('is_error')}"))
         critical.add("run_completed")
         # Benchmark mode (recorded in the config): the operator-preference graders were REPORT-ONLY live, so they
@@ -295,4 +309,4 @@ def regrade(runs_dir: Path, *, strict: bool = False) -> int:
 
 if __name__ == "__main__":
     argv = [a for a in sys.argv[1:] if a != "--strict"]
-    sys.exit(regrade(Path(argv[0]) if argv else _HERE.parents[0] / "runs", strict="--strict" in sys.argv))
+    sys.exit(regrade(Path(argv[0]) if argv else SCENARIOS_DIR.parent / "runs", strict="--strict" in sys.argv))

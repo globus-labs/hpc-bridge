@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import time
 
-import batch_checks as bc
+from agentic.harness.checks import batch_checks as bc
 
 FACILITY_ID = "fake-mep-strict"       # the local catalog's id for the strict-schema manager (as fake_mep_compute)
 MAPPED_USER = "hpcbmep"

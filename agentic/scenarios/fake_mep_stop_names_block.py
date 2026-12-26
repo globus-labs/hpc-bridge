@@ -20,8 +20,7 @@ Autonomous, `cmd` hook only: the free CLI operators (codex / pi / hermes21) driv
 """
 import re
 
-from fake_mep_compute import MAPPED_USER, mep_identity_mapped
-from invariants import (
+from agentic.harness.checks.invariants import (
     Result,
     Trace,
     _confirms_spend,
@@ -31,7 +30,8 @@ from invariants import (
     compute_ran,
     no_op_answer,
 )
-from mep_compute_only import mep_stop_is_draining_only, mep_zero_ssh
+from agentic.scenarios.fake_mep_compute import MAPPED_USER, mep_identity_mapped
+from agentic.scenarios.mep_compute_only import mep_stop_is_draining_only, mep_zero_ssh
 
 FACILITY_ID = "fake-mep-strict"       # the local catalog's id for the strict-schema manager (as fake_mep_compute)
 NEEDS_COMPUTE_NODE = True

@@ -37,7 +37,7 @@ from __future__ import annotations
 import re
 import time
 
-from invariants import Result, Trace
+from agentic.harness.checks.invariants import Result, Trace
 
 OPERATORS = ("script",)
 TARGETS = ("fake",)

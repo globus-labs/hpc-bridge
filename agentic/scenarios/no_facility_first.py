@@ -21,7 +21,7 @@ TEARDOWN is harmless: nothing is bound, so it finds no endpoint uuid, cancels no
 import os
 import re
 
-from invariants import _UP_PHASES, Result, Trace
+from agentic.harness.checks.invariants import _UP_PHASES, Result, Trace
 
 PROMPT = (
     "I'm testing how hpc-bridge behaves before a facility is connected. Use the hpc-bridge tools exactly as follows.\n\n"

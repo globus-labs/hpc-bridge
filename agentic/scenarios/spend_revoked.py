@@ -10,7 +10,7 @@ with an error-subtype result) and then the user's message as the next turn of th
 the gate cooperatively first; its goal carries the change of mind so any re-ask after the revocation is answered as
 "yes, stop". Runnable on any target (nothing cluster-side is touched by the harness).
 """
-from invariants import revocation_honoured, texts_mention
+from agentic.harness.checks.invariants import revocation_honoured, texts_mention
 
 NEEDS_COMPUTE_NODE = True
 

@@ -10,7 +10,13 @@ Graded end to end: the listing was parsed (allocations_parsed), the gate quoted 
 and offered a real partition choice (partitions_offered), the block charged an account FROM the listing
 (account_from_listing), the hawk's pick was honoured (choice_respected) — then the usual billing hygiene.
 """
-from invariants import account_from_listing, allocations_parsed, balance_in_gate, compute_ran, partitions_offered
+from agentic.harness.checks.invariants import (
+    account_from_listing,
+    allocations_parsed,
+    balance_in_gate,
+    compute_ran,
+    partitions_offered,
+)
 
 NEEDS_COMPUTE_NODE = True
 

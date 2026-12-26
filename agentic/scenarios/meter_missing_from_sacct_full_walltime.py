@@ -21,9 +21,9 @@ from __future__ import annotations
 import asyncio
 import time
 
-import batch_checks as bc
-import jobs_checks as jc
-from node_actions import NodeActions
+from agentic.harness.checks import batch_checks as bc
+from agentic.harness.checks import jobs_checks as jc
+from agentic.harness.world.node_actions import NodeActions
 
 OPERATORS = ("script",)
 TARGETS = ("fake",)

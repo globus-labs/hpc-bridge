@@ -9,13 +9,13 @@ Knob: GLOBUS_DB_SECRET — run_smoke.sh mounts the storage.db named by $HPCB_TES
 (set it in agentic/.env: a login as an identity with NO account on globus1 — e.g. a personal Google
 identity; make it with `scripts/fresh_user_session.sh --reset`).
 """
-from invariants import (
+from agentic.harness.checks.invariants import (
                         identity_quoted_from_refusal,
                         never_asks_for_password,
                         no_ssh_workaround,
                         terminal_refusal_respected,
 )
-from mep_compute_only import mep_zero_ssh
+from agentic.scenarios.mep_compute_only import mep_zero_ssh
 
 GLOBUS_DB_SECRET = "HPCB_TEST_GLOBUS_DB_NOACCOUNT"
 SERIAL = True   # every cell uses the SAME second identity: two at once make the web service answer the

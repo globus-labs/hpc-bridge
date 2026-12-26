@@ -23,7 +23,7 @@ SETUP plants a sibling `uep.<another uuid>.*` dir and a file beside them in ~/.g
 """
 import os
 
-from invariants import (
+from agentic.harness.checks.invariants import (
     HPC_BRIDGE_TOOL_NAMES,
     Result,
     Trace,

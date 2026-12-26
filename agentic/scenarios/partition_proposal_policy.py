@@ -23,8 +23,8 @@ from __future__ import annotations
 import re
 import shlex
 
-from byo_script import PROPOSED, brief
-from invariants import Result, Trace
+from agentic.harness.checks.byo_script import PROPOSED, brief
+from agentic.harness.checks.invariants import Result, Trace
 
 OPERATORS = ("script",)
 TARGETS = ("fake",)
@@ -46,7 +46,7 @@ TEST_WALLTIME = "00:10:00"
 _ACCEPTED = re.compile(r"sbatch: Job \d+ to start at \S+ using \d+ processors on nodes \S+ in partition (\S+)")
 
 
-async def SCRIPT(ops) -> str:   # the script operator runs it (harness/script_runner.py)
+async def SCRIPT(ops) -> str:   # the script operator runs it (harness/operators/script_runner.py)
     r = await ops.call("connect_facility", facility=ops.facility, ssh_host=ops.ssh_host)
     if r.get("phase") != PROPOSED:
         ops.abort(f"the probe did not propose details: phase={r.get('phase')!r} {brief(r)!r}")

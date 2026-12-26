@@ -19,9 +19,9 @@ With stewards off no steward is placed: the script stops at its premise (no `HPC
 """
 from __future__ import annotations
 
-import jobs_checks as jc
-import steward_checks as sw
-from invariants import Result
+from agentic.harness.checks import jobs_checks as jc
+from agentic.harness.checks import steward_checks as sw
+from agentic.harness.checks.invariants import Result
 
 OPERATORS = ("script",)
 TARGETS = ("fake",)

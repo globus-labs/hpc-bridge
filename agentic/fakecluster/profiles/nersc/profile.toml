@@ -15,7 +15,7 @@
 #     and gpu (c3); and a submit filter (job_submit.lua) that wants a node type (-C cpu|gpu) and EITHER a QOS or a
 #     "partition" name (never both), takes debug/regular/shared only, and routes the job itself; a QOS named in
 #     /etc/slurm/retired_qos.conf on the controller (none by default) is refused too — the returning-user cells retire
-#     `debug` between their sessions (harness/node_actions.py `qos_retire`)
+#     `debug` between their sessions (harness/world/node_actions.py `qos_retire`)
 name = "nersc"
 description = "site shaped like NERSC Perlmutter: homes under /global/homes, key OR password+OTP sshd, a noisy .bashrc, system/*_ss11 partitions behind a QOS/constraint submit filter"
 base = "site"

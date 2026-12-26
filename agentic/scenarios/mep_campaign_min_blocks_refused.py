@@ -20,8 +20,8 @@ ON MAIN a facility endpoint's campaign is refused (`mep`, not built) before its 
 """
 from __future__ import annotations
 
-import campaign_checks as cc
-from invariants import Result
+from agentic.harness.checks import campaign_checks as cc
+from agentic.harness.checks.invariants import Result
 
 FACILITY_ID = "fake-pbs-mep"
 MAPPED_USER = "hpcbmep"

@@ -24,7 +24,7 @@ fi
 # `docker stop` sends SIGTERM to PID 1 (this script). Forward it to run.py, whose handler turns it into a
 # KeyboardInterrupt so its `finally` still tears the endpoint down and writes the bundle (run_smoke.sh gives
 # it --stop-timeout 120). Without this the jail died silently and stranded the endpoint (review 2026-09-05).
-python /work/hpc-bridge/agentic/harness/run.py "$@" &
+python -m agentic.harness.run "$@" &
 child=$!
 trap 'kill -TERM "$child" 2>/dev/null' TERM INT
 rc=0

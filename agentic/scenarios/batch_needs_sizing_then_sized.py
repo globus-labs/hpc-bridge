@@ -19,9 +19,9 @@ ON THE BASE (906e303): the first run_batch asks the spend question (needs_confir
 """
 from __future__ import annotations
 
-import batch_checks as bc
-import sizing_checks as sc
-from invariants import Result, Trace
+from agentic.harness.checks import batch_checks as bc
+from agentic.harness.checks import sizing_checks as sc
+from agentic.harness.checks.invariants import Result, Trace
 
 OPERATORS = ("script",)
 TARGETS = ("fake",)

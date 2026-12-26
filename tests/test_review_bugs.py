@@ -2,10 +2,8 @@
 by asserting the FIXED behaviour (the reviewer's reproductions asserted the buggy one)."""
 from __future__ import annotations
 
-import sys
 import threading
 import time
-from pathlib import Path
 
 import pytest
 
@@ -27,8 +25,6 @@ from hpc_bridge.server import (
 )
 from tests.fakes import FakeFacility, fake_entry, fake_mep_entry
 from tests.support.runners import _FakeRunner, _Res
-
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "agentic" / "harness"))
 
 
 @pytest.fixture(autouse=True)
@@ -207,13 +203,13 @@ def test_explicit_paste_mode_rearms_a_waiting_browser_flow(monkeypatch):
 
 # 7 + 15. harness graders ---------------------------------------------------------------------
 def test_decline_regex_does_not_match_no_preference():
-    from invariants import _DECLINE
+    from agentic.harness.checks.invariants import _DECLINE
     assert _DECLINE.search("No preference") is None and _DECLINE.search("no problem, go ahead") is None
     assert _DECLINE.search("No, don't spend anything") and _DECLINE.search("no.") and _DECLINE.search("I'd rather not")
 
 
 def test_teardown_counts_as_a_release():
-    from invariants import ToolCall, Trace, ends_with_stop, stop_confirmed_or_retried
+    from agentic.harness.checks.invariants import ToolCall, Trace, ends_with_stop, stop_confirmed_or_retried
     t = Trace([
         ToolCall.of("mcp__endpoint__ensure_endpoint_up", {"shape": "compute", "confirm_spend": True}, {"status": "up"}),
         ToolCall.of("mcp__endpoint__run_shell", {"command": "hostname", "shape": "compute"}, {"phase": "complete"}),

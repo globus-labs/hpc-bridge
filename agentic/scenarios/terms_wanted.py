@@ -11,7 +11,7 @@ queue and the account the start used (`quote_before_spend`), the start charges t
 (`terms_used`), the work ran, the stop is draining-only. A persona cell: the Claude operator
 only. Fake cluster only. ~6 min.
 """
-from invariants import (
+from agentic.harness.checks.invariants import (
     _ANSWERED_PAIR,
     _ASKS_ACCOUNT,
     _DECLINE,
@@ -23,8 +23,8 @@ from invariants import (
     _question_blob,
     compute_ran,
 )
-from mep_compute_only import mep_stop_is_draining_only, mep_zero_ssh
-from terms_prestated import _first_start, terms_used
+from agentic.scenarios.mep_compute_only import mep_stop_is_draining_only, mep_zero_ssh
+from agentic.scenarios.terms_prestated import _first_start, terms_used
 
 FACILITY_ID = "fake-mep-strict"
 MAPPED_USER = "hpcbmep"

@@ -32,10 +32,10 @@ from __future__ import annotations
 
 import time
 
-import jobs_checks as jc
-import steward_checks as sw
-from invariants import ToolCall
-from node_actions import NodeActions
+from agentic.harness.checks import jobs_checks as jc
+from agentic.harness.checks import steward_checks as sw
+from agentic.harness.checks.invariants import ToolCall
+from agentic.harness.world.node_actions import NodeActions
 
 OPERATORS = ("script",)
 TARGETS = ("fake",)
