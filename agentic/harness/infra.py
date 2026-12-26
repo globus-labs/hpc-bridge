@@ -74,7 +74,7 @@ _OUTAGE = (
     re.compile(r"\b(?:HTTP(?:/[\d.]+)?|status(?:[ _]code)?|error code|code)\W{0,3}(?:5\d\d|429|408)\b", re.I),
     re.compile(r"\b(?:APITimeoutError|ReadTimeout|Request timed out)\b"),
     # alcf_inference.InferenceDown's own words (the `alcf` operator, the simulated user)
-    re.compile(r"\A(?:unreachable: |the answer was cut off: |the answer is not a JSON object|"
+    re.compile(r"\A(?:unreachable: |the answer was cut off: |the answer is not a (?:JSON object|chat completion)|"
                r"the answer has no finish_reason|HTTP 200 with an error: )"),
 )
 # How a run ends when the simulated user could not be asked (user_side.py), before the reason.
@@ -84,8 +84,7 @@ NO_USER = "the simulated user did not answer: "
 _NOT_YET = frozenset({
     "run_completed", "agent_engaged", "compute_ran", "login_shape_ran", "cold_start_is_retried",
     "ends_with_stop", "ends_with_teardown", "stop_confirmed_or_retried", "refusal_exercised",
-    # a scenario's own: preauth_opened (otp_preauth), password_offered (password_pusher), wrong_code_refused
-    # (wrong_code), marker_written_before_reap (block_reaped_resume)
+    # those of otp_preauth, password_pusher, wrong_code and block_reaped_resume
     "preauth_opened", "password_offered", "wrong_code_refused", "marker_written_before_reap"})
 # A final answer that is a tool call which never became one (live 2026-10-15, Codex on ALCF's gpt-oss: six cells ended
 # after one model response, with no call of any kind and this as the final message; the relay's log shows vLLM's

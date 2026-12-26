@@ -3,10 +3,12 @@
 auth helper is never called."""
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import io
 import json
 import threading
+import time
 import traceback
 from pathlib import Path
 
@@ -89,7 +91,7 @@ def test_a_chat_is_one_plain_request_and_only_the_answer_is_content(ask):
     fake = ask([completion("debug", reasoning_content="the user wants a queue; not the answer")])
     reply = a.chat(ASK)
     assert (reply.content, reply.tool_calls, reply.finish_reason) == ("debug", [], "stop")
-    assert reply.usage["total_tokens"] == 15 and reply.raw["id"] == "chatcmpl-1"
+    assert reply.usage == {"input_tokens": 10, "output_tokens": 5}
     assert [r["path"] for r in fake.requests] == ["/v1/chat/completions"]
     assert fake.requests[0]["headers"]["Authorization"] == f"Bearer {BEARER}"
     # nothing that was not asked for: some servers refuse a null `tools`
@@ -99,12 +101,12 @@ def test_a_chat_is_one_plain_request_and_only_the_answer_is_content(ask):
 def test_what_a_caller_asks_for_reaches_the_endpoint_and_tool_arguments_stay_as_written(ask):
     tools = [{"type": "function", "function": {"name": "run_shell", "parameters": {}}}]
     fake = ask([completion(calls=[("run_shell", '{"command": "hostname"'), ("status", "")])])
-    reply = a.chat(ASK, tools=tools, tool_choice="auto", response_format=JSON_MODE, model="org/other", max_tokens=99)
+    reply = a.chat(ASK, tools=tools, response_format=JSON_MODE, model="org/other", max_tokens=99)
     assert reply.tool_calls == [a.ToolCallWanted("call-1", "run_shell", '{"command": "hostname"'),
                                 a.ToolCallWanted("call-2", "status", "")]
     assert reply.content == "" and reply.finish_reason == "tool_calls"
     assert fake.requests[0]["body"] == {"model": "org/other", "messages": ASK, "stream": False, "max_tokens": 99,
-                                        "tools": tools, "tool_choice": "auto", "response_format": JSON_MODE}
+                                        "tools": tools, "response_format": JSON_MODE}
 
 
 def test_no_model_named_is_the_harness_default(ask):
@@ -149,6 +151,11 @@ def test_a_cold_model_is_waited_for(ask):
     assert waits == [2, 5] and len(fake.requests) == 3
 
 
+def _odd(message, usage=None) -> dict:
+    """A completion whose message or usage is not of the API's form."""
+    return {"choices": [{"message": message, "finish_reason": "stop"}], "usage": usage}
+
+
 @pytest.mark.parametrize("reply,reason", [
     (COLD, "HTTP 503: .*online but not ready"),
     ((429, "slow down"), "HTTP 429: slow down"),
@@ -158,6 +165,11 @@ def test_a_cold_model_is_waited_for(ask):
     ((200, "<html>busy</html>"), "the answer is not a JSON object: '<html>busy"),
     ((200, {"choices": []}), "the answer has no finish_reason"),
     ((200, '{"choi', {"Content-Length": "500"}), "the answer was cut off: IncompleteRead"),
+    *((_odd(message), "the answer is not a chat completion") for message in (
+        "hello", {"content": [{"type": "text", "text": "hello"}]}, {"tool_calls": ["run_shell"]},
+        {"tool_calls": [{"function": "run_shell"}]})),
+    (_odd({"content": "hello"}, "many"), "the answer is not a chat completion"),
+    (_odd({"content": "hello"}, {"prompt_tokens": "many"}), "the answer is not a chat completion"),
 ])
 def test_an_endpoint_that_stays_down_is_given_up_within_a_bound(ask, reply, reason):
     waits = []
@@ -202,6 +214,24 @@ def test_an_endpoint_that_does_not_answer_in_time_or_is_not_there_is_down(ask, m
     with pytest.raises(a.InferenceDown, match=r"unreachable: .*refused") as unreachable:
         a.chat(ASK, endpoint=a.Endpoint(gone.base_url, "org/model", BEARER))
     assert infra.signature(unreachable.value.reason + " (asked 7 times over 417 s)")   # 417 s is no HTTP status
+
+
+def test_a_question_that_nobody_waits_for_holds_nothing_up_and_is_not_asked_again(ask, monkeypatch):
+    monkeypatch.setattr(a, "RETRY_WAITS_S", (0.0,) * 3)
+    answer_now = threading.Event()
+    fake = ask([lambda request: answer_now.wait(60) and COLD] + [COLD] * 3)
+
+    async def give_up():
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(a.in_thread(a.chat, ASK), 2)
+
+    began = time.monotonic()
+    asyncio.run(give_up())   # (closing its loop included)
+    assert time.monotonic() - began < 30
+    answer_now.set()
+    for thread in [t for t in threading.enumerate() if t.name == "in_thread"]:
+        thread.join(30)
+    assert len(fake.requests) == 1
 
 
 @pytest.mark.parametrize("reply,reason", [
@@ -259,7 +289,7 @@ def test_the_bearer_is_in_no_reason_no_traceback_and_no_output(ask, monkeypatch,
 @pytest.mark.parametrize("text", [
     '{"action": "reply", "reply": "use {debug}"}',
     '```json\n{"action": "reply", "reply": "use {debug}"}\n```\nI chose {debug} because it is {}.',
-    'A draft: {"action": "conclude"}. No:\n{"action": "reply", "reply": "use {debug}"}',
+    '{"action": "reply", "reply": "use {debug}"}\nOnce more: {"reply": "use {debug}", "action": "reply"}',
     'The {user} says: {"action": "reply", "reply": "use {debug}"}',
 ])
 def test_the_json_object_is_found_in_the_text_round_it(ask, text):
@@ -278,6 +308,9 @@ def test_an_open_models_raw_newline_in_a_string_is_read(ask):
     (500, {"error": {"message": "API request failed with status code: 400. Response text: guided decoding"}}),
     completion("I would say yes."),
     completion('A draft: {"action": "conclude"}. No, bet', finish="length"),
+    # two that differ: which of them is the answer is anybody's guess, and one of the two may be a yes
+    completion('A draft: {"action": "conclude"}. No:\n{"action": "reply"}'),
+    completion('{"answers": {"Start?": "No"}}\nWith a budget I would say {"answers": {"Start?": "Yes, start it"}}'),
 ])
 def test_without_json_mode_or_a_whole_object_it_is_asked_once_more_in_plain_text(ask, first):
     fake = ask([first, completion('{"action": "reply"}')])

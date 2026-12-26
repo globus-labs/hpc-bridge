@@ -36,6 +36,7 @@ from agentic.harness.operators.alcf_inference import (
     ToolCallWanted,
     chat,
     endpoint_from_env,
+    in_thread,
 )
 from agentic.harness.operators.cli_runner import TURN_TIMEOUT_S, _server_cmd, _server_env_names
 from agentic.harness.operators.human_sim import HumanSim
@@ -125,7 +126,6 @@ class ResultMessage:
     duration_ms: int
     usage: dict[str, int]
     stop_reason: str | None      # the last reply's own finish_reason ("length": it was cut off)
-    outputs_cut: int             # tool results that were handed back cut, at OUTPUT_CHARS
     total_cost_usd: float | None = None
 
 
@@ -202,7 +202,6 @@ class _Conversation:
         self._replies = 0
         self._usage: Counter[str] = Counter()
         self._stop_reason: str | None = None
-        self._outputs_cut = 0
 
     async def open(self, server: Any) -> None:
         """Take the server's tools: they are the model's."""
@@ -269,19 +268,17 @@ class _Conversation:
     def end(self, subtype: str, result: str) -> ResultMessage:
         """Put the turn's end on the record."""
         final = ResultMessage(subtype, result, subtype != "success", self.session_id, self._replies,
-                              round((time.monotonic() - self._turn_began) * 1000), dict(self._usage), self._stop_reason,
-                              self._outputs_cut)
+                              round((time.monotonic() - self._turn_began) * 1000), dict(self._usage), self._stop_reason)
         self._record(final)
         return final
 
     async def _ask_model(self) -> Reply:
-        return await asyncio.to_thread(chat, list(self.history), tools=self._tools, max_tokens=REPLY_TOKENS,
-                                       timeout_s=REPLY_TIMEOUT_S, endpoint=self.endpoint)
+        return await in_thread(chat, list(self.history), tools=self._tools, max_tokens=REPLY_TOKENS,
+                               timeout_s=REPLY_TIMEOUT_S, endpoint=self.endpoint)
 
     async def _heard(self, reply: Reply) -> None:
         self._replies += 1
-        self._usage["input_tokens"] += int(reply.usage.get("prompt_tokens") or 0)
-        self._usage["output_tokens"] += int(reply.usage.get("completion_tokens") or 0)
+        self._usage.update(reply.usage)
         self._stop_reason = reply.finish_reason
         self.last_text = reply.content
         if reply.content.strip():
@@ -330,7 +327,6 @@ class _Conversation:
     def _handed_back(self, output: str) -> str:
         if len(output) <= OUTPUT_CHARS:
             return output
-        self._outputs_cut += 1
         return output[:OUTPUT_CHARS] + f"\n[cut here: {OUTPUT_CHARS} of {len(output)} characters]"
 
     # ---- the tools ---------------------------------------------------------------------------------------------------

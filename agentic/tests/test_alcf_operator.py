@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -180,7 +181,17 @@ def test_a_long_result_is_handed_back_cut_and_kept_whole(play, monkeypatch):
     got = play([completion(calls=[RUN]), completion("Done.")], {"run_shell": [long]})
     back = got.results()[0]
     assert "[cut here: 100 of " in back and len(back) < 150 and got.res.trace.calls[0].result == long
-    assert got.res.final.outputs_cut == 1
+
+
+@pytest.mark.slow
+def test_a_run_does_not_wait_for_a_model_past_its_time_limit(play, monkeypatch):
+    monkeypatch.setattr(alcf_operator, "RUN_TIMEOUT_S", 6.0)
+    answer_now = threading.Event()
+    began = time.monotonic()
+    got = play([lambda request: answer_now.wait(60) and completion("late")])
+    assert time.monotonic() - began < 40
+    answer_now.set()
+    assert "reached its time limit: 6 s" in got.res.final.result and len(got.sent) == 1
 
 
 @pytest.mark.slow
