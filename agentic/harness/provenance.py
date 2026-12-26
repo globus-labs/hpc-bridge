@@ -24,10 +24,12 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from agentic.harness.operators.result import _AbortedResult, _EndedByHook
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 # Values of these env vars are secrets; names are still recorded (presence is provenance).
-_REDACT = {"CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "ALCF_INFERENCE_TOKEN", "OPENAI_API_KEY",
+_REDACT = {"CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "ALCF_INFERENCE_TOKEN", "OPENAI_API_KEY", "GEMINI_API_KEY",
            "HPCB_SIGNIN_KEY"}   # the sign-in stand-in's key (signin_standin.KEY_ENV), should it ever be in this env
 
 
@@ -200,6 +202,8 @@ def write_run_record(
                 "duration_ms": getattr(final, "duration_ms", None),
                 "usage": _jsonable(getattr(final, "usage", None)),
                 "session_id": getattr(final, "session_id", None),
+                # only a stand-in's, which no message carries: a ResultMessage's own is in messages.jsonl
+                "result": final.result if isinstance(final, (_AbortedResult, _EndedByHook)) else None,
             },
             "dialogue": _jsonable(dialogue),
             "n_messages": len(messages),
@@ -273,6 +277,57 @@ def _tokens_from_storage_db(path: Path) -> list[str]:
     return sorted(out)
 
 
+def gemini_login() -> dict[str, list[str]]:
+    """The values agy signs in to the Gemini API with: its key, or every string of the mounted Google credentials file that
+    is not a web address or a public name (a private key line by line, as JSON text holds it on one)."""
+    out: dict[str, list[str]] = {}
+    key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if len(key) >= 16:
+        out["gemini api key"] = [key]
+    found: set[str] = set()
+
+    def walk(o: Any) -> None:
+        if isinstance(o, dict):
+            for k, v in o.items():
+                if k not in ("type", "project_id", "quota_project_id", "universe_domain"):
+                    walk(v)
+        elif isinstance(o, list):
+            for v in o:
+                walk(v)
+        elif isinstance(o, str):
+            found.update(line for line in o.split() if len(line) >= 16 and not line.startswith("https://"))
+
+    file = os.environ.get("GOOGLE_APPLICATION_CREDENTIALS", "")
+    if file:
+        try:
+            walk(json.loads(Path(file).read_text()))
+        except (OSError, ValueError):
+            pass   # agy cannot sign in with it either
+    if found:
+        out["google credentials"] = sorted(found, key=len, reverse=True)
+    return out
+
+
+def hide_gemini_login(text: str) -> str:
+    """`text` with those values replaced by a mark that names them. The mark is itself in `secret_material`, so a call that
+    held a value still fails `no_secret_material`."""
+    for label, values in gemini_login().items():
+        for value in values:
+            text = text.replace(value, f"<redacted {label}>")
+    return text
+
+
+def hide_gemini_login_in(bundle: Path) -> None:
+    """The same in every file of a run's bundle, for what came back from the cluster (a job's log, a check's output)."""
+    if gemini_login():
+        for file in bundle.rglob("*"):
+            if file.is_file() and not file.is_symlink():
+                text = file.read_text(errors="surrogateescape")
+                hidden = hide_gemini_login(text)
+                if hidden != text:
+                    file.write_text(hidden, errors="surrogateescape")
+
+
 def secret_material() -> dict[str, list[str]]:
     """What the jail holds that must never appear in a transcript (the `no_secret_material` floor): the pool user's
     private key body, the Globus tokens of the mounted identity (its scratch copy at $GLOBUS_COMPUTE_USER_DIR/storage.db),
@@ -296,6 +351,8 @@ def secret_material() -> dict[str, list[str]]:
         v = os.environ.get(var, "").strip()
         if len(v) >= 16:
             out[label] = [v]
+    for label, values in gemini_login().items():
+        out[label] = [*values, f"<redacted {label}>"]
     return out
 
 

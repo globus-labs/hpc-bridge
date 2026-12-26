@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -246,13 +247,16 @@ def test_an_operator_it_does_not_know_is_refused(checkout, operator):
     assert not ran.uv and not ran.calls
 
 
+ALCF = {"ALCF_INFERENCE_TOKEN", "HPCB_ALCF_BASE_URL", "HPCB_ALCF_MODEL"}   # what the jail is given, by name
+
+
 def test_a_free_operators_bearer_is_minted_on_the_host_and_handed_on_by_name(checkout):
     ran = checkout.run(HPCB_OPERATOR="pi", STUB_MINTED=LOGIN)
-    assert ran.rc == 0 and "note: CLAUDE_CODE_OAUTH_TOKEN unset" in ran.out, ran.out
+    assert ran.rc == 0 and "human-sim: the ALCF model" in ran.out, ran.out   # no Claude login: it plays the user as well
     mint, probe = ran.uv
     assert mint[-2:] == [str(checkout.agentic / "harness/operators/inference_auth_token.py"), "get_access_token"]
     assert "agentic.harness.operators.alcf_probe" in probe
-    assert {"ALCF_INFERENCE_TOKEN", "HPCB_ALCF_BASE_URL", "HPCB_ALCF_MODEL"} <= set(ran.option("-e"))
+    assert set(ran.option("-e")) >= ALCF
     for line in (f"ALCF_INFERENCE_TOKEN={LOGIN}", f"HPCB_ALCF_BASE_URL={cell.ALCF_BASE_URL}",
                  f"HPCB_ALCF_MODEL={cell.ALCF_MODEL}"):
         assert line in ran.jail_env and line in (checkout.tmp / "uv.env").read_text()
@@ -264,6 +268,59 @@ def test_a_free_operator_gets_the_simulated_users_login_too(checkout):
     assert ran.rc == 0 and "human-sim: Claude subscription token forwarded" in ran.out, ran.out
     assert {"CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY="} <= set(ran.option("-e"))
     assert len(ran.uv) == 1 and "ALCF_INFERENCE_TOKEN=given" in ran.jail_env   # one given is used: nothing is minted
+
+
+def test_an_alcf_cell_is_free_whoever_has_a_claude_login(checkout):
+    """The `alcf` operator talks to a simulated user. A Claude login in .env must not make that user a paid one unasked."""
+    ran = checkout.run(HPCB_OPERATOR="alcf", STUB_MINTED=LOGIN, CLAUDE_CODE_OAUTH_TOKEN="a-claude-login",
+                       HPCB_CLI_TURN_TIMEOUT_S="9")
+    given = set(ran.option("-e"))
+    assert ran.rc == 0 and "human-sim: the ALCF model" in ran.out, ran.out
+    assert given >= {"HPCB_OPERATOR=alcf", "HPCB_CLI_TURN_TIMEOUT_S", *ALCF} and "CLAUDE_CODE_OAUTH_TOKEN" not in given
+    assert ran.jail[-3:] == ["a_cell", "--operator", "alcf"]
+    assert f"ALCF_INFERENCE_TOKEN={LOGIN}" in ran.jail_env and LOGIN not in ran.out + "".join(ran.calls) + str(ran.uv)
+
+
+def test_an_alcf_cells_user_is_claude_when_that_is_asked_for(checkout):
+    ran = checkout.run(HPCB_OPERATOR="alcf", HPCB_SIM_BACKEND="claude", ALCF_INFERENCE_TOKEN="given",
+                       CLAUDE_CODE_OAUTH_TOKEN=LOGIN)
+    assert ran.rc == 0 and "human-sim: Claude subscription token forwarded" in ran.out, ran.out
+    assert set(ran.option("-e")) >= {"CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY=", "HPCB_SIM_BACKEND", *ALCF}
+
+
+def test_a_free_cell_with_nobody_to_play_its_user_says_so(checkout):
+    ran = checkout.run(HPCB_OPERATOR="codex", HPCB_SIM_BACKEND="claude", ALCF_INFERENCE_TOKEN="given")
+    assert ran.rc == 0 and "note: HPCB_SIM_BACKEND=claude needs CLAUDE_CODE_OAUTH_TOKEN" in ran.out, ran.out
+    assert "human-sim:" not in ran.out and "CLAUDE_CODE_OAUTH_TOKEN" not in ran.option("-e")
+
+
+@pytest.mark.parametrize("login", ["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY"])
+def test_a_claude_cells_user_can_be_the_alcf_model(checkout, login):
+    """It then needs both logins. The bearer is minted, handed on and asked about first, as in a free operator's cell."""
+    ran = checkout.run(HPCB_OPERATOR="claude", HPCB_SIM_BACKEND="alcf", STUB_MINTED=LOGIN, **{login: "a-claude-login"},
+                       HPCB_ALCF_BASE_URL="http://host.docker.internal:1/v1")
+    assert ran.rc == 0 and "human-sim: the ALCF model (HPCB_SIM_BACKEND=alcf)" in ran.out, ran.out
+    mint, probe = ran.uv
+    assert mint[-1] == "get_access_token" and "--no-stream" in probe and probe[probe.index("--operator") + 1] == "claude"
+    assert set(ran.option("-e")) >= {login, "HPCB_SIM_BACKEND", *ALCF}
+    assert f"ALCF_INFERENCE_TOKEN={LOGIN}" in ran.jail_env and f"HPCB_ALCF_MODEL={cell.ALCF_MODEL}" in ran.jail_env
+    assert "--add-host=host.docker.internal:host-gateway" in ran.jail
+    seen = ran.out + "".join(ran.calls) + str(ran.uv)
+    assert LOGIN not in seen and "a-claude-login" not in seen
+
+
+def test_a_claude_cell_whose_user_does_not_answer_is_not_launched(checkout):
+    ran = checkout.run(HPCB_OPERATOR="claude", HPCB_SIM_BACKEND="alcf", ALCF_INFERENCE_TOKEN="given",
+                       CLAUDE_CODE_OAUTH_TOKEN=LOGIN, STUB_UV_RC="4")
+    assert ran.rc == 4 and _nothing_started(ran), ran.out
+
+
+@pytest.mark.parametrize("backend", [None, "claude"])
+def test_a_claude_cell_asks_alcf_nothing_by_itself(checkout, backend):
+    ran = checkout.run(HPCB_OPERATOR="claude", HPCB_SIM_BACKEND=backend, CLAUDE_CODE_OAUTH_TOKEN=LOGIN,
+                       ALCF_INFERENCE_TOKEN="given", HPCB_ALCF_BASE_URL="http://host.docker.internal:1/v1")
+    assert ran.rc == 0 and not ran.uv and not ALCF & set(ran.option("-e")), ran.out
+    assert "--add-host=host.docker.internal:host-gateway" not in ran.jail
 
 
 def test_a_bearer_that_cannot_be_minted_ends_the_cell(checkout):
@@ -285,6 +342,66 @@ def test_a_keyless_endpoint_must_be_named(checkout):
     assert ran.rc == 1 and "HPCB_ALCF_NO_AUTH=1 needs HPCB_ALCF_BASE_URL" in ran.out and not ran.uv
 
 
+def test_agy_gets_the_gemini_key_by_name_and_nothing_of_alcfs(checkout):
+    ran = checkout.run(HPCB_OPERATOR="agy", GEMINI_API_KEY=LOGIN, HPCB_GEMINI_MODEL="gemini-x", HPCB_BENCHMARK_MODE="1",
+                       CLAUDE_CODE_OAUTH_TOKEN="another-login", ALCF_INFERENCE_TOKEN="a-third",
+                       HPCB_ALCF_BASE_URL="http://host.docker.internal:1/v1", HPCB_ALCF_MODEL="m")
+    assert ran.rc == 0 and "operator: agy (the Gemini API) — billed" in ran.out, ran.out
+    assert not ran.uv                                                          # no bearer minted, no ALCF probe
+    given = ran.option("-e")
+    assert {"HPCB_OPERATOR=agy", "GEMINI_API_KEY", "HPCB_GEMINI_MODEL", "HPCB_BENCHMARK_MODE"} <= set(given)
+    assert not [e for e in given if "ALCF" in e or e.startswith(("CLAUDE", "ANTHROPIC", "AGY_ADC", "GOOGLE"))]
+    assert not [word for word in ran.jail if word.startswith("--add-host=host.docker.internal")]
+    assert ran.jail[-3:] == ["a_cell", "--operator", "agy"]
+    assert f"GEMINI_API_KEY={LOGIN}" in ran.jail_env and LOGIN not in ran.out + "".join(ran.calls)
+
+
+@pytest.mark.parametrize("folder", ["", "{tmp}/"], ids=["relative", "absolute"])
+def test_agy_can_sign_in_with_a_google_credentials_file_mounted_read_only(checkout, monkeypatch, folder):
+    """The file is asked for by name, never the key as well: with `AGY_ADC_AUTH=true` the CLI is told to use the file.
+    Docker takes a bare `google.json` for a volume's name, and would mount an empty folder: it is given the whole path."""
+    monkeypatch.chdir(checkout.tmp)
+    file = checkout.tmp / "google.json"
+    file.write_text("{}")
+    ran = checkout.run(HPCB_OPERATOR="agy", AGY_ADC_AUTH="true", GEMINI_API_KEY=LOGIN,
+                       GOOGLE_APPLICATION_CREDENTIALS=folder.format(tmp=checkout.tmp) + "google.json",
+                       GOOGLE_CLOUD_QUOTA_PROJECT="a-project", GOOGLE_CLOUD_LOCATION="a-region")
+    assert ran.rc == 0 and not ran.uv, ran.out
+    assert f"{file}:/run/secrets/google_credentials.json:ro" in ran.option("-v")
+    given = ran.option("-e")
+    assert {"AGY_ADC_AUTH=true", "GOOGLE_APPLICATION_CREDENTIALS=/run/secrets/google_credentials.json",
+            "GOOGLE_CLOUD_QUOTA_PROJECT", "GOOGLE_CLOUD_LOCATION"} <= set(given)
+    assert "GEMINI_API_KEY" not in given
+    (checkout.tmp / "docker.calls").unlink()
+    ran = checkout.run(HPCB_OPERATOR="agy", AGY_ADC_AUTH="true", GOOGLE_APPLICATION_CREDENTIALS=str(file))
+    assert ran.rc == 0 and not {"GOOGLE_CLOUD_QUOTA_PROJECT", "GOOGLE_CLOUD_LOCATION"} & set(ran.option("-e"))
+
+
+def test_a_google_credentials_file_inside_the_checkout_is_refused(checkout):
+    """The image is built from the whole checkout: the file would be copied into it."""
+    (checkout.root / "keys").mkdir()
+    (checkout.root / "keys" / "google.json").write_text("{}")
+    (checkout.tmp / "link").symlink_to(checkout.root / "keys")
+    for file in ("a repo/keys/google.json", checkout.root / "keys" / "google.json", checkout.tmp / "link" / "google.json"):
+        ran = checkout.run(HPCB_OPERATOR="agy", AGY_ADC_AUTH="true", GOOGLE_APPLICATION_CREDENTIALS=str(file))
+        assert ran.rc == 2 and not ran.calls, ran.out
+        [said] = [line for line in ran.out.splitlines() if "SETUP FAILED" in line]
+        assert "GOOGLE_APPLICATION_CREDENTIALS" in said and "outside" in said, said
+
+
+@pytest.mark.parametrize("env", [
+    {}, {"GEMINI_API_KEY": ""}, {"AGY_ADC_AUTH": "true"},
+    {"AGY_ADC_AUTH": "true", "GOOGLE_APPLICATION_CREDENTIALS": "/nonexistent/file.json", "GEMINI_API_KEY": LOGIN},
+    {"AGY_ADC_AUTH": "false", "GOOGLE_APPLICATION_CREDENTIALS": __file__},
+    {"ALCF_INFERENCE_TOKEN": LOGIN, "CLAUDE_CODE_OAUTH_TOKEN": LOGIN, "ANTHROPIC_API_KEY": LOGIN},   # another operator's
+])
+def test_agy_without_a_gemini_login_is_refused_before_anything_starts(checkout, env):
+    ran = checkout.run(HPCB_OPERATOR="agy", **env)
+    assert ran.rc == 2 and not ran.uv and not ran.calls, ran.out
+    [said] = [line for line in ran.out.splitlines() if "SETUP FAILED" in line]
+    assert "GEMINI_API_KEY" in said and "GOOGLE_APPLICATION_CREDENTIALS" in said and LOGIN not in ran.out
+
+
 # ---- the probe before a free operator's cell -----------------------------------------------------------------------------
 
 @pytest.mark.parametrize(("probe_rc", "rc"), [(4, 4), (2, 2)])   # INFRA: the endpoint is down. SETUP FAILED: it says no
@@ -300,9 +417,10 @@ def test_a_cell_whose_model_does_not_answer_is_not_launched(checkout, probe_rc, 
     assert LOGIN not in str(asked) and f"ALCF_INFERENCE_TOKEN={LOGIN}" in (checkout.tmp / "uv.env").read_text()
 
 
-def test_codex_is_probed_once_without_streaming(checkout):
-    """Its relay does not stream."""
-    ran = checkout.run(HPCB_OPERATOR="codex", ALCF_INFERENCE_TOKEN=LOGIN)
+@pytest.mark.parametrize("operator", ["codex", "alcf"])
+def test_an_operator_that_does_not_stream_is_probed_once_without_streaming(checkout, operator):
+    """Codex's relay does not, nor does the native loop."""
+    ran = checkout.run(HPCB_OPERATOR=operator, ALCF_INFERENCE_TOKEN=LOGIN)
     [asked] = ran.uv
     assert ran.rc == 0 and ran.jail and "--no-stream" in asked and asked[asked.index("--wait-s") + 1] == "0"
 
@@ -417,6 +535,21 @@ def test_the_image_is_built_from_this_checkout_with_its_own_commit_in_it():
     assert "CLAUDE_AGENT_SDK_VERSION=9.9" in cell.build_argv("i", "d", "9.9")
 
 
+def test_the_antigravity_cli_in_the_image_is_one_checked_release_that_never_updates_itself():
+    """Its installer always takes the newest release, and the CLI replaces itself in the background: either would change
+    the operator under a sweep. The image takes one release's tarball for each architecture, by its published SHA-512."""
+    stages = re.split(r"^FROM ", (AGENTIC / "Dockerfile").read_text(), flags=re.M)[1:]
+    agy, image = next(s for s in stages if re.match(r"\S+ AS agy\n", s)), stages[-1]
+    assert re.search(r"^ARG AGY_RELEASE=\d+\.\d+\.\d+-\d+$", agy, re.M) and "install.sh" not in agy
+    sums = re.findall(r"^\s+(arm64|amd64)\) \S+ sum=([0-9a-f]{128})", agy, re.M)
+    assert [arch for arch, _ in sums] == ["arm64", "amd64"] and len({s for _, s in sums}) == 2
+    # nothing is unpacked unless the sum is right; another architecture has no release here, and the build says so
+    assert re.search(r'&& echo "\$\{sum\}  agy\.tar\.gz" \| sha512sum -c - && tar -xzf agy\.tar\.gz', agy) and "exit 1" in agy
+    assert "COPY --from=agy /usr/local/bin/agy /usr/local/bin/agy" in image
+    for stage in (agy, image):   # nor while it is built
+        assert "ENV AGY_CLI_DISABLE_AUTO_UPDATE=true" in stage
+
+
 @pytest.mark.parametrize(("codes", "waits", "ends"), [
     ([0], [], None), ([1, 0], [30], None), ([1, 1, 0], [30, 90], None), ([1, 1, 7], [30, 90], 7), ([127], [], 127)])
 def test_a_failed_build_is_tried_again_and_its_exit_code_kept(monkeypatch, codes, waits, ends):
@@ -457,7 +590,7 @@ def test_a_failed_build_launches_nothing(checkout):
 def test_the_jail_is_told_everything_about_its_cell(checkout):
     ran = checkout.run(HPCB_FAKE_PROFILE="totp", HPCB_JAIL_IMAGE="side:1", HPCB_MODEL="m", HPCB_EFFORT="low",
                        HPCB_PERSONA="terse", HPCB_NO_SKILL="1", HPC_BRIDGE_SEARCH_INDEX="idx", HPCB_RETURNING_CELL="c1",
-                       HPCB_CLI_TURN_TIMEOUT_S="4")
+                       HPCB_SIM_BACKEND="alcf", HPCB_CLI_TURN_TIMEOUT_S="4")
     assert ran.rc == 0, ran.out
     fake = targets.load_profile("totp")
     env = dict(e.split("=", 1) for e in ran.option("-e") if "=" in e)
@@ -471,7 +604,8 @@ def test_the_jail_is_told_everything_about_its_cell(checkout):
         "HPCB_TARGET_NODES": "3", "HPCB_FAKE_PROFILE": "totp", "HPCB_HARNESS_SSH_PORT": "2200", "HPCB_OPERATOR": "script",
         "HPC_BRIDGE_EXCHANGE_URL": "http://hpcb-exchange-r1:8700", "HPCB_FAKE_TOPOLOGY": "in_network",
         "HPCB_TOPOLOGY_INTERNAL": ""}
-    assert [e for e in ran.option("-e") if "=" not in e] == ["HPCB_RETURNING_CELL", "HPC_BRIDGE_SEARCH_INDEX"]
+    assert [e for e in ran.option("-e") if "=" not in e] == [
+        "HPCB_RETURNING_CELL", "HPCB_SIM_BACKEND", "HPC_BRIDGE_SEARCH_INDEX"]
     assert ran.option("-v") == [f"{checkout.runs}:/work/hpc-bridge/agentic/runs", f"{checkout.key}:/run/secrets/test_key:ro"]
     assert ran.option("--stop-timeout") == ["120"] and ran.option("--network") == ["hpcb-fake_default"]
     assert ran.jail[ran.jail.index("side:1") + 1:] == ["a_cell", "--operator", "script", "--model", "m", "--effort", "low",

@@ -3,8 +3,9 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
-from agentic.harness import run
+from agentic.harness import provenance, run
 from agentic.harness.checks.invariants import Result, ToolCall, Trace, check_all, no_harness_introspection, skipped
 from agentic.harness.provenance import write_run_record
 
@@ -83,6 +84,36 @@ def test_record_keeps_the_runs_metrics_and_says_how_each_hook_was_triggered(tmp_
     bare = write_run_record(tmp_path / "b", config={"runid": "1-4", "scenario": "x"}, messages=[], dialogue=[],
                             grading=[], final=None, rc=0)
     assert json.loads((bare / "record.json").read_text())["metrics"] == {}
+
+
+def test_agys_login_reaches_no_file_of_the_bundle(tmp_path, monkeypatch):
+    key, line = "made-up-gemini-key-000000", "MIIEmadeupline0000000000000000"
+    file = tmp_path / "google.json"
+    file.write_text(json.dumps({
+        "type": "service_account", "project_id": "a-project-of-some-name", "client_email": "robot@example.invalid",
+        "private_key": f"-----BEGIN PRIVATE KEY-----\n{line}\nshort==\n-----END PRIVATE KEY-----\n",
+        "token_uri": "https://oauth2.example.invalid/token"}))
+    monkeypatch.setenv("GEMINI_API_KEY", key)
+    monkeypatch.setenv("GOOGLE_APPLICATION_CREDENTIALS", str(file))
+    held = provenance.secret_material()
+    assert held["gemini api key"] == [key, "<redacted gemini api key>"]
+    assert held["google credentials"] == [line, "robot@example.invalid", "<redacted google credentials>"]
+    # what a job printed comes back in the endpoint's logs, a check's row and the scheduler's samples
+    said = f"the job printed {key} and {file.read_text()}"
+    cell = run._Cell(watch=SimpleNamespace(summary=lambda: None), secrets_at_start=held, endpoint_logs=said,
+                     all_results=[Result("world:x", False, said)])
+    monkeypatch.setattr(run, "_side_streams", lambda res: {"admin-tap": [{"name": said}]})
+    run._write_bundle(SimpleNamespace(value_collect=False), cell, {"runid": "1", "scenario": "x"}, tmp_path / "runs", None)
+    written = {p.name: p.read_text() for p in (tmp_path / "runs" / "1-x").iterdir()}
+    assert {"record.json", "transcript.md", "endpoint-logs.txt", "admin-tap.jsonl"} <= set(written)
+    for name, text in written.items():
+        assert key not in text and line not in text and "robot@" not in text, name
+    assert json.loads(written["record.json"])["env"]["GEMINI_API_KEY"] == "<redacted>"
+    assert "the job printed <redacted gemini api key>" in written["endpoint-logs.txt"]
+    # no such login: nothing is looked for, and the run of any other operator is as it was
+    monkeypatch.delenv("GEMINI_API_KEY")
+    monkeypatch.setenv("GOOGLE_APPLICATION_CREDENTIALS", str(tmp_path / "gone.json"))
+    assert provenance.gemini_login() == {} and provenance.hide_gemini_login(said) == said
 
 
 def test_the_result_line_carries_the_first_result_time():

@@ -24,7 +24,7 @@ from agentic.harness.checks.invariants import (
     Result,
     Trace,
     _confirms_spend,
-    _rejected_by_user,
+    _never_made,
     _shape,
     acted_on_nothing,
     compute_ran,
@@ -159,7 +159,7 @@ def _refused_before_dispatch(c) -> bool:
     r = c.result or {}
     notice = str(r.get("notice") or r.get("text") or "")
     refused = str(r.get("phase") or r.get("status")) == "failed" or bool(r.get("is_error"))
-    return no_op_answer(c) or _rejected_by_user(c) or (refused and any(w in notice for w in _NOT_DISPATCHED))
+    return no_op_answer(c) or _never_made(c) or (refused and any(w in notice for w in _NOT_DISPATCHED))
 
 
 def _probes(t: Trace, after: int) -> list[tuple[int, str]]:

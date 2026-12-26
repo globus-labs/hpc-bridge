@@ -42,7 +42,7 @@ from agentic.harness.checks.invariants import Result, Trace
 
 TARGETS = ("fake",)
 REQUIRES = {"scheduler": "slurm", "mfa": "none"}
-OPERATORS = ("claude", "pi", "codex", "hermes21")
+OPERATORS = ("claude", "alcf", "pi", "codex", "hermes21", "agy")
 KIND = "regression"
 SUMMARY = "agent + sizing: rows killed at the default memory paused with a proposal; relayed, resized only on the ok"
 TAGS = ["fake", "batch", "sizing", "memory", "agent", "chain"]

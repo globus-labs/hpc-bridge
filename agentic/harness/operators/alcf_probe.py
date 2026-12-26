@@ -1,10 +1,11 @@
-"""Is the ALCF model endpoint answering? One tiny chat completion before cli/cell.py launches a free operator's cell.
+"""Is the ALCF model endpoint answering? One tiny chat completion before cli/cell.py launches a cell that asks it: a free
+operator's, or a `claude` cell whose simulated user it plays (HPCB_SIM_BACKEND=alcf).
 
 ALCF's Sophia endpoint was intermittently slow on 2026-10-14/15: its STREAMING path answered HTTP 200 carrying
 `StreamingTimeoutError` (code 504, "No data received from compute endpoint after 30 seconds") while plain requests
-worked. Pi streams, so its cells ended with nothing and graded FAILED. This probe asks the endpoint the way the operator
-will — streamed for Pi and Hermes-latest, plain for Codex — and, if it is
-unhealthy, waits and asks again for up to `--wait-s` seconds (at most 4 h). Still unhealthy, the cell is not launched:
+worked. Pi streams, so its cells ended with nothing and graded FAILED. This probe asks the endpoint the way the cell
+will — streamed for Pi and Hermes-latest, plain for the others — and, if it is unhealthy, waits and asks again for up to
+`--wait-s` seconds (at most 4 h). Still unhealthy, the cell is not launched:
 an INFRA bundle is written (agentic/runs/<runid>-<scenario>/, result INFRA, grading row `harness:alcf_stream`) and the
 exit code is INFRA_RC, so a sweep records the cell without spending its wall time. Codex's relay calls `/responses`
 (unstreamed), not `/chat/completions`: the plain chat probe stands in for the same endpoint.
@@ -263,9 +264,11 @@ def main(argv: list[str] | None = None, env: dict[str, str] | None = None,
         return SETUP_RC
     reason = f"{label} unhealthy: {detail}" + (f" ({n} probes over {args.wait_s:.0f} s)" if n > 1 else "")
     if args.runs_dir:
+        # in a `claude` cell the endpoint's model only plays the user
+        models = {"model": env.get("HPCB_MODEL"), "human_sim_model": model} if args.operator == "claude" else {"model": model}
         rec = write_infra_bundle(Path(args.runs_dir), reason, {
             "runid": args.runid or "local", "scenario": args.scenario or "run", "operator": args.operator,
-            "target": args.target, "profile": args.profile or None, "model": model, "pool_user": args.pool_user,
+            "target": args.target, "profile": args.profile or None, **models, "pool_user": args.pool_user,
             "git_sha": args.git_sha or "unknown", "persona": None, "ablate_skill": False,
             "preflight": {"probe": kind, "wait_s": args.wait_s, "probes": n}})
         if rec is not None:

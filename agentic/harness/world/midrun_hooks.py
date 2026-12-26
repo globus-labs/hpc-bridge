@@ -64,8 +64,11 @@ And one or more ACTIONS — what the hook carries:
 Which operator can do what (`OPERATOR_HOOK_ACTIONS`; run.py reports a cell SKIPPED rather than grade it vacuously):
 - `claude` (the Agent SDK) — everything. The interrupt needs the streaming client, so `interject` and `interrupt` need
   a run with a user (a persona); a DURING hook is timed from the ToolUseBlock's arrival on the stream.
-- `codex`, `pi`, `hermes21` (one-shot CLI turns) — `cmd` / `world` after a tool result only. They are fed from hpc-bridge's own
-  journal (HPC_BRIDGE_JOURNAL), which the server writes when a call ENDS, so the hook fires after a matching result;
+- `alcf` (an open model with hpc-bridge's tools only, alcf_operator) — everything, as `claude`: the harness makes its
+  calls, so it sees each one start and can cancel it.
+- `codex`, `pi`, `hermes21`, `agy` (one-shot CLI turns) — `cmd` / `world` after a tool result only. They are fed from
+  hpc-bridge's own journal (HPC_BRIDGE_JOURNAL), which the server writes when a call ENDS, so the hook fires after a
+  matching result;
   nothing can see a call in flight (no DURING hook), and a one-shot CLI turn cannot take a user message mid-turn (no
   `interject`, no `interrupt`).
 - `script` (no model: the scenario's own SCRIPT makes the calls, script_runner) — `cmd` after a tool result (polling
@@ -289,13 +292,18 @@ DURING_TOOL = "during_tool"   # a need, beside the actions: a trigger only a liv
 # What each operator can serve: the actions, and DURING_TOOL for a hook timed from a call's start.
 OPERATOR_HOOK_ACTIONS: dict[str, frozenset[str]] = {
     "claude": frozenset({"cmd", "interrupt", "interject", DURING_TOOL}),
+    "alcf": frozenset({"cmd", "interrupt", "interject", DURING_TOOL}),
     "codex": frozenset({"cmd"}),
     "pi": frozenset({"cmd"}),
     "hermes21": frozenset({"cmd"}),
+    "agy": frozenset({"cmd"}),
     "script": frozenset({"cmd"}),
 }
-CLI_OPERATORS = ("codex", "pi", "hermes21")
+OPEN_MODEL_CLIS = ("codex", "pi", "hermes21")    # an agent CLI on an open model (HPCB_ALCF_*)
+CLI_OPERATORS = (*OPEN_MODEL_CLIS, "agy")        # one-shot CLI turns; `agy` (Antigravity) is on Gemini, and billed
+FREE_OPERATORS = (*OPEN_MODEL_CLIS, "alcf")      # their endpoint bills no subscription
 NO_USER_OPERATORS = (*CLI_OPERATORS, "script")   # nobody to answer a persona's questions: one-shot turns, or no model
+CHAIN_OPERATORS = ("claude", "alcf")   # one fresh session after another: chain.py stamps each phase from its session id
 
 
 def is_during(h: dict) -> bool:
@@ -457,7 +465,7 @@ def seeded_chain(phases: Any) -> bool:
     """A chain whose FIRST phase is scripted (`{"script": …}`: chain.py `phase_spec`) — the world before the agent made by
     a script, on the plugin the user had before (the returning-user cells). The cell's own operator then runs only
     fresh one-shot sessions after it, which every CLI operator can (chain.py's `run_chain` runs each phase with the
-    cell's runner); a plain prompt chain stays the Claude operator's, the only one its cells were proven under."""
+    cell's runner); a plain prompt chain is for `CHAIN_OPERATORS`, whose records tell its sessions apart."""
     if not isinstance(phases, list | tuple) or not phases:
         return False
     first = phases[0]
@@ -470,7 +478,7 @@ def operator_refusal(operator: str, *, persona: str | None, phases: Any, hooks: 
     hooks = list(hooks or [])
     if operator in NO_USER_OPERATORS and persona:
         return "an interactive persona"
-    if operator != "claude" and phases and not (operator in NO_USER_OPERATORS and seeded_chain(phases)):
+    if operator not in CHAIN_OPERATORS and phases and not (operator in NO_USER_OPERATORS and seeded_chain(phases)):
         return "cross-restart chains (PHASES)"
     missing = unsupported_hook_needs(operator, hooks)
     if missing:

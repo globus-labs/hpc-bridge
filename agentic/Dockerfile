@@ -2,6 +2,24 @@
 # The headless agent + hpc-bridge run here; SCOPED creds (test SSH key, test Globus
 # identity, API key) are injected at RUN time (see cli/cell.py) — NEVER baked into the
 # image, and the admin key is never present. Design: Planned/Agentic testing - Plan B.
+
+# The Antigravity CLI (the `agy` operator), in a stage of its own: a change to the image below does not download it again,
+# and `docker build --target agy` builds it alone. Its installer always takes the newest release, so this takes one
+# release's tarball, checked by the SHA-512 in the manifest the installer reads (manifests/linux_<arch>.json). For a new
+# release, copy the address and the sum of both manifests.
+FROM python:3.11-slim AS agy
+ARG AGY_RELEASE=1.6.4-4620199824064512
+ENV AGY_CLI_DISABLE_AUTO_UPDATE=true
+RUN case "$(dpkg --print-architecture)" in \
+        arm64) file=linux-arm/cli_linux_arm64 sum=4ccca64dd7eb8aafcc0513350f4d7f3b46c71c2a71751eca329a0c492b4c59fe627d9e741786dcba0fb02c70143747392eb1380573ce0629690868afee409265 ;; \
+        amd64) file=linux-x64/cli_linux_x64 sum=ec5844c3130cd78b9ccdb10ec9bf6f6ec960933b4cc3efe7c23c6a80b4635591d2a4b3cc9d8e25c5afe0b60adddca3452cbea67112bade42f09240ad5e1d3272 ;; \
+        *) echo "no Antigravity CLI for $(dpkg --print-architecture)" >&2; exit 1 ;; \
+    esac \
+    && cd /tmp && python -c "import sys, urllib.request; urllib.request.urlretrieve(sys.argv[1], 'agy.tar.gz')" \
+        "https://storage.googleapis.com/antigravity-public/antigravity-cli/${AGY_RELEASE}/${file}.tar.gz" \
+    && echo "${sum}  agy.tar.gz" | sha512sum -c - && tar -xzf agy.tar.gz antigravity \
+    && install -m 755 antigravity /usr/local/bin/agy && rm agy.tar.gz antigravity && agy --version
+
 FROM python:3.11-slim
 
 # System deps: ssh client (hpc-bridge's control plane), git/curl/ca-certs. The Claude Code CLI needs no Node here: the
@@ -44,6 +62,9 @@ RUN curl -fsSL https://hermes-agent.nousresearch.com/install.sh \
         | bash -s -- --skip-setup --skip-browser --skip-computer-use --branch "${HERMES_REF}" \
     && /home/agent/.local/bin/hermes --version
 USER root
+# The Antigravity CLI from its stage above. The CLI replaces itself in the background unless it is told not to.
+COPY --from=agy /usr/local/bin/agy /usr/local/bin/agy
+ENV AGY_CLI_DISABLE_AUTO_UPDATE=true
 
 # OLDER hpc-bridge releases, beside the code under test: the returning-user cells' first session runs one
 # (agentic/harness/world/prev_release.py). cli/cell.py and cli/suite.py export each SLOT — `previous` (the release before

@@ -21,7 +21,7 @@ from agentic.harness.checks import agent_checks as ak
 from agentic.harness.checks.invariants import Result, ToolCall, Trace
 from agentic.harness.spec import ScenarioSpec, load
 from agentic.harness.world import chain, targets
-from agentic.harness.world.midrun_hooks import CLI_OPERATORS, operator_refusal
+from agentic.harness.world.midrun_hooks import FREE_OPERATORS, operator_refusal
 from agentic.tests._support import _Ctx as _World
 from agentic.tests._support import _Run, add_scenarios, forget
 
@@ -170,7 +170,7 @@ def test_the_config_names_a_composed_phase_without_a_function_in_it():
 def test_each_agent_scenario_is_a_seeded_chain_every_agent_operator_drives_and_the_script_operator_skips():
     for name in AGENT_SCENARIOS:
         mod = importlib.import_module(f"agentic.scenarios.{name}")
-        for op in (*CLI_OPERATORS, "claude"):
+        for op in (*FREE_OPERATORS, "agy", "claude"):
             assert operator_refusal(op, persona=mod.PERSONA, phases=mod.PHASES, hooks=None) is None, (name, op)
         seeds = (ac.connect_first, getattr(mod, "seed_memory_kill", None))
         assert "script" not in mod.OPERATORS and mod.PHASES[0]["script"] in seeds, name
@@ -949,11 +949,11 @@ def test_hermes21_loses_clarify_only_when_the_user_is_between_turns(tmp_path, mo
 
 
 def test_no_operator_tells_a_between_turns_phase_there_is_no_human(monkeypatch):
-    from agentic.harness.operators import runner
+    from agentic.harness.operators import prompt, runner
     repo = HERE.parents[1]
-    between = runner._system_prompt(repo, interactive=False, between_turns=True)
+    between = prompt.system_prompt(repo, interactive=False, between_turns=True)
     assert "no human" not in between.lower() and "BETWEEN your turns" in between
-    assert "no human" in runner._system_prompt(repo, interactive=False).lower()   # an autonomous cell: as before
+    assert "no human" in prompt.system_prompt(repo, interactive=False).lower()   # an autonomous cell: as before
     assert runner._turn_options(False, True) == {"disallowed_tools": ["AskUserQuestion"]}   # ask in prose, end the turn
     assert runner._turn_options(False, False) == {} and runner._turn_options(True, True) == {}
     assert "user_between_turns" in inspect.signature(runner.run_scenario).parameters

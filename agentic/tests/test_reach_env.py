@@ -52,14 +52,14 @@ def test_a_reach_cell_s_claude_operator_is_fed_reach_md_and_no_other_cell_is():
     """SKILL.md leaves the reach tools' guidance to reach.md beside it (the token audit of 2026-12-16), which an agent
     reads when those tools are present. The Claude-SDK operator is fed the skill in its system prompt, so a reach cell
     (its server started with HPC_BRIDGE_REACH=1) is fed reach.md after it; every other cell, the default skill alone."""
-    from agentic.harness.operators import runner
+    from agentic.harness.operators import prompt, runner
     repo = HERE.parents[1]
     skill = (repo / "skills" / "driving-hpc" / "SKILL.md").read_text()
     reach = (repo / "skills" / "driving-hpc" / "reach.md").read_text()
-    on, off = (runner._system_prompt(repo, interactive=False, reach=r) for r in (True, False))
+    on, off = (prompt.system_prompt(repo, interactive=False, reach=r) for r in (True, False))
     assert skill in on and reach in on and on.index(skill) < on.index(reach)
     assert skill in off and reach not in off
-    assert reach not in runner._system_prompt(repo, interactive=False, include_skill=False, reach=True)   # ablated
+    assert reach not in prompt.system_prompt(repo, interactive=False, include_skill=False, reach=True)   # ablated
     assert 'reach=(extra_env or {}).get("HPC_BRIDGE_REACH") == "1"' in Path(runner.__file__).read_text()
 
 
