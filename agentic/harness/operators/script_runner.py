@@ -90,6 +90,7 @@ OPERATOR = "script"
 # sync-wait, the heartbeat), so this only ends a call to a wedged server.
 CALL_TIMEOUT_S = 600.0
 STARTUP_TIMEOUT_S = 180.0   # the server's start (`uv run` + imports): Codex's startup_timeout_sec
+CLOSE_TIMEOUT_S = 60.0
 SCRIPT_TIMEOUT_S = float(os.environ.get("HPCB_SCRIPT_TIMEOUT_S", "1800"))
 
 
@@ -182,6 +183,46 @@ Opener = Callable[..., contextlib.AbstractAsyncContextManager[Any]]
 EnvChange = dict[str, str | None]
 
 
+class HostedSession:
+    """An MCP session whose server lives in a task of its own, which enters the session's context and later leaves it.
+    anyio cancel scopes must be left in the task that entered them (the caller may run in another task: `_drive`'s
+    wait_for), and a server that dies makes the stdio client cancel the scope it was entered in — the host task here,
+    never the caller (live 2026-10-31: the first restart's SIGKILL cancelled the script and run.py read the cell as
+    INTERRUPTED)."""
+
+    def __init__(self, opener: Callable[[], contextlib.AbstractAsyncContextManager[Any]]) -> None:
+        self._ready: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
+        self._closing = asyncio.Event()
+        self._host = asyncio.create_task(self._hold(opener))
+
+    async def _hold(self, opener: Callable[[], contextlib.AbstractAsyncContextManager[Any]]) -> BaseException | None:
+        try:
+            async with opener() as session:
+                if not self._ready.done():
+                    self._ready.set_result(session)
+                await self._closing.wait()
+        except BaseException as exc:  # noqa: BLE001 - a dead server's teardown is this task's, reported to the closer
+            if not self._ready.done():
+                self._ready.set_exception(exc if isinstance(exc, Exception)
+                                          else RuntimeError(f"the server ended: {exc!r}"))
+            return exc
+        return None
+
+    async def session(self) -> Any:
+        """The session, once the server has answered; what kept it from starting is raised here."""
+        return await self._ready
+
+    async def close(self) -> BaseException | None:
+        """End the server (its host task leaves the session's context itself). Returns the ending of one that had
+        already died; TimeoutError when it does not close."""
+        self._closing.set()
+        try:
+            return await asyncio.wait_for(asyncio.shield(self._host), timeout=CLOSE_TIMEOUT_S)
+        except TimeoutError:
+            self._host.cancel()
+            raise
+
+
 class ScriptOps:
     """What a SCRIPT drives hpc-bridge with. `facility` / `ssh_host`: this run's (run.py: `{facility}`, `{ssh_host}`).
     `label`: the server this handle talks to ("A"; `open_server` makes "B"…), whose steps share one record. `env`:
@@ -200,8 +241,7 @@ class ScriptOps:
         self._opener = opener
         self._journal = journal
         self._env = dict(env) if env else None
-        self._stack: asyncio.Task[BaseException | None] | None = None   # the server's host task (`_open`)
-        self._closing = asyncio.Event()
+        self._hosted: HostedSession | None = None   # the server, while it is open (`_open`)
         self.server_pid: int | None = None   # learnt from the journal rows this server wrote (its `pid`)
         self.restarts: list[dict] = []
         root = parent if parent is not None else self
@@ -276,50 +316,27 @@ class ScriptOps:
                 return
 
     async def _open(self) -> None:
-        """Start the server in a task of its own, which enters the stdio session's context and later leaves it. anyio
-        cancel scopes must be left in the task that entered them (the script runs in another task: `_drive`'s
-        wait_for), and a server that dies makes the stdio client cancel the scope it was entered in — its host task
-        here, never the script (live 2026-10-31: the first restart's SIGKILL cancelled the script and run.py read the
-        cell as INTERRUPTED)."""
+        """Start this server and keep its session (HostedSession)."""
         if self._opener is None:
             raise RuntimeError("this ScriptOps cannot start a server (no opener)")
-        loop = asyncio.get_running_loop()
-        ready: asyncio.Future[Any] = loop.create_future()
-        closing = asyncio.Event()
         opener, env = self._opener, self._env
-
-        async def host() -> BaseException | None:
-            try:
-                async with (opener(env) if env else opener()) as session:
-                    if not ready.done():
-                        ready.set_result(session)
-                    await closing.wait()
-            except BaseException as exc:  # noqa: BLE001 - a dead server's teardown is this task's, reported to the closer
-                if not ready.done():
-                    ready.set_exception(exc if isinstance(exc, Exception) else RuntimeError(f"the server ended: {exc!r}"))
-                return exc
-            return None
-
-        self._closing = closing
-        self._stack = asyncio.create_task(host())
-        self._session = await ready
+        self._hosted = HostedSession((lambda: opener(env)) if env else opener)
+        self._session = await self._hosted.session()
 
     async def _close(self) -> None:
         with contextlib.suppress(Exception):
             await self._close_raising()
 
     async def _close_raising(self) -> None:
-        """End the server's host task (it leaves the session's context itself); a server that already died returns its
-        ending, which is evidence, not this close's failure — only a close that could not run raises."""
-        host, self._stack = self._stack, None
-        if host is None:
+        """End the server. One that already died returns its ending, which is evidence, not this close's failure — only a
+        close that could not run raises."""
+        hosted, self._hosted = self._hosted, None
+        if hosted is None:
             return
-        self._closing.set()
         try:
-            ended = await asyncio.wait_for(asyncio.shield(host), timeout=60)
+            ended = await hosted.close()
         except TimeoutError:
-            host.cancel()
-            raise RuntimeError(f"server {self.label} did not close within 60 s") from None
+            raise RuntimeError(f"server {self.label} did not close within {CLOSE_TIMEOUT_S:.0f} s") from None
         if ended is not None:   # it died before this close (a restart's kill): its session's ending, for the log
             print(f"  ⚠ server {self.label} had ended: {type(ended).__name__}: {str(ended)[:160]}", flush=True)
 
@@ -538,7 +555,7 @@ async def run_scenario(prompt: str, *, repo_root: Path, model: str = OPERATOR, e
             text, error, tb = await _drive(script, ops)
             drove = True
         finally:
-            closing = [o for o in ops.servers if o._stack is not None]
+            closing = [o for o in ops.servers if o._hosted is not None]
             for o in closing:
                 try:
                     await o._close_raising()
