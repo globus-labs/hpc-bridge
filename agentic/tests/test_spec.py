@@ -6,18 +6,14 @@ import dataclasses
 import importlib
 import subprocess
 import sys
-from pathlib import Path
 
 import pytest
 
-HERE = Path(__file__).resolve().parent
-ROOT = HERE.parent.parent
-sys.path[:0] = [str(ROOT), str(HERE), str(HERE.parent / "scenarios")]
+from agentic.harness import spec
+from agentic.harness.spec import ScenarioSpec, UnknownScenario, UnknownSetting, load
+from agentic.tests._support import AGENTIC, HARNESS, REPO, SCENARIOS
 
-from agentic.harness import spec  # noqa: E402
-from agentic.harness.spec import ScenarioSpec, UnknownScenario, UnknownSetting, load  # noqa: E402
-
-NAMES = sorted(p.stem for p in (HERE.parent / "scenarios").glob("*.py") if p.stem != "__init__")
+NAMES = sorted(p.stem for p in SCENARIOS.glob("*.py") if p.stem != "__init__")
 
 
 def _module(tmp_path, monkeypatch, source: str, name: str = "a_cell"):
@@ -54,9 +50,7 @@ def test_the_unused_constants_are_still_there_and_still_unused():
 def test_every_setting_the_harness_reads_is_a_field():
     """`getattr(scen, "X", …)` in the harness or the host's tools: X is a setting, so a scenario may set it."""
     read = set()
-    for path in [*HERE.glob("*.py"), *HERE.parent.glob("*.py")]:
-        if path.name.startswith("test_"):
-            continue
+    for path in [*HARNESS.rglob("*.py"), *AGENTIC.glob("*.py")]:
         for node in ast.walk(ast.parse(path.read_text())):
             if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "getattr"
                     and isinstance(node.args[0], ast.Name) and node.args[0].id in ("scen", "mod")
@@ -135,7 +129,7 @@ def test_it_imports_on_the_host():
     the harness's own."""
     code = ("import sys, agentic.harness.spec; print(sorted(m for m in sys.modules if m.split('.')[0] in "
             "('claude_agent_sdk', 'mcp', 'docker', 'hpc_bridge') or m.startswith('agentic.harness.')))")
-    r = subprocess.run([sys.executable, "-c", code], cwd=ROOT, capture_output=True, text=True, timeout=60, check=True)
+    r = subprocess.run([sys.executable, "-c", code], cwd=REPO, capture_output=True, text=True, timeout=60, check=True)
     assert r.stdout.strip() == "['agentic.harness.spec']"
 
 
