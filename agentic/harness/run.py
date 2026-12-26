@@ -601,8 +601,8 @@ def main() -> None:
 
 
 async def _main(args: argparse.Namespace) -> int:
-    """SIGTERM (`docker stop` -> entrypoint.sh), a Ctrl-C or a hangup CANCELS the run task through
-    asyncio's own signal handling, so `_run`'s `finally` (teardown + bundle) executes on the loop. A plain `signal.signal` handler that raised
+    """SIGTERM (`docker stop` -> entrypoint.sh), a Ctrl-C or a hangup CANCELS the run task through asyncio's own signal
+    handling, so `_run`'s `finally` (teardown + bundle) executes on the loop. A plain `signal.signal` handler that raised
     KeyboardInterrupt from inside the loop's select() tore the process down instead — no teardown, no bundle (live
     2026-09-05, twice). Returns rc 130 when interrupted, after the cleanup."""
     task = asyncio.current_task()
