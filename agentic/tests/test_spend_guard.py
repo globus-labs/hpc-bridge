@@ -313,8 +313,12 @@ def test_a_block_that_ended_is_asked_and_booked_again(client):
     ("poll_task", {"task_id": "abc"}), ("cancel", {"id": "abc"}), ("reset_session", {}),
     ("ensure_endpoint_up", {"shape": "login"}), ("run_batch", {"command": "{}", "rows": [1], "shape": "login"})])
 def test_only_a_spending_call_states_terms(client, tool, arguments):
-    client.ok(tool, {"phase": "needs_confirmation", "block": _block()}, **arguments)
+    answer = {"phase": "needs_confirmation", "block": _block()}
+    client.ok(tool, answer, **arguments)
     assert "ask first with ensure_endpoint_up" in client.call("ensure_endpoint_up", confirm_spend=True)
+    client.ok("connect_facility", _connected(), facility="crux")
+    client.ok(tool, answer, **arguments)   # and takes none away
+    assert client.call("ensure_endpoint_up", confirm_spend=True) is None
 
 
 @pytest.mark.parametrize("changed", [{"nodes": 2}, {"walltime": "00:15:00"}, {"whole_node": False}, {"cores": 128},
@@ -433,8 +437,9 @@ def _job_question(**changes) -> dict:
 
 
 def test_a_job_is_booked_at_the_cap_of_its_budget(client):
-    client.ok("submit_job", _job_question(), **JOB)
-    assert client.call("submit_job", **JOB, confirm_spend=True) is None
+    job = {**JOB, "envelope": {"cap": 0.3}}   # an open budget keeps the cap it is stated at until a yes changes it
+    client.ok("submit_job", _job_question(), **job)
+    assert client.call("submit_job", **job, confirm_spend=True) is None
     assert client.total() == pytest.approx(0.4)
 
 
@@ -480,11 +485,12 @@ def test_a_jobs_yes_must_repeat_its_question(client, change):
     assert "must repeat" in client.call("submit_job", **{**JOB, **change}, confirm_spend=True)
 
 
-@pytest.mark.parametrize("envelope", [None, {"unit": "SU", "cap": 0.4}, {"unit": "node-hours"},
-                                      {"unit": "node-hours", "cap": 0}])
-def test_a_job_with_no_known_worst_case_is_refused(client, envelope):
-    client.ok("submit_job", _job_question(envelope=envelope), **JOB)
-    assert "worst case" in client.call("submit_job", **JOB, confirm_spend=True)
+@pytest.mark.parametrize("named", [{}, {"envelope": {"cap": 0.3}}])
+@pytest.mark.parametrize("envelope", [None, {"unit": "SU", "cap": 0.4}, {"unit": "billing units", "cap": 0.4},
+                                      {"unit": "node-hours"}, {"unit": "node-hours", "cap": 0}])
+def test_a_job_with_no_known_worst_case_is_refused(client, envelope, named):
+    client.ok("submit_job", _job_question(envelope=envelope), **JOB, **named)
+    assert "worst case" in client.call("submit_job", **JOB, **named, confirm_spend=True)
 
 
 def test_a_block_question_is_not_a_yes_for_a_job(client):
@@ -538,9 +544,11 @@ def test_an_error_or_a_call_that_also_waited_gives_nothing_back(client):
     assert client.total() == pytest.approx(0.5)
 
 
-def test_a_receipt_above_the_booking_raises_it(client):
+def test_a_receipt_above_the_booking_raises_it_and_one_below_does_not_lower_it(client):
+    assert _approve(client, {"status": "up", "block": _block(walltime="00:02:00", max_node_hours=0.1)}) is None
+    assert client.total() == pytest.approx(0.25)
     assert _approve(client, {"status": "up", "block": _block(nodes=2, max_node_hours=0.9)}) is None
-    assert client.total() == pytest.approx(0.9)
+    assert client.total() == pytest.approx(0.25 + 0.9)
     assert "over this run's cap" in _approve(client)
 
 
@@ -701,6 +709,7 @@ def test_srun_is_a_step_inside_a_block_and_a_job_from_the_login_node(client):
     (b"not json", None), (b'{"jsonrpc": "2.0", "id": 1, "method": "tools/call"', 1), (b"\xff\xfe", None),
     (b'{"id": 1, "method": "ping", "params": NaN}', 1), (b'{"id": "a-1", "method": "ping", "params": 1e999}', "a-1"),
     (b'{"method": "tools/call", "params": {"name": "status", "arguments": {"id": 5, "n": 1' + b"0" * 5000 + b'}}, "id": 8}', 8),
+    (b'{"id": 3, "method": "tools/call", "params": {"name": "status", "arguments": {"id": 5, "n": NaN}}}', 3),
     (b'{"id": 9, "method": "tools/call", "params": ' + b"[" * 200_000, 9),
     (b'{"params": {"a": "\\"id\\": 3 {", "b": NaN}, "x": "id", "id": 10}', 10),
     (b"[" * 200_000, None), (b'"text"', None), (b"{}", None), (b'{"id": null, "method": "ping"}', None),
