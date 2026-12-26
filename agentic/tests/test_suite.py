@@ -23,7 +23,7 @@ from agentic.harness import spec
 from agentic.harness.spec import ScenarioSpec
 from agentic.harness.world import targets
 from agentic.harness.world.pool import NodeLaunches, PoolClaims
-from agentic.tests._support import REPO, SCENARIOS, add_scenarios, forget
+from agentic.tests._support import REPO, SCENARIOS, _stub_cluster, add_scenarios, forget
 
 JOB = Job("happy_path", "claude-opus-5")
 EVERY_SCENARIO = sorted(p.stem for p in SCENARIOS.glob("*.py") if p.stem != "__init__")
@@ -605,9 +605,10 @@ def test_the_clean_up_goes_on_to_the_next_cell_when_one_fails(monkeypatch, capsy
 
     monkeypatch.setattr(suite.subprocess, "run", run)
     monkeypatch.setattr(suite, "stop_admin_tap", lambda runid: "no tap")
-    suite.emergency_cleanup({"r1": "hpcbridge-test-00", "r2": "hpcbridge-test-01"}, _fake(monkeypatch))
+    suite.emergency_cleanup({f"{BEGAN}-1-1": "hpcbridge-test-00", f"{BEGAN}-1-2": "hpcbridge-test-01"}, _fake(monkeypatch))
     assert "cleanup failed: TimeoutExpired" in capsys.readouterr().out
-    assert len(ran) == 3 and "uep.11111111-2222-3333-4444-555555555555" in ran[-1][-1] and "hpc-bridge-fake-r2" in ran[-1][-1]
+    assert len(ran) == 3 and "uep.11111111-2222-3333-4444-555555555555" in ran[-1][-1]
+    assert f"hpc-bridge-fake-{BEGAN}-1-2" in ran[-1][-1]
 
 
 def test_the_clean_up_signs_in_with_the_key_the_cells_used(monkeypatch, tmp_path):
@@ -623,8 +624,132 @@ def test_the_clean_up_signs_in_with_the_key_the_cells_used(monkeypatch, tmp_path
         monkeypatch.delenv("HPCB_TEST_SSH_KEY", raising=False)
         if in_shell is not None:
             monkeypatch.setenv("HPCB_TEST_SSH_KEY", in_shell)
-        suite.emergency_cleanup({"r1": "hpcbridge-test-00"}, target)
+        suite.emergency_cleanup({f"{BEGAN}-1-1": "hpcbridge-test-00"}, target)
         assert key in ran[-1], (in_shell, in_file)
+
+
+BEGAN = 1798279200   # 2026-12-26 10:00:00 UTC: when the abandoned cell of these tests was started
+
+# A login node's `squeue` and `qstat -f`, which print a time as the real ones do: in the zone and, on Slurm, the format the
+# environment asks for (`old`: a Slurm that knows no format). `squeue` lists the user it is asked for, `qstat -f` everybody.
+_SQUEUE = """#!{python}
+import json, os, sys, time
+asked = dict(zip(sys.argv, sys.argv[1:]))
+fmt = "%Y-%m-%dT%H:%M:%S" if {old} else os.environ.get("SLURM_TIME_FORMAT", "%Y-%m-%dT%H:%M:%S")
+for jid, state, name, user, at in json.load(open({jobs!r})):
+    if user == asked["-u"] and "-o" in asked:
+        when = time.strftime(fmt, time.localtime(at))
+        print(asked["-o"].replace("%i", jid).replace("%t", state).replace("%j", name).replace("%V", when))
+"""
+_QSTAT = """#!{python}
+import json, time
+for jid, state, name, user, at in json.load(open({jobs!r})):
+    print(f"Job Id: {{jid}}.pbsserver\\n    Job_Name = {{name}}\\n    Job_Owner = {{user}}@login\\n    job_state = {{state}}\\n"
+          f"    queue = workq\\n    ctime = {{time.ctime(at)}}\\n    mtime = {{time.ctime(at + 5)}}")
+"""
+
+
+def _login_node(monkeypatch, tmp_path, *jobs, old: bool = False, **stubs):
+    """The suite's ssh runs its command in a shell of this machine's, as the user it signs in as, on a login node in Tokyo
+    with `jobs` in the queue: (id, state, name, user, when it was submitted) each. Returns the log of the cancels."""
+    env, log = _stub_cluster(tmp_path, **stubs)
+    (tmp_path / "jobs.json").write_text(json.dumps(jobs))
+    for name, body in (("squeue", _SQUEUE), ("qstat", _QSTAT)):
+        (tmp_path / "bin" / name).write_text(body.format(python=sys.executable, jobs=str(tmp_path / "jobs.json"), old=old))
+    (tmp_path / "bin" / "whoami").write_text('#!/bin/sh\necho "$SIGNED_IN_AS"\n')
+    (tmp_path / "home").mkdir()
+    shell = subprocess.run
+
+    def ssh(argv, **kw):
+        assert argv[0] == "ssh"
+        user = next(word for word in argv if "@" in word).split("@")[0]
+        return shell(["bash", "-c", argv[-1]], **kw, env={**env, "HOME": str(tmp_path / "home"), "TZ": "Asia/Tokyo",
+                                                          "SIGNED_IN_AS": user})
+
+    monkeypatch.setattr(suite.subprocess, "run", ssh)
+    monkeypatch.setattr(suite, "stop_admin_tap", lambda runid: "no tap")
+    return log
+
+
+def _own(n: int, kind: str = "job") -> str:
+    return f"hpcb-{kind}-{n:012x}"
+
+
+@pytest.mark.parametrize(("scheduler", "old"), [("slurm", False), ("slurm", True), ("pbs", False)], ids=["slurm", "old-slurm", "pbs"])
+def test_the_clean_up_cancels_the_jobs_hpc_bridge_submitted_in_the_abandoned_cell_and_no_others(monkeypatch, tmp_path, capsys,
+                                                                                                scheduler, old):
+    # they carry no endpoint's marker, so they were left to run (and bill) after a killed cell
+    waiting, ending = ("PD", "CG") if scheduler == "slurm" else ("Q", "E")
+    me, other = "hpcbridge-test-00", "hpcbridge-test-01"
+    log = _login_node(
+        monkeypatch, tmp_path,
+        ("41", "R", _own(0xa1), me, BEGAN + 60),                  # its block
+        ("42", waiting, _own(0xa2), me, BEGAN + 20 * 3600),       # a job of its batch, the next day in Tokyo and in UTC
+        ("43", "R", _own(0xa3, "swm"), me, BEGAN + 90),           # its swarm's job
+        ("44", ending, _own(0xa4), me, BEGAN + 60),               # ends already
+        ("45", "R", _own(0xb1), me, BEGAN - 60),                  # an earlier cell's of this user, left on purpose
+        ("46", "R", _own(0xc1), other, BEGAN + 60),               # a cell that runs beside it
+        ("47", "R", "hpcb-sat", me, BEGAN + 60),                  # a scenario's own: its CLEANUP knows it
+        ("48", "R", "my-analysis", me, BEGAN + 60), old=old)
+    suite.emergency_cleanup({f"{BEGAN}-77-1": me}, _fake(monkeypatch, scheduler=scheduler))
+    ids = "41 42 43" if scheduler == "slurm" else "41.pbsserver 42.pbsserver 43.pbsserver"
+    assert log.read_text() == ids + "\n"
+    assert f"   hpc-bridge's own jobs — cancelled: {ids}\n" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("scheduler", ["slurm", "pbs"])
+def test_each_abandoned_cells_own_jobs_go_from_its_own_start_as_its_own_user(monkeypatch, tmp_path, scheduler):
+    log = _login_node(monkeypatch, tmp_path,
+                      ("41", "R", _own(1), "hpcbridge-test-00", BEGAN + 60), ("42", "R", _own(2), "hpcbridge-test-01", BEGAN + 60),
+                      ("43", "R", _own(3), "hpcbridge-test-01", BEGAN + 660), ("44", "R", _own(4), "hpcbridge-test-02", BEGAN + 660))
+    suite.emergency_cleanup({f"{BEGAN}-77-1": "hpcbridge-test-00", f"{BEGAN + 600}-77-2": "hpcbridge-test-01"},
+                            _fake(monkeypatch, scheduler=scheduler))
+    assert [line.replace(".pbsserver", "") for line in log.read_text().splitlines()] == ["41", "43"]
+
+
+def test_a_cancel_the_scheduler_refuses_is_said_and_so_is_a_clean_up_that_did_not_answer(monkeypatch, tmp_path, capsys):
+    log = _login_node(monkeypatch, tmp_path, ("41", "R", _own(1), "hpcbridge-test-00", BEGAN + 60),
+                      ("42", "R", _own(2), "hpcbridge-test-01", BEGAN + 60), cancel_rc=1, cancel_err="not now\n")
+    cells = {f"{BEGAN}-77-1": "hpcbridge-test-00", f"{BEGAN}-77-2": "hpcbridge-test-01"}
+    suite.emergency_cleanup(cells, _fake(monkeypatch))
+    said = capsys.readouterr().out
+    assert log.read_text() == "41\n42\n"   # the first refusal does not stop the second cell's
+    for job in ("41", "42"):
+        assert f"hpc-bridge's own jobs — cancel FAILED (rc=1) for {job}: not now" in said
+    monkeypatch.setattr(suite.subprocess, "run", lambda argv, **_kw: subprocess.CompletedProcess(argv, 255, "", "no route"))
+    suite.emergency_cleanup(cells, _fake(monkeypatch))
+    assert capsys.readouterr().out.count("hpc-bridge's own jobs — NOT KNOWN to be cancelled (rc=255)") == 2
+
+
+@pytest.mark.slow   # one cell does not end when told to, and the suite waits for it
+def test_an_abandoned_cells_user_is_nobody_elses_until_the_clean_up_is_over(monkeypatch, tmp_path):
+    # its jobs are found by their user and their time: a cell another suite starts as that user meanwhile would lose its own
+    monkeypatch.setenv("HPCB_TEST_LOG", str(tmp_path / "log"))
+    ends = _CELL.replace('os.environ["HPCB_TEST_CELL_ENDS"] == "yes"', 'sys.argv[1] == "ends"')
+    monkeypatch.setattr(suite, "CELL_STOP_GRACE_S", 5)
+    s = _suite(monkeypatch, tmp_path, Job("ends", "m"), Job("goes on", "m"), cell=ends)
+    others, seen = PoolClaims(tmp_path / "claims"), []
+    monkeypatch.setattr(suite, "emergency_cleanup",
+                        lambda inflight, _target: seen.append((list(inflight.values()), others.busy(suite.POOL))))
+
+    async def interrupt_it_once_both_run() -> None:
+        running, deadline = asyncio.create_task(s.run()), time.monotonic() + 60
+        while len(_logged(tmp_path, "running")) < 2:
+            assert not running.done() and time.monotonic() < deadline
+            await asyncio.sleep(0.02)
+        running.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await running
+
+    try:
+        asyncio.run(interrupt_it_once_both_run())
+        ((abandoned, busy),) = seen
+        assert len(abandoned) == 1 and busy == abandoned
+        assert others.busy(suite.POOL) == []   # and free after it
+    finally:
+        for line in _logged(tmp_path, "running"):
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(int(line.split()[1]), signal.SIGKILL)
 
 
 def test_the_report_of_a_cell_names_its_user_and_its_result(capsys):

@@ -35,6 +35,7 @@ from agentic.harness.infra import INFRA_RC
 from agentic.harness.world import targets
 from agentic.harness.world.admin_tap import pid_path, tap_files
 from agentic.harness.world.cluster_ops import (
+    cancel_own_since_cmd,
     delete_endpoint_cmd,
     endpoint_uuid_cmd,
     scoped_cancel_cmd,
@@ -512,7 +513,8 @@ class Suite:
             try:
                 return await self._cell(job, user)
             finally:
-                self.claims.release(user)
+                if user not in self.inflight.values():   # an abandoned cell's user stays claimed until its clean-up is over
+                    self.claims.release(user)
 
     @staticmethod
     async def _start(job: Job, user: str, runid: str) -> tuple[asyncio.subprocess.Process, asyncio.Task[tuple[bytes, bytes]]]:
@@ -558,8 +560,13 @@ class Suite:
 # ---- after an interrupt ----------------------------------------------------------------------------------------------
 
 def emergency_cleanup(inflight: Mapping[str, str], target: Target) -> None:
-    """Clean up after the cells that did not end by themselves: stop and delete each one's own endpoint and cancel that
-    endpoint's blocks, as its pool user. Never anything else of the user's, and never an exception."""
+    """Clean up after the cells that did not end by themselves: stop and delete each one's own endpoint, and cancel that
+    endpoint's blocks and the jobs hpc-bridge submitted itself, as its pool user. Never anything else of the user's, and never
+    an exception.
+
+    hpc-bridge's own jobs do not say which cell they are of, but the user does (`run` holds the claim on it until this is
+    over, so no other cell has it), and so does their time: a run id starts with the second its cell was started, and an
+    earlier cell may have left a job on purpose."""
     key = setting("HPCB_TEST_SSH_KEY") or target.default_key
     for runid, user in inflight.items():
         name = f"{target.endpoint_prefix}-{runid}"
@@ -570,9 +577,15 @@ def emergency_cleanup(inflight: Mapping[str, str], target: Target) -> None:
             eid = subprocess.run([*ssh, endpoint_uuid_cmd(name)], capture_output=True, text=True, timeout=60).stdout.strip()
             eids = [eid] if eid else []
             scheduler = str(target.capabilities.get("scheduler", "slurm"))
-            command = f"{delete_endpoint_cmd(name)}; {scoped_cancel_cmd(scheduler, eids)}; {uep_dirs_cleanup_cmd(eids)}"
+            began = time.strftime("%Y%m%d%H%M%S", time.gmtime(int(runid.split("-")[0])))
+            command = "; ".join([delete_endpoint_cmd(name), scoped_cancel_cmd(scheduler, eids),
+                                 cancel_own_since_cmd(scheduler, began), uep_dirs_cleanup_cmd(eids)])
             r = subprocess.run([*ssh, command], capture_output=True, text=True, timeout=120)
-            say(f"   {r.stdout.strip()[:160] or f'rc={r.returncode}'}")
+            lines = r.stdout.splitlines()
+            own = next((line for line in lines if line.startswith("HPCB_OWN_JOBS ")), None)
+            say(f"   {' '.join(line for line in lines if line != own).strip()[:160] or f'rc={r.returncode}'}")
+            say("   hpc-bridge's own jobs — "
+                + (own.removeprefix("HPCB_OWN_JOBS ") if own else f"NOT KNOWN to be cancelled (rc={r.returncode})"))
         except Exception as exc:  # noqa: BLE001 - the other cells' clean-up must still run
             say(f"   cleanup failed: {type(exc).__name__}: {exc}")
 

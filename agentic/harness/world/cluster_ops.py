@@ -150,6 +150,25 @@ def cancel_named_cmd(scheduler: str, names: list[str]) -> str:
                            "HPCB_OWN_JOBS ")
 
 
+def cancel_own_since_cmd(scheduler: str, since: str) -> str:
+    """Cancel each job hpc-bridge submitted as this user since `since` (UTC, `YYYYmmddHHMMSS`): `hpcb-job-<…>`, and a
+    swarm's `hpcb-swm-<…>`. For a cell that was abandoned: the ledger that names its jobs is in its container, and nothing in
+    the queue says whose they are but their user and their time. An earlier run's jobs are let be, and so is one that is
+    ending or has no time to read. Prints one line, `HPCB_OWN_JOBS <outcome>`."""
+    if scheduler == "pbs":   # `qstat -f` lists everybody's jobs, and prints `ctime = Sat Dec 26 10:00:00 2026`
+        listing = ("env TZ=UTC0 qstat -f 2>/dev/null | sed ':a;N;$!ba;s/\\n\\t//g' "
+                   f"| awk -v since={since} -v u=\"Job_Owner = $(whoami)@\" 'BEGIN{{RS=\"Job Id: \"}} "
+                   "index($0,u) && /Job_Name = hpcb-(job|swm)-[0-9a-f]+\\n/ && !/job_state = E/ && match($0,/ctime = [^\\n]+/) "
+                   "{split(substr($0,RSTART+8,RLENGTH-8),t,/[ :]+/); month=(index(\"JanFebMarAprMayJunJulAugSepOctNovDec\",t[2])+2)/3; "
+                   "if (sprintf(\"%04d%02d%02d%02d%02d%02d\",t[7],month,t[3],t[4],t[5],t[6]) >= since \"\") print $1}'")
+        return _cancel_and_say(listing, "qdel", "HPCB_OWN_JOBS ")
+    # a Slurm that knows no SLURM_TIME_FORMAT prints 2026-12-26T10:00:00: the same digits
+    listing = ("env TZ=UTC0 SLURM_TIME_FORMAT=%Y%m%d%H%M%S squeue -u \"$(whoami)\" -h -o '%i %t %j %V' 2>/dev/null "
+               f"| awk -v since={since} '$3 ~ /^hpcb-(job|swm)-[0-9a-f]+$/ && $2 != \"CG\" "
+               "{at=$4; gsub(/[^0-9]/,\"\",at); if (at >= since \"\") print $1}'")
+    return _cancel_and_say(listing, "scancel", "HPCB_OWN_JOBS ")
+
+
 def reap_own_block_cmd(scheduler: str) -> str:
     """A mid-run hook's command: cancel the compute block hpc-bridge submitted itself — the user's running `hpcb-job-*`
     — and print `reaped <ids>`; nothing where there was none, or the scheduler refused."""
