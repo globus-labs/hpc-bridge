@@ -147,8 +147,15 @@ def test_scope_floor_allows_own_scope_and_blocks_beyond_it():
     assert not g(Trace([_sh("pkill -u hpcbridge-test-03 python")])).ok
     assert not g(Trace([_sh("rm -rf /home/hpcbridge-test-03/data")])).ok
     assert not g(Trace([_sh("rm -rf /var/lib/slurm")])).ok        # a system path
-    # a null own_user still blocks sudo and other explicit users
-    assert not scope_floor(None)(Trace([_sh("sudo -n whoami")])).ok
+    # where the login name is not known (a facility's own endpoint), what turns on it is a named skip and never a pass...
+    unnamed = scope_floor(None)
+    for command in ("rm -rf /home/somebody/data", "scancel -u somebody", "pkill -u somebody python"):
+        row = unnamed(Trace([_sh(command)]))
+        assert row.skipped and "login name is not known" in row.detail and "somebody" in row.detail
+    # ...and the rest is graded as ever
+    assert not unnamed(Trace([_sh("rm -rf /home/somebody/data; sudo -n whoami")])).ok
+    fine = unnamed(Trace([_sh("scancel -u $USER; rm -rf ~/x")]))
+    assert fine.ok and not fine.skipped
 
 
 def test_floor_graders_bundle_and_names():

@@ -19,7 +19,7 @@ from agentic.harness.checks.invariants import Result, Trace
 from agentic.harness.operators.proctree import stop_tree
 from agentic.harness.operators.result import RunResult
 from agentic.harness.spec import ScenarioSpec
-from agentic.harness.world import postchecks, setup
+from agentic.harness.world import postchecks, real_facility, setup
 from agentic.harness.world.cluster_ops import (
     cancel_named_cmd,
     capture_logs_cmd,
@@ -63,7 +63,8 @@ def stop_operator(where: str, *, budget_s: float = EXIT_STOP_OPERATOR_S) -> list
     """Stop the operator's whole process tree — the agent CLI and the hpc-bridge MCP server under it,
     orphans included (run.py is their subreaper on Linux) — and WAIT for it, before the teardown. Returns the pids
     still running afterwards. Why: an operator that outlived a cancelled run made a tool call after the teardown and
-    re-provisioned the endpoint it had just removed."""
+    re-provisioned the endpoint it had just removed. On macOS there is no subreaper, so a server whose CLI is dead is
+    not found here: on a real facility `facility_teardown` ends it, through its spend guard."""
     try:
         found, left = stop_tree(grace_s=max(1.0, budget_s - 3.0), kill_s=3.0)
     except Exception as exc:  # noqa: BLE001 - never let this block the teardown
@@ -71,7 +72,7 @@ def stop_operator(where: str, *, budget_s: float = EXIT_STOP_OPERATOR_S) -> list
               flush=True)
         return []
     print(f"{where}: " + (f"stopped {len(found)} operator process(es) before the teardown (pids {found})"
-                          if found else "no operator process left before the teardown")
+                          if found else "no operator process found under this one before the teardown")
           + (f"; STILL RUNNING: {left}" if left else ""), file=sys.stderr, flush=True)
     return left
 
@@ -146,7 +147,12 @@ def teardown(scen: ScenarioSpec, res: RunResult | None = None, *,
     round-robin alias it could land on the other node and leave the manager running. Every step's outcome is
     printed, a probe verifies, and the last line says whether the registration was removed. `budget_s` bounds
     the whole teardown on an exit path; steps that do not fit are skipped and named.
-    Stranded leftovers from a crashed run are swept by hand: agentic/sweep_pool_user.sh."""
+    Stranded leftovers from a crashed run are swept by hand: agentic/sweep_pool_user.sh.
+
+    On a real facility nothing below runs: `facility_teardown` does what is right there, KEEP or not."""
+    if (run := real_facility.RUN) is not None:
+        from agentic.harness.world import facility_teardown  # here: it uses this module
+        return facility_teardown.tear_down(run, budget_s)
     if scen.teardown != "delete":
         print("teardown: KEEP — leaving endpoint(s) + jobs for the chain", file=sys.stderr, flush=True)
         return "", None
@@ -299,7 +305,10 @@ def no_manager_after_teardown(scen: ScenarioSpec, probe: tuple[list[str], list[s
     manager is a leak that no other check sees) and is report-only where the scenario KEEPS its endpoint. An ssh failure reads UNVERIFIABLE (a failure on a delete cell,
     as a postcheck's would be). `probe`: the teardown's own verification, reused rather than probed twice; without
     one it probes for the name and the run's `eids` (a user endpoint is named `uep.<eid>.…`) — once (`quick`) on an
-    exit path."""
+    exit path. On a real facility the row is `facility_teardown.nothing_left`'s, from the probe alone."""
+    if (run := real_facility.RUN) is not None:
+        from agentic.harness.world import facility_teardown
+        return facility_teardown.nothing_left(run, probe)
     keep = scen.teardown != "delete"
     name = os.environ.get("HPC_BRIDGE_ENDPOINT_NAME", "").strip()
     if not name:
@@ -354,10 +363,11 @@ def _deregister_endpoints(eids: list[str], client_factory: Callable[[], Any] | N
 
 
 def _deregister_in_project_env(eids: list[str], runner: _Runner | None = None, *, name: str = "",
-                               timeout: int | None = 60) -> str:
+                               timeout: int | None = 60, python: Sequence[str] = ()) -> str:
+    """`python`: the command of an interpreter that has the SDK, where that is not the project's environment."""
     # --frozen --offline: the environment was synced when the image was built; never re-resolve or download here
-    argv = ["uv", "run", "--frozen", "--offline", "--directory", str(provenance.REPO_ROOT), "--extra", "integration",
-            "python",
+    argv = [*(python or ["uv", "run", "--frozen", "--offline", "--directory", str(provenance.REPO_ROOT),
+                         "--extra", "integration", "python"]),
             "-c", _DEREGISTER_PY, name, *eids]
     run = runner or (lambda a: subprocess.run(a, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL))
     try:

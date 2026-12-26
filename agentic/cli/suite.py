@@ -35,6 +35,7 @@ from agentic.harness.infra import INFRA_RC
 from agentic.harness.world import targets
 from agentic.harness.world.admin_tap import pid_path, tap_files
 from agentic.harness.world.cluster_ops import (
+    cancel_own_since_cmd,
     delete_endpoint_cmd,
     endpoint_uuid_cmd,
     scoped_cancel_cmd,
@@ -521,7 +522,8 @@ class Suite:
             try:
                 return await self._cell(job, user)
             finally:
-                self.claims.release(user)
+                if user not in self.inflight.values():   # an abandoned cell's user stays claimed until its clean-up is over
+                    self.claims.release(user)
 
     @staticmethod
     async def _start(job: Job, user: str, runid: str) -> tuple[asyncio.subprocess.Process, asyncio.Task[tuple[bytes, bytes]]]:
@@ -567,23 +569,62 @@ class Suite:
 # ---- after an interrupt ----------------------------------------------------------------------------------------------
 
 def emergency_cleanup(inflight: Mapping[str, str], target: Target) -> None:
-    """Clean up after the cells that did not end by themselves: stop and delete each one's own endpoint and cancel that
-    endpoint's blocks, as its pool user. Never anything else of the user's, and never an exception."""
+    """Clean up after the cells that did not end by themselves: cancel each one's jobs, and stop and delete its endpoint, as
+    its pool user. Never anything else of the user's, and never an exception."""
     key = setting("HPCB_TEST_SSH_KEY") or target.default_key
     for runid, user in inflight.items():
         name = f"{target.endpoint_prefix}-{runid}"
         say(f"🧹 cleanup {user}: endpoint {name} + its blocks (abandoned cell {runid})")
         stop_admin_tap(runid)
-        ssh = target.cleanup_argv(user, key)
         try:
-            eid = subprocess.run([*ssh, endpoint_uuid_cmd(name)], capture_output=True, text=True, timeout=60).stdout.strip()
-            eids = [eid] if eid else []
-            scheduler = str(target.capabilities.get("scheduler", "slurm"))
-            command = f"{delete_endpoint_cmd(name)}; {scoped_cancel_cmd(scheduler, eids)}; {uep_dirs_cleanup_cmd(eids)}"
-            r = subprocess.run([*ssh, command], capture_output=True, text=True, timeout=120)
-            say(f"   {r.stdout.strip()[:160] or f'rc={r.returncode}'}")
+            clean_up_cell(target.cleanup_argv(user, key), name, started=int(runid.split("-")[0]),
+                          scheduler=str(target.capabilities.get("scheduler", "slurm")))
         except Exception as exc:  # noqa: BLE001 - the other cells' clean-up must still run
             say(f"   cleanup failed: {type(exc).__name__}: {exc}")
+
+
+def clean_up_cell(ssh: list[str], name: str, started: int, scheduler: str) -> None:
+    """Cancel the blocks of the endpoint `name` and the jobs hpc-bridge submitted itself, then stop and delete the endpoint.
+    The jobs go first, so that a slow delete cannot keep them running, and are looked for once more after it: until then
+    the endpoint, or the cell itself, can submit another.
+
+    hpc-bridge's own jobs do not say which cell they are of, but the user does (`run` holds the claim on it until this is
+    over, so no other cell has it), and so does their time: an earlier cell may have left a job on purpose. The cell's
+    start is `started` by this machine's clock; on the login node it is as long ago, by that node's."""
+    def ask(command: str, timeout_s: int) -> tuple[list[str], str]:
+        """The lines the command printed, without those of the user's login profile before it, and how it ended."""
+        r = subprocess.run([*ssh, f"echo HPCB_SAID; {command}"], capture_output=True, text=True, timeout=timeout_s)
+        return r.stdout.partition("HPCB_SAID\n")[2].splitlines(), f"rc={r.returncode}"
+
+    said, ended = ask(f'echo "$(date +%s)"; {endpoint_uuid_cmd(name)}', 60)
+    clock, *eids = said or [""]
+    cancel = scoped_cancel_cmd(scheduler, eids)
+    if clock.isdigit():
+        began = time.strftime("%Y%m%d%H%M%S", time.gmtime(int(clock) - (int(time.time()) - started)))
+        cancel = f"{cancel_own_since_cmd(scheduler, began)}; {cancel}"
+    else:
+        say(f"   hpc-bridge's own jobs — NOT KNOWN to be cancelled: the login node did not tell its time ({ended})")
+
+    def on_login_node(command: str, timeout_s: int, what: str) -> list[str]:
+        """The lines it printed. A step that does not answer is said, and does not stop the next."""
+        try:
+            lines, ended = ask(command, timeout_s)
+        except subprocess.TimeoutExpired:
+            lines, ended = [], f"no answer in {timeout_s} s"
+        if not lines:
+            say(f"   {what} ({ended})")
+        return lines
+
+    def tell(lines: list[str]) -> None:
+        for line in lines:
+            own = line.startswith("HPCB_OWN_JOBS ")
+            say(f"   hpc-bridge's own jobs — {line.removeprefix('HPCB_OWN_JOBS ')}" if own else f"   its endpoint — {line[:240]}")
+
+    before = on_login_node(cancel, 60, "its jobs — NOT KNOWN to be cancelled")
+    tell(before)
+    tell(on_login_node(delete_endpoint_cmd(name), 120, "its endpoint — NOT KNOWN to be stopped and deleted"))
+    after = on_login_node(f"{cancel}; {uep_dirs_cleanup_cmd(eids)}", 60, "its jobs — NOT KNOWN to be cancelled since")
+    tell([line for line in after if line not in before and not (before and line.endswith("cancelled: none"))])
 
 
 def stop_admin_tap(runid: str, runs: Path = RUNS, kill: Callable[[int, int], None] = os.kill) -> str:
@@ -708,6 +749,15 @@ def _stop_on_signals() -> None:
             asyncio.get_running_loop().add_signal_handler(signum, task.cancel)
 
 
+def _cluster(name: str) -> str:
+    """The target, from the option or HPCB_TARGET: a cluster that several cells may share, so never a real facility."""
+    if targets.is_facility(name):
+        raise argparse.ArgumentTypeError(targets.ONE_RUN_AT_A_TIME)
+    if name not in ("globus1", "fake"):
+        raise argparse.ArgumentTypeError(f"{name!r} is not globus1 or fake")
+    return name
+
+
 def parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="python -m agentic suite", allow_abbrev=False,
                                  description="Run a scenario × model × effort matrix, staggered and capped.")
@@ -727,7 +777,7 @@ def parser() -> argparse.ArgumentParser:
     # office network or a CI runner shares the budget, so launches stay a little apart.
     ap.add_argument("--stagger", type=float, default=2.0, help="seconds between launches (rate-limit guard)")
     ap.add_argument("--no-build", action="store_true", help="skip the one-time image build")
-    ap.add_argument("--target", default=os.environ.get("HPCB_TARGET", targets.DEFAULT_TARGET), choices=["globus1", "fake"],
+    ap.add_argument("--target", default=os.environ.get("HPCB_TARGET") or targets.DEFAULT_TARGET, type=_cluster,
                     help="the cluster to run against: globus1 (the lab cluster) or fake (agentic/fakecluster, on local Docker)")
     ap.add_argument("--profile", default=os.environ.get("HPCB_FAKE_PROFILE", "default"),
                     help="fake: the cluster profile (agentic/fakecluster/profiles/<name>) — default | site | …")

@@ -248,4 +248,5 @@ python -m live.rotation --dry-run     # the job, the cap, the month, the consent
 python -m live.rotation --yes         # about 20.5 h, about 20.5 SU (at most 23)
 ```
 
-The live-agent tier, which drives a model and costs money, is `agentic/`; it stays separate.
+The live-agent tier, which drives a model and costs money, is `agentic/`; it stays separate. It can run one scenario on a
+facility (`python -m agentic run --target facility:<id>`), with the settings, the monthly ledger and the lock of this runner.

@@ -39,6 +39,16 @@ installed plugin only when that version changes); git tags mark releases.
 - **The Antigravity CLI is an operator** (the sixth step): `HPCB_OPERATOR=agy`, on the Gemini API. It is billed to the
   Google account that signs in, so the free wave leaves it out, and without a Gemini login the cell is refused. No cell
   has run on a real model yet.
+- **One scenario can run against a real facility** (the seventh step): `python -m agentic run --target facility:<id>
+  <scenario>`, on your own machine, with the live runner's settings, monthly ledger and lock. `--dry-run` shows the plan and
+  reaches nothing. Only operators that act through hpc-bridge's tools alone may drive it, and the teardown removes only
+  what the run made, also when the run itself was killed or its terminal was closed. A run is refused where there is no
+  ledger yet. It has not run on a real facility yet.
+- The suite's clean-up after a cell that did not end also cancels the jobs hpc-bridge submitted itself, before it deletes
+  the endpoint, and names those it left. They were all left to run, and to bill, since 0.2.0.
+- **A spend guard for runs on a real facility** (`agentic/harness/world/spend_guard.py`): a program between the model and
+  hpc-bridge's server that refuses every call outside the run's account, partition, nodes, walltime and total cost before
+  the server sees it. Campaigns and swarms are closed there.
 
 ## 0.2.0 — 2026-12-25 — compute over SSH runs as hpc-bridge's own batch jobs; several facilities in one session; one queue and one spend record
 

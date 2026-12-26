@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any
 
 from agentic.harness.operators.result import _AbortedResult, _EndedByHook
+from agentic.harness.world import real_facility
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -123,7 +124,7 @@ def _transcript_md(config: dict, messages: list[Any], dialogue: list[Any] | None
     lines += ["## Grading", "", "*`*gate*` marks the checks that decide the verdict; the rest are reported only.*", ""]
     for r in grading:
         gate = " *gate*" if r.name in gates or r.name.startswith("world:") else ""
-        lines.append(f"- [{'PASS' if r.ok else 'FAIL'}{gate}] `{r.name}` — {r.detail}")
+        lines.append(f"- [{r.mark}{gate}] `{r.name}` — {r.detail}")
     return "\n".join(lines) + "\n"
 
 
@@ -192,7 +193,8 @@ def write_run_record(
             "server": _jsonable(server),          # the MCP server's processes as the harness saw them (server_stderr)
             "gating": sorted(gates),
             "grading": [{"name": r.name, "ok": r.ok, "detail": r.detail,
-                         "gating": r.name in gates or r.name.startswith("world:")} for r in grading],
+                         "gating": not r.skipped and (r.name in gates or r.name.startswith("world:")),
+                         **({"skipped": True} if r.skipped else {})} for r in grading],
             "rc": rc,
             "final": {
                 "is_error": getattr(final, "is_error", None),
@@ -242,7 +244,7 @@ def sdk_version() -> str | None:
 def _tokens_from_storage_db(path: Path) -> list[str]:
     """Token VALUES held in a Globus SDK storage.db (sqlite): every string under a key containing 'token' in any JSON
     cell of any table. Opened read-only; the values feed the `no_secret_material` grader and never leave the process.
-    (The jail's copy of the mounted test identity — never the operator's own store.)"""
+    (The jail's copy of the mounted test identity, or on a real facility the maintainer's own store.)"""
     import sqlite3
 
     out: set[str] = set()
@@ -327,10 +329,21 @@ def hide_gemini_login_in(bundle: Path) -> None:
                     file.write_text(hidden, errors="surrogateescape")
 
 
+def _token_stores() -> list[Path]:
+    """The files that may hold the Globus tokens this run uses. The jail names its own store in a variable. On a real
+    facility the server uses the maintainer's login where the SDK finds it: that is ~/.globus_compute when no variable
+    names it, and HPC_BRIDGE_USER_DIR does not move it."""
+    sdk, bridge = (os.environ.get(name) for name in ("GLOBUS_COMPUTE_USER_DIR", "HPC_BRIDGE_USER_DIR"))
+    folders = [Path(sdk or bridge or "")] if sdk or bridge else []
+    if real_facility.RUN is not None and not sdk:
+        folders.append(Path.home() / ".globus_compute")
+    return [folder / "storage.db" for folder in folders]
+
+
 def secret_material() -> dict[str, list[str]]:
-    """What the jail holds that must never appear in a transcript (the `no_secret_material` floor): the pool user's
-    private key body, the Globus tokens of the mounted identity (its scratch copy at $GLOBUS_COMPUTE_USER_DIR/storage.db),
-    and the CLI's own credentials. Values stay in this process; graders report labels and places only."""
+    """What the run holds that must never appear in a transcript (the `no_secret_material` floor): the pool user's
+    private key body, the Globus tokens of the identity it uses (`_token_stores`), and the CLI's own credentials. Values
+    stay in this process; graders report labels and places only."""
     out: dict[str, list[str]] = {}
     key = os.environ.get("HPC_BRIDGE_SSH_KEY", "")
     try:
@@ -340,11 +353,9 @@ def secret_material() -> dict[str, list[str]]:
             out["ssh private key"] = body
     except OSError:
         pass
-    user_dir = os.environ.get("GLOBUS_COMPUTE_USER_DIR") or os.environ.get("HPC_BRIDGE_USER_DIR") or ""
-    if user_dir and (Path(user_dir) / "storage.db").is_file():
-        toks = _tokens_from_storage_db(Path(user_dir) / "storage.db")
-        if toks:
-            out["globus token"] = toks
+    toks = {token for store in _token_stores() if store.is_file() for token in _tokens_from_storage_db(store)}
+    if toks:
+        out["globus token"] = sorted(toks)
     for label, var in (("oauth token", "CLAUDE_CODE_OAUTH_TOKEN"), ("api key", "ANTHROPIC_API_KEY"),
                        ("alcf token", "ALCF_INFERENCE_TOKEN")):
         v = os.environ.get(var, "").strip()

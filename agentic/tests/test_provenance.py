@@ -5,9 +5,12 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 from agentic.harness import provenance, run
-from agentic.harness.checks.invariants import Result, ToolCall, Trace, check_all, no_harness_introspection
+from agentic.harness.checks.invariants import Result, ToolCall, Trace, check_all, no_harness_introspection, skipped
 from agentic.harness.provenance import write_run_record
+from agentic.harness.world import real_facility
 
 HERE = Path(__file__).resolve().parent
 
@@ -26,6 +29,16 @@ def test_record_persists_result_gating_and_failed(tmp_path):
     md = (d / "transcript.md").read_text()
     assert "RESULT: FAILED" in md and "compute_ran" in md and "[FAIL *gate*] `compute_ran`" in md
     assert "build abc-dirty" in md
+
+
+def test_a_check_that_was_skipped_is_on_the_record_as_that_and_never_gates(tmp_path):
+    grading = [skipped("world:a_file_is_there", "it needs ssh"), Result("world:quiet", True, "ok")]
+    d = write_run_record(tmp_path, config={"runid": "1-2", "scenario": "x"}, messages=[], dialogue=[], grading=grading,
+                         final=None, rc=0, gating=["world:a_file_is_there", "world:quiet"], failed=[], result="OK")
+    left_out, seen = json.loads((d / "record.json").read_text())["grading"]
+    assert left_out["skipped"] is True and left_out["gating"] is False
+    assert "skipped" not in seen and seen["gating"] is True
+    assert "SKIP" in (d / "transcript.md").read_text()
 
 
 def test_regrade_rederives_the_completion_gate_from_rc_and_final(tmp_path, monkeypatch, capsys):
@@ -104,6 +117,29 @@ def test_agys_login_reaches_no_file_of_the_bundle(tmp_path, monkeypatch):
     monkeypatch.delenv("GEMINI_API_KEY")
     monkeypatch.setenv("GOOGLE_APPLICATION_CREDENTIALS", str(tmp_path / "gone.json"))
     assert provenance.gemini_login() == {} and provenance.hide_gemini_login(said) == said
+
+
+@pytest.mark.parametrize("named", [None, "HPC_BRIDGE_USER_DIR"])
+def test_on_a_real_facility_the_floor_knows_the_login_that_no_variable_names(tmp_path, monkeypatch, named):
+    """The server uses the maintainer's own Globus login, where the SDK finds it. Here HOME and the store are made up."""
+    import sqlite3
+
+    held = "made-up-" + "0123456789" * 3
+    store = tmp_path / ".globus_compute" / "storage.db"
+    store.parent.mkdir()
+    with sqlite3.connect(store) as con:
+        con.execute("create table token_storage (data text)")
+        con.execute("insert into token_storage values (?)", (json.dumps({"access_token": held}),))
+    con.close()
+    monkeypatch.setenv("HOME", str(tmp_path))
+    for name in ("GLOBUS_COMPUTE_USER_DIR", "HPC_BRIDGE_USER_DIR", "HPC_BRIDGE_SSH_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    if named:   # where hpc-bridge's endpoint CLI keeps its files; the SDK does not look there
+        monkeypatch.setenv(named, str(tmp_path / "elsewhere"))
+    assert "globus token" not in provenance.secret_material()          # the jail names its store, or has none
+    monkeypatch.setattr(real_facility, "RUN", object())
+    assert provenance.secret_material()["globus token"] == [held]
+    assert provenance.redaction_material()["globus token"] == [held]
 
 
 def test_the_result_line_carries_the_first_result_time():

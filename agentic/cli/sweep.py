@@ -44,6 +44,7 @@ from agentic.cli import ALCF_MODEL, GEMINI_MODEL, OWN_CODE, REPO, RUNS, say
 from agentic.cli.cell import PER_CELL
 from agentic.cli.suite import CELL_ARGV, DEFAULT_MODEL, FAKE_BIN, NOT_STARTED_RC, dotenv, load_spec, names
 from agentic.harness.checks.returning import load_cells
+from agentic.harness.world import targets
 from agentic.harness.world.midrun_hooks import CLI_OPERATORS, FREE_OPERATORS, operator_refusal
 from agentic.harness.world.topology import TOPOLOGIES
 
@@ -520,6 +521,8 @@ def main(argv: list[str]) -> int:
     for name, value in dotenv().items():
         if name not in PER_CELL:   # as a cell reads the file: a leftover HPCB_NO_SKILL there ablated every cell unseen
             os.environ.setdefault(name, value)   # the caller's own wins, an empty one too
+    if targets.is_facility(os.environ.get("HPCB_TARGET")):   # its cells are the simulated cluster's, whatever that says
+        ap.error(f"HPCB_TARGET: {targets.ONE_RUN_AT_A_TIME}")
     # A list that names nothing (`--operators "$A,$B"`, neither set) is a mistake, never the default: that one is paid for
     for option, value in (("--operators", args.operators), ("--profiles", args.profiles), ("--models", args.models)):
         if value is not None and not names(value):

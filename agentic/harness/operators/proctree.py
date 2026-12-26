@@ -76,6 +76,21 @@ def descendants(root: int | None = None) -> list[int]:
     return out
 
 
+def command_line(pid: int) -> str:
+    """The command that `pid` runs now, "" when it runs none or when `ps` cannot say."""
+    if os.path.isdir("/proc/self"):
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as fh:
+                return fh.read().replace(b"\0", b" ").decode(errors="replace").strip()
+        except OSError:
+            return ""
+    try:
+        return subprocess.run(["ps", "-ww", "-o", "command=", "-p", str(pid)], capture_output=True, text=True,
+                              errors="replace", timeout=20, check=False).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
 def _gone(pid: int) -> bool:
     """Reap `pid` if it is our child; True once it no longer runs (exited, or a zombie someone else will reap)."""
     with contextlib.suppress(ChildProcessError, OSError):
@@ -111,6 +126,26 @@ def stop_tree(root: int | None = None, *, grace_s: float = 6.0, kill_s: float = 
                 return found, alive
             sig, deadline = signal.SIGKILL, time.monotonic() + kill_s
         time.sleep(0.1)
+
+
+def group_ended(pgid: int) -> bool:
+    """Whether nothing of a process group runs any more. A zombie, which somebody else will reap, does not run. False
+    when that cannot be seen."""
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return True
+    except PermissionError:   # macOS: only zombies are left in it (see `kill_group`)
+        return True
+    try:
+        table = _ppid_map()
+    except (OSError, subprocess.SubprocessError):
+        return False
+    for pid, (_ppid, state) in table.items():
+        with contextlib.suppress(OSError):
+            if state != "Z" and os.getpgid(pid) == pgid:
+                return False
+    return os.getpid() in table   # an empty table is a `ps` that failed
 
 
 def kill_group(pid: int, *, grace_s: float = 5.0) -> None:

@@ -74,8 +74,8 @@ from agentic.harness.operators.cli_runner import (
     label_servers,
 )
 from agentic.harness.operators.result import RunResult
-from agentic.harness.operators.server_stderr import wrap
 from agentic.harness.spec import ScenarioSpec
+from agentic.harness.world import real_facility
 from agentic.harness.world.midrun_hooks import (
     HookRunner,
     HookWatcher,
@@ -296,7 +296,7 @@ class ScriptOps:
         port; `host` = one login node of a pool) — how a script changes the world mid-run, as a SETUP or a mid-run hook
         would. Not a tool call: nothing of it is in the trace. (rc, stdout+stderr); 255 without a channel."""
         if self._world is None:
-            return 255, "no world channel (run.py passes one)"
+            return 255, "no world channel (on a real facility only a scenario whose TARGETS name `facility` has one)"
         print(f"  ⚙ world{f' [{host}]' if host else ''}: {cmd[:100]}", flush=True)
         return await asyncio.to_thread(self._world, cmd, timeout=timeout, host=host)
 
@@ -498,10 +498,11 @@ async def run_scenario(prompt: str, *, repo_root: Path, model: str = OPERATOR, e
     if persona:   # run.py reports such a cell SKIPPED first; this keeps a direct caller honest too
         raise NotImplementedError("the script operator takes no persona")
 
-    runs = Path.home() / ".hpcb-cli-runs"
+    home = Path.home() if real_facility.RUN is None else real_facility.RUN.scratch   # no jail: not the maintainer's home
+    runs = home / ".hpcb-cli-runs"
     runs.mkdir(parents=True, exist_ok=True)
     rec = Path(tempfile.mkdtemp(prefix=f"{OPERATOR}-", dir=runs))
-    ws = Path(tempfile.mkdtemp(prefix="project-", dir=Path.home()))
+    ws = Path(tempfile.mkdtemp(prefix="project-", dir=home))
     journal = rec / "journal.jsonl"
     env = dict(os.environ)
     env.update({k: v for k, v in (extra_env or {}).items() if v is not None})
@@ -510,7 +511,7 @@ async def run_scenario(prompt: str, *, repo_root: Path, model: str = OPERATOR, e
         env["HPC_BRIDGE_OMIT_INSTRUCTIONS"] = "1"
     extra = tuple(k for k, v in (extra_env or {}).items() if v is not None)
     server_env = {k: env[k] for k in _server_env_names(env, extra)}
-    cmd = wrap(list(server_cmd), OPERATOR) if server_cmd else _server_cmd(str(repo_root), OPERATOR)
+    cmd = _server_cmd(str(repo_root), OPERATOR, server_cmd)
     print(f"  → {OPERATOR}: hpc-bridge over stdio ({' '.join(a if len(a) < 60 else a[:57] + '…' for a in cmd[:6])} …)",
           flush=True)
     t0 = time.monotonic()

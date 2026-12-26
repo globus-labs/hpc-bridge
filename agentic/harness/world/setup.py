@@ -16,7 +16,7 @@ from typing import Any
 
 from agentic.harness import provenance
 from agentic.harness.spec import ScenarioSpec
-from agentic.harness.world import topology
+from agentic.harness.world import real_facility, targets, topology
 from agentic.harness.world.cluster_ops import token_store_cleanup_cmd
 
 
@@ -119,7 +119,10 @@ def install_topology(home: Path | None = None) -> str | None:
 def ssh_run(remote: str, *, timeout: int = 60, host: str | None = None) -> tuple[int, str]:
     """Run one command on the cluster as the scenario's test user (creds from env — the same
     scoped identity the agent uses). The harness' world channel: SETUP, POSTCHECKS, teardown.
-    `host` overrides the login host — a postcheck can target a SPECIFIC login node of a round-robin pool."""
+    `host` overrides the login host — a postcheck can target a SPECIFIC login node of a round-robin pool.
+    On a real facility it is the maintainer's own open sign-in (`real_facility.ssh_argv`), or nothing at all."""
+    if (run := real_facility.RUN) is not None:
+        return _ssh_facility(run, remote, timeout=timeout, node=host or None)
     user = os.environ.get("HPC_BRIDGE_SSH_USER") or _WORLD_USER or "hpcbridge-test"
     host = host or os.environ.get("HPC_BRIDGE_SSH_HOST") or _WORLD_HOST or "globus1.cs.uchicago.edu"
     key = os.environ.get("HPC_BRIDGE_SSH_KEY") or _WORLD_KEY
@@ -143,6 +146,30 @@ def ssh_run(remote: str, *, timeout: int = 60, host: str | None = None) -> tuple
         return r.returncode, r.stdout + r.stderr
     except Exception as exc:  # noqa: BLE001 - callers decide how a transport error grades
         return 255, f"{type(exc).__name__}: {exc}"
+
+
+def script_world(scen: ScenarioSpec) -> Callable[..., tuple[int, str]] | None:
+    """What a SCRIPT's `ops.world` runs its commands by, or None. On a real facility that is the maintainer's own
+    sign-in, so only a scenario whose TARGETS name `facility` has it, as with its other commands (cli/facility_plan)."""
+    return ssh_run if real_facility.RUN is None or targets.FACILITY in scen.targets else None
+
+
+def _ssh_facility(run: real_facility.FacilityRun, remote: str, *, timeout: int, node: str | None) -> tuple[int, str]:
+    if run.ssh_host is None:
+        return 255, f"no ssh: {run.facility} is reached through its own endpoint"
+    try:
+        r = subprocess.run(real_facility.ssh_argv(run, remote, node=node), stdin=subprocess.DEVNULL, capture_output=True,
+                           text=True, timeout=timeout)
+        return r.returncode, r.stdout + r.stderr
+    except Exception as exc:  # noqa: BLE001 - callers decide how a transport error grades
+        return 255, f"{type(exc).__name__}: {exc}"
+
+
+def endpoint_name() -> str:
+    """The endpoint this run makes for itself, by name, or "" where it makes none: a facility's own endpoint serves it."""
+    if (run := real_facility.RUN) is not None:
+        return run.endpoint_name if run.route == "personal" else ""
+    return os.environ.get("HPC_BRIDGE_ENDPOINT_NAME", "").strip()
 
 
 def seed_facility_cache(scen: ScenarioSpec) -> None:
@@ -173,7 +200,11 @@ def trust_host_key(scen: ScenarioSpec) -> bool:
     boundary (#75) the plugin trusts only what the user's ssh already trusts, so a fresh jail (empty known_hosts)
     refuses first contact as UNKNOWN HOST KEY — every SSH scenario without a SETUP step failed that way on the
     first block-tier run after #75 (2026-09-05). `TRUST_HOST_KEY = False` keeps the jail cold: `unknown_host_key`
-    tests that refusal. Returns whether the key is trusted (False also when the ssh failed)."""
+    tests that refusal. Returns whether the key is trusted (False also when the ssh failed).
+    Never on a real facility: its host keys are the maintainer's to accept."""
+    if real_facility.RUN is not None:
+        print("host key: left to the maintainer's own ssh (a real facility)", file=sys.stderr, flush=True)
+        return False
     if not scen.trust_host_key:
         print("host key: NOT pre-trusted (scenario tests the unknown-key refusal)", file=sys.stderr, flush=True)
         return False
@@ -238,7 +269,9 @@ def world_cmds(entries: Iterable[str | dict[str, Any]] | None) -> list[tuple[str
 def is_pool_user(user: str | None = None) -> bool:
     """The run's SSH user is one of the harness' own pool accounts (`hpcbridge-test`, `hpcbridge-test-NN`) — the only
     accounts whose Globus token store the harness may delete. A recipe that runs as a REAL user (aurora_pbs_bringup:
-    HPC_BRIDGE_SSH_USER=<you>) must never lose that user's own login."""
+    HPC_BRIDGE_SSH_USER=<you>) must never lose that user's own login. On a real facility there is no pool user."""
+    if real_facility.RUN is not None:
+        return False
     user = user if user is not None else os.environ.get("HPC_BRIDGE_SSH_USER", "hpcbridge-test")
     return user == "hpcbridge-test" or user.startswith("hpcbridge-test-")
 

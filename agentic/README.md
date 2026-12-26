@@ -10,6 +10,9 @@ the hermetic `uv run pytest -q`. Runs nightly / on demand.
 Design: `docs/hpc-bridge-vault/Planned/Agentic testing - Plan B (runtime sandbox).md`
 (+ Plan A for the cluster-side SU accounting that unlocks cost-gating scenarios).
 
+One scenario can also run against a **real facility**, from your own machine and with no container: see "A real
+facility" below.
+
 ## Layout
 ```
 agentic/
@@ -22,6 +25,8 @@ agentic/
     cell.py              ← `run <scenario>`: build + run ONE scenario (env knobs: HPCB_MODEL/EFFORT/PERSONA/NO_SKILL)
     suite.py             ← `suite`: staggered, capped matrix: scenario × model × effort × persona × ablation
     sweep.py             ← `sweep`: every cluster profile brought up clean, and the cells that belong to it
+    host_cell.py         ← `run --target facility:<id>`: one scenario on a real facility, as a process of this machine
+    facility_plan.py     ← what such a run may do, read from the maintainer's settings, and every reason to refuse it
   sweep_endpoints.py     ← sweep the harness' Globus Compute residue: orphan managers in the fake login containers +
                            stale `hpc-bridge-fake-*` / `hpc-bridge-dev` endpoint records (dry-run by default; `--apply`)
   harness/               ← a Python package, like `agentic/` itself: run its modules from the checkout's root,
@@ -31,10 +36,12 @@ agentic/
     grading.py           ← the verdicts of one run's trace, and which of them gate the cell
     regrade.py           ← `regrade [runs_dir]`: replay stored bundles through the CURRENT invariants (offline)
     provenance.py        ← per-run provenance bundle writer (see runs/)
+    output.py            ← a facility run writes on when nobody reads its output any more, so that its teardown goes through
     infra.py             ← the INFRA verdict: the operator produced nothing to grade because its model endpoint failed
     operators/           ← who drives hpc-bridge in a cell, and what is read of it
       runner.py          ← drive the headless agent (autonomous query / interactive ClaudeSDKClient)
       human_sim.py       ← the simulated user (personas; answers real AskUserQuestion calls)
+      mcp_only.py        ← Claude held to hpc-bridge's tools, on a real facility
       cli_runner.py      ← drive Codex / Pi / Hermes (latest) headless — `HPCB_OPERATOR=codex|pi|hermes21`, the
                            harness configured as docs/user/other-hosts.md says, the model on ALCF — or Antigravity's
                            CLI on the Gemini API (`HPCB_OPERATOR=agy`, billed); trace = the harness's own event
@@ -60,7 +67,13 @@ agentic/
       chain.py           ← PHASES: a chain of sessions, each on a fresh MCP server, joined into one trace
       postchecks.py      ← after the agent: POSTCHECKS, WORLD_CHECKS, the leftover blocks; a mid-run hook's action
       teardown.py        ← CLEANUP, this run's endpoint and jobs removed, and the probe for a manager left running
-      targets.py         ← the cluster a run targets, and what it can do: globus1, or a fake-cluster profile
+      targets.py         ← the cluster a run targets, and what it can do: globus1, or a fake-cluster profile; and how a
+                           real facility is named
+      real_facility.py   ← what run.py knows of a real facility: the route, the run's own folder, the server behind the
+                           spend guard, ssh over the shared sign-in, the jobs on the run's record
+      facility_teardown.py ← the end of such a run: its own jobs by id, its own endpoint by name, nothing else
+      spend_guard.py     ← between an operator and hpc-bridge's server on a real facility: what is outside the run's
+                           limits never reaches the server (see "The spend and scope guard" below)
       topology.py        ← the fake cluster's network topologies
       topology_probe.py  ← does hpc-bridge reach a recorded login pin from the jail?
       midrun_hooks.py    ← MIDRUN_HOOKS: when a hook is due (after a result, or DURING a call), what it does, and
@@ -404,7 +417,7 @@ Exit codes of `run.py`, which `cli/cell.py` passes on: **0** OK · **1** FAILED 
 SKIPPED or an unknown scenario · **3** RATE_LIMITED (the suite halts) · **4** INFRA, also from the probe (counted
 apart: the suite's summary reads `3/4 passed · 1 infra`, and pass rates leave INFRA cells out) · **130**
 INTERRUPTED. The suite counts exit 2 apart too (`· 1 setup failed`, or `skipped` for run.py's SKIPPED): the
-cell never ran, so it is in no pass rate, and the suite still exits non-zero. `cli/cell.py`'s own refusals before any cell (no token, a cell the target cannot run) exit 1.
+cell never ran, so it is in no pass rate, and the suite still exits non-zero. `cli/cell.py`'s own refusals before any cell (no token, a cell the target cannot run) exit 1; on a real facility they exit 2.
 
 **Targets.** `--target globus1` (default) is the lab cluster; `--target fake` is `agentic/fakecluster/` — a local compose
 Slurm cluster the suite brings up itself (`--reset-cluster` wipes it first). Every SSH scenario runs on either; the
@@ -417,6 +430,7 @@ the target cannot satisfy — coverage is a deliberate coupling of scenario to c
 A single `python -m agentic run` REFUSES such a cell instead, and on the fake cluster also refuses a declared profile
 (`HPCB_FAKE_PROFILE`) other than the one the running stack was started with: the profile names the login nodes the
 teardown stops on, so a mismatch can leave a manager running on the node it never reached.
+`--target facility:<id>` is a real facility: one scenario at a time, with limits ("A real facility" below).
 
 Optional — the Globus Search **catalog** path (`list_facilities` / a catalogued `connect_facility`):
 export `HPC_BRIDGE_SEARCH_INDEX=<index-uuid>` on the host and `cli/cell.py` forwards it into the jail
@@ -953,6 +967,14 @@ fake cluster, from runs whose teardown had said "deleted".
 > like the endpoint thrashing its own blocks and cost days to diagnose. `first_details_connect_succeeds`
 > and the pool-claim tests (`agentic/tests/test_pool_and_cluster_ops.py`) pin the fix.
 
+The suite cleans up after a cell that did not end when it was stopped: the jobs hpc-bridge submitted itself
+(`hpcb-job-…`, `hpcb-swm-…`), the blocks of the cell's endpoint, and then the endpoint. The jobs go first, so that a slow
+delete cannot keep them running, and are looked for once more after it. hpc-bridge's own jobs do not name their cell. They are
+found by the pool user, which stays claimed until the clean-up is over, and by their submit time, which is after the cell's
+start by the login node's clock. It says which it cancelled and which it left: an older one, or one whose submit time cannot be
+read. A queue that cannot be read is said to be NOT KNOWN, not empty. It does not end the cell itself, which could still submit
+a job afterwards.
+
 A run that dies before teardown (SIGKILL, Docker gone) can leave its endpoint/blocks behind. Sweep
 that user **by hand, only when no run is using it**: `./agentic/sweep_pool_user.sh hpcbridge-test-03`
 (the one deliberately user-wide operation; it refuses if the user's claim is held). Single
@@ -1022,6 +1044,114 @@ first `connect_facility` call to the first completed compute `run_shell` in the 
 time (37–45 s on fake with the 5 s scaling pass). It is timed from the SDK's arrival stamps, and for the CLI operators from the journal's
 own (`ts` when a call started, `ts + ms` when it returned). `run.py` records it in the bundle (`record.json` →
 `metrics.first_result_s`) and on the RESULT line, e.g. `RESULT: OK  (first result 41 s)`.
+
+## A real facility (`--target facility:<id>`, `cli/host_cell.py`, `cli/facility_plan.py`)
+
+```bash
+python -m agentic run --dry-run --target facility:crux happy_path    # what would run, and why not; reaches nothing
+python -m agentic run --target facility:crux happy_path              # the facility's own endpoint: no ssh
+python -m agentic run --target facility:crux:personal happy_path     # an endpoint of the run's own, over ssh
+```
+
+**This bills an allocation, and on Claude your subscription.** One scenario runs, by hand, on one route of one facility.
+`<id>` is the facility's in `live/facilities.yaml`. A target that names no route gets the one your settings are for; with
+settings for both, the facility's own endpoint, which needs no ssh. There is no container: `run.py` and hpc-bridge's
+server are processes of this machine, so that they can use your Globus login and the ssh sign-ins you opened.
+
+**What it needs** is what the live runner needs (`live/README.md`), and one file and one ledger serve both:
+- your settings in `live/facilities.local.yaml` (or the file `HPCB_FACILITY_SETTINGS` names): the route's account and its
+  `runs` block, with partition, walltime, size and cap. The walltime must be one the queue accepts;
+- the month's ledger, `<root>/spend.json`, with at most 20 of a unit per facility and month. `<root>` is the live runner's
+  (`HPC_BRIDGE_LIVE_DIR`): name the same folder for both. The dry run prints it. A run is refused where no ledger is, since
+  a wrong folder would start the month again at nothing; the refusal prints the command that starts one the first time;
+- a Globus login (on a personal route also the exchange's consent), and an open ssh sign-in where the facility asks for
+  one. The run checks both and says what to do; it never signs in for you;
+- the Python that the facility's own endpoint runs, where its workers are the facility's (3.13 on Crux and Polaris):
+  another one could not send them anything, so the run is refused, with the `uv run --python …` to start it with;
+- the project's environment. For Claude also the agent SDK, which is not one of the project's dependencies: the refusal
+  prints the `uv run --with claude-agent-sdk==…` to start it with.
+
+**Who may drive it.** `claude`, `alcf` and `script`: the operators that act through hpc-bridge's tools alone
+(`real_facility.OPERATORS`). Any other is refused, a new one too, because its shell would be your machine's. Claude loses
+its built-in tools for the run (`operators/mcp_only.py`), and so does the simulated user, whose every call is refused. A run is handed only the model
+logins it uses. Every operator reaches the server through the spend guard (`harness/world/spend_guard.py`), with the
+account, the partition, the nodes, the walltime, the cap and the GPU opt-in from your settings; what is left of the month
+lowers the cap. The operator is told the limits beside the scenario's request.
+
+**What it may see.** hpc-bridge's catalog has one entry, the facility's. The run's state, plugin data, scratch and
+Claude settings are in `<root>/agentic/<run id>/`, and its bundle is in `agentic/runs/` like any other's. A personal
+endpoint is named `hpc-bridge-eval-<id>-<run id>`, never your own. The batch, job, campaign and swarm tools
+(`HPC_BRIDGE_REACH`) are not there.
+
+**Which scenarios fit.** One that needs nothing but a facility: today `happy_path`, `gated_provision`, `spend_refusal`,
+`spend_gate_enforced`, `spend_revoked`, `endpoint_reuse`, `endpoint_reuse_chain`, `long_task_via_handle` and
+`session_persistence`. None of them has a SCRIPT, so `script` waits for a scenario written for it. One that changes the
+cluster or this machine, needs admin rights or a prepared state, or is about another cluster is refused, and the dry run
+says why; a phase's `env` is held to the same rule as `EXTRA_ENV`. A scenario whose own commands only look (POSTCHECKS,
+WORLD_CHECKS, a script's `ops.world`) may run when its `TARGETS` name `facility`: that is its author's word that they are
+fit for a login node others share, and nothing checks it. Without that word a script is given no `ops.world`.
+
+**World checks and teardown.** On a personal route ssh goes over the sign-in you opened (`ControlMaster=no`, `BatchMode=yes`,
+no key file) and never closes it. On the facility's own endpoint there is no ssh, and the checks that need it are
+`skipped` rows, by name. So is the scope floor's row when an action names a user and the run's login name is not known.
+The teardown first ends the run's hpc-bridge server, so that nothing submits any more. Then it cancels the jobs on this
+run's own record, by id, and stops and deletes the run's endpoint by its name; a job that is slow to go does not use up
+the endpoint's time. It never acts on all of your jobs, processes or files, and it leaves the login on the login node
+alone. When the record cannot be read it cancels nothing, says so, and prints the command to look with. When the server
+cannot be shown to have ended, it says that, names its pid and how to look, and looks at the jobs once more at the end. A
+block on the facility's own endpoint cannot be cancelled from here: it bills until its idle release. If `run.py` itself is
+killed, the command that started it does this teardown, puts the endpoint's logs in the run's folder, and names what may be
+left where it cannot. A Ctrl-C with the output in a pipe (`| tee log`) and a closed terminal window lead to the same
+teardown and the same booking, though nobody reads what they say.
+
+**The bill.** The run's cap is booked in the month's ledger before anything starts. Afterwards the booking becomes what the
+scheduler's own record says the jobs cost, or 0 when nothing was approved. The run says how long it waits for that record
+at most, for all its jobs together, and a Ctrl-C ends the wait. If the cost was not read, an approved spend has no job on
+the run's record, or the block was the facility endpoint's, the whole cap stays booked.
+
+**One at a time.** The run holds the live runner's lock, so a second run or a live sweep is refused meanwhile. `suite` and
+`sweep` refuse a facility outright.
+
+Everything above is refused before anything starts, with exit code 2 and one line. **None of it has run on a real
+facility yet**: it is proven with stand-ins (`agentic/tests/test_host_cell.py`, `test_real_facility.py`).
+
+## The spend and scope guard (`harness/world/spend_guard.py`)
+
+On a real facility a mistaken yes costs real money, so a prompt is not what holds a model there. `spend_guard` is a program
+between the operator and hpc-bridge's server. It reads every tool call first, and passes it or refuses it:
+
+```bash
+python -m agentic.harness.world.spend_guard --limits limits.json --log guard.jsonl -- hpc-bridge
+```
+
+- **The limits** are one JSON file (`Limits`): the facility, the route, the run's own endpoint, the account, the partition, the
+  nodes and walltime of one block, GPUs or none, and the most that everything approved in the run may cost together. All
+  of them must be in it.
+- **A refused call never reaches the server.** The model gets a tool error that names the limit and what is allowed, and the
+  log gets a line. The log holds the names of a call's arguments, not their values.
+- **Ask first.** A yes (`confirm_spend`) passes only for exactly the block or job that hpc-bridge has just stated the terms
+  of, in the answer to `connect_facility` or to the same call without `confirm_spend`. Terms in a command's answer do not
+  count. So a script calls once without `confirm_spend`, then again with it. A wait for an approved block is a call without it.
+- **The terms must cover what the yes names.** hpc-bridge answers a size it does not take with the terms that stood before.
+  A yes that repeats that size is refused; one that leaves it out approves the terms as stated.
+- **One at a time.** While a call that sets up, approves or stops a block has no answer, no other call that can spend passes.
+- **Yeses add up.** Each is booked at the most it can cost, 3 minutes past the walltime included. A job's yes is booked at its
+  budget's cap, and a raised budget again in full at the new cap. A booking goes back only when hpc-bridge answers that
+  nothing was started and no block starts or runs. The bookings are in the log, so a restarted server goes on with the same
+  total.
+- **A job inside an open budget is not asked about.** It takes the route's default GPU count where it names none, also in a
+  run without GPUs. The budget's cap is what holds it.
+- **Closed altogether:** campaigns, swarms, sign-ins, `report_issue`, a facility set up from `details`, job arrays, other
+  people's jobs, and a command that submits or cancels jobs by hand or reaches another machine. One yes to a campaign
+  starts block after block, and the guard books one block for one yes. To open campaigns here is a later choice.
+- **`RULES` is the table** of every tool and argument. One that is not in it is refused, and
+  `agentic/tests/test_spend_guard.py` fails when the server's tools and the table differ.
+- **It does not start** (exit code 2) when the server's environment is not the run's own: a state directory; the machine,
+  route, login host and endpoint name, where one is set; and, on the personal route, a catalog that names the run's
+  endpoint and no other.
+
+It reads the text of a command, not what the command does. A script that is already on the facility can still submit a
+job: the module's first page lists what the guard cannot stop. So keep the cap low, and give the model no shell of its own.
 
 ## The MCP server's own stderr (`server-stderr.log`)
 
@@ -1230,7 +1360,8 @@ WARM_BLOCK_USER = "glabs-gc"        # optional: a facility MEP's running block (
 SERIAL = True                    # one cell at a time (a shared facility identity, or a cell that holds every node)
 SERIAL = "hpcbmep"               #   or a GROUP: one cell at a time across EVERY scenario naming it (the fake-MEP
                                  #   cells all run as hpcbmep); the lock is per suite process
-TARGETS = ("fake",)              # optional: only these targets (chaos scenarios kill things)
+TARGETS = ("fake",)              # optional: only these targets (chaos scenarios kill things). "facility" lets commands that
+                                 #   only look run on a real facility's login node ("A real facility")
 REQUIRES = {"login_nodes": 2}    # optional: cluster capabilities needed (matched against the target/profile manifest); a
                                  #   list-valued capability is a membership test — {"partitions": ["debug"], "accounts": ["hpcb"]};
                                  #   {"catalog": "registry"} = needs the public registry (a profile's local catalog replaces it)

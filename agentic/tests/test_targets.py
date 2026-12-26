@@ -35,6 +35,25 @@ def test_presets_carry_every_target_fact_together(monkeypatch):
         targets.get("moon")
 
 
+def test_a_real_facility_is_named_by_id_and_route():
+    assert targets.parse_facility("facility:crux") == ("crux", None)
+    assert targets.parse_facility(" Facility:crux:Personal ") == ("crux", "personal")
+    assert targets.parse_facility("facility:crux:facility") == ("crux", "facility")
+    for wrong in ("facility", "facility:", "facility::personal", "facility:crux:ssh", "facility:crux:personal:x",
+                  "facility:../x", "fake", "facility:a b"):
+        with pytest.raises(ValueError, match="facility:<id>"):
+            targets.parse_facility(wrong)
+    assert targets.is_facility("facility") and targets.is_facility("FACILITY:x:y")
+    assert not any(targets.is_facility(n) for n in ("fake", "globus1", "facilities", "", None))
+
+
+def test_a_real_facility_has_no_preset(monkeypatch):
+    """Whatever asks for a preset (the suite, a sweep, the jail) cannot take a facility for the lab cluster."""
+    monkeypatch.setenv("HPCB_TARGET", "facility:crux:personal")
+    with pytest.raises(SystemExit, match="python -m agentic run --target facility:<id>"):
+        targets.get()
+
+
 def test_fill_prompt_substitutes_both_tokens_literally():
     p = "Connect to `{ssh_host}` as `{facility}`; a code block with {other} braces stays: f'{x}'"
     out = targets.fill_prompt(p, facility="fake-1-2", ssh_host="login")

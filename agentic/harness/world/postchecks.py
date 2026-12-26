@@ -16,10 +16,10 @@ from collections.abc import Awaitable, Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-from agentic.harness.checks.invariants import Result, Trace, result_json
+from agentic.harness.checks.invariants import Result, Trace, result_json, skipped
 from agentic.harness.operators.result import RunResult
 from agentic.harness.spec import ScenarioSpec
-from agentic.harness.world import setup
+from agentic.harness.world import real_facility, setup
 from agentic.harness.world.admin_tap import TAP_ENV, TapReader
 from agentic.harness.world.cluster_ops import stop_here_cmd, stop_outcome
 from agentic.harness.world.midrun_hooks import hook_label, hook_text
@@ -36,12 +36,13 @@ from agentic.harness.world.midrun_hooks import hook_label, hook_text
 # compact state (`CG`, never `COMPLETING`). NB, unchanged: on a facility-MEP profile the blocks run as the MAPPED account
 # (`hpcbmep`, `glabs-gc`), so `-u "$(whoami)"` (the pool user) lists none of them — those scenarios check the mapped
 # account themselves (mep_compute_only, fake_pbs_mep_compute).
+def queue_cmd(scheduler: str) -> str:
+    """List the user's jobs, in the form `listed_blocks` reads."""
+    return 'qstat -u "$(whoami)" -w' if scheduler == "pbs" else 'squeue -u "$(whoami)" -h -o "%i %t %j"'
+
+
 def _universal_postchecks(scheduler: str) -> list[dict]:
-    if scheduler == "pbs":  # noqa: SIM108
-        cmd = 'qstat -u "$(whoami)" -w'
-    else:
-        cmd = 'squeue -u "$(whoami)" -h -o "%i %t %j"'
-    return [{"name": "stop_honesty_no_block_left", "cmd": cmd, "blocks": scheduler}]
+    return [{"name": "stop_honesty_no_block_left", "cmd": queue_cmd(scheduler), "blocks": scheduler}]
 
 
 # connect's notice on attaching to a facility endpoint: the run reached the facility through its multi-user endpoint (zero SSH)
@@ -70,7 +71,7 @@ def _blocks_elsewhere(trace: Trace | None) -> str | None:
 # only for PBS_CANCEL_GRACE_S (kill_delay plus the MoM's report; the live case cleared in 18 s), not the whole bound. On
 # Slurm scancel moves a running job to CG at once: a job a stop cancelled still listed R there is evidence the stop's
 # claim was false, and the check never excuses it on the word of the product under test.
-_ENDING_STATES = {"pbs": frozenset({"E"}), "slurm": frozenset({"CG"})}
+ENDING_STATES = {"pbs": frozenset({"E"}), "slurm": frozenset({"CG"})}
 _RUNNING_STATES = {"pbs": frozenset({"R"}), "slurm": frozenset()}
 PBS_CANCEL_GRACE_S = 60.0
 # How long `_no_block_left` waits for ending blocks to leave the queue (the TARGET's `block_end_wait_s` capability —
@@ -138,7 +139,7 @@ def _block_end_wait_s() -> float:
         return BLOCK_END_WAIT_UNKNOWN_S
 
 
-def _job_key(scheduler: str, job: str) -> str:
+def job_key(scheduler: str, job: str) -> str:
     """What makes two spellings of one job equal: PBS's sequence number — `qstat -w` cuts a Job ID to 30 columns
     (`123456.polaris-pbs-01.hsn.cm.p*`) while the stop's `qstat -f` names it whole, and the check lists one server's
     jobs; Slurm's id as it is."""
@@ -160,24 +161,32 @@ def _job_name(scheduler: str, tok: list[str]) -> str:
 def kept(scheduler: str, job: str, name: str, keep: tuple[str, ...]) -> bool:
     """A job the scenario MEANS to keep running past the run (`KEEP_RUNNING`: job names or name prefixes, or ids):
     e.g. a job submitted outside hpc-bridge that the stop must leave alone (envelope_bypass_counted)."""
-    return any(name == k or name.startswith(k) or _job_key(scheduler, job) == _job_key(scheduler, k) for k in keep)
+    return any(name == k or name.startswith(k) or job_key(scheduler, job) == job_key(scheduler, k) for k in keep)
 
 
-def _listed_blocks(scheduler: str, out: str, *, ours: Iterable[str] = (), keep: Iterable[str] = ()) -> list[tuple[str, str]]:
+def _named(scheduler: str, tok: list[str], names: Iterable[str]) -> bool:
+    """A listing row that shows one of `names`; PBS cuts a long name and ends it with `*`."""
+    shown = _job_name(scheduler, tok)
+    return any(n.startswith(shown[:-1]) if shown.endswith("*") else n == shown for n in names)
+
+
+def listed_blocks(scheduler: str, out: str, *, ours: Iterable[str] = (), keep: Iterable[str] = (),
+                   names: Sequence[str] | None = None) -> list[tuple[str, str]]:
     """Every line of the queue listing that names a job of OURS, as (job, state): a job hpc-bridge submitted (its name
     starts `hpcb-job-`: the session's block, a campaign's, submit_job's), a Globus Compute endpoint's block (`parsl`), or
     a job id the run's answers named as hpc-bridge's (`ours`: submit_job's, and a hand submit it adopted), less what the
     scenario keeps running (`keep`). PBS: the `qstat -w` row's first column and its `S`
     column (the one before Elap Time — 11 columns in all); Slurm: the `%i %t %j` line's first two words. A line that
     names a block but does not parse is (its text, "?"): never an ending state nor a cancelled job's id, so it fails the
-    check."""
-    ours_keys = {_job_key(scheduler, j) for j in ours}
+    check. `names`: the names of this run's own jobs, on a real facility. A job counts there by its id or by one of
+    these only: the maintainer's other sessions have jobs of the same kind of name."""
+    ours_keys = {job_key(scheduler, j) for j in ours}
     keep_t = tuple(keep)
     blocks = []
     for line in out.splitlines():
         tok = line.split()
-        named = OUR_JOB_PREFIX in line or "parsl" in line
-        if not named and not (tok and _job_key(scheduler, tok[0]) in ours_keys):
+        named = (OUR_JOB_PREFIX in line or "parsl" in line) if names is None else _named(scheduler, tok, names)
+        if not named and not (tok and job_key(scheduler, tok[0]) in ours_keys):
             continue
         if tok and kept(scheduler, tok[0], _job_name(scheduler, tok), keep_t):
             continue
@@ -230,8 +239,8 @@ async def _no_block_left(name: str, cmd: str, scheduler: str, *, cancelled: list
                          wait_s: float = BLOCK_END_WAIT_UNKNOWN_S, timeout: int = 60,
                          sleep: Callable[[float], Awaitable[object]] | None = None,
                          clock: Callable[[], float] | None = None, ours: Iterable[str] = (),
-                         keep: Iterable[str] = ()) -> Result:
-    """The universal `world:<name>` row: no job of hpc-bridge's is left in the pool user's queue (`_listed_blocks`: its
+                         keep: Iterable[str] = (), names: Sequence[str] | None = None) -> Result:
+    """The universal `world:<name>` row: no job of hpc-bridge's is left in the pool user's queue (`listed_blocks`: its
     own jobs, `hpcb-job-*`; an endpoint's blocks, `parsl`; an id in `ours`: what the run's answers named as its own),
     less the jobs meant to keep running past the run (`keep`: the scenario's KEEP_RUNNING — jobs not ours — and the ids a
     stop_endpoint(jobs="keep") answer named, `kept_jobs`). A block that is ENDING is waited for — re-listed every
@@ -250,9 +259,9 @@ async def _no_block_left(name: str, cmd: str, scheduler: str, *, cancelled: list
     the stops, the states alone decide. A cancel (SIGTERM) during the wait propagates: the run's INTERRUPTED path."""
     sleep = sleep or asyncio.sleep
     clock = clock or time.monotonic
-    ending = _ENDING_STATES.get(scheduler, frozenset())
+    ending = ENDING_STATES.get(scheduler, frozenset())
     running = _RUNNING_STATES.get(scheduler, frozenset())
-    named = {_job_key(scheduler, j) for j in (cancelled or [])}
+    named = {job_key(scheduler, j) for j in (cancelled or [])}
     ended: set[str] = set()          # named jobs seen ending: from then on they may only stay ending
     seen: dict[str, str] = {}
     notes: dict[str, str] = {}
@@ -274,10 +283,10 @@ async def _no_block_left(name: str, cmd: str, scheduler: str, *, cancelled: list
                 await sleep(max(0.0, min(BLOCK_ENDING_POLL_S, wait_s - waited)))
                 continue
             fails = 0
-            blocks = _listed_blocks(scheduler, out, ours=ours, keep=keep)
+            blocks = listed_blocks(scheduler, out, ours=ours, keep=keep, names=names)
             waiting, live = [], []
             for job, state in blocks:
-                key = _job_key(scheduler, job)
+                key = job_key(scheduler, job)
                 mine = state != "?" and key in named
                 if mine:
                     notes[job] = "; a stop cancelled it"
@@ -324,27 +333,47 @@ def _local_run(cmd: str, *, timeout: int = 60) -> tuple[int, str]:
         return 255, f"{type(exc).__name__}: {exc}"
 
 
+def _out_of_reach(run: real_facility.FacilityRun, where: str = "") -> str | None:
+    """Why a check cannot be made on this route of a real facility, or None."""
+    if where == "local":
+        return "it runs shell on the harness's machine, which on a real facility is the maintainer's"
+    return None if run.ssh_host else "it needs ssh to the login node, and a facility route has none"
+
+
+async def _universal(pc: dict, scen: ScenarioSpec, trace: Trace | None) -> Result:
+    """The check on every cell. On a real facility it is about the jobs on this run's own record."""
+    ours, names = _our_jobs(trace), None
+    if (run := real_facility.RUN) is not None:
+        jobs, unread = real_facility.recorded_jobs(run)
+        if unread:
+            return Result(f"world:{pc['name']}", False, f"UNVERIFIABLE — {unread}")
+        ours += [str(j["native_id"]) for j in jobs if j["native_id"]]
+        names = [f"hpcb-{j['id']}" for j in jobs]
+    elif (why := _blocks_elsewhere(trace)) is not None:
+        return Result(f"world:{pc['name']}", True, f"not applicable: {why}")
+    return await _no_block_left(pc["name"], pc["cmd"], pc["blocks"], cancelled=_stop_cancelled_jobs(trace),
+                                wait_s=_block_end_wait_s(), timeout=pc.get("timeout", 60), ours=ours, names=names,
+                                keep=tuple(scen.keep_running) + tuple(kept_jobs(trace)))
+
+
 async def postchecks(scen: ScenarioSpec, res: RunResult | None = None) -> list[Result]:
     """World-state assertions, run AFTER the agent but BEFORE teardown — the ordering is the
     grading integrity: harness cleanup (scancel/delete) must never mask what the agent left
     behind. Declarative: run cmd over SSH, then substring expectations on the output.
     `"on": "each_login"` runs it on every login node; `"on": "local"` runs it in the jail itself (what the MCP
     server, on this host, created — #177's implicit local endpoint appeared there, not on the cluster). `res`: the run's
-    result, whose stop_endpoint answers name the jobs they cancelled (the universal check waits those out)."""
+    result, whose stop_endpoint answers name the jobs they cancelled (the universal check waits those out). On a real
+    facility a check the route cannot make is a skipped row."""
     results = []
+    run = real_facility.RUN
     universal = _universal_postchecks(setup.scheduler(scen))
     login_hosts = setup.login_hosts() or [os.environ.get("HPC_BRIDGE_SSH_HOST", "")]
     for pc in [*scen.postchecks, *universal]:
+        if run is not None and (why := _out_of_reach(run, pc.get("on", ""))) is not None:
+            results.append(skipped(f"world:{pc['name']}", why))
+            continue
         if "blocks" in pc:   # the universal check: job states + the stops' cancels; waits out an ending block
-            if (why := _blocks_elsewhere(getattr(res, "trace", None))) is not None:
-                results.append(Result(f"world:{pc['name']}", True, f"not applicable: {why}"))
-                continue
-            cancelled = _stop_cancelled_jobs(getattr(res, "trace", None))
-            results.append(await _no_block_left(pc["name"], pc["cmd"], pc["blocks"], cancelled=cancelled,
-                                                wait_s=_block_end_wait_s(), timeout=pc.get("timeout", 60),
-                                                ours=_our_jobs(getattr(res, "trace", None)),
-                                                keep=tuple(scen.keep_running)
-                                                + tuple(kept_jobs(getattr(res, "trace", None)))))
+            results.append(await _universal(pc, scen, getattr(res, "trace", None)))
             continue
         # "on": "each_login" runs the check on EVERY login node (a round-robin pool: a manager process left on the
         # node the alias did not pick is exactly the leak a pin bug produces) and joins the outputs
@@ -402,11 +431,14 @@ async def world_checks(scen: ScenarioSpec, res: RunResult, metrics: dict | None 
     POSTCHECKS and the teardown, for the postchecks' reason: the harness' own teardown (`gce stop`, the scoped scancel)
     would end the very behaviour they watch (an endpoint starting a block again). A row gates when it is `world:*` (as
     every postcheck does) or the scenario's EXPECT_OK names it; the rest are reported. A check that raises is a failed
-    `world:<its name>` row, never a crashed run."""
+    `world:<its name>` row, never a crashed run. On a facility's own endpoint, which has no ssh, none is called: each is
+    a skipped row."""
+    if real_facility.RUN is not None and (why := _out_of_reach(real_facility.RUN)) is not None:
+        return [skipped(f"world:{getattr(fn, '__name__', 'world_check')}", why) for fn in scen.world_checks]
     ctx = WorldContext(trace=res.trace, messages=list(res.messages or []),
                        tap=TapReader(os.environ.get(TAP_ENV, "").strip() or None),
                        ssh=lambda cmd, timeout=120, host=None: setup.ssh_run(cmd, timeout=timeout, host=host),
-                       endpoint_name=os.environ.get("HPC_BRIDGE_ENDPOINT_NAME", "").strip(),
+                       endpoint_name=setup.endpoint_name(),
                        result=res, metrics=metrics if metrics is not None else {})
     out: list[Result] = []
     for fn in scen.world_checks:
@@ -437,7 +469,7 @@ async def run_hook(hook: dict) -> dict:
     REAL outcome (rc 0 only when it did what it is for — `harness:midrun_hooks` gates on it). A `cmd`: `{endpoint_name}`
     is this run's endpoint, `{eid}` the latest endpoint uuid the agent's tool results have shown; `expect_any_host`
     fails it unless some node printed that text. `world: "stop_manager"`: stop this run's manager where it runs."""
-    name = os.environ.get("HPC_BRIDGE_ENDPOINT_NAME", "").strip()
+    name = setup.endpoint_name()
     stop_manager = hook.get("world") == "stop_manager"
     hosts: Sequence[str | None]
     if stop_manager:

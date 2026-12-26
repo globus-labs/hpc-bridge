@@ -73,12 +73,12 @@ def test_the_universal_check_lists_our_jobs_beside_an_endpoints_blocks_less_what
            "14 R handjob\n"              # adopted: ours by id
            "15 R bypass\n"               # not ours, kept by the scenario
            "16 R someone-elses\n")       # not ours: ignored, as before
-    got = postchecks._listed_blocks("slurm", out, ours=["14"], keep=("bypass",))
+    got = postchecks.listed_blocks("slurm", out, ours=["14"], keep=("bypass",))
     assert [j for j, _s in got] == ["12", "13", "14"], got
-    assert postchecks._listed_blocks("slurm", out, ours=["14", "15"], keep=("bypass",))[-1][0] == "14"
+    assert postchecks.listed_blocks("slurm", out, ours=["14", "15"], keep=("bypass",))[-1][0] == "14"
     pbs = ("1001.pbsserver   u   workq   hpcb-job-01234*   123   1   1   --   00:10 R 00:00\n"
            "1002.pbsserver   u   workq   handjob           124   1   1   --   00:10 Q   --\n")
-    assert [j for j, _s in postchecks._listed_blocks("pbs", pbs, ours=["1002.pbsserver"])] == \
+    assert [j for j, _s in postchecks.listed_blocks("pbs", pbs, ours=["1002.pbsserver"])] == \
         ["1001.pbsserver", "1002.pbsserver"]
 
 

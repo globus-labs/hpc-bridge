@@ -23,6 +23,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
+from agentic.harness.operators import mcp_only
 from agentic.harness.operators.alcf_inference import (
     TOKEN_ENV,
     Endpoint,
@@ -31,6 +32,7 @@ from agentic.harness.operators.alcf_inference import (
     in_thread,
     json_reply,
 )
+from agentic.harness.world import real_facility
 
 BACKEND_ENV = "HPCB_SIM_BACKEND"
 CLAUDE_MODEL = "claude-haiku-4-5-20251001"
@@ -369,9 +371,11 @@ class HumanSim:
         from claude_agent_sdk import ClaudeAgentOptions, query
 
         opts = ClaudeAgentOptions(model=self.model, max_turns=1, allowed_tools=[], setting_sources=[],
-                                  system_prompt=system)
+                                  system_prompt=system, **mcp_only.simulated_user_options(real_facility.RUN))
         text = ""
         async for msg in query(prompt=prompt, options=opts):
+            if real_facility.RUN is not None:
+                mcp_only.check(msg)
             for b in getattr(msg, "content", []) or []:
                 t = getattr(b, "text", None)
                 if t:

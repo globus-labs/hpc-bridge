@@ -92,69 +92,106 @@ def endpoint_uuid_cmd(endpoint_name: str) -> str:
     )
 
 
+_ENDPOINT_ID = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+
+
+def _whole_ids(eids: list[str]) -> list[str]:
+    """Those of `eids` that are a whole endpoint id. `uep.` and an empty one is in the marker of every endpoint's block, and
+    a part of an id in more than one's."""
+    return [e for e in eids if _ENDPOINT_ID.fullmatch(e)]
+
+
+# `qstat -f` goes on in a next line, after a tab, where a line is long: the lines are joined before anything is looked for
+_UNFOLD = "sed ':a;N;$!ba;s/\\n\\t//g'"
+
+
 def scoped_cancel_cmd(scheduler: str, eids: list[str]) -> str:
     """Cancel ONLY the blocks of the endpoints `eids` (matched by their `uep.<eid>` marker). Never `-u`.
 
     For the blocks Globus Compute submitted: a facility endpoint's, and those an older hpc-bridge's endpoint left in a
-    returning user's first session. A personal route's block is a job of hpc-bridge's own (`_own_jobs_listing`)."""
+    returning user's first session. A personal route's block is a job of hpc-bridge's own (`cancel_named_cmd`)."""
+    eids = _whole_ids(eids)
     if not eids:
         return 'echo "cancel: no endpoint uuid known for this run — cancelling NOTHING (never user-wide)"'
     markers = shlex.quote(" ".join(f"uep.{e}" for e in eids))
-    # awk matches ANY of the markers and exits 0 on no-match (a `grep` would exit 1 under pipefail).
-    pick = f"awk -v m={markers} 'BEGIN{{n=split(m,a,\" \")}} {{for(i=1;i<=n;i++) if(index($0,a[i])){{print $1; break}}}}'"
     if scheduler == "pbs":
         # Only THIS pool user's jobs: `qstat -f` lists every user's where the server lets users read others' jobs
         # (`query_other_jobs`: Polaris, the fake `pbs_mep` profile), and a facility endpoint's uuid among the run's ids
         # matches the MAPPED account's block (its output lives under uep.<that uuid>) — a qdel the server refuses, which
         # this line used to report as "cancelled". The record's `Job_Owner = <user>@<host>` line scopes it (the `@`
         # keeps hpcbridge-test from matching hpcbridge-test-00); `qstat -f -u` would list nothing on PBS Pro.
-        listing = (
-            "qstat -f 2>/dev/null | sed ':a;N;$!ba;s/\\n\\t//g' "
-            f"| awk -v m={markers} -v u=\"Job_Owner = $(whoami)@\" 'BEGIN{{RS=\"Job Id: \"; n=split(m,a,\" \")}} "
-            "index($0,u){for(i=1;i<=n;i++) if(index($0,a[i])){print $1; break}}'"
-        )
-        cancel = "qdel"
-    else:
-        listing = f'squeue -u "$(whoami)" -h -O "JobID:24,StdOut:1024" 2>/dev/null | {pick}'
-        cancel = "scancel"
-    return _cancel_and_say(listing, cancel)
+        return _cancel_and_say(
+            "qstat -f",
+            f"{_UNFOLD} | awk -v m={markers} -v u=\"Job_Owner = $(whoami)@\" 'BEGIN{{RS=\"Job Id: \"; n=split(m,a,\" \")}} "
+            "index($0,u){for(i=1;i<=n;i++) if(index($0,a[i])){print $1; break}}'", "qdel")
+    # awk matches ANY of the markers and exits 0 on no-match (a `grep` would exit 1 under pipefail).
+    return _cancel_and_say(
+        'squeue -u "$(whoami)" -h -O "JobID:24,StdOut:1024"',
+        f"awk -v m={markers} 'BEGIN{{n=split(m,a,\" \")}} {{for(i=1;i<=n;i++) if(index($0,a[i])){{print $1; break}}}}'", "scancel")
 
 
-def _cancel_and_say(listing: str, cancel: str, label: str = "") -> str:
-    """Cancel the job ids `listing` prints, and say the cancel's REAL outcome in one line: a refused or failed cancel is
-    said as one, with the scheduler's words."""
-    return (f'ids=$({listing}); if [ -z "$ids" ]; then echo "{label}cancelled: none"; '
+def _cancel_and_say(queue: str, pick: str, cancel: str, label: str = "") -> str:
+    """Cancel the job ids that `pick` finds in what `queue` prints, and say in one line what came of it. A queue that cannot
+    be read is not an empty one, and a refused or failed cancel is said as one, with the scheduler's words."""
+    return (f'if queue=$({queue} 2>/dev/null); then ids=$(printf "%s\\n" "$queue" | {pick}); '
+            f'if [ -z "$ids" ]; then echo "{label}cancelled: none"; '
             f'elif out=$({cancel} $ids 2>&1); then echo "{label}cancelled: $(echo $ids)"; '
-            f'else echo "{label}cancel FAILED (rc=$?) for $(echo $ids): $(printf %s "$out" | tr "\\n" " " | cut -c1-200)"; fi')
+            f'else echo "{label}cancel FAILED (rc=$?) for $(echo $ids): $(printf %s "$out" | tr "\\n" " " | cut -c1-200)"; fi; '
+            f'else echo "{label}NOT KNOWN: the queue could not be read (rc=$?)"; fi')
 
 
-def _own_jobs_listing(scheduler: str) -> str:
-    """Print `<job id> <state> <name>` for each of this user's jobs named `hpcb-job-<…>`: those hpc-bridge submits itself
-    (submit_job's, and the compute blocks of a personal route). The state is the scheduler's own letter(s)."""
+def _own_jobs(scheduler: str) -> tuple[str, str]:
+    """The queue, and what finds in it `<job id> <state> <name>` for each of this user's jobs named `hpcb-job-<…>`: those
+    hpc-bridge submits itself (submit_job's, and the compute blocks of a personal route). The state is the scheduler's own
+    letter(s)."""
     if scheduler == "pbs":   # `qstat -w` would cut the name to 15 columns; `qstat -f` may list other users' jobs
-        return ("qstat -f 2>/dev/null | sed ':a;N;$!ba;s/\\n\\t//g' "
-                "| awk -v u=\"Job_Owner = $(whoami)@\" 'BEGIN{RS=\"Job Id: \"} "
-                "index($0,u) && match($0,/Job_Name = hpcb-job-[0-9a-f]+/){name=substr($0,RSTART+11,RLENGTH-11); "
-                "st=match($0,/job_state = [A-Z]/)?substr($0,RSTART+12,1):\"?\"; print $1,st,name}'")
-    return "squeue -u \"$(whoami)\" -h -o '%i %t %j' 2>/dev/null | awk '$3 ~ /^hpcb-job-/'"
+        return "qstat -f", (
+            _UNFOLD + " | awk -v u=\"Job_Owner = $(whoami)@\" 'BEGIN{RS=\"Job Id: \"} "
+            "index($0,u) && match($0,/Job_Name = hpcb-job-[0-9a-f]+/){name=substr($0,RSTART+11,RLENGTH-11); "
+            "st=match($0,/job_state = [A-Z]/)?substr($0,RSTART+12,1):\"?\"; print $1,st,name}'")
+    return "squeue -u \"$(whoami)\" -h -o '%i %t %j'", "awk '$3 ~ /^hpcb-job-/'"
 
 
 def cancel_named_cmd(scheduler: str, names: list[str]) -> str:
     """Cancel ONLY the jobs of this user's named one of `names` (`hpcb-<ledger row id>`): those hpc-bridge submitted
     itself in this run, which no `uep.<eid>` marker finds. Never every `hpcb-job-*`: another run's, on the same account,
     has the same kind of name. One that is ending already is let be. Prints one line, `HPCB_OWN_JOBS <outcome>`."""
+    queue, own = _own_jobs(scheduler)
     want = shlex.quote(" ".join(names))
     pick = (f"awk -v m={want} 'BEGIN{{n=split(m,a,\" \"); for(i=1;i<=n;i++) want[a[i]]=1}} "
             "($3 in want) && $2 != \"CG\" && $2 != \"E\" {print $1}'")
-    return _cancel_and_say(f"{_own_jobs_listing(scheduler)} | {pick}", "qdel" if scheduler == "pbs" else "scancel",
-                           "HPCB_OWN_JOBS ")
+    return _cancel_and_say(queue, f"{own} | {pick}", "qdel" if scheduler == "pbs" else "scancel", "HPCB_OWN_JOBS ")
+
+
+def cancel_own_since_cmd(scheduler: str, since: str) -> str:
+    """Cancel each job hpc-bridge submitted as this user since `since` (UTC, `YYYYmmddHHMMSS`): `hpcb-job-<…>`, and a
+    swarm's `hpcb-swm-<…>`. For a cell that was abandoned: the ledger that names its jobs is in its container, and nothing in
+    the queue says whose they are but their user and their time. An earlier run's jobs are left and named, and so is one with
+    no time to read; one that is ending is let be. Prints one or two lines, `HPCB_OWN_JOBS <outcome>`."""
+    if scheduler == "pbs":   # `qstat -f` lists everybody's jobs, and prints `ctime = Sat Dec 26 10:00:00 2026`
+        queue, cancel = "env TZ=UTC0 qstat -f", "qdel"
+        own = (_UNFOLD + " | awk -v u=\"Job_Owner = $(whoami)@\" 'BEGIN{RS=\"Job Id: \"} "
+               "index($0,u) && /Job_Name = hpcb-(job|swm)-[0-9a-f]+\\n/ && !/job_state = E/ {at=\"?\"; if (match($0,/ctime = [^\\n]+/)) "
+               "{split(substr($0,RSTART+8,RLENGTH-8),t,/[ :]+/); month=(index(\"JanFebMarAprMayJunJulAugSepOctNovDec\",t[2])+2)/3; "
+               "at=sprintf(\"%04d%02d%02d%02d%02d%02d\",t[7],month,t[3],t[4],t[5],t[6])} print $1,at}'")
+    else:   # %F: a job array's own id, once. A Slurm that knows no SLURM_TIME_FORMAT prints 2026-12-26T10:00:00: the same digits
+        queue = "env TZ=UTC0 SLURM_TIME_FORMAT=%Y%m%d%H%M%S squeue -u \"$(whoami)\" -h -o '%F %t %j %V'"
+        cancel = "scancel"
+        own = ("awk '$3 ~ /^hpcb-(job|swm)-[0-9a-f]+$/ && $2 != \"CG\" && !seen[$1]++ "
+               "{at=$4; gsub(/[^0-9]/,\"\",at); print $1, (length(at) == 14 ? at : \"?\")}'")
+    since_then = f"awk -v since={since} '$2 != \"?\" && $2 >= since \"\" {{print $1}}'"
+    left = (f"awk -v since={since} 'NF && ($2 == \"?\" || $2 < since \"\") "
+            "{printf \" %s (submitted %s)\", $1, ($2 == \"?\" ? \"at a time that could not be read\" : $2 \" UTC\")}'")
+    return (_cancel_and_say(queue, f"{own} | {since_then}", cancel, "HPCB_OWN_JOBS ")
+            + f'; left=$(printf "%s\\n" "$queue" | {own} | {left}); [ -z "$left" ] || echo "HPCB_OWN_JOBS left:$left"')
 
 
 def reap_own_block_cmd(scheduler: str) -> str:
     """A mid-run hook's command: cancel the compute block hpc-bridge submitted itself — the user's running `hpcb-job-*`
     — and print `reaped <ids>`; nothing where there was none, or the scheduler refused."""
     cancel = "qdel" if scheduler == "pbs" else "scancel"
-    return (f"ids=$({_own_jobs_listing(scheduler)} | awk '$2 == \"R\"{{print $1}}'); "
+    queue, own = _own_jobs(scheduler)
+    return (f"ids=$({queue} 2>/dev/null | {own} | awk '$2 == \"R\"{{print $1}}'); "
             f'[ -n "$ids" ] && {cancel} $ids && echo "reaped" $ids')
 
 
@@ -261,6 +298,7 @@ def uep_dirs_cleanup_cmd(eids: list[str]) -> str:
     user's home — dozens were found after a few weeks of runs. Scoped by the run's endpoint uuid(s),
     the same marker discipline as the block cancel; run it AFTER capture_logs_cmd (their endpoint.logs
     are the post-mortem evidence). No uuid known ⇒ nothing is removed."""
+    eids = _whole_ids(eids)
     if not eids:
         return 'echo "uep-dirs: no endpoint uuid known for this run — removing nothing"'
     globs = " ".join(f'"$HOME/.globus_compute/uep."{shlex.quote(e)}.*' for e in eids)

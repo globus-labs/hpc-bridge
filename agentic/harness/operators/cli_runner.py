@@ -44,6 +44,7 @@ from agentic.harness.operators.responses_relay import start_relay
 from agentic.harness.operators.result import RunResult
 from agentic.harness.operators.server_stderr import wrap
 from agentic.harness.provenance import hide_gemini_login
+from agentic.harness.world import real_facility
 from agentic.harness.world.midrun_hooks import (
     CLI_OPERATORS,
     HookRunner,
@@ -125,9 +126,15 @@ class CliFinal:
     total_cost_usd: float | None = None
 
 
-def _server_cmd(repo: str, harness: str) -> list[str]:
-    """The server from this checkout, started through the harness's stderr wrapper (server_stderr.wrap)."""
-    return wrap([_UV, "run", "--directory", repo, "--extra", "integration", "hpc-bridge"], harness)
+def _server_cmd(repo: str, harness: str, other: list[str] | None = None) -> list[str]:
+    """The server from this checkout, started through the harness's stderr wrapper (server_stderr.wrap), or `other`: an
+    older release's, or the sign-in stand-in. On a real facility there is one server, behind the spend guard and with
+    the run's own folders: another would run outside the guard."""
+    if real_facility.RUN is not None:
+        if other:
+            raise ValueError(f"on a real facility hpc-bridge runs behind the spend guard only, not as {other[0]}")
+        return wrap(real_facility.server_argv(real_facility.RUN), harness)
+    return wrap(list(other or [_UV, "run", "--directory", repo, "--extra", "integration", "hpc-bridge"]), harness)
 
 
 def _install_skill(repo: Path, *dirs: Path) -> None:

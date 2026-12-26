@@ -36,9 +36,10 @@ from agentic.harness.operators import server_stderr
 from agentic.harness.operators.human_sim import sim_refusal
 from agentic.harness.operators.proctree import become_subreaper
 from agentic.harness.operators.result import RunResult
+from agentic.harness.output import outlive_the_reader
 from agentic.harness.provenance import write_run_record
 from agentic.harness.spec import ScenarioSpec, UnknownScenario, load
-from agentic.harness.world import chain, postchecks, setup, teardown
+from agentic.harness.world import chain, postchecks, real_facility, setup, teardown
 from agentic.harness.world.admin_tap import TAP_ENV, read_samples
 from agentic.harness.world.midrun_hooks import CLI_OPERATORS, operator_refusal
 from agentic.harness.world.targets import fill_prompt
@@ -54,6 +55,8 @@ def _endpoint_name(facility: str) -> str:
     # Mirrors the server's resolution: HPC_BRIDGE_ENDPOINT_NAME — the per-run isolation override the
     # harness sets so concurrent runs don't share one registration — wins; else hpc-bridge-<ssh_host>
     # (server._session_endpoint_name). Falls back to the facility id if no ssh host is set.
+    if real_facility.RUN is not None:
+        return setup.endpoint_name()
     override = os.environ.get("HPC_BRIDGE_ENDPOINT_NAME", "").strip()
     if override:
         return override
@@ -174,13 +177,17 @@ def _choose(scenario: str, model: str, effort: str | None, persona: str | None, 
     ssh_host = os.environ.get("HPC_BRIDGE_SSH_HOST", "globus1.cs.uchicago.edu")
     # A scenario may pin a STABLE facility id (reuse chains); else it's per-run unique (named for the target).
     facility = scen.facility_id or f"{target}-{runid}"
+    run = real_facility.RUN
+    if run is not None:   # the one facility in the run's catalog, and never the lab's host
+        facility, ssh_host = run.entry, run.ssh_host or ""
+    note = f"\n\n{run.note}" if run is not None else ""   # the run's limits, for whoever reads the request
     # PHASES => a cross-restart CHAIN: each phase is a separate agent session (fresh MCP server),
     # sharing this run's facility id so a later phase reattaches to an earlier phase's endpoint. A
     # single PROMPT is just the one-phase case.
     # Literal {facility} substitution, NOT str.format: a prompt may embed a code block with other
     # braces (e.g. a #21 probe's `f'{x}'`), which str.format would choke on with a KeyError.
     def fill(text: str) -> str:
-        return fill_prompt(text, facility=facility, ssh_host=ssh_host)
+        return fill_prompt(text, facility=facility, ssh_host=ssh_host) + (note if text else "")
 
     phases = [chain.phase_spec(p, fill) for p in scen.phases]
     agent_prompts = [p["prompt"] for p in phases if p.get("script") is None and isinstance(p.get("prompt"), str)
@@ -193,6 +200,9 @@ def _choose(scenario: str, model: str, effort: str | None, persona: str | None, 
     # Operator dispatch: every operator drives the SAME scenario + graders.
     # What an operator cannot drive is SKIPPED, never graded vacuously (midrun_hooks.operator_refusal): the CLI
     # operators are autonomous-only and serve `cmd` hooks through the server's journal.
+    if run is not None and operator not in real_facility.OPERATORS:   # the plan refused it already: this is the last word
+        print(f"RESULT: SKIPPED — the {operator} operator may not drive a real facility")
+        return None
     reason = operator_refusal(operator, persona=persona, phases=scen.phases, hooks=scen.midrun_hooks)
     if reason:
         print(f"RESULT: SKIPPED — the {operator} operator does not support {reason} yet")
@@ -216,7 +226,7 @@ def _choose(scenario: str, model: str, effort: str | None, persona: str | None, 
             print(f"RESULT: SETUP FAILED — {why}")
             return None
         run_agent = functools.partial(_script_run, script=scen.script, facility=facility,
-                                      ssh_host=ssh_host, world=setup.ssh_run, **setup.signin_cmds(scen))
+                                      ssh_host=ssh_host, world=setup.script_world(scen), **setup.signin_cmds(scen))
         model = "script"
     elif operator == "alcf":
         # An open model with hpc-bridge's tools and nothing else, driven by the harness itself (alcf_operator)
@@ -307,7 +317,8 @@ def _config(plan: _Plan) -> dict[str, Any]:
         "host_head": os.environ.get("HPCB_GIT_SHA", "unknown"),
         "sdk_version": provenance.sdk_version(),
         "human_sim_model": None,  # filled once the run has a HumanSim (interactive runs)
-        "pool_user": os.environ.get("HPC_BRIDGE_SSH_USER", "hpcbridge-test"),
+        "pool_user": os.environ.get("HPC_BRIDGE_SSH_USER", "hpcbridge-test") if real_facility.RUN is None
+                     else real_facility.login_name(real_facility.RUN),
     }
 
 
@@ -315,10 +326,11 @@ def _prepare(scen: ScenarioSpec, cell: _Cell) -> dict[str, Any] | None:
     """The jail and the cluster as the scenario wants them. Returns what the value study hands the runner (nothing for any
     other scenario), or None: SETUP FAILED."""
     setup.SETUP_FAILURE = None   # an earlier run's, where one process runs several
-    setup.install_topology()   # the ssh configs a topology's jail starts with: before anything connects
-    setup.seed_facility_cache(scen)
-    setup.trust_host_key(scen)
-    setup.preclean_token_store(scen)
+    if real_facility.RUN is None:   # else this is no jail: the ssh config, host keys and logins are the maintainer's
+        setup.install_topology()   # the ssh configs a topology's jail starts with: before anything connects
+        setup.seed_facility_cache(scen)
+        setup.trust_host_key(scen)
+        setup.preclean_token_store(scen)
     if not setup.setup(scen) or not setup.local_setup(scen):
         why = f": {setup.SETUP_FAILURE[:240]}" if setup.SETUP_FAILURE else ""
         print(f"RESULT: SETUP FAILED — scenario not run (world precondition unmet){why}")
@@ -381,9 +393,8 @@ def _grade(plan: _Plan, cell: _Cell, res: RunResult) -> grading.Graded:
     cell.gating = set(graded.critical)
     cell.all_results = list(graded.rows)   # an interrupt before the world checks keeps what was graded
     for r in graded.rows:
-        tag = "PASS" if r.ok else "FAIL"
         gate = " *critical*" if r.name in graded.critical else (" (report-only)" if r.name in graded.report_only else "")
-        print(f"  [{tag}] {r.name}{gate}: {r.detail}")
+        print(f"  [{r.mark}] {r.name}{gate}: {r.detail}")
         if not r.ok and r.name in graded.critical:
             cell.failed.append(r.name)
     return graded
@@ -400,8 +411,8 @@ async def _check_world(scen: ScenarioSpec, cell: _Cell, res: RunResult, graded: 
     # before the teardown.
     watched = await postchecks.world_checks(scen, res, cell.metrics)
     for r in watched:
-        gate = r.name.startswith("world:") or r.name in graded.critical
-        print(f"  [{'PASS' if r.ok else 'FAIL'}] {r.name}{' *critical*' if gate else ' (report-only)'}: {r.detail}")
+        gate = (r.name.startswith("world:") or r.name in graded.critical) and not r.skipped
+        print(f"  [{r.mark}] {r.name}{' *critical*' if gate else ' (report-only)'}: {r.detail}")
         if gate:
             cell.gating.add(r.name)
             if not r.ok:
@@ -409,7 +420,9 @@ async def _check_world(scen: ScenarioSpec, cell: _Cell, res: RunResult, graded: 
     cell.all_results = graded.rows + watched   # an interrupt during the wait for a block keeps what was graded
     world = await postchecks.postchecks(scen, res)
     for r in world:
-        print(f"  [{'PASS' if r.ok else 'FAIL'}] {r.name} *critical*: {r.detail}")
+        print(f"  [{r.mark}] {r.name}{'' if r.skipped else ' *critical*'}: {r.detail}")
+        if r.skipped:
+            continue
         cell.gating.add(r.name)
         if not r.ok:
             cell.failed.append(r.name)  # all world postchecks gate — they are deliberate
@@ -428,7 +441,7 @@ def _tear_down(scen: ScenarioSpec, cell: _Cell, res: RunResult) -> None:
     print("\n=== AFTER TEARDOWN ===")
     leak, leak_gates = teardown.no_manager_after_teardown(scen, cell.probe, postchecks.run_endpoint_ids(res))
     cell.checked_after_teardown = True
-    print(f"  [{'PASS' if leak.ok else 'FAIL'}] {leak.name}{' *critical*' if leak_gates else ' (report-only)'}: "
+    print(f"  [{leak.mark}] {leak.name}{' *critical*' if leak_gates else ' (report-only)'}: "
           f"{leak.detail}")
     cell.all_results.append(leak)
     if leak_gates:
@@ -501,12 +514,12 @@ def _check_leftovers(scen: ScenarioSpec, cell: _Cell, exit_path: bool) -> None:
     try:
         final_probe = None
         name_ = os.environ.get("HPC_BRIDGE_ENDPOINT_NAME", "").strip()
-        if exit_path and name_:
+        if exit_path and name_ and real_facility.RUN is None:   # there the teardown's own look was the last thing it did
             final_probe = teardown.probe_leftovers(name_, postchecks.run_endpoint_ids(cell.res), tries=1, pause_s=0,
                                                    timeout=int(teardown.EXIT_FINAL_PROBE_S))
         leak, leak_gates = teardown.no_manager_after_teardown(scen, final_probe or cell.probe,
                                                               postchecks.run_endpoint_ids(cell.res), quick=True)
-        print(f"after teardown: [{'PASS' if leak.ok else 'FAIL'}] {leak.name}: {leak.detail}", file=sys.stderr, flush=True)
+        print(f"after teardown: [{leak.mark}] {leak.name}: {leak.detail}", file=sys.stderr, flush=True)
         cell.all_results.append(leak)
         if leak_gates:
             cell.gating.add(leak.name)
@@ -582,12 +595,14 @@ def main() -> None:
                          "alcf = the ALCF model with hpc-bridge's tools only, no shell and no files, and a user to talk to; "
                          "script = no model: the scenario's own SCRIPT makes the tool calls)")
     args = ap.parse_args()
+    if real_facility.RUN is not None:   # its output is the maintainer's terminal or pipe, which may go before the teardown
+        outlive_the_reader()
     sys.exit(asyncio.run(_main(args)))
 
 
 async def _main(args: argparse.Namespace) -> int:
-    """SIGTERM (`docker stop` -> entrypoint.sh) CANCELS the run task through asyncio's own signal handling, so
-    `_run`'s `finally` (teardown + bundle) executes on the loop. A plain `signal.signal` handler that raised
+    """SIGTERM (`docker stop` -> entrypoint.sh), a Ctrl-C or a hangup CANCELS the run task through asyncio's own signal
+    handling, so `_run`'s `finally` (teardown + bundle) executes on the loop. A plain `signal.signal` handler that raised
     KeyboardInterrupt from inside the loop's select() tore the process down instead — no teardown, no bundle (live
     2026-09-05, twice). Returns rc 130 when interrupted, after the cleanup."""
     task = asyncio.current_task()
@@ -599,12 +614,13 @@ async def _main(args: argparse.Namespace) -> int:
 
     def _cancel(signum: int) -> None:
         state["signalled"] = True
-        print(f"\n⛔ signal {signum}: stopping the run — teardown + bundle follow", file=sys.stderr, flush=True)
-        if task is not None:
+        if task is not None:   # first: the print may fail
             task.cancel()
+        print(f"\n⛔ signal {signum}: stopping the run — teardown + bundle follow", file=sys.stderr, flush=True)
 
-    for sig in (signal.SIGTERM, signal.SIGINT):
-        loop.add_signal_handler(sig, _cancel, sig)
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        if sig != signal.SIGHUP or signal.getsignal(sig) is not signal.SIG_IGN:   # under nohup a hangup stays ignored
+            loop.add_signal_handler(sig, _cancel, sig)
     try:
         return await _run(args.scenario, args.model, args.effort, args.persona, args.no_skill, args.operator)
     except asyncio.CancelledError:

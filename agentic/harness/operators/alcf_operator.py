@@ -43,7 +43,6 @@ from agentic.harness.operators.human_sim import HumanSim
 from agentic.harness.operators.prompt import system_prompt
 from agentic.harness.operators.result import RunResult
 from agentic.harness.operators.script_runner import HostedSession, _read_timeout, stdio_session
-from agentic.harness.operators.server_stderr import wrap
 from agentic.harness.operators.trace_adapter import build_trace
 from agentic.harness.operators.user_side import NOT_AVAILABLE, UserSide, show_calls
 from agentic.harness.world.midrun_hooks import HookRunner
@@ -395,7 +394,7 @@ async def run_scenario(prompt: str, *, repo_root: Path, model: str = "", effort:
     if ablate_skill:
         env["HPC_BRIDGE_OMIT_INSTRUCTIONS"] = "1"
     server_env = {k: env[k] for k in _server_env_names(env, overrides)}
-    cmd = wrap(list(server_cmd), OPERATOR) if server_cmd else _server_cmd(str(repo_root), OPERATOR)
+    cmd = _server_cmd(str(repo_root), OPERATOR, server_cmd)
 
     human = None
     if persona is not None:
