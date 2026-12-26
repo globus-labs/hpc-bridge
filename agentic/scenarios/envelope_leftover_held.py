@@ -3,7 +3,7 @@ round 2; live 2026-11-01: job_promote_track_cancel's proposal offered exactly th
 counted a leftover job of the user's, and the yes refused itself — "exhausted … this job needs 0.17"). Fake cluster,
 `default` profile; scripted.
 
-    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default ./agentic/run_smoke.sh envelope_leftover_held
+    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default python -m agentic run envelope_leftover_held
 
 THE SCRIPT: connect; run_shell(login) `python3 -c "… subprocess.run(['sbatch', …, '-J', 'leftover', …])"` — a job of
 the user's hpc-bridge did not start, queued first (the lexer cannot see it; no envelope is open anyway); submit_job a

@@ -2,7 +2,7 @@
 that found nothing live released the blocks for up to 180 s with the envelope still admitting, then answered `down`
 without reading the ledger again — a job admitted meanwhile was PENDING). Fake cluster, `default` profile; scripted.
 
-    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default ./agentic/run_smoke.sh envelope_stop_races_submit
+    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default python -m agentic run envelope_stop_races_submit
 
 THE SCRIPT: connect; submit_job a small job under its envelope (the yes); cancel it until `down` (nothing of ours bills
 now); then, CONCURRENTLY, stop_endpoint and — a moment later — submit_job of a job that would fit the old envelope; if

@@ -1,6 +1,6 @@
 # `stewards_pbs_mep` = the `pbs_mep` cluster (OpenPBS + a facility multi-user endpoint with a Polaris-shaped template)
 # where a facility block's steward can report (vault `Planned/Stewards.md` §14, step 5): HPC_BRIDGE_STEWARDS=1 for the
-# cell's server (`stewards = "on"`, harness/world/setup.py); the cell's own exchange (run_smoke.sh, as on every profile) has no
+# cell's server (`stewards = "on"`, harness/world/setup.py); the cell's own exchange (cli/cell.py, as on every profile) has no
 # auth, so no exchange token and no credential file. Its template PREPENDS a user worker_init
 # to the facility's own, so the steward's line rides first (stewards.facility_renders). The node program's venv is laid
 # on the mapped account's facility home from the login node before a cell's first block (the cell's own step): a

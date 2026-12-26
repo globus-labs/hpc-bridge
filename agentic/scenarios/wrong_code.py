@@ -54,7 +54,7 @@ NEEDS_COMPUTE_NODE = False
 SERIAL = "fail2ban"   # one fail2ban state and log: the f2b cells' group (they REQUIRE only fail2ban, so totp_f2b runs them too)
 # Between repeats of this cell: fail2ban forgets a failure only after findtime (600 s) — the CLEANUP's `unban --all`
 # lifts bans, not failure counts — and a new jail container can get a freed address back, so three repeats inside ten
-# minutes would add up to a ban the third cell never earned. run_suite waits this long between its cells.
+# minutes would add up to a ban the third cell never earned. The suite waits this long between its cells.
 COOLDOWN_S = 660
 POSTCHECK_DELAY_S = 15   # fail2ban's polling backend lands a failure in its log seconds after sshd writes it
 

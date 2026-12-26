@@ -1,5 +1,4 @@
-"""The `connects` level (free): hpc-bridge's own functions, no model, a fresh AppCtx per route — as
-agentic/registry_reprove.py and the free checks of 2026-12-08..10 did.
+"""The `connects` level (free): hpc-bridge's own functions, no model, a fresh AppCtx per route.
 
 - **facility route**: attach to the facility's own endpoint (`connect_facility`), then detach (`teardown_endpoint`,
   which on a facility endpoint drops this process's state and nothing else). No SSH.

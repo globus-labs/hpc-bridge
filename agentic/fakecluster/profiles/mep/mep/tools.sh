@@ -20,7 +20,7 @@ mep_tools_install() {
 # before any manager starts: removes the `daemon.pid` that each of these managers' user endpoints left in
 # `<home>/.globus_compute/uep.<manager uuid>.<config hash>/`. A user endpoint is its manager's child in this
 # container, so it died when the container last went down (bin/up.sh's `docker compose up --build` recreates the
-# stack between run_suite runs), but its pid file stayed on the shared /home. globus-compute-endpoint then refuses to
+# stack between suites), but its pid file stayed on the shared /home. globus-compute-endpoint then refuses to
 # start that user endpoint until the file is 3 heartbeats old ("Another instance of this endpoint is running", rc 73),
 # and every fake-MEP cell maps to the same user endpoint: in the 2026-10-16 sweep a cell's first task found it.
 # Removes only pid files, only under <home>, only of the uuids these managers registered (no endpoint.json: it has

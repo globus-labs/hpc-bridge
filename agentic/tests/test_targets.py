@@ -1,14 +1,16 @@
 """Hermetic: the target presets (globus1 | fake) and the prompt token substitution."""
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 
+from agentic.harness import spec
 from agentic.harness.world import targets
-from agentic.tests._support import REPO
+from agentic.tests._support import REPO, SCENARIOS
 
 HERE = Path(__file__).resolve().parent
 
@@ -39,13 +41,15 @@ def test_fill_prompt_substitutes_both_tokens_literally():
     assert out == "Connect to `login` as `fake-1-2`; a code block with {other} braces stays: f'{x}'"
 
 
-def test_cli_prints_shell_assignments_for_run_smoke():
-    r = subprocess.run([sys.executable, "-m", "agentic.harness.world.targets", "fake"], cwd=REPO, capture_output=True, text=True, timeout=30)
-    kv = dict(ln.split("=", 1) for ln in r.stdout.splitlines() if "=" in ln)
-    assert r.returncode == 0 and kv["HPCB_T_SSH_HOST"] == "login" and kv["HPCB_T_NETWORK"] == "hpcb-fake_default"
-    assert kv["HPCB_T_EP_PREFIX"] == "hpc-bridge-fake" and kv["HPCB_T_NODES"] == "2"
-    bad = subprocess.run([sys.executable, "-m", "agentic.harness.world.targets", "moon"], cwd=REPO, capture_output=True, text=True, timeout=30)
-    assert bad.returncode != 0
+def test_the_command_prints_the_pool_keys_default_for_a_shell(tmp_path):
+    def printed(target: str, **env: str) -> subprocess.CompletedProcess:
+        return subprocess.run([sys.executable, "-m", "agentic.harness.world.targets", target], cwd=REPO, env={**os.environ, **env},
+                              capture_output=True, text=True, timeout=30)
+    key = f"{tmp_path}/a key"
+    r = printed("fake", HPCB_FAKE_KEY=key)
+    shell = subprocess.run(["bash", "-c", 'eval "$1"; printf %s "$HPCB_T_KEY_DEFAULT"', "_", r.stdout], capture_output=True, text=True, timeout=10)
+    assert r.returncode == 0 and shell.stdout == key
+    assert printed("moon").returncode != 0
 
 
 def test_every_ssh_scenario_names_the_login_host_by_token():
@@ -78,15 +82,11 @@ def test_fake_profiles_load_and_requires_match(monkeypatch):
     assert targets.meets(None, d.capabilities)[0] and targets.meets({}, d.capabilities)[0]
     with pytest.raises(SystemExit):
         targets.load_profile("no-such-profile")
-    r = subprocess.run([sys.executable, "-m", "agentic.harness.world.targets", "fake"], cwd=REPO, capture_output=True, text=True, timeout=30,
-                       env={**__import__("os").environ, "HPCB_FAKE_PROFILE": "site"})
-    assert "HPCB_T_PROFILE=site" in r.stdout and '"login_nodes":2' in r.stdout
 
 
 def test_login_pin_scenario_requires_two_login_nodes():
-    r = subprocess.run([sys.executable, "-m", "agentic.harness.scenario_knobs", "login_pin_teardown"], cwd=REPO, capture_output=True, text=True, timeout=60)
-    kv = dict(ln.split("=", 1) for ln in r.stdout.splitlines() if "=" in ln)
-    assert kv.get("HPCB_KNOB_TARGETS") == "fake" and '"login_nodes": 2' in kv.get("HPCB_KNOB_REQUIRES", "")
+    pin = spec.load("login_pin_teardown")
+    assert tuple(pin.targets) == ("fake",) and pin.requires == {"login_nodes": 2}
 
 
 def test_only_the_fake_target_has_an_admin_channel(monkeypatch):
@@ -96,12 +96,6 @@ def test_only_the_fake_target_has_an_admin_channel(monkeypatch):
     assert f.admin_argv == ("docker", "exec", "hpcb-fake-slurmctld-1", "bash", "-lc")
     monkeypatch.setenv("HPCB_FAKE_CTLD", "other-ctld")
     assert targets.get("fake").admin_argv[2] == "other-ctld"
-    # the CLI prints it shell-quoted for run_smoke.sh; empty = no channel
-    out = subprocess.run([sys.executable, "-m", "agentic.harness.world.targets", "fake"], cwd=REPO, capture_output=True, text=True, timeout=60,
-                         env={**__import__("os").environ, "HPCB_FAKE_CTLD": "hpcb-fake-slurmctld-1"}).stdout
-    assert "HPCB_T_ADMIN_ARGV='docker exec hpcb-fake-slurmctld-1 bash -lc'" in out
-    out = subprocess.run([sys.executable, "-m", "agentic.harness.world.targets", "globus1"], cwd=REPO, capture_output=True, text=True, timeout=60).stdout
-    assert "HPCB_T_ADMIN_ARGV=\n" in out
 
 
 def test_catalog_capability_says_whether_the_public_registry_is_the_catalog():
@@ -118,13 +112,13 @@ def test_catalog_capability_says_whether_the_public_registry_is_the_catalog():
 
 def test_every_fake_profile_gives_a_cell_an_exchange_and_none_has_to_say_so(monkeypatch):
     # a compute block on a personal route is hpc-bridge's own job, and its commands reach it over an Academy exchange:
-    # every cell gets one (run_smoke.sh)
+    # every cell gets one (cli/cell.py)
     names = sorted(p.parent.name for p in targets.PROFILES_DIR.glob("*/profile.toml"))
     assert len(names) >= 18
     assert {n: targets.load_profile(n)["capabilities"]["exchange"] for n in names} == dict.fromkeys(names, "academy")
     assert [n for n in names if "exchange =" in (targets.PROFILES_DIR / n / "profile.toml").read_text()] == []
     monkeypatch.setenv("HPCB_FAKE_PROFILE", "pbs")
-    assert targets.get("fake").capabilities["exchange"] == "academy"      # what run_smoke.sh reads
+    assert targets.get("fake").capabilities["exchange"] == "academy"      # what the cell reads
     assert "exchange" not in targets.GLOBUS1_CAPABILITIES                 # a real cluster: the hosted exchange, or none
 
 
@@ -141,60 +135,59 @@ def test_list_valued_capabilities_are_membership_tests():
     assert not targets.meets(req, default)[0] and not targets.meets(req, pbs)[0]
 
 
-# --- run_smoke.sh: which profile the RUNNING fake stack has (review of 975b709) ----------------------------------------
+# ---- what a scenario asks of the cluster, and which profiles have it -----------------------------------------------------
 
-_DOCKER_STUB = r'''#!/usr/bin/env python3
-"""A stand-in `docker`: `ps -q --filter label=k=v …` lists the table's containers carrying EVERY label filter (docker
-ANDs label filters), in table order; `inspect … <id>` prints that container's /etc/hpcb/profile mount source."""
-import json, os, sys
-table = json.load(open(os.environ["DOCKER_TABLE"]))
-args = sys.argv[1:]
-if args[:1] == ["ps"]:
-    want = [args[i + 1].removeprefix("label=") for i, a in enumerate(args) if a == "--filter"]
-    for c in table:
-        if all(c["labels"].get(w.split("=", 1)[0]) == w.split("=", 1)[1] for w in want):
-            print(c["id"])
-elif args[:1] == ["inspect"]:
-    print(next(c["profile"] for c in table if c["id"] == args[-1]))
-'''
+# The scripted batch, stop and spend cells whose graders read the session's block off Slurm or PBS.
+_BLOCK_OF_OUR_OWN = ("batch_abort_midrun", "batch_big_output", "batch_block_reaped_midrun", "batch_pilot_proposal",
+                     "batch_restart_resume", "batch_rows_overlap", "envelope_ceiling_sums", "restart_cold_stop",
+                     "stop_asks_every_kind")
 
 
-def _running_profile(tmp_path, table, project=None):
-    """Run run_smoke.sh's running_fake_profile() against the stub, with `table` as the docker host's containers."""
-    import json
-    import os
-    import re
-    script = (HERE.parent / "run_smoke.sh").read_text()
-    fn = re.search(r"^running_fake_profile\(\) \{.*?\n\}\n", script, re.S | re.M)
-    assert fn, "run_smoke.sh lost running_fake_profile()"
-    bin_ = tmp_path / "bin"
-    bin_.mkdir(exist_ok=True)
-    (bin_ / "docker").write_text(_DOCKER_STUB)
-    (bin_ / "docker").chmod(0o755)
-    (tmp_path / "table.json").write_text(json.dumps(table))
-    env = {"PATH": f"{bin_}:{os.environ['PATH']}", "DOCKER_TABLE": str(tmp_path / "table.json")}
-    if project:
-        env["HPCB_FAKE_PROJECT"] = project
-    r = subprocess.run(["bash", "-c", fn.group(0) + "running_fake_profile"], capture_output=True, text=True, env=env,
-                       timeout=30)
-    return r.stdout.strip()
+@pytest.mark.parametrize("cell", _BLOCK_OF_OUR_OWN)
+def test_the_session_s_own_block_is_proven_on_slurm_and_on_pbs(cell):
+    needs = spec.load(cell).requires
+    for profile in ("default", "pbs", "stewards", "stewards_pbs"):
+        caps = targets.load_profile(profile)["capabilities"]
+        assert caps["exchange"] == "academy" and targets.meets(needs, caps) == (True, ""), profile
 
 
-_PROJECT = "com.docker.compose.project"
-_ONEOFF = "com.docker.compose.oneoff"
+@pytest.mark.parametrize("cell", ["repl_core_scripted", "repl_two_nodes_scripted"])
+def test_the_scripted_repl_runs_on_slurm_and_on_pbs(cell):
+    needs = spec.load(cell).requires
+    for profile in ("default", "pbs", "stewards", "stewards_pbs"):
+        assert targets.meets(needs, targets.load_profile(profile)["capabilities"]) == (True, ""), profile
+    one_node = {**targets.load_profile("stewards")["capabilities"], "nodes": 1}
+    assert targets.meets(needs, one_node)[0] is (cell == "repl_core_scripted")
 
 
-def test_the_running_profile_is_read_off_the_stacks_own_service_containers(tmp_path):
-    # live 2026-10-14: a one-off `docker run` of the compose-built hpcb-fake image inherited the IMAGE's project label,
-    # was listed first (newest), and run_smoke refused live cells: "the fake cluster is up with profile 'm-totp'".
-    # Compose sets oneoff=False itself on the service containers it creates — never on an image, so never inherited.
-    table = [
-        {"id": "stray", "labels": {_PROJECT: "hpcb-fake"}, "profile": "/repo/.merged/m-totp"},          # docker run
-        {"id": "run1", "labels": {_PROJECT: "hpcb-fake", _ONEOFF: "True"}, "profile": "/repo/.merged/totp"},  # compose run
-        {"id": "login", "labels": {_PROJECT: "hpcb-fake", _ONEOFF: "False"}, "profile": "/repo/.merged/mep"},
-        {"id": "ctld", "labels": {_PROJECT: "hpcb-fake", _ONEOFF: "False"}, "profile": "/repo/.merged/mep"},  # every role
-        {"id": "pbs", "labels": {_PROJECT: "hpcb-pbs", _ONEOFF: "False"}, "profile": "/repo/.merged/pbs"},
-    ]
-    assert _running_profile(tmp_path, table) == "mep"                      # one line, though every role mounts it
-    assert _running_profile(tmp_path, table, project="hpcb-pbs") == "pbs"   # HPCB_FAKE_PROJECT names the stack
-    assert _running_profile(tmp_path, table[:2]) == ""                      # no stack up: nothing to compare against
+@pytest.mark.parametrize(("cell", "profile"), [("reap_replaced_block", "mep"),
+                                               ("steward_block_idles_out", "stewards_pbs_mep")])
+def test_a_cell_about_a_facility_endpoint_s_block_runs_on_one(cell, profile):
+    """What each proves is a facility endpoint's alone: a block the facility replaces by itself, and a steward beside
+    the facility's own worker. A personal route's profile does not take it."""
+    needs = spec.load(cell).requires
+    assert targets.meets(needs, targets.load_profile(profile)["capabilities"]) == (True, "")
+    for personal in ("default", "stewards", "pbs", "stewards_pbs"):
+        assert not targets.meets(needs, targets.load_profile(personal)["capabilities"])[0], personal
+
+
+def test_the_scenario_that_makes_ssh_fail_runs_alone_and_waits_for_no_node():
+    s = spec.load("no_ssh_access")
+    assert s.serial is True and s.cooldown_s == 660 and s.needs_nodes == 0   # a lock of its own, and fail2ban's window
+    assert not any(spec.load(cell).serial for cell in ("happy_path", "gated_provision"))
+
+
+def test_only_the_unknown_host_key_scenario_starts_with_a_cold_known_hosts():
+    # every other SSH scenario models a RETURNING user whose own ssh already trusts the cluster (run.py pre-trusts
+    # the key through the harness channel); the first block-tier run after #75 failed 5/5 on UNKNOWN HOST KEY
+    names = [p.stem for p in SCENARIOS.glob("*.py") if not p.stem.startswith("_")]
+    assert [n for n in names if not spec.load(n).trust_host_key] == ["unknown_host_key"]
+
+
+def test_saturation_node_need_follows_the_target():
+    # it reads the count as it is imported: a program of its own for each
+    ask = "from agentic.harness import spec; print(spec.load('saturation').needs_nodes)"
+    for nodes in ("2", "5"):
+        r = subprocess.run([sys.executable, "-c", ask], cwd=REPO, env={**os.environ, "HPCB_TARGET_NODES": nodes},
+                           capture_output=True, text=True, timeout=60)
+        assert r.stdout.strip() == nodes, r.stderr

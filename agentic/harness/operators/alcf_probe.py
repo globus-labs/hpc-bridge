@@ -1,4 +1,4 @@
-"""Is the ALCF model endpoint answering? One tiny chat completion before run_smoke.sh launches a free operator's cell.
+"""Is the ALCF model endpoint answering? One tiny chat completion before cli/cell.py launches a free operator's cell.
 
 ALCF's Sophia endpoint was intermittently slow on 2026-10-14/15: its STREAMING path answered HTTP 200 carrying
 `StreamingTimeoutError` (code 504, "No data received from compute endpoint after 30 seconds") while plain requests

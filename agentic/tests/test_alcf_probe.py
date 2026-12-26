@@ -1,25 +1,20 @@
-"""Hermetic: the ALCF probe run_smoke.sh runs before a free operator's cell (alcf_probe.py) — no network: the HTTP layer,
-the clock and the sleep are stubbed — and run_smoke.sh's wiring of it (stub `uv` and `docker` on PATH)."""
+"""Hermetic: the ALCF probe a free operator's cell runs first (alcf_probe.py) — no network: the HTTP layer, the clock and
+the sleep are stubbed. What the cell does with its answer: test_cell.py."""
 from __future__ import annotations
 
 import http.client
 import http.server
 import io
 import json
-import os
-import shutil
 import socket
-import subprocess
 import threading
 import urllib.error
-from pathlib import Path
 
 import pytest
 
 from agentic.harness.infra import INFRA_RC, PREFLIGHT_ROW
 from agentic.harness.operators import alcf_probe
 
-HERE = Path(__file__).resolve().parent
 SECRET = "alcf-" + "s3cr3t" * 6   # a stand-in bearer: it must never be printed, written or put in argv
 BASE = "https://inference.example/v1"
 
@@ -316,87 +311,3 @@ def test_the_reviews_server_probes(local_srv, tmp_path, capsys, mode, flag, rc, 
     assert got == rc, out.out
     assert bool(files) == bundle
     assert SECRET not in out.out + out.err + files   # an echoed bearer never leaks
-
-
-# ---- run_smoke.sh's wiring: probe before a free operator's cell, exit 4 without launching it -------------------------
-
-def _smoke_tree(tmp_path):
-    """A copy of run_smoke.sh beside the real harness and scenarios (no agentic/.env), and stub `uv` / `docker`."""
-    root = tmp_path / "repo"
-    (root / "agentic" / "runs").mkdir(parents=True)
-    shutil.copy(HERE.parent / "run_smoke.sh", root / "agentic" / "run_smoke.sh")
-    (root / "agentic" / "__init__.py").touch()
-    (root / "agentic" / "harness").symlink_to(HERE.parent / "harness")
-    (root / "agentic" / "scenarios").symlink_to(HERE.parent / "scenarios")
-    stub = tmp_path / "bin"
-    stub.mkdir()
-    (stub / "uv").write_text('#!/usr/bin/env bash\nprintf "%s\\n" "$@" > "$STUB_DIR/uv.args"\n'
-                             'env > "$STUB_DIR/uv.env"\nexit "${STUB_UV_RC:-0}"\n')
-    (stub / "docker").write_text('#!/usr/bin/env bash\necho "$*" >> "$STUB_DIR/docker.calls"\n'
-                                 'case "$1 $2" in "image inspect") echo sha256:stub ;; esac\nexit 0\n')
-    for f in ("uv", "docker"):
-        (stub / f).chmod(0o755)
-    key = tmp_path / "key"
-    key.write_text("not a key\n")
-    return root, stub, key
-
-
-def _smoke(tmp_path, operator, uv_rc=0, **extra):
-    root, stub, key = _smoke_tree(tmp_path)
-    env = {k: v for k, v in os.environ.items()
-           if not k.startswith(("HPCB_", "HPC_BRIDGE_", "ALCF_", "CLAUDE_CODE", "ANTHROPIC"))}
-    env.update(PATH=f"{stub}:{env['PATH']}", STUB_DIR=str(tmp_path), STUB_UV_RC=str(uv_rc), HPCB_OPERATOR=operator,
-               HPCB_TARGET="globus1", HPCB_TEST_SSH_KEY=str(key), HPCB_SKIP_BUILD="1", HPCB_RUNID="r1",
-               ALCF_INFERENCE_TOKEN=SECRET, **extra)
-    r = subprocess.run(["bash", str(root / "agentic" / "run_smoke.sh"), "happy_path"], env=env, capture_output=True,
-                       text=True, timeout=120)
-    uv_args = (tmp_path / "uv.args").read_text().split("\n") if (tmp_path / "uv.args").exists() else None
-    docker = (tmp_path / "docker.calls").read_text() if (tmp_path / "docker.calls").exists() else ""
-    return r, uv_args, docker
-
-
-def test_run_smoke_probes_a_streaming_operator_and_exits_infra_without_launching(tmp_path):
-    r, uv_args, docker = _smoke(tmp_path, "pi", uv_rc=4, HPCB_ALCF_WAIT_S="7")
-    assert r.returncode == 4, r.stdout + r.stderr
-    assert uv_args and uv_args[uv_args.index("python") + 1:][:2] == ["-m", "agentic.harness.operators.alcf_probe"]
-    assert "--stream" in uv_args and uv_args[uv_args.index("--wait-s") + 1] == "7"
-    assert uv_args[uv_args.index("--operator") + 1] == "pi" and uv_args[uv_args.index("--scenario") + 1] == "happy_path"
-    assert SECRET not in "\n".join(uv_args) and f"ALCF_INFERENCE_TOKEN={SECRET}" in (tmp_path / "uv.env").read_text()
-    assert " run " not in f" {docker} "   # the cell was not launched
-
-
-def test_run_smoke_launches_after_a_healthy_probe_and_a_plain_probe_for_codex(tmp_path):
-    r, uv_args, docker = _smoke(tmp_path, "codex", uv_rc=0)
-    assert r.returncode == 0, r.stdout + r.stderr
-    assert "--no-stream" in uv_args and uv_args[uv_args.index("--wait-s") + 1] == "0"   # default: probe once
-    assert "run --rm" in docker
-
-
-def test_run_smoke_launches_anyway_when_the_probe_cannot_run(tmp_path):
-    r, _, docker = _smoke(tmp_path, "hermes21", uv_rc=1)
-    assert r.returncode == 0 and "the ALCF probe could not run (rc=1)" in r.stdout and "run --rm" in docker
-
-
-@pytest.mark.parametrize("operator", ["hermes", "claude-acp", "pii"])
-def test_run_smoke_refuses_an_operator_it_does_not_know(tmp_path, operator):
-    """A retired or mistyped HPCB_OPERATOR never reached the jail, which then drove the cell with its default: Claude, on
-    the maintainer's subscription. Refused before anything is asked or launched."""
-    r, uv_args, docker = _smoke(tmp_path, operator, CLAUDE_CODE_OAUTH_TOKEN="sk-ant-oat01-" + "x" * 20)
-    assert r.returncode == 2 and f"RESULT: SETUP FAILED — unknown operator '{operator}'" in r.stdout, r.stdout + r.stderr
-    assert uv_args is None and not docker
-
-
-def test_run_smoke_hands_a_free_operator_the_benchmark_scoring_and_the_route_to_a_tunnel(tmp_path):
-    _, _, docker = _smoke(tmp_path, "codex", HPCB_BENCHMARK_MODE="1", HPCB_ALCF_BASE_URL="http://host.docker.internal:1/v1")
-    assert "-e HPCB_BENCHMARK_MODE" in docker and "--add-host=host.docker.internal:host-gateway" in docker
-
-
-def test_run_smoke_does_not_probe_for_the_claude_operator(tmp_path):
-    r, uv_args, docker = _smoke(tmp_path, "claude", CLAUDE_CODE_OAUTH_TOKEN="sk-ant-oat01-" + "x" * 20)
-    assert r.returncode == 0, r.stdout + r.stderr
-    assert uv_args is None and "run --rm" in docker
-
-
-def test_run_smoke_refuses_the_cell_when_the_probe_says_setup_failed(tmp_path):
-    r, uv_args, docker = _smoke(tmp_path, "pi", uv_rc=2)
-    assert r.returncode == 2 and uv_args and " run " not in f" {docker} "   # SETUP FAILED: not launched, not "anyway"

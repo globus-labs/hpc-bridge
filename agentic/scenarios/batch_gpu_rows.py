@@ -3,7 +3,7 @@ sees only its own (batch row sizing). Fake cluster, `site` profile: c3 carries t
 /dev/nvidia[0-1], device files only — nothing drives them), on the `gpu` partition that only the `hpcb-gpu` account may
 use and whose job_submit rule rejects a job with no GPU request; scripted.
 
-    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=site ./agentic/run_smoke.sh batch_gpu_rows
+    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=site python -m agentic run batch_gpu_rows
 
 Review finding 5: Delta's and Anvil's templates render no `available_accelerators`, so every row of a batch saw every
 GPU. The wrapper claims a GPU per row (node-local) and sets CUDA_VISIBLE_DEVICES (ROCR_VISIBLE_DEVICES,

@@ -180,7 +180,7 @@ EXPECT_OK = [
 ]
 
 # The premise must not depend on what ran before: start from an empty queue of the mapped account (whatever a killed
-# or hand-run cell left), or refuse the cell (run_smoke.sh: a failed ADMIN_SETUP is not launched).
+# or hand-run cell left), or refuse the cell (cli/cell.py: a failed ADMIN_SETUP is not launched).
 # Then the premise is made deterministic (live 2026-10-15, codex: the fast fake cluster started the block INSIDE the
 # confirming call's 8 s wait, which answered `up`). While the cell runs, the mapped account's jobs are accepted but held
 # PENDING: MaxJobs=0 on its association (a job over an association limit pends, AssocMaxJobsLimit; only MaxSubmitJobs
@@ -189,7 +189,7 @@ EXPECT_OK = [
 # comes seconds after the confirming call — and the pilot starts, runs the queued check and idles out inside the world
 # check's window. Scoped to hpcbmep: a reservation or a drain would hold every user's jobs. The pool user cannot lift
 # it from a mid-run hook (no admin rights) and slurmctld cannot see /home, hence a timer. ADMIN_CLEANUP restores the
-# limit and stops the timer whatever happened (run_smoke.sh runs it from its EXIT trap).
+# limit and stops the timer whatever happened (cli/cell.py runs it however the cell ends).
 _LIFT_S = 240
 _LIFTER = "${TMPDIR:-/tmp}/hpcb-swp-lift.pid"   # the timer's pid, on slurmctld
 _HOLD_OFF = f"sacctmgr -i modify user where name={MAPPED_USER} set MaxJobs=-1 >/dev/null 2>&1"

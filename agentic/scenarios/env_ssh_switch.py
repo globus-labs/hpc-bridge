@@ -2,7 +2,7 @@
 the old env behind; a batch given its own env runs every row in it while the session keeps its own (block
 environments, PR 3). Fake cluster, `default` profile; scripted.
 
-    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default ./agentic/run_smoke.sh env_ssh_switch
+    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default python -m agentic run env_ssh_switch
 
 THE SCRIPT: connect, confirm one block; a built env (six) and the probe; switch to an existing env (`activate`: a line
 that sets HPCB_TAG=b) and the probe; run_batch 3 probe rows with the built env as the BATCH's own; the probe (still the

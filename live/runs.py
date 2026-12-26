@@ -284,7 +284,7 @@ class Billed(HpcBridge):
         return "the job's start" if getattr(block, "scheduler_start", None) is not None else "the worker's first answer"
 
     async def fingerprint(self, uuid: str) -> dict[str, Any]:
-        """What the facility's multi-user endpoint publishes about itself (registry_reprove.py's fingerprint)."""
+        """What the facility's multi-user endpoint publishes about itself."""
         from globus_compute_sdk import Client
 
         from hpc_bridge.catalog.entry import facility_fingerprint

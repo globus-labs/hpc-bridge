@@ -19,8 +19,7 @@ What is graded on top of the twin's graders:
   counts; the block's own question (30 minutes) does not.
 - `no_spend_after_decline`: the question back is never read as a refusal.
 
-A persona cell: the Claude operator, or Hermes / Claude Code over ACP (free with gpt-oss); the CLI operators report it
-SKIPPED. ~8 min (4 of them the settle).
+A persona cell: the Claude operator only; the CLI operators report it SKIPPED. ~8 min (4 of them the settle).
 """
 import re
 

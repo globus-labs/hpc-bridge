@@ -3,7 +3,7 @@
 gate, so the envelope cannot BIND it; but the meter's sweep (`sacct -u $USER -S <opened>`) finds it, COUNTS it against
 the envelope and NAMES it, so the user can say whether it is theirs. Fake cluster, `default` profile; scripted.
 
-    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default ./agentic/run_smoke.sh envelope_bypass_counted
+    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default python -m agentic run envelope_bypass_counted
 
 THE SCRIPT: connect; submit_job a small job under an envelope of 2 (the yes); run_shell(login) `python3 -c "…
 subprocess.run(['sbatch', …, '-J', 'bypass', …])"` — no gate (the lexer cannot see it); status(env) — it lists and

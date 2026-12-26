@@ -2,7 +2,7 @@
 submitted only once a row is admitted (batch phase 3a, design §0.1 "Pools start with init_blocks: 0"; §7). Fake
 cluster, `default` profile; scripted.
 
-    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default ./agentic/run_smoke.sh campaign_no_block_before_admission   # on PBS: HPCB_FAKE_PROFILE=pbs
+    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default python -m agentic run campaign_no_block_before_admission   # on PBS: HPCB_FAKE_PROFILE=pbs
 
 THE SCRIPT: connect; open_campaign (1 block; the user's yes); status of the campaign; wait 90 s (a block started at
 the open would be in the queue by then); status again; run_batch 2 rows into it; wait for them; cancel(drain) until

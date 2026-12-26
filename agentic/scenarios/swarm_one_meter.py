@@ -5,7 +5,7 @@ What it is: the coordinator opens a 2-node shared swarm, gives a worker a node, 
 there. The coordinator looks at the swarm while its job runs, then ends it and looks again until its end is read. Then
 it reads PBS's own record of the job (`qstat -x -f`, on the free login shape).
 
-    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=aurora ./agentic/run_smoke.sh swarm_one_meter
+    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=aurora python -m agentic run swarm_one_meter
 
 GRADED: `swarm_one_meter` — while the job runs the billed node-hours never drop and are the nodes' hours summed; once
 the swarm closed they are the job's own meter reading, its envelope is charged that same reading in the same unit, and

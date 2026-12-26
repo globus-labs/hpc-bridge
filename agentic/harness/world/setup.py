@@ -58,7 +58,7 @@ def signin_cmds(scen: ScenarioSpec) -> dict[str, Any]:
 
 
 def capabilities() -> dict:
-    """The target cluster's capabilities (HPCB_TARGET_CAPS, JSON from targets.py via run_smoke.sh)."""
+    """The target cluster's capabilities (HPCB_TARGET_CAPS, JSON from targets.py via cli/cell.py)."""
     try:
         caps: dict = json.loads(os.environ.get("HPCB_TARGET_CAPS") or "{}")
         return caps
@@ -95,7 +95,7 @@ def login_hosts() -> list[str]:
 
 
 # The fake cluster's NETWORK TOPOLOGY (harness/world/topology.py): where the jail sits relative to the cluster. Its plan rides
-# in as JSON (run_smoke.sh); `install_topology` writes the user's ssh config (the alias, all the product is told) and
+# in as JSON (cli/cell.py); `install_topology` writes the user's ssh config (the alias, all the product is told) and
 # the harness' own (`ssh -F`: the alias and a way to each login node), before anything connects. None: in_network or no
 # topology — the world channel's ssh is as it always was.
 _HARNESS_SSH_CONFIG: str | None = None

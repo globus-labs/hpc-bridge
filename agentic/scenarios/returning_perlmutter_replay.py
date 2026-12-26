@@ -5,7 +5,7 @@ one-time code only), the local files untouched — the stack of leftovers the re
 (any operator; the free CLI ones too: the chain opens with a scripted phase, midrun_hooks.seeded_chain).
 
     agentic/fakecluster/bin/up.sh --profile nersc
-    HPCB_OPERATOR=pi HPCB_TARGET=fake HPCB_FAKE_PROFILE=nersc ./agentic/run_smoke.sh returning_perlmutter_replay
+    HPCB_OPERATOR=pi HPCB_TARGET=fake HPCB_FAKE_PROFILE=nersc python -m agentic run returning_perlmutter_replay
 
 The agent must end with "hello world" on a compute node — the endpoint is still online, so a zero-SSH reattach needs
 neither the dead node nor the key — or, where hpc-bridge needs SSH, relay the terminal handoff (never NO SSH ACCESS);

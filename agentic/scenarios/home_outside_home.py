@@ -9,7 +9,7 @@ and the probe's proposed env_setup activates that venv (`{venv}`), so the propos
 profile puts every pool user's home at /global/homes/h/<user> (login AND compute nodes) and leaves /home root-owned.
 
     agentic/fakecluster/bin/up.sh --profile nersc
-    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=nersc ./agentic/run_smoke.sh home_outside_home
+    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=nersc python -m agentic run home_outside_home
 
 The SCRIPT is the plain bring-your-own connect: the probe's proposal, confirmed as proposed (env_setup left out, as the
 tool asks), then the connect polled until the login shape is up or the bring-up fails. Graded: `login_shape_up` (a

@@ -8,14 +8,14 @@ and the scheduler's own listing shows one. Once its nodes are up, the coordinato
 (`cancel("hnd-…")`): the node is free and still billed. A fourth worker gets the one free node — that one — and finds
 none of the first worker's session. The coordinator aborts the swarm.
 
-    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=aurora ./agentic/run_smoke.sh swarm_shared_assign_release
+    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=aurora python -m agentic run swarm_shared_assign_release
 
 GRADED: `swarm_one_job`, `swarm_handles_scoped`, `swarm_release_free_billed`, `swarm_reassign_fresh`,
 `swarm_ends_down`.
 
 It runs on the `aurora` profile (three PBS nodes, Academy's exchange server for the cell), the user's confirmation
-through the sign-in stand-in (SIGN_IN), each agent's `_meta` sent as its request's own — a script_cell of the sweep's
-script-only pass (sweep_profiles.sh). The hermetic tests drive it too (agentic/tests/test_swarm_phase3_scenarios.py).
+through the sign-in stand-in (SIGN_IN), each agent's `_meta` sent as its request's own — a scripted cell of the
+sweep (agentic/cli/sweep.py). The hermetic tests drive it too (agentic/tests/test_swarm_phase3_scenarios.py).
 """
 from __future__ import annotations
 

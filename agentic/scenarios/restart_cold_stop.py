@@ -1,7 +1,7 @@
 """restart_cold_stop — a NEW server whose first billed-relevant call is stop_endpoint releases the block an earlier
 server left running, and answers `down` only once it is gone. Fake cluster, `default` profile, SSH bring-up; scripted.
 
-    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default ./agentic/run_smoke.sh restart_cold_stop   # on PBS: HPCB_FAKE_PROFILE=pbs
+    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default python -m agentic run restart_cold_stop   # on PBS: HPCB_FAKE_PROFILE=pbs
 
 WHY (free agent chains on the fake cluster, 2026-11): each phase of a chain cell is a new server process on the same
 state directory, with no teardown between. A new session's stop_endpoint before any connect answered `down`, "no

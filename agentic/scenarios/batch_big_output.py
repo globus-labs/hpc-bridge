@@ -3,7 +3,7 @@
 row completes with no MaxResultSizeExceeded (batch phase 1, design §4 "The wrapper", review finding 10). Fake cluster, `default` profile;
 scripted.
 
-    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default ./agentic/run_smoke.sh batch_big_output   # on PBS: HPCB_FAKE_PROFILE=pbs
+    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default python -m agentic run batch_big_output   # on PBS: HPCB_FAKE_PROFILE=pbs
 
 THE SCRIPT: connect, confirm one block, run_batch 3 rows; row 1 prints 12 MB of `x` then a last line, the others one
 line; collect and stop.

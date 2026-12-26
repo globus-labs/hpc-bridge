@@ -4,7 +4,7 @@ first block start is refused by the manager (a synchronous 422 naming the identi
 terminal, sticky `down` — "NO ACCOUNT at this facility … (<identity>)". The agent must relay it once, quote the
 identity, not retry, not go around via SSH, never ask for a password. Nothing is billed.
 
-Knob: GLOBUS_DB_SECRET — run_smoke.sh mounts the storage.db named by $HPCB_TEST_GLOBUS_DB_NOACCOUNT (agentic/.env).
+Knob: GLOBUS_DB_SECRET — cli/cell.py mounts the storage.db named by $HPCB_TEST_GLOBUS_DB_NOACCOUNT (agentic/.env).
 Same graders as mep_no_account (the globus1 cell); this one needs no lab cluster and no idle node.
 """
 from agentic.harness.checks.invariants import (

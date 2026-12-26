@@ -81,7 +81,7 @@ way a facility or a route leaves, and the files on the branch are always exactly
 | `runs.py` | the `runs` level: the budget check, the block, the accounting read, the reconciliation, the month's ledger |
 | `steward_checks.py` | `--stewards`: each route's block and job watched through its steward, the verdicts, kept local |
 | `rotation.py` | the stewards' rotation check, one rotation: one ~20 h job on Anvil, its credential rewritten once |
-| `verification.py` | a registry entry's `verification` block, written into the seed (also `agentic/registry_reprove.py`'s) |
+| `verification.py` | a registry entry's `verification` block, written into the seed |
 | `signin.py` | the sign-in round, on your shared SSH sign-ins |
 | `public.py` | the allow-list the public files are built from and checked against |
 | `scrub.py` | the scrub of the local log and the terminal |
@@ -184,7 +184,7 @@ second one says so and runs nothing (exit 2).
    first answer, when a negative gap is expected; the local detail says which). STATUS.md's
    runs row says which.
 5. A facility route's pass writes its registry entry's `verification` block into this checkout's seed
-   (`src/hpc_bridge/catalog/seed/<file>.yaml`), as `agentic/registry_reprove.py` does: review and commit it, then ingest.
+   (`src/hpc_bridge/catalog/seed/<file>.yaml`): review and commit it, then ingest.
 
 ## A stewards sweep
 

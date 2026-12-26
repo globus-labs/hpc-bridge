@@ -3,7 +3,7 @@ after 5 results: the rows in flight are settled `lost` on evidence, the backlog 
 naming the reap (batch phase 1, design §4 "Settling pending tasks", §10). Fake cluster, `default` profile; scripted
 (the polling hook would serve an agent operator too).
 
-    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default ./agentic/run_smoke.sh batch_block_reaped_midrun   # on PBS: HPCB_FAKE_PROFILE=pbs
+    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default python -m agentic run batch_block_reaped_midrun   # on PBS: HPCB_FAKE_PROFILE=pbs
 
 THE REAP is a POLLING mid-run hook (midrun_hooks `poll`): armed by the run_batch result, it counts the rows' rc files in
 the results directory every 3 s and, at 5, cancels the session's block, found by its job's name (`hpcb-job-<…>`).

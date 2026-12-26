@@ -1,6 +1,6 @@
 """Hermetic: the steward cells' harness work (vault `Planned/Stewards.md` §11 "Fake cluster") — the `stewards` and
 `stewards_pbs` profiles, the cells on them (wiring, the sweep), what they need of the harness (HPC_BRIDGE_STEWARDS from
-the profile, node_actions' queue / compute-node / exchange actions, run_smoke.sh's mounted code), and their graders and
+the profile, node_actions' queue / compute-node / exchange actions, the mounted code), and their graders and
 world checks (agentic/harness/checks/steward_checks.py) on synthetic traces whose steward sentences are the PRODUCT's own
 (hpc_bridge.stewards.words) and on a real ledger (hpc_bridge.ledger). No cluster, no exchange, no Globus."""
 from __future__ import annotations
@@ -13,14 +13,14 @@ from pathlib import Path
 
 import pytest
 
+from agentic.cli.sweep import EXCLUDED, SCHEDULE
+from agentic.harness import spec
 from agentic.harness.checks import steward_checks as sw
 from agentic.harness.checks.invariants import Result, ToolCall, Trace, check_all
 from agentic.harness.operators import cli_runner
 from agentic.harness.spec import ScenarioSpec
 from agentic.harness.world import node_actions, setup, targets
-from agentic.tests._support import SWEEP, _excluded, _sweep
-
-HERE = Path(__file__).resolve().parent
+from agentic.tests._support import _sweep
 
 JOB_CELLS = ("steward_job_exit", "steward_job_cancel", "steward_job_walltime", "steward_no_exchange",
              "steward_node_lost")
@@ -30,17 +30,10 @@ JOB, NATIVE, BOX = "job-0123456789ab", "41", "5f0c2d6e-0000-4000-8000-0000000000
 AGENT = "0b1d3c4e-1111-4222-8333-444455556666"
 EID = "3a4b5c6d-7e8f-4a0b-9c1d-2e3f4a5b6c7d"
 T = 1797262000.0
-REPO = HERE.parents[1]
 
 
 def _caps(profile: str) -> dict:
     return targets.load_profile(profile)["capabilities"]
-
-
-def _script_only(profile: str) -> list[str]:
-    import re
-    m = re.search(rf'^\s+{profile}\) echo "([\w ]+)" ;;', SWEEP.read_text(), re.M)
-    return m.group(1).split() if m else []
 
 
 def _mod(name: str):
@@ -71,8 +64,8 @@ def test_a_facility_steward_cell_is_scripted_on_its_profile_alone(cell):
                                                                                     _caps("stewards_pbs_mep"))
     for other in ("pbs_mep", "stewards", "stewards_pbs", "mep", "pbs", "default"):   # no MEP, or no stewards
         assert not targets.meets(mod.REQUIRES, _caps(other))[0], other
-    assert _script_only("stewards_pbs_mep") == list(FACILITY_CELLS)
-    assert "a script_cell on `stewards_pbs_mep`" in _excluded()[cell]
+    assert SCHEDULE["stewards_pbs_mep"].scripted == FACILITY_CELLS
+    assert "a scripted cell on `stewards_pbs_mep`" in EXCLUDED[cell]
     provided = {r.name for r in check_all(Trace([]))} | {fn(Trace([])).name for fn in getattr(mod, "EXTRA_INVARIANTS", [])}
     assert set(mod.EXPECT_OK) <= provided and "steward_evidence_first_hand" in mod.EXPECT_OK
     assert callable(mod.SCRIPT) and mod.WARM_BLOCK_USER == mod.SERIAL == mod.MAPPED_USER
@@ -119,8 +112,8 @@ def test_each_steward_cell_is_scripted_on_its_profiles_alone(cell):
     assert targets.meets(mod.REQUIRES, _caps("stewards_pbs"))[0]
     for other in ("default", "pbs", "aurora", "site"):                 # no stewards: never there
         assert not targets.meets(mod.REQUIRES, _caps(other))[0], other
-    assert cell in _script_only("stewards") and cell in _script_only("stewards_pbs")
-    assert "a script_cell on `stewards`" in _excluded()[cell]
+    assert cell in SCHEDULE["stewards"].scripted and cell in SCHEDULE["stewards_pbs"].scripted
+    assert "a scripted cell on `stewards`" in EXCLUDED[cell]
     provided = {r.name for r in check_all(Trace([]))} | {fn(Trace([])).name for fn in mod.EXTRA_INVARIANTS}
     assert set(mod.EXPECT_OK) <= provided, set(mod.EXPECT_OK) - provided
     assert "steward_evidence_first_hand" in mod.EXPECT_OK               # the universal steward invariant gates here
@@ -138,15 +131,14 @@ def test_the_chaos_cells_ask_for_node_actions():
 def test_the_sweep_boots_each_steward_profile_once_and_runs_its_cells_under_the_script_operator(tmp_path):
     r, calls, summary, _ = _sweep(tmp_path, "--operators", "pi", "--profiles", "stewards,stewards_pbs")
     assert r.returncode == 0, r.stdout + r.stderr
-    assert not [c for c in calls if c["tool"] == "run_suite"]
-    scripted = [(c["argv"], c["profile"], c["operator"]) for c in calls if c["tool"] == "run_smoke"]
+    assert not [c for c in calls if c["tool"] == "suite"]
+    scripted = [(c["argv"], c["profile"], c["operator"]) for c in calls if c["tool"] == "cell"]
     assert scripted == ([(c, "stewards", "script") for c in (*JOB_CELLS, *STEP6_CELLS)]
                         + [(c, "stewards_pbs", "script") for c in JOB_CELLS])
     assert [(c["tool"], c["argv"]) for c in calls if c["tool"] in ("up.sh", "down.sh")] == [
         ("up.sh", "--profile stewards"), ("down.sh", "--profile stewards --wipe"),
         ("up.sh", "--profile stewards_pbs"), ("down.sh", "--profile stewards_pbs --wipe")]
     assert "    [script] steward_node_lost (script) — RESULT: OK" in summary
-    assert "stewards,stewards_pbs" in SWEEP.read_text()                # in the default profile list
 
 
 # ---- what the cells need of the harness ---------------------------------------------------------------------------------
@@ -217,17 +209,9 @@ def test_compute_and_exchange_actions_kill_and_start_a_node_and_stop_the_cells_e
     assert rc == 2 and "node_kill" in out and "exchange_off" in out
 
 
-def test_run_smoke_hands_the_exchange_to_node_actions_and_can_mount_this_checkout_offline():
-    text = (REPO / "agentic" / "run_smoke.sh").read_text()
-    assert '${EXCHANGE:+--exchange "$EXCHANGE"}' in text
-    assert text.index('EXCHANGE="hpcb-exchange-$RUNID"') < text.index("node_actions.py")   # the exchange is up first
-    assert 'if [ "${HPCB_JAIL_CODE:-}" = mount ]; then' in text
-    mount = text.split('if [ "${HPCB_JAIL_CODE:-}" = mount ]; then', 1)[1].split("fi", 1)[0]
-    for d in ("src", "skills", "agentic/__init__.py", "agentic/entrypoint.sh", "agentic/harness", "agentic/scenarios"):
-        assert f" {d}" in mount
-    assert "-e PYTHONPATH=/work/hpc-bridge" in mount   # an image built before the package has the harness's old folder there
-    assert "-e UV_OFFLINE=1 -e UV_NO_SYNC=1" in text
-    # …and the server's `uv run` gets them (the script operator's server env is the passthrough only)
+def test_the_servers_uv_run_stays_offline_when_the_cell_does():
+    # a cell on mounted code sets both (HPCB_JAIL_CODE=mount, test_cell.py); the script operator's server env is the
+    # passthrough only
     assert cli_runner._server_env_names({"UV_NO_SYNC": "1", "UV_OFFLINE": "1", "HOME": "/h"}) == [
         "HOME", "UV_NO_SYNC", "UV_OFFLINE"]
     assert "UV_NO_SYNC" not in cli_runner._server_env_names({"HOME": "/h"})
@@ -448,8 +432,8 @@ def test_the_step6_cells_are_scripted_on_stewards_alone(cell):
     assert targets.meets(mod.REQUIRES, _caps("stewards"))[0], targets.meets(mod.REQUIRES, _caps("stewards"))
     for other in ("stewards_pbs", "default", "pbs", "aurora", "site"):
         assert not targets.meets(mod.REQUIRES, _caps(other))[0], other
-    assert cell in _script_only("stewards") and cell not in _script_only("stewards_pbs")
-    assert "a script_cell on `stewards`" in _excluded()[cell]
+    assert cell in SCHEDULE["stewards"].scripted and cell not in SCHEDULE["stewards_pbs"].scripted
+    assert "a scripted cell on `stewards`" in EXCLUDED[cell]
     provided = {r.name for r in check_all(Trace([]))} | {fn(Trace([])).name for fn in mod.EXTRA_INVARIANTS}
     assert set(mod.EXPECT_OK) <= provided, set(mod.EXPECT_OK) - provided
     assert "steward_evidence_first_hand" in mod.EXPECT_OK
@@ -460,24 +444,12 @@ def test_the_step6_cells_are_scripted_on_stewards_alone(cell):
 
 
 def test_the_step6_cells_knobs_are_test_only_and_reach_the_server_and_the_exchange():
-    from agentic.harness import scenario_knobs
-
     rot, shared = _mod("steward_rotation"), _mod("steward_shared_node")
     assert rot.EXCHANGE_EXPIRY is True and rot.EXTRA_ENV["HPC_BRIDGE_STEWARD_TEST_TOKEN_S"] == str(sw.TOKEN_S)
     assert set(rot.EXTRA_ENV) == {"HPC_BRIDGE_STEWARD_TEST_TOKEN_S"}
     assert shared.EXTRA_ENV == {"HPC_BRIDGE_STEWARD_TEST_HOST_GB": "0"} and shared.NODE_ACTIONS is True
     assert not getattr(shared, "EXCHANGE_EXPIRY", False)
-    import contextlib
-    import io
-
-    out = io.StringIO()
-    with contextlib.redirect_stdout(out):
-        scenario_knobs.main(["steward_rotation"])
-    assert "HPCB_KNOB_EXCHANGE_EXPIRY=1" in out.getvalue()
-    text = (REPO / "agentic" / "run_smoke.sh").read_text()
-    knob = text.split('if [ -n "${HPCB_KNOB_EXCHANGE_EXPIRY:-}" ]; then', 1)[1].split("\n  fi\n", 1)[0]
-    assert "exchange_expiry.py" in knob and ":ro" in knob                # the tap, mounted read-only, in place of…
-    assert "-m academy.exchange.cloud --config /run/hpcb/exchange.toml" in text   # …Academy's own exchange otherwise
+    assert spec.load("steward_rotation").exchange_expiry is True      # what cli/cell.py reads
     from hpc_bridge import config
 
     assert {"HPC_BRIDGE_STEWARD_TEST_TOKEN_S", "HPC_BRIDGE_STEWARD_TEST_HOST_GB"} <= set(

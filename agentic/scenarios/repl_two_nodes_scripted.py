@@ -1,7 +1,7 @@
 """repl_two_nodes_scripted — a block of two nodes is one shell on its first node, inside the allocation: the scheduler's own
 launcher reaches the other node from there. Fake cluster, Slurm (`srun`) or PBS (`pbsdsh`); scripted.
 
-    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default ./agentic/run_smoke.sh repl_two_nodes_scripted   # on PBS: HPCB_FAKE_PROFILE=pbs
+    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default python -m agentic run repl_two_nodes_scripted   # on PBS: HPCB_FAKE_PROFILE=pbs
 
 THE SCRIPT: connect, confirm one block with nodes=2; a command that says which node it is on, which is the job's first,
 and which job it is in; one that runs `hostname` on both nodes; stop.

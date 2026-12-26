@@ -6,7 +6,7 @@ Today's has the login shape alone. An endpoint keeps the template it was configu
 the old one, and it still serves the login shape. Its compute shape is never asked for again.
 
     agentic/fakecluster/bin/up.sh --profile nersc
-    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=nersc ./agentic/run_smoke.sh endpoint_upgrade_reuse
+    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=nersc python -m agentic run endpoint_upgrade_reuse
 
 A two-phase chain, a hand-picked cell of the returning user's (returning.py `SCRIPTED_CELLS`; no model): session 1 runs
 hpc-bridge 0.1.38 (prev_release.PINNED: `previous` moves on to releases with today's template) on the fake `nersc`

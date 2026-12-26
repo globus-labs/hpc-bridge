@@ -3,7 +3,7 @@ endpoint hpc-bridge stands up over SSH (vault `Concepts/Several facilities at on
 strict-schema manager runs us as `hpcbmep`, the SSH route as the pool user, so each command's own `whoami` says which
 facility ran it. Scripted.
 
-    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=mep ./agentic/run_smoke.sh two_facilities
+    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=mep python -m agentic run two_facilities
 
 THE SCRIPT
 1. attaches to the MEP and confirms a block there; connects the SSH facility, which is then the default;

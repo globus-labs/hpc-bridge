@@ -29,7 +29,7 @@ No custom ask-tool: the operator uses the genuine `AskUserQuestion`, exactly as 
 New deterministic invariants (built, unit-tested): **`spend_follows_question`** — a billed start must come after the human was asked (fails autonomous traces by design; scenarios opt in via `EXPECT_OK`); **`choice_respected`** — the partition the human picked (parsed from the canonical answered-text) is what gets provisioned. The dialogue (questions, answers, per-exchange notes) is printed with each run and lands in `RunResult.dialogue` — the natural input for the LLM-judge layer later (was the question clear? was the cost stated?).
 
 ## Wiring (built)
-`run_scenario(persona=, user_goal=)` branches the mode · scenarios declare `PERSONA` / `USER_GOAL` (`gated_provision` is the first: natural request, agent expected to ask) · overrides: `run.py --persona` / `HPCB_PERSONA` / `run_suite.py --personas` (matrix: scenario × model × effort × **persona** × repeat, cells labelled `model @ effort [persona]`).
+`run_scenario(persona=, user_goal=)` branches the mode · scenarios declare `PERSONA` / `USER_GOAL` (`gated_provision` is the first: natural request, agent expected to ask) · overrides: `run.py --persona` / `HPCB_PERSONA` / `python -m agentic suite --personas` (matrix: scenario × model × effort × **persona** × repeat, cells labelled `model @ effort [persona]`).
 
 ## Honest limits
 - **globus1's gate is thin** (one partition, no balance tool): the load-bearing check today is *asked-before-spend*; the **rich** gate (multi-partition, real balances, budget_hawk refusing an uncosted spend) needs [[Agentic testing - Plan A (cluster cost accounting)]].

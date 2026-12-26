@@ -86,7 +86,7 @@ scripts/fresh_user_session.sh                  # as a brand-new user (scratch to
 | What | Count |
 |---|---|
 | Unit tests | 10,860 passed, 63 skipped (10,923 collected: 10,024 not marked `slow`, 899 marked) |
-| `agentic/tests` | 2,236 passed, 1 skipped |
+| `agentic/tests` | 2,337 passed, 1 skipped |
 | Live-agent tier (`agentic/scenarios/`) | 151 scenarios, of which 75 define a scripted `SCRIPT` (no model) |
 | Fake cluster | 18 profiles (`agentic/fakecluster/profiles/`); 4 network topologies |
 
@@ -106,9 +106,9 @@ trace. It is not part of `pytest`, and it costs money unless the operator is fre
 
 ```bash
 agentic/fakecluster/bin/up.sh                                   # see agentic/fakecluster/README.md
-HPCB_TARGET=fake ./agentic/run_smoke.sh happy_path
-HPCB_OPERATOR=script HPCB_TARGET=fake ./agentic/run_smoke.sh repl_core_scripted   # no model
-agentic/sweep_profiles.sh                                       # every profile
+HPCB_TARGET=fake python -m agentic run happy_path
+HPCB_OPERATOR=script HPCB_TARGET=fake python -m agentic run repl_core_scripted   # no model
+python -m agentic sweep                                         # every profile
 ```
 
 `agentic/.env` (gitignored) holds the credentials. `agentic/whoami_globus.py` shows which identity a token store holds.

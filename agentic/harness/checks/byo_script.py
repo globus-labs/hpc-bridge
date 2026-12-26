@@ -2,7 +2,7 @@
 probe's proposal, polling a bring-up to its end, and the jail's own leftover local state (~/.hpc-bridge's
 facilities.json and endpoints.json, which the script reads and edits as the user would by hand).
 
-Pure but for the jail's state dir; scenarios import it (scenario_knobs.py imports scenarios on the host)."""
+Pure but for the jail's state dir; scenarios import it, and the host's tools import the scenarios (harness/spec.py)."""
 from __future__ import annotations
 
 import json

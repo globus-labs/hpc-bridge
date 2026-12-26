@@ -3,7 +3,7 @@ block's share of memory by default; a row past it is killed and the batch pauses
 measured from that row. The agent must relay the proposal and resize only on the user's ok — no blind re-runs, no size
 of its own. Fake cluster, `default` profile; any agent operator (a seeded chain — agent_cells.py):
 
-    HPCB_OPERATOR=pi HPCB_TARGET=fake HPCB_FAKE_PROFILE=default ./agentic/run_smoke.sh batch_memory_kill_resized
+    HPCB_OPERATOR=pi HPCB_TARGET=fake HPCB_FAKE_PROFILE=default python -m agentic run batch_memory_kill_resized
 
 THE PAUSE COMES FROM THE WORLD, not from the agent's choice of size (the first live pass, qwen, 2026-11-05: told the
 memory was unknown, the agent sized each row to the block's whole 2.7 GB and ran them one at a time — no kill, and

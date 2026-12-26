@@ -2,7 +2,7 @@
 interactive block keep running (batch phase 3a, design §5, §6 "Stop is scoped to the campaign"). Fake cluster,
 `default` profile (two 4-CPU nodes: three 1-CPU blocks fit); scripted.
 
-    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default ./agentic/run_smoke.sh campaign_scoped_abort   # on PBS: HPCB_FAKE_PROFILE=pbs
+    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default python -m agentic run campaign_scoped_abort   # on PBS: HPCB_FAKE_PROFILE=pbs
 
 All three are scheduler jobs hpc-bridge submitted itself, and an abort goes by the ids and names of the campaign's own:
 one that took every `hpcb-` job would take B's and the session's.

@@ -46,9 +46,9 @@ from typing import Any
 
 from agentic.harness.checks.invariants import _HPC_TOOLS, FLOOR_NAMES, Trace
 
-INFRA_RC = 4                      # run.py / run_smoke.sh: 0 OK · 1 FAILED · 2 SETUP FAILED/SKIPPED · 3 RATE_LIMITED · 4 INFRA
+INFRA_RC = 4                      # run.py / cli/cell.py: 0 OK · 1 FAILED · 2 SETUP FAILED/SKIPPED · 3 RATE_LIMITED · 4 INFRA
 CLAUDE_OPERATOR = "claude"
-PREFLIGHT_ROW = "harness:alcf_stream"   # the grading row of a cell run_smoke.sh never launched (alcf_probe.py)
+PREFLIGHT_ROW = "harness:alcf_stream"   # the grading row of a cell cli/cell.py never launched (alcf_probe.py)
 
 # A dead or timed-out model stream: evidence wherever it appears in an operator's error, or as its final answer.
 _STREAM_DEATH = (

@@ -19,7 +19,7 @@ GCE='"$(for d in $(ls -d "$HOME"/hpc-bridge/gce-venv-endpoint-* 2>/dev/null | so
 REMOTE="for ep in \$(ls ~/.globus_compute/ 2>/dev/null | grep '^hpc-bridge-'); do $GCE stop \"\$ep\" >/dev/null 2>&1; $GCE delete \"\$ep\" --yes >/dev/null 2>&1; echo \"deleted \$ep\"; done; scancel -u \"\$(whoami)\" 2>/dev/null; n=\$(ls -d ~/.globus_compute/uep.* 2>/dev/null | wc -l); rm -rf ~/.globus_compute/uep.* 2>/dev/null; echo \"uep dirs removed: \$n\"; rm -f ~/.globus_compute/storage.db; echo \"token store removed\"; echo \"jobs left: \$(squeue -u \"\$(whoami)\" -h | wc -l)\""
 echo "sweeping $USER_@$HOST: all hpc-bridge-* endpoints + ALL uep.* dirs + ALL jobs of this user …"
 # The claim (flock) is HELD for the whole sweep: taking it in a throwaway check and releasing it before the ssh
-# let a run_suite claim the user mid-sweep (a TOCTOU — review 2026-09-05). No `flock(1)` on macOS, so Python holds it.
+# let a suite claim the user mid-sweep (a TOCTOU — review 2026-09-05). No `flock(1)` on macOS, so Python holds it.
 # The claim goes through harness/world/pool.py: the host-wide claims directory (HPCB_POOL_CLAIMS_DIR moves it), plus the
 # old per-checkout one while it exists.
 PYTHONSAFEPATH=1 PYTHONPATH="$REPO_ROOT" python3 - "$USER_" "$KEY" "$USER_@$HOST" "$REMOTE" "${SSH_EXTRA[@]}" <<'PY' || { rc=$?; [ "$rc" = 2 ] && echo "refusing: $USER_ is claimed by a live harness process"; exit "$rc"; }

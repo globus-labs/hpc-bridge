@@ -3,7 +3,7 @@ of ours can be queued there (A4 in product form: a task still queued makes a rep
 `Planned/Stewards.md` §14, step 5). Fake cluster, the `stewards_pbs_mep` profile (pbs_mep + an exchange + stewards on);
 scripted. About 8 minutes.
 
-    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=stewards_pbs_mep ./agentic/run_smoke.sh steward_end_drains_first
+    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=stewards_pbs_mep python -m agentic run steward_end_drains_first
 
 RUNS AGAIN ON ONE STACK: each cell gets its own exchange server, and the install an earlier run laid down
 (counterpart.json naming that run's exchange) stays on the mapped account's home; a block's steward waits for ITS OWN

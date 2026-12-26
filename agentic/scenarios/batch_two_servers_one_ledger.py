@@ -2,7 +2,7 @@
 an orphaned server beside a new one: `harness:server_orphaned`). Only the lease holder admits; the window never doubles
 (batch phase 1, design §4 "One owner per campaign", review finding 4). Fake cluster, `default` profile; scripted.
 
-    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default ./agentic/run_smoke.sh batch_two_servers_one_ledger
+    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default python -m agentic run batch_two_servers_one_ledger
 
 THE SCRIPT: server A connects, confirms one block and runs 10 rows through run_batch. Server B (`ops.open_server("B")`:
 a second process, same state directory and journal) reads the batch with `status` — from the ledger — and then tries to

@@ -8,7 +8,7 @@ endpoint, another name). The collect is refused (other_facility) and nothing is 
 shows no job of the swarm's. Bound to the swarm's own facility again, the same collect opens it, with its job. The
 coordinator ends it.
 
-    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=aurora ./agentic/run_smoke.sh swarm_bound_facility
+    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=aurora python -m agentic run swarm_bound_facility
 
 GRADED: `swarm_bound_facility`.
 

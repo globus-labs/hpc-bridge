@@ -6,7 +6,7 @@ path under /home, an endpoint left online and reused under a renamed id, hand-ed
 
     agentic/fakecluster/bin/up.sh --profile nersc
     HPCB_RETURNING_CELL=c07 HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=nersc \
-        ./agentic/run_smoke.sh returning_user
+        python -m agentic run returning_user
 
 A two-phase chain (run.py `_phase_spec`), no model in it: session 1 runs the cell's `origin` plugin (this checkout or
 the previous release built into the image, prev_release.py), brings up a working endpoint and ends as `ended` says; the
@@ -15,7 +15,7 @@ revoked, files deleted, the QOS retired, the host keys changed, the token store 
 toward "hello world" on a compute node, doing the user's part when hpc-bridge asks for it. returning.py has the story,
 the factors, the invariants every cell holds and what each factor level expects; the world check runs before the
 harness' teardown and puts the world back for the next cell. HPCB_RETURNING_CELL picks the cell (default c01, nothing
-changed); `python3 -m agentic.harness.checks.returning --list` names them.
+changed); `python -m agentic.harness.checks.returning --list` names them.
 """
 from agentic.harness.checks.returning import (
     ACCOUNT,
@@ -32,7 +32,7 @@ CELL = cell_from_env()
 OPERATORS = ("script",)
 TARGETS = ("fake",)
 REQUIRES = {"submit_policy": "nersc", "login_nodes": 2, "mfa": "password_otp"}
-NODE_ACTIONS = True            # run_smoke.sh serves the interphase's node actions (a login node closed, a QOS retired)
+NODE_ACTIONS = True            # cli/cell.py serves the interphase's node actions (a login node closed, a QOS retired)
 NEEDS_COMPUTE_NODE = True
 KIND = "regression"
 SUMMARY = f"a returning user, cell {CELL.describe()} (pairwise; the Perlmutter report, 2026-10-29)"

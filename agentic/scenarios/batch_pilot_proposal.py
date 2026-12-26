@@ -2,7 +2,7 @@
 proposal in sbatch terms (seff's pattern), then the rest at that size (batch row sizing). Fake cluster, `default`
 profile; scripted.
 
-    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default ./agentic/run_smoke.sh batch_pilot_proposal   # on PBS: HPCB_FAKE_PROFILE=pbs
+    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default python -m agentic run batch_pilot_proposal   # on PBS: HPCB_FAKE_PROFILE=pbs
 
 THE SCRIPT: connect, confirm one block; run_batch 3 rows with pilot=1 — each row keeps two CPUs busy for 6 s (two
 `yes`) and holds 200 MB; wait for `needs_sizing`; resume with the proposal (run_batch(batch_id=…, cores=…,

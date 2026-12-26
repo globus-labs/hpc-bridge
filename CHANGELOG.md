@@ -25,6 +25,11 @@ installed plugin only when that version changes); git tags mark releases.
 - The graders and scripts lost the path they took when a server had no `run_batch`, `submit_job` or campaigns. Without
   `HPC_BRIDGE_REACH=1`, a script that needs one of them now stops and says so.
 - `topology_roundtrip` checks a recorded login pin again. Its check had passed without looking at the pin since #244.
+- **`python -m agentic run|suite|sweep|regrade`** (the fourth step) replaces `run_smoke.sh`, `run_suite.py` and
+  `sweep_profiles.sh`, which are gone; the `HPCB_*` variables and `agentic/.env` work as before. The code is in
+  `agentic/cli/`. It needs Python 3.11 or newer.
+- An interrupted suite waits for every running cell to tear itself down, and `kill` works as Ctrl-C does. A cell undoes
+  everything it started on every way out, even when one step of that fails.
 
 ## 0.2.0 — 2026-12-25 — compute over SSH runs as hpc-bridge's own batch jobs; several facilities in one session; one queue and one spend record
 

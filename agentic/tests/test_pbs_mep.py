@@ -22,9 +22,9 @@ from pathlib import Path
 import pytest
 import yaml
 
+from agentic.harness import spec
 from agentic.harness.checks.invariants import ToolCall, Trace, check_all
 from agentic.harness.world import targets
-from agentic.tests._support import REPO
 
 HERE = Path(__file__).resolve().parent
 
@@ -150,7 +150,7 @@ def _catalog(tmp_path) -> Path:
 def test_the_catalog_waits_for_the_registration(tmp_path):
     r = subprocess.run([sys.executable, str(MEPDIR / "hpcb-pbs-mep-catalog")], capture_output=True, text=True,
                        timeout=30, env={**os.environ, "HPCB_MEP_STATE_DIR": str(tmp_path)})
-    assert r.returncode == 1 and r.stdout == "" and "endpoint.json" in r.stderr   # run_smoke / the readiness wait retry
+    assert r.returncode == 1 and r.stdout == "" and "endpoint.json" in r.stderr   # cli/cell.py and the readiness wait retry
 
 
 def test_the_catalog_entry_has_the_polaris_seeds_shape(tmp_path):
@@ -345,12 +345,10 @@ def test_the_stop_time_hook_tells_a_block_left_running_from_one_ended_at_the_sto
     assert (hook["expect_any_host"] in out.stdout) is passes and says in out.stdout, out.stdout
 
 
-def test_the_scenario_knobs_and_the_pbs_admin_channel(monkeypatch):
-    r = subprocess.run([sys.executable, "-m", "agentic.harness.scenario_knobs", "fake_pbs_mep_compute"], cwd=REPO, capture_output=True,
-                       text=True, timeout=60)
-    kv = dict(ln.split("=", 1) for ln in r.stdout.splitlines() if "=" in ln)
-    assert kv["HPCB_KNOB_SERIAL"] == "1" and kv["HPCB_KNOB_SERIAL_GROUP"] == "hpcbmep" and kv["HPCB_KNOB_NEEDS_NODE"] == "1" and kv["HPCB_KNOB_WARM_BLOCK_USER"] == "hpcbmep"
-    assert kv["HPCB_KNOB_TARGETS"] == "fake" and "HPCB_KNOB_ADMIN_CLEANUP" in kv and '"scheduler": "pbs"' in kv["HPCB_KNOB_REQUIRES"]
+def test_the_scenario_s_settings_and_the_pbs_admin_channel(monkeypatch):
+    cell = spec.load("fake_pbs_mep_compute")
+    assert cell.serial == cell.warm_block_user == "hpcbmep" and cell.needs_nodes == 1
+    assert tuple(cell.targets) == ("fake",) and cell.admin_cleanup and cell.requires["scheduler"] == "pbs"
     # ADMIN_CLEANUP runs as root on the scheduler's controller: the PBS server on a PBS profile, slurmctld otherwise
     monkeypatch.delenv("HPCB_FAKE_CTLD", raising=False)
     monkeypatch.delenv("HPCB_FAKE_PBS_SERVER", raising=False)
@@ -364,27 +362,6 @@ def test_the_scenario_knobs_and_the_pbs_admin_channel(monkeypatch):
     for prof, ctld in (("default", "other-ctld"), ("mep", "other-ctld"), ("pbs_mep", "other-pbs"), ("pbs", "other-pbs")):
         monkeypatch.setenv("HPCB_FAKE_PROFILE", prof)
         assert targets.get("fake").admin_argv[2] == ctld, prof
-
-
-def test_the_node_gate_reads_a_pbs_warm_block_with_qselect(monkeypatch):
-    import importlib.util
-    spec = importlib.util.spec_from_file_location("run_suite_pbs", HERE.parent / "run_suite.py")
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    monkeypatch.setenv("HPCB_FAKE_PROFILE", "pbs_mep")
-    monkeypatch.setattr(mod, "_TARGET", targets.get("fake"))
-    seen = []
-    monkeypatch.setattr(mod, "_probe_ssh", lambda remote: (seen.append(remote), "7.pbsserver\n")[1])
-    assert mod._warm_block_running("hpcbmep") is True and seen == ["qselect -u hpcbmep -s R"]
-    monkeypatch.setattr(mod, "_probe_ssh", lambda remote: "")
-    assert mod._warm_block_running("hpcbmep") is False
-    monkeypatch.setattr(mod, "_probe_ssh", lambda remote: None)
-    assert mod._warm_block_running("hpcbmep") is None
-    monkeypatch.setenv("HPCB_FAKE_PROFILE", "mep")
-    monkeypatch.setattr(mod, "_TARGET", targets.get("fake"))
-    monkeypatch.setattr(mod, "_probe_ssh", lambda remote: (seen.append(remote), "")[1])
-    mod._warm_block_running("hpcbmep")
-    assert seen[-1].startswith("squeue -u hpcbmep")
 
 
 # --- the scenario's graders, on the product's own answers -----------------------------------------------------------

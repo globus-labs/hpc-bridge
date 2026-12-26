@@ -66,7 +66,7 @@ REPO = CHECKOUT                                  # the repository whose facility
 SEED_DIR = verification.SEED_DIR                 # the checkout's registry seed: a facility route's runs pass writes it
 BUILT_LEVELS = ("connects", "runs")
 # a process-wide binding, name, host, login, key, path or catalog would redirect what the runner connects or where
-# it keeps things (registry_reprove.py pops the first five); a charge factor would price hpc-bridge's meter in another
+# it keeps things; a charge factor would price hpc-bridge's meter in another
 # unit than the node-hours the runs level reconciles
 OVERRIDES = ("HPC_BRIDGE_ENDPOINT_ID", "HPC_BRIDGE_ENDPOINT_NAME", "HPC_BRIDGE_MACHINE", "HPC_BRIDGE_ACCOUNT",
              "HPC_BRIDGE_SSH_HOST", "HPC_BRIDGE_ROUTE", "HPC_BRIDGE_PARTITION", "HPC_BRIDGE_SSH_CONTROL_PERSIST",
@@ -522,7 +522,7 @@ def record(p: Planned, o: Outcome, *, now: dt.datetime, sweep_id: str, ver: str,
 def write_verifications(done: Sequence[tuple[Planned, Outcome]], on: dt.date,
                         out: Callable[[str], None] = print) -> list[Path]:
     """Each facility route's runs pass writes its registry entry's verification block into this checkout's seed
-    (SEED_DIR), as agentic/registry_reprove.py does: a file to commit (and ingest), never committed here."""
+    (SEED_DIR): a file to commit (and ingest), never committed here."""
     written = []
     for p, o in done:
         if p.level != "runs" or p.route.name != "facility" or o.result != "pass" or not o.verify:
@@ -1278,4 +1278,4 @@ if __name__ == "__main__":
     code = run.main()
     sys.stdout.flush()
     sys.stderr.flush()
-    os._exit(code)   # the Globus Compute SDK can leave threads that hold the interpreter open (registry_reprove.py)
+    os._exit(code)   # the Globus Compute SDK can leave threads that hold the interpreter open

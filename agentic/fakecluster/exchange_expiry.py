@@ -6,8 +6,8 @@ a stand-in hpc-bridge mints under its TEST-ONLY knob (hpc_bridge.stewards._stand
 that expiry has passed. Every other request — no token, or any other — passes untouched, so a cell that mints none sees
 Academy's exchange exactly. It never logs a token: refusals are counted, by path, on stderr (docker logs).
 
-run_smoke.sh starts it in place of `-m academy.exchange.cloud` for a scenario that declares `EXCHANGE_EXPIRY = True`
-(scenario_knobs.py), from the jail image's venv, with fakecluster/academy-exchange.toml:
+cli/cell.py starts it in place of `-m academy.exchange.cloud` for a scenario that declares `EXCHANGE_EXPIRY = True`,
+from the jail image's venv, with fakecluster/academy-exchange.toml:
 
     python exchange_expiry.py --config exchange.toml
 """

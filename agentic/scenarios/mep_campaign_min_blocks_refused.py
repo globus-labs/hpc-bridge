@@ -7,7 +7,7 @@ endpoint's idle exit (Polaris), where #258 let the endpoint handoff (deleted in 
 `invalid`, naming `min_blocks 0` — before any terms, whatever the template says, and a yes does not lift it. (The unit
 tier proves the same on the real Polaris template.) The same pool without min_blocks is proposed with min_blocks 0.
 
-    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=pbs_mep ./agentic/run_smoke.sh mep_campaign_min_blocks_refused
+    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=pbs_mep python -m agentic run mep_campaign_min_blocks_refused
 
 THE SCRIPT: attach (zero SSH); open_campaign(pool with min_blocks 1) — then the same call with confirm_spend=True, as a
 user's yes would come; then open_campaign(the pool without min_blocks), the ask only.

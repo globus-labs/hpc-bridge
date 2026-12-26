@@ -1,6 +1,6 @@
 # Per-test runtime jail for the hpc-bridge agentic harness.
 # The headless agent + hpc-bridge run here; SCOPED creds (test SSH key, test Globus
-# identity, API key) are injected at RUN time (see run_smoke.sh) — NEVER baked into the
+# identity, API key) are injected at RUN time (see cli/cell.py) — NEVER baked into the
 # image, and the admin key is never present. Design: Planned/Agentic testing - Plan B.
 FROM python:3.11-slim
 
@@ -15,7 +15,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY --from=ghcr.io/astral-sh/uv:0.12.9 /uv /usr/local/bin/uv
 
 # The Python Agent SDK (bundles the Claude Code CLI it drives) — pinned; it releases near-daily. A side image may build
-# another (run_smoke.sh: HPCB_CLAUDE_AGENT_SDK): 0.2.152 bundles Claude Code 2.1.259, which refuses claude-opus-5-5
+# another (cli/cell.py: HPCB_CLAUDE_AGENT_SDK): 0.2.152 bundles Claude Code 2.1.259, which refuses claude-opus-5-5
 # ("version 2.1.280 or newer is required"); 0.2.190 bundles 2.1.337 (the value study's pilot, 2026-12-16).
 ARG CLAUDE_AGENT_SDK_VERSION=0.2.152
 RUN pip install --no-cache-dir "claude-agent-sdk==${CLAUDE_AGENT_SDK_VERSION}"
@@ -46,7 +46,7 @@ RUN curl -fsSL https://hermes-agent.nousresearch.com/install.sh \
 USER root
 
 # OLDER hpc-bridge releases, beside the code under test: the returning-user cells' first session runs one
-# (agentic/harness/world/prev_release.py). run_smoke.sh and run_suite.py export each SLOT — `previous` (the release before
+# (agentic/harness/world/prev_release.py). cli/cell.py and cli/suite.py export each SLOT — `previous` (the release before
 # this version, from pyproject's version history) and every pinned version (0.1.20: the Perlmutter replay) — into
 # agentic/.prev-release/<slot> (its tree in src/; VERSION, COMMIT, DATE) before every build; each is installed from its
 # OWN lock into /opt/hpcb-prev/<slot>/venv, so its server is /opt/hpcb-prev/<slot>/venv/bin/hpc-bridge. A slot not
@@ -59,7 +59,7 @@ RUN for d in /opt/hpcb-prev/*/; do \
     done; chown -R 1000:1000 /opt/hpcb-prev
 
 # The hpc-bridge repo (plugin + MCP server + skill + harness). Build context is the
-# repo root (run_smoke.sh builds from there); .dockerignore trims it.
+# repo root (cli/cell.py builds from there); .dockerignore trims it.
 WORKDIR /work/hpc-bridge
 # Deps layer — copy ONLY what `uv sync` needs (pyproject + lock + the package src, per
 # hatchling packages=["src/hpc_bridge"]), so editing harness/scenario code below doesn't

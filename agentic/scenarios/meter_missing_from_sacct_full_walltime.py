@@ -4,7 +4,7 @@ design §3 "The meter never understates"): the accounting daemon goes away while
 when sacct lists it again. Fake cluster, `default` profile; scripted, NODE_ACTIONS (`dbd_off` / `dbd_on`: the host
 stops and starts the slurmdbd container).
 
-    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default ./agentic/run_smoke.sh meter_missing_from_sacct_full_walltime
+    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default python -m agentic run meter_missing_from_sacct_full_walltime
 
 THE SCRIPT: connect; submit_job(command="sleep 20", cores=1, walltime="00:10:00") under an envelope of 1 (the yes);
 wait until it RUNS; `dbd_off`; wait until squeue no longer lists it (it ended); status(job) — held at its full 10

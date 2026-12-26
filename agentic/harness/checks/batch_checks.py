@@ -629,7 +629,7 @@ def big_output_truncated(t: Trace, *, index: int, full: int) -> Result:
 # ---- world checks (run.py WORLD_CHECKS: async fn(ctx) after the script, before the teardown) -----------------------
 
 def target_caps() -> dict:
-    """What the cluster this cell runs on declares it can do (run_smoke.sh's HPCB_TARGET_CAPS: the profile's
+    """What the cluster this cell runs on declares it can do (cli/cell.py's HPCB_TARGET_CAPS: the profile's
     [capabilities]); {} where nothing was said."""
     try:
         return json.loads(os.environ.get("HPCB_TARGET_CAPS") or "{}")

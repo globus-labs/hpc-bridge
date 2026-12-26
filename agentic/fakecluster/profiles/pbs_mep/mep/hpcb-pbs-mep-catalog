@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Print this cluster's LOCAL CATALOG (hpc-bridge seed-format YAML): the one entry for the PBS facility endpoint,
 `fake-pbs-mep`, its UUID read from the endpoint.json the manager writes at its first start. Exit 1 (nothing printed)
-until it has registered — the readiness wait and run_smoke.sh retry on that. Runs inside the login node (installed by
+until it has registered — the readiness wait and cli/cell.py retry on that. Runs inside the login node (installed by
 setup.d/login-pbsmep.sh); HPCB_MEP_STATE_DIR overrides /root/.globus_compute (the hermetic test).
 
 The entry mirrors the registry's `polaris` seed (src/hpc_bridge/catalog/seed/alcf-polaris.yaml): PBS, account required

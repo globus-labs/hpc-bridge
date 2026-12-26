@@ -1,7 +1,7 @@
 """campaign_pool_scale_out — a campaign's pool scales out to its max_blocks and no further, and a drain ends it `down`
 (batch phase 3a, design §7, §10 "Phase 3"). Fake cluster, `default` profile (two 4-CPU nodes); scripted.
 
-    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default ./agentic/run_smoke.sh campaign_pool_scale_out   # on PBS: HPCB_FAKE_PROFILE=pbs
+    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default python -m agentic run campaign_pool_scale_out   # on PBS: HPCB_FAKE_PROFILE=pbs
 
 The pool's blocks are scheduler jobs hpc-bridge submits itself: init_blocks 0, min_blocks 0, max_blocks 2, one whole node
 and 2 workers per block, a drain_period that leaves every task its bound.

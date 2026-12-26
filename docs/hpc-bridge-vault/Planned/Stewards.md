@@ -432,7 +432,7 @@ __hpcb_nh=$HOME/.hpc-bridge/counterpart; __hpcb_sd=$__hpcb_nh/jobs/$SLURM_JOB_ID
   - The heartbeat task is restarted after a cut ([#343](https://github.com/globus-labs/hpc-bridge/issues/343)). The listener survives a cut and a stall (`guard_listen`).
   - `end()` runs the stub with its own id. PDEATHSIG is tested on Linux CI only.
 - **Fake cluster** (`agentic/fakecluster`):
-  - **New layered profiles:** `stewards` (base `default`, `exchange = "academy"`, as `aurora` declares it, so `run_smoke.sh` starts Academy's exchange per cell) and `stewards_pbs` (base `pbs`).
+  - **New layered profiles:** `stewards` (base `default`, `exchange = "academy"`, as `aurora` declares it, so `agentic/cli/cell.py` starts Academy's exchange per cell) and `stewards_pbs` (base `pbs`).
   - **Spike results that become scripted scenarios:**
     - A2 `normal` → `steward_job_exit` (rc 3; sacct FAILED 3:0 agrees);
     - `scancel` → `steward_job_cancel` (through `cancel(job, "abort")`);

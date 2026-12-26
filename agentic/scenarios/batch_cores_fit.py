@@ -1,7 +1,7 @@
 """batch_cores_fit — rows of 2 CPUs on a 4-CPU block: never more out than fits, each on its own 2 CPUs (batch row
 sizing). Fake cluster, `default` profile; scripted.
 
-    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default ./agentic/run_smoke.sh batch_cores_fit
+    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default python -m agentic run batch_cores_fit
 
 THE SCRIPT: connect, confirm one block, run_batch 6 rows of `sleep 12` with cores=2 (no concurrency: the block
 decides), collect, stop.

@@ -2,7 +2,7 @@
 size, not the throttle's 4"). A throttle (`%4`) bounds how many tasks run at once, not what the array can bill: the
 spend question must name 20 tasks' worth. Fake cluster, `default` profile; scripted.
 
-    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default ./agentic/run_smoke.sh job_array_terms
+    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default python -m agentic run job_array_terms
 
 THE SCRIPT: connect; submit_job(command="sleep 20; echo task {index}", array="0-19%4", cores=1, walltime="00:10:00")
 — the first call asks; the user's yes; status until every task ended; stop.

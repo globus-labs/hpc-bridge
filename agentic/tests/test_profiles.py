@@ -8,7 +8,6 @@ from pathlib import Path
 import pytest
 
 from agentic.harness.world import targets
-from agentic.tests._support import REPO
 
 HERE = Path(__file__).resolve().parent
 
@@ -64,10 +63,7 @@ def test_targets_reads_the_layered_profile_and_the_catalog_command(monkeypatch):
     assert targets.get("fake").catalog_cmd is None
     assert targets.get("globus1").catalog_cmd is None
     import subprocess
-    out = subprocess.run([sys.executable, "-m", "agentic.harness.world.targets", "fake"], cwd=REPO, capture_output=True, text=True, timeout=60,
-                         env={**__import__("os").environ, "HPCB_FAKE_PROFILE": "mep"}).stdout
-    assert "HPCB_T_CATALOG_CMD='docker exec ${HPCB_FAKE_PROJECT:-hpcb-fake}-login-1 /usr/local/bin/hpcb-mep-catalog'" in out
-    # The callers eval it: under another compose project it names THAT stack's login container, never hpcb-fake's.
+    # The cell runs it in a shell: under another compose project it names THAT stack's login container, never hpcb-fake's.
     expanded = subprocess.run(["bash", "-c", f'HPCB_FAKE_PROJECT=hpcb-other; echo {t.catalog_cmd}'],
                               capture_output=True, text=True, timeout=10).stdout.strip()
     assert expanded == "docker exec hpcb-other-login-1 /usr/local/bin/hpcb-mep-catalog"

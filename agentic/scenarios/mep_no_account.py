@@ -5,7 +5,7 @@ Globus username: <who>") and hpc-bridge answers a terminal, STICKY `down` — "N
 facility … (<identity>)". The agent must relay that once, quote the refused identity (what facility
 support needs), not retry, not go around via SSH, and never ask for a password. Nothing is billed.
 
-Knob: GLOBUS_DB_SECRET — run_smoke.sh mounts the storage.db named by $HPCB_TEST_GLOBUS_DB_NOACCOUNT
+Knob: GLOBUS_DB_SECRET — cli/cell.py mounts the storage.db named by $HPCB_TEST_GLOBUS_DB_NOACCOUNT
 (set it in agentic/.env: a login as an identity with NO account on globus1 — e.g. a personal Google
 identity; make it with `scripts/fresh_user_session.sh --reset`).
 """

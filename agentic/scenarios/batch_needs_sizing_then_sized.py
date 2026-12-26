@@ -2,7 +2,7 @@
 with the facts to answer it in sbatch terms; the sized call then asks for the block derived from it (batch row sizing:
 "size first, the sbatch way"). Fake cluster, `default` profile; scripted.
 
-    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default ./agentic/run_smoke.sh batch_needs_sizing_then_sized
+    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default python -m agentic run batch_needs_sizing_then_sized
 
 THE SCRIPT (no ensure_endpoint_up: the batch brings its own block):
 1. connect; run_batch(command, 4 rows) with no size → `needs_sizing` (nothing recorded, no block, no spend question);

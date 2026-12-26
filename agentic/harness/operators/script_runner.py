@@ -13,8 +13,8 @@ journal row being one of the steps. The bundle holds the same rows (`native`, wi
 `final`; `journal`), so regrade.py replays it through cli_runner.trace_from_bundle_messages. The world checks, the
 teardown and the cleanup are run.py's, unchanged.
 
-A scenario's SCRIPT (imports nothing from here — scenario_knobs.py imports scenarios on the host, where cli_runner's
-dependencies may be missing):
+A scenario's SCRIPT (imports nothing from here — the host's tools import scenarios too (harness/spec.py), and cli_runner's
+dependencies may be missing there):
 
     async def SCRIPT(ops) -> str:                         # returns the run's final message
         r = await ops.call("connect_facility", facility=ops.facility, ssh_host=ops.ssh_host)

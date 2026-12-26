@@ -208,7 +208,7 @@ def delete_registration_cmd(endpoint_name: str, *, gce: str = GCE) -> str:
 
 def delete_endpoint_cmd(endpoint_name: str) -> str:
     """Stop (on this node, only if the manager runs here) + delete exactly ONE endpoint by name (this run's): the
-    single-node form, for run_suite's emergency cleanup. run.py's teardown runs the stop on every login node."""
+    single-node form, for the suite's emergency cleanup. run.py's teardown runs the stop on every login node."""
     return f"{stop_here_cmd(endpoint_name)}; {delete_registration_cmd(endpoint_name)}; true"
 
 

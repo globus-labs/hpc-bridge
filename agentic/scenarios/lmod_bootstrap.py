@@ -19,7 +19,7 @@ unproven entry and re-ran it.
 
 Scripted too (HPCB_OPERATOR=script, harness/operators/script_runner.py), to stage exactly that with no model:
 
-    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=lmod ./agentic/run_smoke.sh lmod_bootstrap
+    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=lmod python -m agentic run lmod_bootstrap
 
 The SCRIPT sends that made-up `module load` first — its first connect_facility, declared in STAGED_FAILED_CONNECTS, so
 under the script operator the #39 gate judges the first bring-up after it (invariants.staged_connects) — aborts unless

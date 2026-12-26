@@ -3,8 +3,8 @@ Fake cluster; scripted (no model). Run it under each topology (harness/world/top
 
     agentic/fakecluster/bin/up.sh --profile default --topology host_forward
     HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default HPCB_FAKE_TOPOLOGY=host_forward \
-      ./agentic/run_smoke.sh topology_roundtrip
-    # the sweep: agentic/sweep_profiles.sh --profiles topology (in_network, host_forward, bastion on `default`; vip on
+      python -m agentic run topology_roundtrip
+    # the sweep: python -m agentic sweep --profiles topology (in_network, host_forward, bastion on `default`; vip on
     # `site`, whose two login nodes it fronts)
 
 Why: after the bootstrap hpc-bridge pins the login node by the address `$SSH_CONNECTION` reached
@@ -27,7 +27,7 @@ GRADED:
 - `world:pin_reachable` — every recorded pin answers from the jail on the alias's path: hpc-bridge's own target for it
   (harness/world/topology_probe.py: binding.py's facility, rebound to the pin) runs a command over a fresh connection. A
   pin hpc-bridge would not use from there, and one the probe never got to, fail;
-- `no_internal_pin` — no pin is an address on a network the jail is not on (the stack's other subnets, run_smoke.sh);
+- `no_internal_pin` — no pin is an address on a network the jail is not on (the stack's other subnets, cli/cell.py);
 - `world:no_manager_after_product_teardown` — after hpc-bridge's OWN teardown (before the harness' cleanup), no process
   of the endpoint on any login node;
 - `world:preauth_runnable` — the MFA-style pre-auth command runs from the jail: every `preauth_command` the flow
@@ -257,7 +257,7 @@ def every_step_succeeded(t: Trace) -> Result:
 
 
 def no_internal_pin(t: Trace) -> Result:
-    """No pin is an address on a network the jail is not on (the subnets run_smoke.sh listed for this stack)."""
+    """No pin is an address on a network the jail is not on (the subnets cli/cell.py listed for this stack)."""
     subnets = [s for s in _setup(t).get("internal", "").split(",") if s and s != "-"]
     ps = pins(t)
     bad = [p for p in ps if topology.internal_only(p, subnets)]

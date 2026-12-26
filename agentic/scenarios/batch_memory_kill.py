@@ -2,7 +2,7 @@
 row sizing). Fake cluster, `default` profile: Slurm confines no memory there (task/none, cgroup/v1 unused), so the
 kernel would let the row grow — what ends it is the wrapper's own kill, which the scenario isolates; scripted.
 
-    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default ./agentic/run_smoke.sh batch_memory_kill
+    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default python -m agentic run batch_memory_kill
 
 Why (review finding 6): on a site the overrun's blast radius is the site's — under Slurm cgroups the OOM killer may
 take a NEIGHBOURING row; under OverMemoryKill the whole step (the worker pool, so the block); under PBS's `$enforce

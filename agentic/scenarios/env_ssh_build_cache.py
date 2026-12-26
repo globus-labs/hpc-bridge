@@ -2,7 +2,7 @@
 block), work runs in it, and the same env asked again is a cache hit (block environments, PR 3). Fake cluster, `default`
 profile; scripted.
 
-    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default ./agentic/run_smoke.sh env_ssh_build_cache
+    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default python -m agentic run env_ssh_build_cache
 
 THE SCRIPT: connect, confirm one block; ensure_endpoint_up(env={requirements: six==1.17.0, root: a root of this run's
 own}) until the env is ready; the probe on the compute block; the same env again in other words (trailing blanks, a

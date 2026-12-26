@@ -377,7 +377,7 @@ ON_BLOCK_LOG_CMD = ('d="$HOME/.hpc-bridge/counterpart"; j="$d/jobs/${SLURM_JOB_I
 
 class EndRecorder:
     """The app's exchange client as it is, with each steward `end()` call kept as it went — its answer (or the error's
-    class) and our clock when it came (as agentic/steward_live_check.py's). Set for the stop's call only."""
+    class) and our clock when it came. Set for the stop's call only."""
 
     def __init__(self, inner: Any, log: list[dict[str, Any]]) -> None:
         self._inner, self._log = inner, log

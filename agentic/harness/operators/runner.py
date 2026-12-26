@@ -66,12 +66,12 @@ HPC_BRIDGE_TOOLS = (
 # Scoped creds the harness injects into the MCP server's env. The first three are
 # required (fail fast if the container didn't inject them); the rest are optional.
 # HPC_BRIDGE_SEARCH_INDEX is the Globus Search catalog: passed through ONLY when the host sets it
-# (run_smoke.sh forwards it) — the mounted storage.db must then already hold the search scope
+# (cli/cell.py forwards it) — the mounted storage.db must then already hold the search scope
 # (granted once via `hpc-bridge-catalog`); unset, the suite stays on the BYO/discovery path.
 _REQUIRED_ENV = ("HPC_BRIDGE_USER_DIR", "HPC_BRIDGE_SSH_USER", "HPC_BRIDGE_SSH_KEY")
 # MAX_PROSE_FOLLOWUPS (the prose-answer cap) lives in human_sim — part of its turn policy.
 # Passed EXPLICITLY to the MCP server. The CLI spawns the server with its own env layered UNDER this dict, so
-# the server also inherits the jail's environment (run_smoke.sh has relied on that for GLOBUS_COMPUTE_USER_DIR
+# the server also inherits the jail's environment (cli/cell.py has relied on that for GLOBUS_COMPUTE_USER_DIR
 # and HPC_BRIDGE_ENDPOINT_NAME since the first harness commit). Naming them here makes the dependency visible
 # and recorded (review 2026-09-05): what the server gets is inherited-plus-overridden, not this allowlist.
 # The human-sim's authenticator secret (fake `totp` profile). Read at IMPORT — before _scrubbed_agent_env strips every

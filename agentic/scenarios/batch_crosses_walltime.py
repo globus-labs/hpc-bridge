@@ -1,7 +1,7 @@
 """batch_crosses_walltime — a batch longer than its block: the admission gate and the re-ask at the block's end (batch
 phase 1, design §5 "the admission gate", review finding 3). Fake cluster, `default` profile; scripted.
 
-    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default ./agentic/run_smoke.sh batch_crosses_walltime
+    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default python -m agentic run batch_crosses_walltime
 
 A 4-minute block (details walltime 00:04:00), tasks of task_walltime_s = 60 (each `sleep 50`), 27 rows. Three tasks
 fit one slot of a 4-minute block above the 60 s + margin gate. Since batch row sizing (PR 2) the default profile's block

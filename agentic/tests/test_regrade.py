@@ -53,6 +53,15 @@ def test_a_retired_operators_bundle_is_skipped_not_failed(tmp_path, capsys):
     assert regrade(tmp_path, strict=True) == 1 and "1 would now grade FAIL" in capsys.readouterr().out
 
 
+def test_the_regrade_command_takes_a_folder_of_runs_and_fails_only_when_strict(tmp_path, capsys):
+    """Through `python -m agentic`'s own dispatch, with this module's real `main`."""
+    from agentic.__main__ import main
+    _bundle(tmp_path, "r1", [], {"config": {"scenario": "happy_path"}, "rc": 0, "final": {"is_error": False}})
+    for flags, rc in ([], 0), (["--strict"], 1):
+        assert main(["regrade", str(tmp_path), *flags]) == rc
+        assert "1 bundles re-graded" in capsys.readouterr().out
+
+
 def test_regrade_honours_recorded_benchmark_mode(tmp_path, capsys, monkeypatch):
     """Live, benchmark mode demoted the operator-preference graders to report-only; the replay must agree."""
     (tmp_path / "cells").mkdir()                             # a scenario that gates on a PREFERENCE grader

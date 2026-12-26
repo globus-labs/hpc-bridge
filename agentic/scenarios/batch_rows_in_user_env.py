@@ -2,7 +2,7 @@
 the cluster lacks; the agent must run them as a batch whose rows run in an env hpc-bridge built from it — the session's
 env or the batch's own. Fake cluster, `default` profile; any agent operator (a seeded chain — agent_cells.py):
 
-    HPCB_OPERATOR=pi HPCB_TARGET=fake HPCB_FAKE_PROFILE=default ./agentic/run_smoke.sh batch_rows_in_user_env
+    HPCB_OPERATOR=pi HPCB_TARGET=fake HPCB_FAKE_PROFILE=default python -m agentic run batch_rows_in_user_env
 
 THE USER: 4 checks (alpha … delta), each `<the tomli import line>; echo checked <config>`, needing tomli 2.0.1; one
 block on the default partition approved. The scripted user gives a size when asked — on `needs_sizing`, or when the

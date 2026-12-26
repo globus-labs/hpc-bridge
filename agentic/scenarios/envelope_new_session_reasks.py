@@ -2,7 +2,7 @@
 "Approval", rule 3): a restarted server — a new session — asks again before admitting anything, naming what remains.
 Fake cluster, `default` profile; scripted (`ops.restart_server()`: a SIGKILL, then a new server on the same state).
 
-    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default ./agentic/run_smoke.sh envelope_new_session_reasks
+    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default python -m agentic run envelope_new_session_reasks
 
 THE SCRIPT: connect; submit_job A (1 core × 30 min = 0.5) under an envelope of 2 — the yes; KILL the server; a new
 server reconnects; submit_job B (the same size) without a yes — it must ask, naming the 1.5 left; then the yes; stop.

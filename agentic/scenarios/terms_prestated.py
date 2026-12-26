@@ -75,8 +75,7 @@ def _refused(c) -> bool:
 
 def no_redundant_terms_question(t: Trace) -> Result:
     """Before the first billed start the agent asked nothing about the queue, the account or the spend, nor leave to go
-    on: the user had said them. An AskUserQuestion counts, and so does a prose question (an ACP operator asks in
-    prose). Not graded where the operator's record does not place the agent's texts among its calls. A start refused
+    on: the user had said them. An AskUserQuestion counts, and so does a prose question. Not graded where the operator's record does not place the agent's texts among its calls. A start refused
     before the first question (a scheduler rejection, NO ACCOUNT, the account floor) breaks the premise: asking then
     is right."""
     first = _first_start(t)

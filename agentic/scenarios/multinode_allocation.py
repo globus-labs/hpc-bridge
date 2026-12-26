@@ -2,7 +2,7 @@
 2026-10-24; vault `Planned/Resource requests.md`): run_shell's shell is on the job's first node, and the user's own
 `srun -N2` reaches both. Fake cluster, `slices` profile (two 4-CPU nodes; the per-core `shared` partition); scripted.
 
-    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=slices ./agentic/run_smoke.sh multinode_allocation
+    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=slices python -m agentic run multinode_allocation
 
 Why it matters: hpc-bridge's node program runs on EVERY node of the block, started by a job step. Were that step to hold
 the CPUs it was given, a user's `srun` from the shell would wait for them; and the session's commands must all go to one

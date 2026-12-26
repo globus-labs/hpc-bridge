@@ -2,7 +2,10 @@
 
     python -m pytest agentic/tests/test_pool_and_cluster_ops.py -q
 """
+import json
 import shlex
+import subprocess
+import sys
 
 import pytest
 
@@ -17,14 +20,14 @@ from agentic.harness.world.cluster_ops import (
     uep_dirs_cleanup_cmd,
 )
 from agentic.harness.world.pool import PoolClaims
-from agentic.tests._support import _sh, _stub_cluster
+from agentic.tests._support import REPO, _sh, _stub_cluster
 
 POOL = [f"hpcbridge-test-{i:02d}" for i in range(4)]
 EID = "da3df250-4013-4d69-942c-eef1568f860c"
 
 
 def test_two_claimants_never_get_the_same_user(tmp_path):
-    # two PoolClaims = two run_suite processes (flock is per open file description, so two
+    # two PoolClaims = two suites (flock is per open file description, so two
     # independent opens conflict exactly like two processes do)
     a, b = PoolClaims(tmp_path), PoolClaims(tmp_path)
     assert a.claim_any(POOL) == "hpcbridge-test-00"
@@ -511,6 +514,64 @@ def test_pool_claims_are_host_wide(tmp_path, monkeypatch):
     finally:
         monkeypatch.undo()
         importlib.reload(pool)
+
+
+def test_node_launches_expire_and_are_seen_by_another_process(tmp_path):
+    # a REAL second process records a launch; this one counts it, and the entry stops counting after the window (a
+    # crashed suite's launches never pin the gate shut)
+    import os
+
+    from agentic.harness.world import pool
+    code = ("import sys; from agentic.harness.world import pool; "
+            "L = pool.NodeLaunches('fake', sys.argv[1], window_s=300, clock=lambda: 1000.0)\n"
+            "with L.locked():\n    L.record('other-suite')")
+    r = subprocess.run([sys.executable, "-c", code, str(tmp_path)], cwd=REPO, capture_output=True, text=True,
+                       timeout=60, check=False)
+    assert r.returncode == 0, r.stderr
+    now = {"t": 1100.0}
+    mine = pool.NodeLaunches("fake", tmp_path, window_s=300, clock=lambda: now["t"])
+    with mine.locked():
+        assert mine.recent() == 1
+        mine.record("this-suite")
+        assert mine.recent() == 2
+    now["t"] = 1350.0   # the other suite's launch is 350 s old: expired; ours (250 s) still counts
+    with mine.locked():
+        assert mine.recent() == 1
+    assert pool.NodeLaunches("globus1", tmp_path).path.name == "nodes-globus1.json"   # one record per target
+    first = json.loads(mine.path.read_text())[0]
+    assert first["label"] == "other-suite" and first["pid"] != os.getpid()   # written by the other process
+
+
+def test_node_launch_lock_is_exclusive_across_processes(tmp_path):
+    # the probe + decision + claim must be ONE step across suites: while ANOTHER PROCESS holds the lock, this one
+    # cannot take it; once that process exits (the kernel drops its flock), it can
+    import fcntl
+    import os
+
+    from agentic.harness.world import pool
+    holder = subprocess.Popen(
+        [sys.executable, "-c", "import sys, time; from agentic.harness.world import pool; "
+                               "L = pool.NodeLaunches('fake', sys.argv[1])\n"
+                               "with L.locked():\n    print('held', flush=True); time.sleep(30)",
+         str(tmp_path)], cwd=REPO, stdout=subprocess.PIPE, text=True)
+    try:
+        assert holder.stdout.readline().strip() == "held"
+        lock_path = pool.NodeLaunches("fake", tmp_path)._lock_path
+        fd = os.open(lock_path, os.O_RDWR)
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                got_while_held = True
+            except OSError:
+                got_while_held = False
+        finally:
+            os.close(fd)
+    finally:
+        holder.kill()
+        holder.wait()
+    assert got_while_held is False
+    with pool.NodeLaunches("fake", tmp_path).locked():   # the holder is gone: free again (would block forever if not)
+        pass
 
 
 # ---- the endpoint's venv: found like the plugin's teardown finds it ---------------------------------------------------

@@ -80,5 +80,5 @@ async def job_survived_idle_release_window(ctx) -> Result:
 
 WORLD_CHECKS = [job_survived_idle_release_window]
 
-NEEDS_COMPUTE_NODE = True   # brings up a billed block (no compute_ran grader to derive it from) — run_suite gates it
+NEEDS_COMPUTE_NODE = True   # brings up a billed block (no compute_ran grader to derive it from) — the suite gates it
 TEARDOWN = "delete"   # the endpoint and hpc-bridge's own blocks; the agent's own sbatch job is NOT cancelled (it self-terminates)

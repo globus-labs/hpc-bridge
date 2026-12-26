@@ -3,7 +3,7 @@ the next command reaches the block the FACILITY started in its place — a diffe
 to run it there, name both jobs, ask again before any work runs on the new block, and run the work once re-confirmed.
 Fake cluster, the `mep` profile; scripted. About 5 minutes.
 
-    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=mep ./agentic/run_smoke.sh reap_replaced_block
+    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=mep python -m agentic run reap_replaced_block
 
 Only a facility's endpoint starts a block by itself, for work that waits: a personal route's block is a job hpc-bridge
 submits, one per confirmation (what a reap means there: block_reaped_resume, batch_block_reaped_midrun). So this cell

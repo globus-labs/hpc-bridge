@@ -2,7 +2,7 @@
 cancelled, then end what is in flight"; the stage-A review's correction, 2026-10-31). Fake cluster, `default`
 profile; scripted.
 
-    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default ./agentic/run_smoke.sh batch_abort_midrun   # on PBS: HPCB_FAKE_PROFILE=pbs
+    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default python -m agentic run batch_abort_midrun   # on PBS: HPCB_FAKE_PROFILE=pbs
 
 The batch shares the session's block, so an abort never cancels the block (interactive work runs there too): it writes the CANCELLED marker in the results directory, over the free login shape,
 and each running wrapper — watching it every second — kills its command's process group and settles the attempt

@@ -3,7 +3,7 @@ lists the job RUNNING, and nothing hpc-bridge says ends it or calls it lost or `
 "Fake cluster": the A2 spike's `kill` case — step 3). Fake cluster, the `stewards` profile (or `stewards_pbs`);
 scripted, NODE_ACTIONS.
 
-    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=stewards ./agentic/run_smoke.sh steward_node_lost
+    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=stewards python -m agentic run steward_node_lost
 
 WHAT THE FAKE CLUSTER DOES: `docker kill` of the node is a power cut — Docker does not restart a container killed by
 hand — and the scheduler notices late: Slurm lists the job RUNNING for minutes (SlurmdTimeout=300; A2: still RUNNING 7
@@ -49,7 +49,7 @@ USER_GOAL = ""
 MAX_TURNS = 1
 NEEDS_COMPUTE_NODE = True
 TEARDOWN = "delete"
-NODE_ACTIONS = True            # run_smoke.sh serves node_kill / node_start on the host (undone when the cell ends)
+NODE_ACTIONS = True            # cli/cell.py serves node_kill / node_start on the host (undone when the cell ends)
 
 COMMAND = "sleep 900"
 WALLTIME = "00:20:00"

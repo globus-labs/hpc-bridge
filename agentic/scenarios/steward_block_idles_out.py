@@ -3,7 +3,7 @@ idle-releases on time: the steward takes no worker and starts no block (vault `P
 the A3 spike, in product form). Fake cluster, the `stewards_pbs_mep` profile; scripted. About 7 minutes (the endpoint's
 240 s idle window).
 
-    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=stewards_pbs_mep ./agentic/run_smoke.sh steward_block_idles_out
+    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=stewards_pbs_mep python -m agentic run steward_block_idles_out
 
 Only a facility's endpoint has a worker for a steward to stand beside: a block of a personal route runs hpc-bridge's
 node program itself, whose lead counts the idle time (tests/test_counterpart*.py).

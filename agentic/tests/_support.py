@@ -814,27 +814,15 @@ def _gated_failures(sc, t):
     return {n: results[n].detail for n in sc.EXPECT_OK if not results[n].ok}
 
 
-# ---- the sweep script, with its suite and cells stubbed -------------------------------------------------------------
+# ---- the sweep, with its suite, cells and clusters stubbed ------------------------------------------------------------
 
-SWEEP = AGENTIC / "sweep_profiles.sh"
-
-def _excluded() -> dict[str, str]:
-    m = re.search(r"^excluded\(\) \{.*?\n  cat <<'EXCLUDED'\n(.*?)\nEXCLUDED\n", SWEEP.read_text(), re.S | re.M)
-    assert m, "sweep_profiles.sh lost its excluded() list"
-    out = {}
-    for line in m.group(1).splitlines():
-        name, _, why = line.strip().partition(" ")
-        out[name] = why.strip()
-    return out
-
-
-_STUB_SUITE = r'''
+_STUB_SUITE = r"""
 import json, os, sys
 argv = sys.argv[1:]
 scen = argv[argv.index("--scenarios") + 1].split(",")
 with open(os.environ["STUB_LOG"], "a") as fh:
-    fh.write(json.dumps({"tool": "run_suite", "argv": argv, "operator": os.environ.get("HPCB_OPERATOR"),
-                         "wait": os.environ.get("HPCB_ALCF_WAIT_S")}) + "\n")
+    fh.write(json.dumps({"tool": "suite", "argv": argv, "operator": os.environ.get("HPCB_OPERATOR"),
+                         "wait": os.environ.get("HPCB_ALCF_WAIT_S"), "code": os.environ.get("PYTHONPATH")}) + "\n")
 infra = set(filter(None, os.environ.get("STUB_INFRA", "").split(",")))
 setup = set(filter(None, os.environ.get("STUB_SETUP", "").split(",")))
 crash = set(filter(None, os.environ.get("STUB_CRASH", "").split(",")))
@@ -850,49 +838,58 @@ for s in scen:
 n_infra = sum(s in infra for s in scen)
 n_ok = sum(s not in infra | setup | crash for s in scen)
 print(f"==== SUITE: {n_ok}/{len(scen) - n_infra} passed" + (f" · {n_infra} infra" if n_infra else "") + " ====")
-'''
+"""
 
 
-_STUB_SMOKE = r'''#!/usr/bin/env bash
-printf '{"tool": "run_smoke", "argv": "%s", "operator": "%s", "profile": "%s", "cell": "%s", "skip_build": "%s", "topology": "%s"}\n' \
+_STUB_CELL = r"""#!/usr/bin/env bash
+printf '{"tool": "cell", "argv": "%s", "operator": "%s", "profile": "%s", "cell": "%s", "skip_build": "%s", "topology": "%s", "code": "%s"}\n' \
   "$*" "${HPCB_OPERATOR:-}" "${HPCB_FAKE_PROFILE:-}" "${HPCB_RETURNING_CELL:-}" \
-  "${HPCB_SKIP_BUILD:-}" "${HPCB_FAKE_TOPOLOGY:-}" >> "$STUB_LOG"
+  "${HPCB_SKIP_BUILD:-}" "${HPCB_FAKE_TOPOLOGY:-}" "${PYTHONPATH:-}" >> "$STUB_LOG"
 echo "RESULT: OK"
-'''
+"""
 
 
-_STUB_CLUSTER = r'''#!/usr/bin/env bash
+_STUB_CLUSTER = r"""#!/usr/bin/env bash
 printf '{{"tool": "{name}", "argv": "%s"}}\n' "$*" >> "$STUB_LOG"
 [ -z "${{STUB_BOOT_FAIL:-}}" ] || [ "{name}" != up.sh ]
-'''
+"""
+
+
+# The sweep itself, in a process of its own, with what it starts and where it writes pointed at the stubs in `root`.
+_SWEEP_ON_STUBS = """
+import sys
+from pathlib import Path
+from agentic.cli import suite, sweep
+root = Path(sys.argv[1])
+suite.REPO = sweep.REPO = root
+sweep.RUNS = root / "agentic" / "runs"
+sweep.FAKE_BIN = root / "bin"
+sweep.SUITE_ARGV = [sys.executable, str(root / "suite.py")]
+sweep.CELL_ARGV = [str(root / "cell.sh")]
+sys.exit(sweep.main(sys.argv[2:]))
+"""
+
+
+def _stubbed_sweep(tmp_path, *args, suite=_STUB_SUITE, **env_extra):
+    """The command, environment and folder of a sweep whose suite, cells and clusters are stubs that log each call."""
+    root = tmp_path / "repo"
+    (root / "agentic").mkdir(parents=True)   # tmp_path may be a fresh subdirectory
+    (root / "bin").mkdir()
+    (root / "suite.py").write_text(suite)
+    scripts = {root / "cell.sh": _STUB_CELL, **{root / "bin" / n: _STUB_CLUSTER.format(name=n) for n in ("up.sh", "down.sh")}}
+    for path, text in scripts.items():
+        path.write_text(text)
+        path.chmod(0o755)
+    env = {k: v for k, v in os.environ.items() if not k.startswith("HPCB_")}
+    env |= {"PYTHONPATH": str(REPO), "STUB_LOG": str(tmp_path / "calls.jsonl"), "HPCB_MEP_EMAIL": "ops@example.org", **env_extra}
+    return [sys.executable, "-c", _SWEEP_ON_STUBS, str(root), *args], env, root
 
 
 def _sweep(tmp_path, *args, **env_extra):
-    """Run a copy of sweep_profiles.sh whose run_suite.py / run_smoke.sh are stubs that log each call."""
-    import json
-    import os
-    import subprocess
-
-    root = tmp_path / "repo"
-    (root / "agentic").mkdir(parents=True)   # tmp_path may be a fresh subdirectory (parents=True makes it)
-    (root / "agentic" / "sweep_profiles.sh").write_text(SWEEP.read_text())
-    (root / "agentic" / "run_suite.py").write_text(_STUB_SUITE)
-    (root / "agentic" / "run_smoke.sh").write_text(_STUB_SMOKE)
-    (root / "agentic" / "run_smoke.sh").chmod(0o755)
-    bin_ = root / "agentic" / "fakecluster" / "bin"   # the script-only profiles boot and wipe their own cluster
-    (root / "agentic" / "harness" / "checks").mkdir(parents=True)  # the returning-user cells' table (the `returning` profile)
-    (root / "agentic" / "harness" / "checks" / "returning_cells.tsv").write_text(
-        (HARNESS / "checks" / "returning_cells.tsv").read_text())
-    bin_.mkdir(parents=True)
-    for name in ("up.sh", "down.sh"):
-        (bin_ / name).write_text(_STUB_CLUSTER.format(name=name))
-        (bin_ / name).chmod(0o755)
+    """Run a stubbed sweep to its end: the finished process, the calls its stubs logged, its summary, its folder."""
+    argv, env, root = _stubbed_sweep(tmp_path, *args, **env_extra)
+    r = subprocess.run(argv, env=env, cwd=REPO, capture_output=True, text=True, timeout=120)
     log = tmp_path / "calls.jsonl"
-    env = {k: v for k, v in os.environ.items() if not k.startswith("HPCB_")}
-    env.update(STUB_LOG=str(log), HPCB_MEP_EMAIL="ops@example.org", **env_extra)
-    r = subprocess.run(["bash", str(root / "agentic" / "sweep_profiles.sh"), *args], env=env, capture_output=True,
-                       text=True, timeout=120)
     calls = [json.loads(ln) for ln in log.read_text().splitlines()] if log.exists() else []
-    summaries = sorted((root / "agentic" / "runs").glob("sweep-*.md")) if (root / "agentic" / "runs").exists() else []
+    summaries = sorted((root / "agentic" / "runs").glob("sweep-*.md"))
     return r, calls, (summaries[0].read_text() if summaries else ""), root
-

@@ -2,7 +2,7 @@
 execution.md`, "Batch row sizing"). Fake cluster, `default` profile (two 4-CPU nodes, task/none: Slurm confines
 nothing, so the pin is hpc-bridge's own); scripted.
 
-    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default ./agentic/run_smoke.sh batch_rows_overlap   # on PBS: HPCB_FAKE_PROFILE=pbs
+    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default python -m agentic run batch_rows_overlap   # on PBS: HPCB_FAKE_PROFILE=pbs
 
 The demo of 2026-11-03: every SSH batch ran ONE row at a time (the template's 2 workers less one kept back). Now the
 block's workers follow its cores and each row holds one CPU: on a 4-CPU block at least 3 rows run at once.

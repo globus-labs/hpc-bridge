@@ -5,12 +5,12 @@ returning user meets when the login node their endpoint was pinned to no longer 
 
 Only the HOST can act on a node (`docker exec` into its container, as root), while the SCRIPT runs in the jail, so the
 two halves meet in the runs volume both mount, as the admin tap's do (harness/world/admin_tap.py):
-- HOST — run_smoke.sh starts `node_actions.py serve --req <runs>/.node-actions-<runid> …` in the background for a
-  scenario that declares `NODE_ACTIONS = True` (scenario_knobs.py prints it), and stops it on exit. It answers each
+- HOST — cli/cell.py starts `node_actions.py serve --req <runs>/.node-actions-<runid> …` in the background for a
+  scenario that declares `NODE_ACTIONS = True`, and stops it on exit. It answers each
   request line the jail appends to the request file — `{"id", "action", "host"}` — with a line in `<req>.done`
   (`{"id", "rc", "out"}`). It runs only the actions named in ACTIONS below, only on the run's own login nodes (the
   profile's `login_hosts`), in the container compose runs under that hostname. It UNDOES what it did when it stops
-  (SIGTERM from the EXIT trap, or its parent gone): a node it took away is given back, so no later cell meets it.
+  (SIGTERM from the cell's cleanup, or its parent gone): a node it took away is given back, so no later cell meets it.
 - JAIL — a SCRIPT asks with `NodeActions.from_env().run(action, host)` and waits for the answer.
 
 ACTIONS (each a root shell command in the node's container; `{user}` = the cell's pool user):
@@ -45,12 +45,12 @@ The steward cells (harness/checks/steward_checks.py) add three more kinds:
   scheduler left to notice; undone by `node_start` (`docker start`: the node boots and rejoins).
 - COMPUTE READS change nothing: `steward_ps` lists the pool user's steward processes on a compute node, and their
   count (step 6: one shared steward process per node).
-- EXCHANGE actions act on the cell's own Academy exchange container (run_smoke.sh's `hpcb-exchange-<run id>`, handed in
+- EXCHANGE actions act on the cell's own Academy exchange container (cli/cell.py's `hpcb-exchange-<run id>`, handed in
   as `--exchange`), named by the host `exchange`: `exchange_off` — `docker stop` (it was started `--rm`, so it is gone:
   its name no longer resolves). Never undone: the cell's exchange ends with the cell.
 
-Stdlib only: the host half runs on the host's python3; the jail half is imported by scenarios (which scenario_knobs.py
-imports on the host).
+Stdlib only: the host half runs on the host's python3; the jail half is imported by scenarios (which the host's
+tools import, harness/spec.py).
 """
 from __future__ import annotations
 
@@ -68,7 +68,7 @@ from pathlib import Path
 from types import FrameType
 from typing import Any
 
-ENV = "HPCB_NODE_ACTIONS"   # the jail-side path of this cell's request file (run_smoke.sh sets it)
+ENV = "HPCB_NODE_ACTIONS"   # the jail-side path of this cell's request file (cli/cell.py sets it)
 _DROPIN = "/etc/ssh/sshd_config.d/zz-hpcb-node-down.conf"
 _HUP = 'kill -HUP "$(cat /run/sshd.pid)"'
 _LISTEN = "sleep 1; echo \"HPCB_NODE $(hostname) port22=$(ss -Hltn 'sport = :22' | awk '{print $4}' | tr '\\n' ' ')\""
@@ -108,7 +108,7 @@ _COMPUTE_HOST = re.compile(r"^c[0-9]{1,2}$")
 # sees ONE shared steward process per node serving every job's steward there
 COMPUTE_READS = {"steward_ps": "ps -u {user} -o pid=,args= | awk '/counterpart[.]py --role steward/ "
                                "{n++; print \"HPCB_STEWARD_PS\", $0} END {print \"HPCB_STEWARD_PS_COUNT\", n+0}'"}
-# EXCHANGE actions: `docker <verb>` of the cell's own exchange container (run_smoke.sh hands its name in: --exchange)
+# EXCHANGE actions: `docker <verb>` of the cell's own exchange container (cli/cell.py hands its name in: --exchange)
 EXCHANGE_ACTIONS = {"exchange_off": "stop"}
 EXCHANGE_HOST = "exchange"
 # SERVICE actions stop or start a whole service container (`docker stop` / `docker start`), not a command inside one:
@@ -244,7 +244,7 @@ class Server:
             if host != EXCHANGE_HOST:
                 return 2, f"{action} acts on the cell's exchange (host {EXCHANGE_HOST!r}), not {host!r}"
             if not self.exchange:
-                return 2, "this cell has no exchange of its own (the profile declares none, or run_smoke.sh gave none)"
+                return 2, "this cell has no exchange of its own (the profile declares none, or cli/cell.py gave none)"
             return self._container(self.exchange, EXCHANGE_ACTIONS[action])
         if action in SERVICE_ACTIONS:
             verb, svc = SERVICE_ACTIONS[action]
@@ -315,7 +315,7 @@ def _raise_stop(_signum: int, _frame: FrameType | None) -> None:
 def serve(req: Path, *, user: str, hosts: list[str], project: str, parent_pid: int | None = None,
           exchange: str | None = None) -> None:
     from agentic.harness.world.admin_tap import (
-        alive,  # the same parent watch as the tap's (a run_smoke.sh killed outright)
+        alive,  # the same parent watch as the tap's (a cli/cell.py killed outright)
     )
 
     srv = Server(req, user=user, hosts=hosts, containers=lambda: docker_containers(project),
@@ -339,7 +339,7 @@ def serve(req: Path, *, user: str, hosts: list[str], project: str, parent_pid: i
 
 
 def main(argv: list[str]) -> int:
-    ap = argparse.ArgumentParser(description="Answer a scripted cell's node actions (run_smoke.sh).")
+    ap = argparse.ArgumentParser(description="Answer a scripted cell's node actions (cli/cell.py).")
     ap.add_argument("--req", required=True, type=Path, help="the request file, in the runs volume")
     ap.add_argument("--user", required=True, help="the cell's pool user: `{user}` in an action")
     ap.add_argument("--hosts", required=True, help="the profile's login hosts, comma-separated")

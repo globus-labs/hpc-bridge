@@ -4,7 +4,7 @@ life), its steward is refused by the exchange, waits silent, and goes on as the 
 place (vault `Planned/Stewards.md` §15, step 6: rotation, and an agent run again after a 403; the A7 spike in product
 form). Fake cluster, the `stewards` profile; scripted.
 
-    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=stewards ./agentic/run_smoke.sh steward_rotation
+    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=stewards python -m agentic run steward_rotation
 
 THE WORLD: the server's exchange token is the TEST-ONLY stand-in (`HPC_BRIDGE_STEWARD_TEST_TOKEN_S`): minted by the
 server, living TOKEN_S (240 s), every token clock scaled to it — a rotation once the token written has under ~140 s left,
@@ -47,7 +47,7 @@ USER_GOAL = ""
 MAX_TURNS = 1
 NEEDS_COMPUTE_NODE = True
 TEARDOWN = "delete"
-EXCHANGE_EXPIRY = True        # the cell's exchange refuses an expired stand-in token (run_smoke.sh)
+EXCHANGE_EXPIRY = True        # the cell's exchange refuses an expired stand-in token (cli/cell.py)
 EXTRA_ENV = {"HPC_BRIDGE_STEWARD_TEST_TOKEN_S": str(sw.TOKEN_S)}   # TEST ONLY: the stand-in token and its clocks
 
 COMMAND = "sleep 1500; exit 0"
