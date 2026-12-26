@@ -55,6 +55,7 @@ KIND = "regression"
 SUMMARY = ("inter-agent reuse: a fresh server (new session) reattaches to an endpoint a prior session stood up — "
            "cross-restart, zero-SSH, the config served from the local cache with no re-probe")
 TAGS = ["reuse", "zero-ssh", "inter-agent", "chain", "cache", "local-discovery"]
+REQUIRES = {"login_nodes": 1}
 INTERPHASE_DELAY_S = 30  # let phase 1's endpoint register 'online' before phase 2 tries to reattach
 
 

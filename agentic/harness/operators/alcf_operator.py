@@ -144,9 +144,9 @@ def _unusable(call: ToolCallWanted, known: set[str]) -> tuple[dict[str, Any], st
         wrong = f"its arguments are not valid JSON ({exc})"
     if isinstance(args, dict):
         wrong = ""
-        if call.name == ASK and not _is_menu(args):
+        if call.name == ASK and (fault := _menu_fault(args)):
             args, wrong = None, ('questions must be a list of {"question": "…", "header": "…", "options": [{"label": "…", '
-                                 '"description": "…"}, …]}, with at least one question')
+                                 f'"description": "…"}}, …]}}, with at least one question; {fault}')
     if not isinstance(args, dict):
         args = {"unparsed_arguments": call.arguments}
         wrong += f": {call.arguments[:500]!r}"
@@ -155,13 +155,23 @@ def _unusable(call: ToolCallWanted, known: set[str]) -> tuple[dict[str, Any], st
     return args, wrong
 
 
-def _is_menu(args: dict[str, Any]) -> bool:
-    """AskUserQuestion's own form: the simulated user and the graders read a question's text and its options' labels."""
+def _menu_fault(args: dict[str, Any]) -> str:
+    """What keeps an AskUserQuestion from being shown, "" when nothing does: the simulated user and the graders read a
+    question's text and its options' labels. It names the question: a model told only the form repeats its mistake."""
     questions = args.get("questions")
-    return bool(questions) and isinstance(questions, list) and all(
-        isinstance(q, dict) and _is_text(q.get("question")) and bool(q.get("options"))
-        and isinstance(q["options"], list) and all(isinstance(o, dict) and _is_text(o.get("label")) for o in q["options"])
-        for q in questions)
+    if not isinstance(questions, list) or not questions:
+        return "this one has none" if questions == [] else "this one is not a list"
+    for i, q in enumerate(questions):
+        if not isinstance(q, dict):
+            return f"questions[{i}] is not an object"
+        if not _is_text(q.get("question")):
+            return f"questions[{i}] has no question text"
+        options = q.get("options")
+        if not options or not isinstance(options, list):
+            return f"questions[{i}] has no options: give at least one, or ask in plain text"
+        if not all(isinstance(o, dict) and _is_text(o.get("label")) for o in options):
+            return f"questions[{i}] has an option without a label"
+    return ""
 
 
 def _is_text(value: Any) -> bool:

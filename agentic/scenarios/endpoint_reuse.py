@@ -41,6 +41,7 @@ PERSONA = None
 KIND = "regression"
 SUMMARY = "intra-agent reuse: within ONE session, a second connect_facility reattaches to the endpoint the first stood up"
 TAGS = ["reuse", "zero-ssh", "intra-agent"]
+REQUIRES = {"login_nodes": 1}
 
 
 # The product's exact intra-session reconnect notice (connect._reuse_note, #78). Pinned here as a CONTRACT string:

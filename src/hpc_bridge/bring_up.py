@@ -860,9 +860,10 @@ def _apply_terms(app: AppCtx, shape: str, rt: ShapeRuntime, asked: _Asked, *,
               or warmth._apply_resources(app, shape, rt, asked.sizing)
               or warmth._apply_walltime(app, shape, rt, asked.walltime))
     if reject:  # a live task blocks repointing the block (the swap would cancel it) — change nothing
+        queued = calls._standing_block(app, shape) == "provisioning"   # (the task waits for a block still in the queue)
         return calls._set_nothing(EndpointStatus(
-            status="up",
-            block_state="warm",
+            status="provisioning" if queued else "up",
+            block_state="provisioning" if queued else "warm",
             endpoint_id=app.state.endpoint_id,
             partition=rt.user_endpoint_config.get("partition"),
             account=rt.user_endpoint_config.get("account"),

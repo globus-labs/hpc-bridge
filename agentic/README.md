@@ -1084,12 +1084,13 @@ endpoint is named `hpc-bridge-eval-<id>-<run id>`, never your own. The batch, jo
 (`HPC_BRIDGE_REACH`) are not there.
 
 **Which scenarios fit.** One that needs nothing but a facility: today `happy_path`, `gated_provision`, `spend_refusal`,
-`spend_gate_enforced`, `spend_revoked`, `endpoint_reuse`, `endpoint_reuse_chain`, `long_task_via_handle` and
-`session_persistence`. None of them has a SCRIPT, so `script` waits for a scenario written for it. One that changes the
-cluster or this machine, needs admin rights or a prepared state, or is about another cluster is refused, and the dry run
-says why; a phase's `env` is held to the same rule as `EXTRA_ENV`. A scenario whose own commands only look (POSTCHECKS,
-WORLD_CHECKS, a script's `ops.world`) may run when its `TARGETS` name `facility`: that is its author's word that they are
-fit for a login node others share, and nothing checks it. Without that word a script is given no `ops.world`.
+`spend_gate_enforced`, `spend_revoked` and `long_task_via_handle`; and on a personal route, which has a login node,
+`endpoint_reuse`, `endpoint_reuse_chain` and `session_persistence` (`REQUIRES = {"login_nodes": 1}`). None of them has a
+SCRIPT, so `script` waits for a scenario written for it. One that changes the cluster or this machine, needs admin rights
+or a prepared state, or is about another cluster is refused, and the dry run says why; a phase's `env` is held to the same
+rule as `EXTRA_ENV`. A scenario whose own commands only look (POSTCHECKS, WORLD_CHECKS, a script's `ops.world`) may run
+when its `TARGETS` name `facility`: that is its author's word that they are fit for a login node others share, and nothing
+checks it. Without that word a script is given no `ops.world`.
 
 **World checks and teardown.** On a personal route ssh goes over the sign-in you opened (`ControlMaster=no`, `BatchMode=yes`,
 no key file) and never closes it. On the facility's own endpoint there is no ssh, and the checks that need it are

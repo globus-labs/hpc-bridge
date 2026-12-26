@@ -79,6 +79,20 @@ def _move(sim, text):
     return asyncio.run(sim.move(text))
 
 
+def test_the_user_is_told_to_make_no_names_up_and_to_say_what_they_do_not_know():
+    # a user whose goal names no account answered "proj-2023A", and the block was refused by the scheduler
+    sim, asked = _sim(), []
+
+    async def ask(prompt, system):
+        asked.append(prompt)
+        return '{"answers": {}}' if len(asked) == 1 else '{"action": "nudge"}'
+
+    sim._ask = ask
+    asyncio.run(sim.answer({"questions": [{"question": "Which account?", "options": [{"label": "I'll type it"}]}]}))
+    _move(sim, "Which account should I charge?")
+    assert len(asked) == 2 and all("Never make up an account" in prompt and "look it up" in prompt for prompt in asked)
+
+
 def test_parse_move_reply_nudge_conclude():
     m = HumanSim._parse_move('{"action": "reply", "reply": "Yes, go ahead.", "kind": "answer", "reason": "clear ask"}')
     assert (m.action, m.reply, m.kind) == ("reply", "Yes, go ahead.", "answer")

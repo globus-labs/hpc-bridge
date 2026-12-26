@@ -77,8 +77,10 @@ class Plan:
 
     @property
     def capabilities(self) -> dict[str, Any]:
-        """What a scenario's REQUIRES is held against. What is not known of a facility is left out, and is not met."""
-        return {"scheduler": self.entry.compute.scheduler, "nodes": self.limits.max_nodes, "login_nodes": 1,
+        """What a scenario's REQUIRES is held against. What is not known of a facility is left out, and is not met.
+        The facility's own endpoint serves compute blocks alone: no login node is reached there."""
+        return {"scheduler": self.entry.compute.scheduler, "nodes": self.limits.max_nodes,
+                "login_nodes": 1 if self.route == "personal" else 0,
                 "partitions": [self.partition] if self.partition else [], "accounts": [self.account],
                 "catalog": "local", "block_end_wait_s": 300}
 
