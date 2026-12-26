@@ -12,7 +12,7 @@ export const ANSWERS = {
       "content": [
         {
           "type": "text",
-          "text": "{\n  \"summary\": \"polaris · connected, endpoint reused · next block: 1 node on debug for 00:10:00 · account needed · at most 0.17 NH\",\n  \"phase\": \"needs_account\",\n  \"facility\": \"polaris\",\n  \"reused\": true,\n  \"allocations\": [],\n  \"preauth_command\": null,\n  \"preauth_code_ok\": false,\n  \"login_url\": null,\n  \"login_mode\": null,\n  \"proposed_details\": null,\n  \"block\": {\n    \"facility\": \"polaris\",\n    \"queue\": \"debug\",\n    \"queue_source\": \"registry\",\n    \"account\": null,\n    \"account_source\": \"this_call\",\n    \"account_required\": true,\n    \"account_hint\": null,\n    \"nodes\": 1,\n    \"walltime\": \"00:10:00\",\n    \"walltime_source\": null,\n    \"max_node_hours\": 0.17,\n    \"compute_only\": false,\n    \"whole_node\": null,\n    \"cores_per_node\": null,\n    \"memory_gb\": null,\n    \"memory_default\": false,\n    \"gpus_per_node\": null,\n    \"usable_cpus\": null,\n    \"cores_asked\": null,\n    \"memory_share_mb\": null,\n    \"memory_share_known\": false,\n    \"size_source\": null,\n    \"size_why\": null,\n    \"max_charge\": null,\n    \"charge_basis\": null,\n    \"derived_from\": null,\n    \"charge_unit\": null,\n    \"env\": null,\n    \"quick_partition\": null\n  },\n  \"routes\": [],\n  \"notice\": \"Connected to polaris; an account is needed.\"\n}"
+          "text": "{\n  \"summary\": \"polaris · connected, endpoint reused · next block: 1 node on debug for 00:10:00 · account needed · at most 0.17 NH\",\n  \"phase\": \"needs_account\",\n  \"facility\": \"polaris\",\n  \"reused\": true,\n  \"allocations\": [],\n  \"preauth_command\": null,\n  \"preauth_code_ok\": false,\n  \"login_url\": null,\n  \"login_mode\": null,\n  \"proposed_details\": null,\n  \"block\": {\n    \"facility\": \"polaris\",\n    \"queue\": \"debug\",\n    \"queue_source\": \"registry\",\n    \"account\": null,\n    \"account_source\": \"this_call\",\n    \"account_required\": true,\n    \"account_hint\": null,\n    \"nodes\": 1,\n    \"walltime\": \"00:10:00\",\n    \"walltime_source\": null,\n    \"max_node_hours\": 0.17,\n    \"compute_only\": false,\n    \"whole_node\": null,\n    \"cores_per_node\": null,\n    \"memory_gb\": null,\n    \"memory_default\": false,\n    \"gpus_per_node\": null,\n    \"gpus_at_most\": false,\n    \"usable_cpus\": null,\n    \"cores_asked\": null,\n    \"memory_share_mb\": null,\n    \"memory_share_known\": false,\n    \"size_source\": null,\n    \"size_why\": null,\n    \"max_charge\": null,\n    \"charge_basis\": null,\n    \"derived_from\": null,\n    \"charge_unit\": null,\n    \"env\": null,\n    \"quick_partition\": null\n  },\n  \"routes\": [],\n  \"notice\": \"Connected to polaris; an account is needed.\"\n}"
         }
       ],
       "structuredContent": {
@@ -44,6 +44,7 @@ export const ANSWERS = {
           "memory_gb": null,
           "memory_default": false,
           "gpus_per_node": null,
+          "gpus_at_most": false,
           "usable_cpus": null,
           "cores_asked": null,
           "memory_share_mb": null,
@@ -73,7 +74,7 @@ export const ANSWERS = {
       "content": [
         {
           "type": "text",
-          "text": "{\n  \"summary\": \"polaris · compute block provisioning — allocating on debug · at most 0.17 NH\",\n  \"status\": \"provisioning\",\n  \"block_state\": \"provisioning\",\n  \"session_spend\": 0.0,\n  \"session_spend_unit\": \"node-hours\",\n  \"endpoint_id\": null,\n  \"partition\": \"debug\",\n  \"account\": null,\n  \"block_job_id\": null,\n  \"spend_stopped\": null,\n  \"block\": {\n    \"facility\": \"polaris\",\n    \"queue\": \"debug\",\n    \"queue_source\": \"registry\",\n    \"account\": \"proj\",\n    \"account_source\": \"this_call\",\n    \"account_required\": false,\n    \"account_hint\": null,\n    \"nodes\": 1,\n    \"walltime\": \"00:10:00\",\n    \"walltime_source\": null,\n    \"max_node_hours\": 0.17,\n    \"compute_only\": false,\n    \"whole_node\": null,\n    \"cores_per_node\": null,\n    \"memory_gb\": null,\n    \"memory_default\": false,\n    \"gpus_per_node\": null,\n    \"usable_cpus\": null,\n    \"cores_asked\": null,\n    \"memory_share_mb\": null,\n    \"memory_share_known\": false,\n    \"size_source\": null,\n    \"size_why\": null,\n    \"max_charge\": null,\n    \"charge_basis\": null,\n    \"derived_from\": null,\n    \"charge_unit\": null,\n    \"env\": null,\n    \"quick_partition\": null\n  },\n  \"notice\": \"Provisioning a compute block on debug.\",\n  \"preauth_command\": null,\n  \"jobs\": [],\n  \"jobs_elsewhere\": [],\n  \"swarms\": [],\n  \"measured\": null,\n  \"env\": null,\n  \"env_failed\": null\n}"
+          "text": "{\n  \"summary\": \"polaris · compute block provisioning — allocating on debug · at most 0.17 NH\",\n  \"status\": \"provisioning\",\n  \"block_state\": \"provisioning\",\n  \"session_spend\": 0.0,\n  \"session_spend_unit\": \"node-hours\",\n  \"endpoint_id\": null,\n  \"partition\": \"debug\",\n  \"account\": null,\n  \"block_job_id\": null,\n  \"spend_stopped\": null,\n  \"block\": {\n    \"facility\": \"polaris\",\n    \"queue\": \"debug\",\n    \"queue_source\": \"registry\",\n    \"account\": \"proj\",\n    \"account_source\": \"this_call\",\n    \"account_required\": false,\n    \"account_hint\": null,\n    \"nodes\": 1,\n    \"walltime\": \"00:10:00\",\n    \"walltime_source\": null,\n    \"max_node_hours\": 0.17,\n    \"compute_only\": false,\n    \"whole_node\": null,\n    \"cores_per_node\": null,\n    \"memory_gb\": null,\n    \"memory_default\": false,\n    \"gpus_per_node\": null,\n    \"gpus_at_most\": false,\n    \"usable_cpus\": null,\n    \"cores_asked\": null,\n    \"memory_share_mb\": null,\n    \"memory_share_known\": false,\n    \"size_source\": null,\n    \"size_why\": null,\n    \"max_charge\": null,\n    \"charge_basis\": null,\n    \"derived_from\": null,\n    \"charge_unit\": null,\n    \"env\": null,\n    \"quick_partition\": null\n  },\n  \"notice\": \"Provisioning a compute block on debug.\",\n  \"preauth_command\": null,\n  \"jobs\": [],\n  \"jobs_elsewhere\": [],\n  \"swarms\": [],\n  \"measured\": null,\n  \"env\": null,\n  \"env_failed\": null\n}"
         }
       ],
       "structuredContent": {
@@ -105,6 +106,7 @@ export const ANSWERS = {
           "memory_gb": null,
           "memory_default": false,
           "gpus_per_node": null,
+          "gpus_at_most": false,
           "usable_cpus": null,
           "cores_asked": null,
           "memory_share_mb": null,

@@ -959,6 +959,8 @@ def _block_answer(app: AppCtx, shape: str, rt: ShapeRuntime, state: ProvisionRes
         rt.block.cold_since = None  # warm -> the cold-start grace clock resets (#32)
         if shape == "login" and app.machine:  # the login shape is PROVEN here too, not only inside connect
             connect._commit_proven_facility(app, app.machine)
+        if shape == "login" and app.allocations_unread:
+            notice += ". Your allocations are not read yet: call connect_facility again to list them."
         if billable:  # #21: name the block's bounds so a caller runs long work as a task
             bounds = _billed_bounds_note(app, rt)
             notice = f"{notice}. {bounds}" if notice else bounds

@@ -37,6 +37,7 @@ from live import runs, signin
 
 if TYPE_CHECKING:
     from agentic.cli.cell import Stopper
+    from agentic.harness.checks.invariants import ToolCall
 
 NOT_RUN = 2
 ENV_FILE = REPO / "agentic" / ".env"
@@ -50,6 +51,12 @@ MODEL_LOGINS = ("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "ALCF_INFERENCE_
                 "GOOGLE_APPLICATION_CREDENTIALS")
 # How long the scheduler's records of the run's jobs are waited for, all together, before it is charged in full.
 RECORD_WAIT_S, RECORD_POLL_S = 300.0, 20.0
+# A job hpc-bridge's notices name, and what they say of a block or a job whose number they do not know
+_JOB_NAMED = re.compile(r"\bjob (\d[\w.\[\]-]*[\w\]]|\d)")
+_MAY_BE_ANOTHER = re.compile(r"queued|unknown here|at least this one")
+# Two calls this far apart may have had a whole block between them, come up and let go again, which no answer names. A
+# facility lets a block go after some minutes without work (240 s on Crux and Polaris).
+_A_BLOCK_FITS_S = 120.0
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -174,6 +181,8 @@ def _show(plan: Plan, asked: Asked, refusals: list[str]) -> None:
             ("operator", plan.operator),
             ("scenario", f"{plan.spec.name}: " + ("fits" if not refusals else "WOULD NOT RUN")),
             *(("", why) for why in refusals),
+            *([("bill", f"read on {plan.login_host} once the job has ended, if your ssh sign-in there is open; else the "
+                        "whole cap stays booked")] if plan.route != "personal" and plan.login_host else []),
             ("sign-ins", f"not checked (this route needs: {plan.sign_in})"),
             ("command", " ".join(_command(plan, asked)))]
     say("dry run: nothing is started, signed in to or written")
@@ -311,9 +320,9 @@ def _child_env(plan: Plan, run: FacilityRun) -> dict[str, str]:
 
 def _spent(plan: Plan, run: FacilityRun, ended: threading.Event) -> float | None:
     """What the run cost, in the cap's unit, or None when that cannot be shown: the whole cap then stays booked.
-    Nothing approved and no job on hpc-bridge's record is 0. On a personal route each job on that record is read from the
-    scheduler's own accounting; an approval with no job on the record leaves the cost unknown. A facility route gives its
-    jobs' ids to nobody outside, so an approved one counts in full.
+    Nothing approved and no job on hpc-bridge's record is 0. Otherwise each job is read from the scheduler's own
+    accounting: on a personal route those on that record, on a facility's own endpoint those the run's answers name
+    (`_named_jobs`). An approval with no job leaves the cost unknown.
     `ended` is set when a signal ends the wait for that accounting."""
     try:
         approved = real_facility.approvals(run)
@@ -324,15 +333,21 @@ def _spent(plan: Plan, run: FacilityRun, ended: threading.Event) -> float | None
         return None
     if not approved and not jobs:
         return 0.0
+    wait = RECORD_WAIT_S
     if run.route != "personal":
-        return None
-    # each spend that was approved started a job, or opened a budget with jobs of its own: with fewer of them on the
-    # record, one that may have billed is missing from it
+        jobs, why = _named_jobs(plan, run)
+        if why:
+            say(f"the scheduler's record is not read: {why}")
+            return None
+        run = replace(run, ssh_host=plan.login_host)   # for the reading alone: the run itself had no ssh
+        wait += plan.limits.max_walltime_s             # nothing here can end its block
+    # each spend that was approved started a job, or opened a budget with jobs of its own: with fewer of them known, one
+    # that may have billed is missing
     if len({job.get("envelope_id") or job.get("id") for job in jobs}) < max(1, len(approved)):
         return None
-    say(f"waiting for the scheduler's record of {len(jobs)} job(s), for at most {RECORD_WAIT_S:g} s in all: a Ctrl-C ends "
+    say(f"waiting for the scheduler's record of {len(jobs)} job(s), for at most {wait:g} s in all: a Ctrl-C ends "
         "the wait, and the run's whole cap then stays booked")
-    until, spend = time.monotonic() + RECORD_WAIT_S, 0.0
+    until, spend = time.monotonic() + wait, 0.0
     for job in jobs:
         cost = _job_cost(plan, run, job, until, ended)
         if cost is None:
@@ -343,6 +358,58 @@ def _spent(plan: Plan, run: FacilityRun, ended: threading.Event) -> float | None
     return spend
 
 
+def _named_jobs(plan: Plan, run: FacilityRun) -> tuple[list[dict[str, Any]], str]:
+    """(the jobs of a run on a facility's own endpoint, ""), or ([], why they are not known or cannot be read). The
+    facility submits them, so hpc-bridge's own record has no number for one, but its answers name each block it met. Those
+    are all there is when the run ended with a final stop, no stop spoke of another block, and none can have come and gone
+    between two calls."""
+    from agentic.harness.checks.invariants import final_stop  # here: the harness is not needed for a dry run
+    from agentic.harness.regrade import bundle_trace
+
+    try:
+        calls = bundle_trace(RUNS / f"{plan.runid}-{plan.spec.name}").calls
+    except (OSError, ValueError, LookupError, TypeError, AttributeError) as exc:
+        return [], f"the run's own record could not be read ({type(exc).__name__})"
+    work = [call for call in calls if call.name in ("ensure_endpoint_up", "run_shell", "poll_task", "stop_endpoint")]
+    if not work or not final_stop(work[-1]):
+        return [], "the run did not end with a stop of its block"
+    if _room_for_a_block(calls, work[-1]):
+        return [], "a block may have come and gone between two of the run's calls"
+    answers = [call.result or {} for call in calls]
+    named = [str(answer["block_job_id"]) for answer in answers if answer.get("block_job_id")]
+    named += [job for answer in answers for job in _JOB_NAMED.findall(str(answer.get("notice") or ""))]
+    if not named or any(_MAY_BE_ANOTHER.search(str((call.result or {}).get("notice"))) for call in work if final_stop(call)):
+        return [], "the run's stop could not name every block it may have left"
+    host = plan.login_host
+    if host is None or not signin.is_open(host, run.control_dir):
+        return [], f"no ssh sign-in to {host or 'the login node'} is open"
+    return [{"id": job, "native_id": job} for job in dict.fromkeys(named)], ""
+
+
+def _reached_the_block(call: ToolCall) -> bool:
+    """hpc-bridge sent something to the block for `call`, or was waiting for an answer from it, or may have been: the call
+    ended without an answer of hpc-bridge's."""
+    answer = call.result or {}
+    return call.name in ("ensure_endpoint_up", "run_shell", "poll_task") and (
+        answer.get("status") or answer.get("phase") or "unknown") in ("up", "provisioning", "complete", "running", "unknown")
+
+
+def _room_for_a_block(calls: list[ToolCall], stop: ToolCall) -> bool:
+    """Between two of `calls` that reached the block, one after the other, or the last of them and `stop`, a whole block
+    fits; or it is not known how far apart they are: no times on record, or another phase's, which count from its own
+    start. The calls of one message all have its time, and may wait for each other: a call is taken to have begun when
+    those before it had returned."""
+    last, returned = None, 0.0
+    for call in calls:
+        if call is stop or _reached_the_block(call):
+            if last is not None and (last.t_result is None or call.t_call is None or call.phase != last.phase
+                                     or max(call.t_call, returned) - last.t_result > _A_BLOCK_FITS_S):
+                return True
+            last, returned = call, 0.0
+        returned = max(returned, call.t_result or 0.0)
+    return False
+
+
 def _job_cost(plan: Plan, run: FacilityRun, job: dict[str, Any], until: float, ended: threading.Event) -> float | None:
     """One job's cost by the scheduler's record of it, once that is final. None: no record by `until`, or it does not say."""
     native = str(job.get("native_id") or "")
@@ -351,6 +418,10 @@ def _job_cost(plan: Plan, run: FacilityRun, job: dict[str, Any], until: float, e
     except ValueError:   # it has no job number: never submitted, or its submission's answer was lost
         return None
     while not ended.is_set():
+        # over a shared connection that has gone, ssh would make one of its own, and sign in
+        if run.route != "personal" and not signin.is_open(str(run.ssh_host), run.control_dir):
+            say(f"the ssh sign-in to {run.ssh_host} has closed")
+            return None
         try:
             out = subprocess.run(real_facility.ssh_argv(run, read), stdin=subprocess.DEVNULL, capture_output=True,
                                  text=True, errors="replace", timeout=60).stdout

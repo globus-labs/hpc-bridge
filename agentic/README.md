@@ -1107,14 +1107,27 @@ teardown and the same booking, though nobody reads what they say.
 
 **The bill.** The run's cap is booked in the month's ledger before anything starts. Afterwards the booking becomes what the
 scheduler's own record says the jobs cost, or 0 when nothing was approved. The run says how long it waits for that record
-at most, for all its jobs together, and a Ctrl-C ends the wait. If the cost was not read, an approved spend has no job on
-the run's record, or the block was the facility endpoint's, the whole cap stays booked.
+at most, for all its jobs together, and a Ctrl-C ends the wait. If the cost was not read, or an approved spend has no job
+that is known, the whole cap stays booked.
+
+On the facility's own endpoint the facility submits the job, and hpc-bridge's answers name it. Its record is read over ssh,
+so **open your ssh sign-in to the login node before the run** if you want the actual cost booked: the run never opens one,
+and without it the whole cap stays booked. The dry run's `bill` line names the host (`ssh_host` in your settings, or the
+catalog's). The whole cap stays too when the run did not end with a stop of its block, when a stop says that there may be
+another block or job whose number it does not know, and when two calls to the block were more than two minutes apart: one
+may have come and gone between them. The block ends at its idle release, about four minutes after the
+last command on Crux, and the run waits for that.
 
 **One at a time.** The run holds the live runner's lock, so a second run or a live sweep is refused meanwhile. `suite` and
 `sweep` refuse a facility outright.
 
-Everything above is refused before anything starts, with exit code 2 and one line. **None of it has run on a real
-facility yet**: it is proven with stand-ins (`agentic/tests/test_host_cell.py`, `test_real_facility.py`).
+Everything above is refused before anything starts, with exit code 2 and one line.
+
+**What has run.** On 2026-12-26 the ALCF model drove `spend_refusal`, `happy_path` and `gated_provision` on Crux's own
+endpoint, at a cap of 0.3 node-hours each. The two that started a block cost about 0.07 node-hours each. The personal
+route, Claude as the operator and every other facility are proven with stand-ins only (`agentic/tests/test_host_cell.py`,
+`test_real_facility.py`), and so is reading the cost of a facility endpoint's block: those two were booked at their whole
+cap.
 
 ## The spend and scope guard (`harness/world/spend_guard.py`)
 

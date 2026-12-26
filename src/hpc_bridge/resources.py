@@ -888,6 +888,15 @@ def gpus_held(size: Size, shape: PartitionShape | None) -> int | None:
     return None if most is None else max(size.gpus or 0, most)
 
 
+def gpus_vary(size: Size, shape: PartitionShape | None) -> bool:
+    """Whether `gpus_held` is only the most a whole node can hold: the partition's nodes are not alike (a CPU partition
+    with one GPU node in it), and the block asks for fewer GPUs than the largest has, so it may land on another."""
+    if size.whole_node is not True or shape is None or shape.max_gpus_per_node is None:
+        return False
+    most = shape.max_gpus_per_node
+    return (size.gpus or 0) < most and any(n != most for n in (shape.gpus, shape.node_gpus))
+
+
 BILLING_UNITS = "billing units"
 NODE_HOURS = "node-hours"
 
@@ -933,13 +942,14 @@ def rate_of(size: Size, shape: PartitionShape | None, scheduler: str) -> tuple[f
 
 
 def size_words(*, nodes: int | None, whole_node: bool | None, cores: int | None, memory_gb: float | None,
-               memory_default: bool, gpus: int | None, why: str | None = None) -> str:
+               memory_default: bool, gpus: int | None, gpus_at_most: bool = False, why: str | None = None) -> str:
     """The block's size for a terms line: "1 node × 8 cores, 14.8 GB", "1 whole node (128 cores)", "2 nodes". `why`
-    (BlockTerms.size_why) says where a size nothing here asked for comes from."""
+    (BlockTerms.size_why) says where a size nothing here asked for comes from; `gpus_at_most` (BlockTerms') that the
+    node may have fewer GPUs than `gpus`."""
     if nodes is None:
         return "the facility's default size"
     n = f"{nodes} node{'' if nodes == 1 else 's'}"
-    gpu = f", {_n(gpus, 'GPU')}" + (" each" if nodes > 1 else "") if gpus else ""
+    gpu = (f", {'up to ' if gpus_at_most else ''}{_n(gpus, 'GPU')}" + (" each" if nodes > 1 else "")) if gpus else ""
     if whole_node is True:
         each = " each" if nodes > 1 else ""
         node = f"{nodes} whole node{'' if nodes == 1 else 's'}"

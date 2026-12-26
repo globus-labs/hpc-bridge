@@ -37,7 +37,8 @@ billing weight —, from a site's text or a facility's details=, is dropped too 
 block at inf, and a count raised `OverflowError`). `BlockTerms` carries a memory's raised cores
 (`cores_asked`, `memory_share_mb`, `memory_share_known`: [[resources]], "The per-core memory share"). `FacilityDetails.partitions` carries the probe's in a proposal (kept server-side like
 env_setup). `BlockTerms` gains the block's size: `whole_node`, `cores_per_node`, `memory_gb`
-(`memory_default`: the partition's default per core, not sent), `gpus_per_node`, `size_source` (`SizeSource`:
+(`memory_default`: the partition's default per core, not sent), `gpus_per_node` with `gpus_at_most` (the most it may get, where the partition's nodes are not alike:
+[[resources]] `gpus_vary`), `size_source` (`SizeSource`:
 `this_call` / `earlier_call` / `proposed` — D3's slice — / `partition` — whole nodes because the partition gives only
 those — / `facility`), and where the billing weights are known `max_charge` + `charge_basis` ("8 cores × 0.5 h").
 `BlockTerms.usable_cpus` and `CampaignTerms.usable_cpus` (2026-12-09, the Anvil field report): the CPUs a command or

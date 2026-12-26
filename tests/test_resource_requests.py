@@ -126,6 +126,34 @@ async def test_a_whole_node_partition_is_a_whole_node_and_a_slice_there_is_refus
     assert (dict(_compute(app)), dict(app.compute_choice)) == before and submitted(w) == []
 
 
+# a partition of unlike nodes, as `sinfo` shows one: its smallest node has no GPU and its largest has 2
+MIXED = PartitionShape(name="mixed", kind="whole_node", cores=4, memory_gb=3.9, gpus=0, max_gpus_per_node=2)
+ALIKE = PartitionShape(name="alike", kind="whole_node", cores=4, memory_gb=3.9, gpus=2, max_gpus_per_node=2)
+# PBS: most nodes have 4, a few have 8
+ODD = PartitionShape(name="odd", kind="whole_node", cores=4, memory_gb=3.9, gpus=4, max_gpus_per_node=8, gpu_node_gpus=4)
+NONE_OUT = "gpus=0 asks for none, but a whole node comes with the GPUs it has, so these terms still count them"
+
+
+@pytest.mark.parametrize(("partition", "gpus", "words", "most", "says", "none_out"), [
+    ("mixed", None, "up to 2 GPUs", True, "The nodes of partition 'mixed' are not alike, and this block may get one with none", False),
+    ("mixed", 0, "up to 2 GPUs", True, "this block may get one with none", True),   # a free run of 2026-12-26
+    ("mixed", 1, "up to 2 GPUs", True, "this block may get one with fewer", False),   # one was asked for: never none
+    ("mixed", 2, ", 2 GPUs", False, "", False),         # asked for: no other node will do
+    ("odd", None, "up to 8 GPUs", True, "this block may get one with fewer", False),
+    ("alike", None, ", 2 GPUs", False, "", False),
+    ("alike", 0, ", 2 GPUs", False, "", True),
+    ("shared", 0, "8 cores", False, "", False)])        # a slice holds what it asks for
+async def test_a_whole_nodes_gpus_are_said_as_sure_only_where_every_node_has_them(partition, gpus, words, most, says,
+                                                                                none_out):
+    app = _app(partitions=(SHARED, MIXED, ALIKE, ODD))
+    res = await _ensure_endpoint_up(app, shape="compute", partition=partition, gpus=gpus)
+    assert res.status == "needs_confirmation" and res.block.gpus_at_most is most, res
+    assert words in res.notice and ("up to" in words or "up to 2 GPUs" not in res.notice), res.notice
+    assert says in res.notice and ("are not alike" in res.notice) == bool(says), res.notice
+    assert (NONE_OUT in res.notice) == none_out, res.notice
+    assert res.block.gpus_per_node == {"mixed": 2, "odd": 8, "alike": 2, "shared": None}[partition]   # the most it holds
+
+
 async def test_a_request_is_what_the_block_asks_for_and_it_persists_for_the_session(tmp_path):
     w = on_node(_app(), tmp_path)
     app = w.app
@@ -592,6 +620,8 @@ def _terms(**kw) -> BlockTerms:
     ({}, {"gpus_per_node": 1}, {GPUS}, ["1 GPU per node (was 0)"]),
     ({}, {"queue": "gpu", "gpus_per_node": 4}, set(), ["4 GPUs per node (was 0)"]),
     ({"gpus_per_node": 4}, {"gpus_per_node": 2}, {GPUS}, []),
+    ({}, {"queue": "mixed", "gpus_per_node": 2, "gpus_at_most": True}, set(), ["up to 2 GPUs per node (was 0)"]),
+    ({"gpus_per_node": 2, "gpus_at_most": True}, {"gpus_per_node": 2, "gpus_at_most": False}, {GPUS}, []),
     # a charge: compared in one unit; another unit is another queue's price, or the same one's named since
     ({"max_charge": 4.0, "charge_unit": "SU"}, {"queue": "gpu", "max_charge": 1.0, "charge_unit": "GPU-hours"}, set(),
      ["up to 1 GPU-hours (was 4 SU)"]),

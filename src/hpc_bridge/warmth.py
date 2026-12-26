@@ -943,6 +943,7 @@ def _drop_all_shapes(app: AppCtx, *, bank: bool) -> float:
     app.env_known.clear()
     envs.drop_runner(app)
     app.charge_unit = None  # the binding's allocation listing said it
+    app.allocations_unread = False
     app.state = EndpointState()
     return _total_session_spend(app)
 
@@ -2412,17 +2413,19 @@ def _busy_session(app: AppCtx, shape: str, session_id: str) -> str | None:
     return None
 
 def _register_task(app: AppCtx, shape: str, session_id: str, command: str, fut, ceiling_s: float, *,
-                   client_cancelled: bool = False, runtime: ShapeRuntime | None = None, reset: bool = False,
-                   submission: Submission | None = None, guard: session_shell.Guard | None = None,
+                   sent_at: float | None = None, client_cancelled: bool = False, runtime: ShapeRuntime | None = None,
+                   reset: bool = False, submission: Submission | None = None, guard: session_shell.Guard | None = None,
                    env: Any = None, block: Block | None = None) -> str:
     """Register a still-running task as a poll handle and return its id. Caller holds app.lock — or calls it in one
     synchronous step with no await around it (a cancelled call, which must not wait for the lock), which nothing can
-    interleave with either. `runtime`: the shape runtime it was dispatched on (a released block's runtime is never
-    rebuilt for it). `block`: the `Block` that runtime held when the command went out (default: the one it holds now)
-    — its result is proof of life for that block only (`_same_block`), so a block a reap or a rejection started during
-    the sync-wait is never vouched for. `guard`: its wrong-block guard (the job and nonce), so a refusal found when it
-    is polled is still the replacement found. `env`: its env's (nonce, activation) — block environments — so a refusal
-    found when it is polled is still a command that never ran (review S9)."""
+    interleave with either. `sent_at`: when the command went out (monotonic), which its ceiling is counted from —
+    not now, a whole sync-wait later (None: not known, an earlier server's command: now). `runtime`: the shape
+    runtime it was dispatched on (a released block's runtime is never rebuilt for it). `block`: the `Block` that
+    runtime held when the command went out (default: the one it holds now) — its result is proof of life for that
+    block only (`_same_block`), so a block a reap or a rejection started during the sync-wait is never vouched for.
+    `guard`: its wrong-block guard (the job and nonce), so a refusal found when it is polled is still the
+    replacement found. `env`: its env's (nonce, activation) — block environments — so a refusal found when it is
+    polled is still a command that never ran (review S9)."""
     app.task_seq += 1
     task_id = f"{shape}-{app.task_seq}"
     sent_on = runtime if runtime is not None else app.shapes.get(shape)
@@ -2433,7 +2436,7 @@ def _register_task(app: AppCtx, shape: str, session_id: str, command: str, fut, 
         shape=shape,
         session_id=session_id,
         command=command,
-        submitted_at=time.monotonic(),
+        submitted_at=time.monotonic() if sent_at is None else sent_at,
         ceiling_s=ceiling_s,
         client_cancelled=client_cancelled,
         runtime=runtime,

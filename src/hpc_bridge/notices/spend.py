@@ -93,7 +93,7 @@ def _terms_line(app: AppCtx, t: BlockTerms, *, compute_note: bool = True, lead: 
         acct = "no account set (the scheduler's default account applies, if it has one)"
     size = resources.size_words(nodes=t.nodes, whole_node=t.whole_node, cores=t.cores_per_node,
                                 memory_gb=t.memory_gb, memory_default=t.memory_default, gpus=t.gpus_per_node,
-                                why=t.size_why)
+                                gpus_at_most=t.gpus_at_most, why=t.size_why)
     charged = (f"; at most {resources.charge_fig(t.max_charge)} {t.charge_unit or 'billing units'}: {t.charge_basis}"
                if t.max_charge is not None and t.charge_basis else "")
     if t.walltime:
@@ -144,8 +144,27 @@ def _size_sentence(app: AppCtx, t: BlockTerms) -> str:
         out += ("Until an account is set, " + ("the most it can bill is counted as a whole node. "
                                                if t.max_charge is not None else
                                                "it may hold — and bill — the whole node. "))
-    return (out + _usable_cpus_sentence(app, t) + _memory_cores_sentence(app, t)
+    return (out + _whole_node_gpus_sentence(app, t) + _usable_cpus_sentence(app, t) + _memory_cores_sentence(app, t)
             + resources.multinode_note(t.nodes, t.compute_only))
+
+
+def _whole_node_gpus_sentence(app: AppCtx, t: BlockTerms) -> str:
+    """What the GPUs a whole node's terms count are: the most it can hold, where the partition's nodes are not alike
+    (BlockTerms.gpus_at_most); and why they are counted though the session asked for none (gpus=0) — the scheduler
+    places the block on any node of the partition, and a whole node holds and bills all that is in it."""
+    if not t.whole_node or not t.gpus_per_node:
+        return ""
+    out = ""
+    if t.gpus_at_most:
+        shape = resources.shape_of(facility_meta(app).partitions, t.queue)
+        asked = app.compute_choice.get(resources.GPUS)
+        fewer = "none" if shape is not None and shape.gpus == 0 and not asked else "fewer"
+        out += (f"The nodes of {queue_word(app)} '{t.queue}' are not alike, and this block may get one with {fewer}: "
+                "gpus=N asks for N. ")
+    if app.compute_choice.get(resources.GPUS, 1) is None:   # gpus=0, this call's or an earlier one's
+        out += ("gpus=0 asks for none, but a whole node comes with the GPUs it has, so these terms still count them: "
+                f"only a {queue_word(app)} without GPUs, or a part of a node, rules them out. ")
+    return out
 
 
 def _usable_cpus_sentence(app: AppCtx, t: BlockTerms) -> str:

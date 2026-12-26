@@ -418,6 +418,9 @@ class BlockTerms(BaseModel):
     memory_gb: float | None = None          # per node
     memory_default: bool = False            # the partition's default memory per core (DefMemPerCPU): not sent
     gpus_per_node: int | None = None
+    # `gpus_per_node` is the most the block can hold and bill, not what it surely gets: a whole node of a partition
+    # whose nodes are not alike (resources.gpus_vary). The notices say "up to N GPUs".
+    gpus_at_most: bool = False
     # The CPUs a command or row on the block can use — what `nproc` shows at its start; every one running at once
     # shares them — where a facility's template sets them: parsl's cores_per_node, Slurm's --cpus-per-task for the
     # worker's step. Below `cores_per_node` where the template gives the worker less than the block holds (and bills).

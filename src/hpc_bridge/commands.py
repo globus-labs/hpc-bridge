@@ -387,6 +387,7 @@ async def _dispatch_counted(
     # sync-wait starts another, which it is no news about (warmth._same_block)
     sent_block = rt.block
     driver = sent_block.driver
+    sent_at = time.monotonic()   # what its ceiling is counted from, should it outlast the sync-wait
 
     def tracked() -> bool:   # (a node job answers whatever became of the runner)
         return (rt.runner is runner or driver is not None) and runner.endpoint_id == app.state.endpoint_id
@@ -415,8 +416,9 @@ async def _dispatch_counted(
                     counted = None
                     if not tracked():
                         return _released_under_outcome(app, None, runner.walltime, own_job=driver is not None)
-                    task_id = _register_task(app, shape, session_id, command, fut, runner.walltime, runtime=rt,
-                                             reset=reset, submission=sub, guard=guard, env=env, block=sent_block)
+                    task_id = _register_task(app, shape, session_id, command, fut, runner.walltime, sent_at=sent_at,
+                                             runtime=rt, reset=reset, submission=sub, guard=guard, env=env,
+                                             block=sent_block)
                     released = app.shapes.get(shape) is not rt
                     ended = released or not warmth._on_live_block(rt, sent_block)   # (ended while it waited)
                     out = _with_submission_notice(
@@ -469,8 +471,9 @@ async def _dispatch_counted(
             _hand_back(rt, sent_block)
             counted = None
             if agent_call and fut is not None and not fut.done() and tracked():  # still running and reachable
-                tid = _register_task(app, shape, session_id, command, fut, runner.walltime, client_cancelled=True,
-                                     runtime=rt, reset=reset, submission=sub, guard=guard, env=env, block=sent_block)
+                tid = _register_task(app, shape, session_id, command, fut, runner.walltime, sent_at=sent_at,
+                                     client_cancelled=True, runtime=rt, reset=reset, submission=sub, guard=guard,
+                                     env=env, block=sent_block)
                 if stop_key is not None:
                     _start_stop(app, tid, session_id, stop_key)   # no await: the cancellation propagates at once
                 if driver is not None:

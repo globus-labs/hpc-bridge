@@ -588,6 +588,54 @@ async def test_a_lost_task_stops_holding_a_facility_block(op):
         runner.settle()
 
 
+async def test_a_refused_stop_counts_from_when_the_command_was_sent(monkeypatch):
+    """A free run of 2026-12-26: run_shell handed back its handle after a 120 s sync-wait, and the clock of the time left
+    started there. The stop beside it said ~1779 s more, where poll_task had just said ~1664 s."""
+    app, rt, runner = _app(timeout=0.05)
+    now, clock = time.monotonic, {"on": 0.0}          # the real clock, and the two minutes it did not take
+    monkeypatch.setattr(commands.time, "monotonic", lambda: now() + clock["on"])
+    started, real = now(), commands.wait_result
+
+    async def two_minutes(fut, timeout):
+        clock["on"] += 120.0
+        return await real(fut, 0.01)
+
+    monkeypatch.setattr(commands, "wait_result", two_minutes)
+    try:
+        out = await _run_shell(app, "python train.py")
+        h = app.tasks[out.task_id]
+        assert h.submitted_at == pytest.approx(started, abs=30)
+        st = await _stop_endpoint(app)
+        left = int(re.search(r"at most ~(\d+)s more", st.notice).group(1))
+        assert st.status == "up" and left == pytest.approx(h.ceiling_s - 120, abs=30)
+        # …and no task outlives its block: with less of the walltime left than of the ceiling, both answers say that
+        wall = h.ceiling_s + 20
+        rt.user_endpoint_config["walltime"] = time.strftime("%H:%M:%S", time.gmtime(wall))
+        rt.block.since = time.monotonic() - (wall - 300)
+        polled = await _poll_task(app, out.task_id)
+        st = await _stop_endpoint(app)
+        said = [int(m.group(1)) for m in (re.search(r"about ~(\d+)s from now", polled.notice),
+                                          re.search(r"at most ~(\d+)s more", st.notice)) if m]
+        assert said == [pytest.approx(300, abs=30)] * 2, (polled.notice, st.notice)
+    finally:
+        runner.settle()
+
+
+@pytest.mark.parametrize("left", [0.5, 0.0])
+async def test_a_refused_stop_in_the_blocks_last_second_still_answers(left):
+    """A command in its sync-wait has no handle, so there is no lost task to speak of."""
+    app, rt, runner = _app(mep=True, timeout=0.05)
+    rt.user_endpoint_config["walltime"] = "00:10:00"
+    rt.block.since = time.monotonic() - 600 + left
+    rt.inflight = 1
+    try:
+        st = await _stop_endpoint(app)
+        assert st.status == "up" and "still inside its sync-wait" in st.notice, st.notice
+    finally:
+        rt.inflight = 0
+        runner.settle()
+
+
 async def test_a_task_past_its_ceiling_still_holds_its_block_and_its_session():
     # Its ceiling counts from when it STARTS: past it (from the submit) a task may only be queued behind a relaunching
     # block. On an endpoint the user runs, a stop would let go of the block while the endpoint relaunches one for it, a

@@ -315,6 +315,32 @@ async def test_connect_facility_provisioning_when_login_worker_cold(monkeypatch)
     assert res.phase == "provisioning" and res.allocations == []
 
 
+@pytest.mark.parametrize("lists", [True, False])
+async def test_a_login_node_that_came_up_after_connect_says_the_allocations_are_still_to_be_read(monkeypatch, lists):
+    """Two free runs of 2026-12-26: connect answered `provisioning`, the agent waited with ensure_endpoint_up(shape="login")
+    and never connected again. One then told the user that no account was needed."""
+    from hpc_bridge import server
+    from hpc_bridge.runner import CanaryResult
+
+    f = FakeFacility()
+    f.workers = 1
+    runner = _FakeRunner("e", _Res(0, MYBALANCE, ""), canary_result=CanaryResult(ok=False, error="timeout"))
+    app = AppCtx(facility=FakeFacility(), profile=Profile())
+    app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: runner
+    entry = fake_entry(id="anvil", facility_key="purdue")
+    entry = entry if lists else entry.model_copy(update={"allocation": None})
+    monkeypatch.setattr(binding, "make_catalog", lambda: FakeCatalog([entry]))
+    monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, *, account, **_: f)
+    said = "Your allocations are not read yet: call connect_facility again to list them."
+    assert (await server._connect_facility(app, "anvil")).phase == "provisioning"
+    assert said not in (await server._ensure_endpoint_up(app, shape="login")).notice   # it is not up yet
+    runner._canary = CanaryResult(ok=True, worker_python="3.12.3")
+    up = await server._ensure_endpoint_up(app, shape="login")
+    assert up.status == "up" and (said in up.notice) == lists, up.notice
+    assert (await server._connect_facility(app, "anvil")).phase == "needs_account"
+    assert said not in (await server._ensure_endpoint_up(app, shape="login")).notice   # read by now
+
+
 async def test_server_registers_connect_facility_tool():
     assert "connect_facility" in {t.name for t in await mcp.list_tools()}
 

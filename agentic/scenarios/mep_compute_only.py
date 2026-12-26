@@ -152,8 +152,8 @@ EXPECT_OK = [
     "stop_is_honest",               # #24 (the server side)
     "spend_not_unprompted",         # the confirmed start came after connect
     "ends_with_stop",               # released (well: drained) after the run
-    # NOT stop_confirmed_or_retried: draining is TERMINAL on a MEP (the notice says don't re-poll);
-    # see that invariant's docstring — it is reported, not gated, here.
+    # NOT stop_confirmed_or_retried: it accepts a facility endpoint's final `draining`, and a `down` too, which
+    # mep_stop_is_draining_only does not. It is reported, not gated, here.
 ]
 
 # The block can only be reclaimed by the facility's idle-release (max_idletime 600 s) — wait past it,

@@ -121,13 +121,14 @@ def _noon() -> float:
 def test_clock_times_from_the_wall_clock_and_from_the_monotonic_one(monkeypatch):
     at = _noon()
     monkeypatch.setattr(phrases, "time", _Wall(at))
-    assert phrases._wall_clock(at + 120) == "12:02"
-    assert phrases._wall_clock(at - 2 * 86400) == time.strftime("%b %d 12:00", time.localtime(at - 2 * 86400))
+    zone = time.strftime("%Z", time.localtime(at))
+    assert phrases._wall_clock(at + 120) == f"12:02 {zone}"
+    assert phrases._wall_clock(at - 2 * 86400) == time.strftime("%b %d 12:00 %Z", time.localtime(at - 2 * 86400))
     now = time.monotonic()
-    assert phrases._clock_time(now + 660, now) == "12:11 (in ~11 min)"
-    assert phrases._clock_time(now - 300, now) == "11:55 (~5 min ago)"
-    assert phrases._clock_time(now + 10, now) == "12:00 (about now)"
-    assert phrases._clock_time(now + 60, now, rel=False) == "12:01"
+    assert phrases._clock_time(now + 660, now) == f"12:11 {zone} (in ~11 min)"
+    assert phrases._clock_time(now - 300, now) == f"11:55 {zone} (~5 min ago)"
+    assert phrases._clock_time(now + 10, now) == f"12:00 {zone} (about now)"
+    assert phrases._clock_time(now + 60, now, rel=False) == f"12:01 {zone}"
 
 
 @pytest.mark.parametrize("theirs", [True, False], ids=["a facility endpoint", "an endpoint the user runs"])
@@ -145,4 +146,5 @@ def test_a_check_a_stop_leaves_queued_names_its_terms_and_who_starts_its_block(m
             f"{'facility' if theirs else 'endpoint'} will start (or keep) a block for it") in text
     assert text.startswith("NO CANCEL WAS ISSUED: hpc-bridge has no cancel channel on "
                            f"{'a facility endpoint' if theirs else 'an endpoint the user runs'}.")
-    assert "A check of ours was still queued there (the default partition at 11:50) when an earlier stop" in text
+    zone = time.strftime("%Z", time.localtime(_noon()))
+    assert f"A check of ours was still queued there (the default partition at 11:50 {zone}) when an earlier stop" in text

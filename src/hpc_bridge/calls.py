@@ -3,6 +3,7 @@ answer's session_spend (`_fills_spend`), the agents' sessions and spend yeses, a
 from __future__ import annotations
 
 import functools
+import math
 import time
 from collections.abc import Awaitable, Callable
 from typing import Any, Literal, ParamSpec, TypeVar
@@ -38,6 +39,7 @@ from .models import (
     JobStatus,
     ShellOutcome,
 )
+from .notices.block import _block_left_s
 from .notices.outcomes import (
     _needs_confirmation_outcome,
     cancelled_words,
@@ -179,9 +181,13 @@ def _block_work(app: AppCtx, *, then: str) -> tuple[str, str] | None:
         return None
     block = "the block" if mep else "the compute block"
     # the latest any of it can still be running: a task is killed at its ceiling (counted from its start — it may queue
-    # first); a call in its sync-wait has at most its full ceiling ahead of it
-    left = max([h.ceiling_s - (now - h.submitted_at) for _, h in live]
-               + [_task_ceiling_s(r.user_endpoint_config) for r in waiting])
+    # first); a call in its sync-wait has at most its full ceiling ahead of it; and none outlives its block, whose
+    # walltime is what poll_task says too (under a second of it left: another block may be running it)
+    wall = _block_left_s(rt) or 0.0
+    wall = wall if wall >= 1 else math.inf
+    left = max([min(h.ceiling_s - (now - h.submitted_at), wall if warmth._same_block(rt, h.block) else math.inf)
+                for _, h in live]
+               + [min(_task_ceiling_s(r.user_endpoint_config), wall if r is rt else math.inf) for r in waiting])
     if left >= 1:
         bound = f"at most ~{int(left)}s more"
     else:

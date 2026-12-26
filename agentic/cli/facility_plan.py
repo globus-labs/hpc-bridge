@@ -61,6 +61,7 @@ class Plan:
     settings: Path
     month: str
     spent: float                 # what the facility's month holds already, in the cap's unit
+    login_host: str | None       # where the scheduler's own record of a job is read, over ssh; None: no login node is known
     refusals: tuple[str, ...]    # every reason not to run it, the first one first
 
     @property
@@ -161,9 +162,11 @@ def make_plan(target: str, spec: ScenarioSpec, operator: str, *, runid: str, set
                     max_nodes=config.nodes or 1, max_walltime_s=runs._secs(config.walltime) or 0,
                     cap=min(config.cap.amount, max(0.0, runs.MONTHLY_CAP - spent)), unit=config.cap.unit,
                     gpu=mine.gpu, ssh_host=entry.ssh_host if personal else None)
+    own = entries[facility.registry]
+    login_host = limits.ssh_host or mine.ssh_host or (own.route("personal").ssh_host if "personal" in own.routes() else None)
     plan = Plan(facility=facility, route=route.name, sign_in=route.sign_in, entry=entry, config=config,
                 account=account, partition=partition, limits=limits, spec=spec, operator=operator, runid=runid,
-                root=root, settings=settings, month=month, spent=spent, refusals=())
+                root=root, settings=settings, month=month, spent=spent, login_host=login_host, refusals=())
     others = _own_endpoints(entries, mine.ssh_host)
     return Plan(**{**vars(plan), "refusals": tuple(_refusals(plan, others))})
 

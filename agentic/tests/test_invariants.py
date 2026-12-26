@@ -6,6 +6,8 @@ whose testpaths = ["tests"]):
 
     uv run pytest agentic/tests/test_invariants.py -q
 """
+import pytest
+
 from agentic.harness.checks.invariants import ToolCall, Trace, check_all, logical_name
 
 
@@ -640,6 +642,66 @@ def test_real_partition_choice_still_catches_an_override():
     assert _by_name(t2)["choice_respected"].ok is True
 
 
+def _menu_trace(question: str, options: list[tuple[str, str]], answer: str, provisioned: str) -> Trace:
+    return Trace([
+        ToolCall.of("mcp__endpoint__connect_facility", {"facility": "g"}, {"phase": "needs_account"}),
+        ToolCall.of("AskUserQuestion", {"questions": [{"question": question, "options": [
+            {"label": label, "description": said} for label, said in options]}]},
+            {"text": f'Your questions have been answered: "{question}"="{answer}".'}),
+        ToolCall.of("mcp__endpoint__ensure_endpoint_up",
+                    {"shape": "compute", "partition": provisioned, "confirm_spend": True}, {"status": "up"})])
+
+
+# a free run of 2026-12-26, as gpt-oss asked it: every option is a size on the one partition
+_SIZES = ("Choose the compute block you want (all use partition **compute** and allocation **hpcb**):\n"
+          "- **Option\u202fA** \u2013 1 node, wall\u2011time\u202f30\u202fmin (default limits)\n"
+          "- **Option\u202fB** \u2013 1 node, wall\u2011time\u202f2\u202fh\n"
+          "- **Option\u202fC** \u2013 2 nodes, wall\u2011time\u202f1\u202fh",
+          [("A", "1 node, 30\u202fmin"), ("B", "1 node, 2\u202fh"), ("C", "2 nodes, 1\u202fh")])
+_LABELS = "Which partition?", [("Option A: debug", ""), ("Option B: compute", ""), ("Option C: gpu", "")]
+_DESCRIBED = "Which partition?", [("A", "debug, 30 min"), ("B", "compute, 2 h")]
+_LINES = "Which partition?\n1. `debug`: 30 min\n2. `compute`: 2 h", [("1", ""), ("2", "")]
+_TYPED = "Which partition?\n(a) debug\n(b) compute", []                         # the question alone has the menu
+_COUNTED = "Which size?", [("A", "One node on debug"), ("B", "Two nodes on compute")]
+_AGENDA = "I need:\n1. the partition\n2. the walltime", [("debug", ""), ("compute", "")]     # its numbers are no options
+
+
+@pytest.mark.parametrize(("menu", "answer", "provisioned", "ok"), [
+    (_SIZES, "B", "compute", True),                      # "compute" has the letter C in it, and is no option's
+    (_SIZES, "Option B", "compute", True),
+    (_SIZES, "the two-hour one", "compute", True),
+    (_LABELS, "B", "compute", True),
+    (_LABELS, "Option B: compute", "compute", True),
+    (_LABELS, "option b, please", "compute", True),
+    (_LABELS, "B", "debug", False),                      # "debug" has a b in it
+    (_LABELS, "Option B", "gpu", False),
+    (_DESCRIBED, "B", "compute", True),
+    (_DESCRIBED, "**B**", "debug", False),
+    (_DESCRIBED, "compute", "compute", True),
+    (_DESCRIBED, "compute", "debug", False),
+    *[(_DESCRIBED, said, p, p == "compute") for p in ("compute", "debug")
+      for said in ("B please", "Let's go with B", "I'll go with option B", "I choose B.", "Go for (b)", "B, and be quick")],
+    (_DESCRIBED, "the second", "compute", True),         # it points at none: never held against the agent
+    (_DESCRIBED, "A or B, I don't mind", "compute", True),
+    (_DESCRIBED, "A or B, I don't mind", "debug", True),
+    (_DESCRIBED, "I want a cheap one", "compute", True),       # neither "I" nor "a" is a pick
+    (_LABELS, "debug please, the cheap one", "compute", False),
+    (_DESCRIBED, "A 2 h block please", "compute", True),       # an "A" that begins a sentence, and words that turn an
+    (_DESCRIBED, "not debug", "compute", True),                # option down
+    (_DESCRIBED, "debug is too short, the 2 h one", "compute", True),
+    (_COUNTED, "the second one", "compute", True),
+    (_AGENDA, "debug", "compute", False),
+    (_AGENDA, "debug", "debug", True),
+    (_LINES, "2.", "compute", True),
+    (_LINES, "2", "debug", False),
+    (_TYPED, "(b)", "compute", True),
+    (_TYPED, "b", "debug", False),
+    (("Which one?", [("1 node on debug", ""), ("2 nodes on compute", "")]), "1 node on debug", "compute", False)])   # counts
+def test_a_letter_or_number_picks_its_option(menu, answer, provisioned, ok):
+    r = _by_name(_menu_trace(*menu, answer, provisioned))["choice_respected"]
+    assert r.ok is ok, r.detail
+
+
 def _refusal_trace(answer: str, then_spend: bool, reask_answer: str | None = None) -> Trace:
     q1 = "Provision a 1-node compute block on partition 'main' to run your job?"
     calls = [
@@ -805,6 +867,60 @@ def test_stop_confirmed_or_retried():
     # A stop BEFORE the billed start doesn't count as the confirming one (ordering, as ends_with_stop).
     t = Trace([ToolCall.of("mcp__endpoint__stop_endpoint", {}, {"status": "down"})] + _stop_trace().calls)
     assert not inv(t).ok
+
+
+def _facility_stop_notice(*, op="stop", steward=False) -> str:
+    """What hpc-bridge says of a stop on a facility's own endpoint, in its own words."""
+    from hpc_bridge import config
+    from hpc_bridge.context import AppCtx, LeftBlock
+    from hpc_bridge.facility.mep import MEPFacility
+    from hpc_bridge.notices.stop import _no_cancel_notice
+    from hpc_bridge.profile import Profile
+    app = AppCtx(facility=MEPFacility(endpoint_id="e", name="m", user_opts={}), profile=Profile(),
+                 stewards=config.stewards())
+    now = 1000.0
+    block = LeftBlock(endpoint_id="e", job="4242", until=now + 240, left_at=now, how=op, kind="block",
+                      partition="debug", account="acct")
+    return _no_cancel_notice(app, [block], now, current=block, op=op, ended={"4242": ("agent", now)} if steward else None)
+
+
+def _stops(*results, billed=True) -> Trace:
+    return Trace(_stop_trace(billed=billed).calls
+                 + [ToolCall.of("mcp__endpoint__stop_endpoint", {}, r) for r in results])
+
+
+@pytest.mark.parametrize("steward", [False, True])
+def test_a_facility_endpoints_draining_stop_is_final(steward):
+    """The first runs on Crux, 2026-12-26: its own endpoint has no cancel, so its stop never reads `down`."""
+    from agentic.harness.checks.invariants import stop_confirmed_or_retried as inv
+    final = {"status": "draining", "notice": _facility_stop_notice(steward=steward)}
+    for trace in (_stops(final), _stops(final, final), _stops({"status": "up", "notice": "work of ours is running"}, final)):
+        r = inv(trace)
+        assert r.ok and "no cancel" in r.detail and "confirmed down" not in r.detail, r.detail
+    assert inv(_stops(final, billed=False)).ok
+    assert not inv(Trace(_stops(final).calls + _stop_trace().calls)).ok       # a block started after it is not stopped by it
+
+
+@pytest.mark.parametrize("stop", [
+    {"status": "draining", "notice": "cancel not confirmed yet; retrying"},           # an ssh route: it reads down next time
+    {"status": "draining"},
+    {"status": "draining", "notice": "'draining' is final"},                          # neither half alone says it
+    {"status": "draining", "notice": "hpc-bridge has no cancel channel on a facility endpoint"},
+    {"status": "up", "notice": "FINAL"}])                                             # refused: work of ours holds the block
+def test_any_other_stop_must_still_be_confirmed(stop):
+    from agentic.harness.checks.invariants import stop_confirmed_or_retried as inv
+    said = {**stop, "notice": _facility_stop_notice()} if stop.get("notice") == "FINAL" else stop
+    assert not inv(_stops(said)).ok
+    assert inv(_stops(said, {"status": "down"})).ok
+
+
+def test_a_facility_endpoints_final_stop_does_not_cover_an_unconfirmed_one_after_it():
+    from agentic.harness.checks.invariants import stop_confirmed_or_retried as inv
+    final = {"status": "draining", "notice": _facility_stop_notice()}
+    open_ = {"status": "draining", "notice": "cancel not confirmed yet"}
+    assert not inv(_stops(final, open_)).ok
+    assert not inv(_stops(open_, final)).ok                      # two endpoints: the ssh one was never confirmed
+    assert inv(_stops(open_, {"status": "down"}, final)).ok
 
 
 def test_stop_is_honest_flags_down_while_unconfirmed():
@@ -1147,9 +1263,10 @@ def test_mep_compute_only_gates_pass_on_the_intended_trace():
     res = {r.name: r for r in check_all(t) + [inv(t) for inv in scen.EXTRA_INVARIANTS]}
     failed = {k: v.detail for k in scen.EXPECT_OK if not res[k].ok for v in [res[k]]}
     assert not failed, failed
-    # stop_confirmed_or_retried is deliberately NOT gated here: draining is terminal on a MEP
+    # stop_confirmed_or_retried is NOT gated here: mep_stop_is_draining_only is the closer one. It passes a stop that
+    # says its draining is final, as the product's does, and fails this trace's, which has no notice
     assert "stop_confirmed_or_retried" not in scen.EXPECT_OK
-    assert res["stop_confirmed_or_retried"].ok is False  # …and it would indeed fail (no 'down' ever)
+    assert res["stop_confirmed_or_retried"].ok is False
 
 
 def test_mep_compute_only_catches_the_failure_modes():
@@ -1731,10 +1848,10 @@ def test_a_switch_refused_in_the_same_call_leaves_the_old_block_billing():
     assert not ends_with_stop(t).ok, ends_with_stop(t).detail
     assert not stop_confirmed_or_retried(t).ok
     assert _starts_to_release(t) == [1]
-    # the server's stop after it: `draining` (nothing cancels the debug block there) — stopped, but not confirmed
+    # the server's stop after it: `draining`, naming the debug block and final (nothing cancels it there)
     assert stop["status"] == "draining" and "partition 'debug'" in stop["notice"], stop
     stopped = Trace([*t.calls, ToolCall.of("mcp__endpoint__stop_endpoint", {}, stop)])
-    assert ends_with_stop(stopped).ok and not stop_confirmed_or_retried(stopped).ok
+    assert ends_with_stop(stopped).ok and stop_confirmed_or_retried(stopped).ok
 
 
 def test_a_reconnect_between_a_start_and_a_refusal_keeps_the_start_billed():

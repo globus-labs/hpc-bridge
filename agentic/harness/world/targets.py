@@ -209,8 +209,15 @@ def get(name: str | None = None) -> Target:
     raise SystemExit(f"targets: unknown target {name!r} (globus1 | fake)")
 
 
+# The login host as a scenario's request names it, with what joins it to the sentence
+_LOGIN_HOST = re.compile(r" \((?:SSH )?login host `\{ssh_host\}`\)|,? (?:(?:with|at) )?(?:SSH )?login host `\{ssh_host\}`")
+
+
 def fill_prompt(text: str, *, facility: str, ssh_host: str) -> str:
-    """Literal substitution of the two per-run tokens a scenario may use in PROMPT / PHASES / USER_GOAL."""
+    """Literal substitution of the two per-run tokens a scenario may use in PROMPT / PHASES / USER_GOAL. Without a login
+    host (a facility's own endpoint has no ssh) the request does not speak of one."""
+    if not ssh_host:
+        text = _LOGIN_HOST.sub("", text)
     return text.replace("{facility}", facility).replace("{ssh_host}", ssh_host)
 
 

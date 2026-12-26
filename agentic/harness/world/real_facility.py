@@ -8,7 +8,7 @@ What holds on a real facility, and is built here so that it holds in one place:
 - every operator starts hpc-bridge behind the spend guard (`server_argv`), never by itself;
 - the server has a state folder, plugin folder and catalog of the run's own (`server_env`);
 - the harness's own commands on the login node ride the sign-in the maintainer opened (`ssh_argv`). They never sign in,
-  close it or accept a host key, and a facility route has none.
+  close it or accept a host key, and a facility route has none (host_cell.py reads that run's bill over one that is open).
 """
 from __future__ import annotations
 

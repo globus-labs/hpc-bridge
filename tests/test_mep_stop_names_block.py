@@ -251,7 +251,10 @@ async def test_the_latest_end_is_the_release_bound_as_a_clock_time(monkeypatch, 
     bound = _last_activity(app, "compute", rt) + IDLE + _RELEASE_BOUND_S
     res = await _stop_endpoint(app)
     # the wall clock frozen at 12:00:30: the bound, ~11 min ahead, is 12:11 today — whatever the real hour
-    assert "until 12:11 (in ~11 min) at the latest, possibly sooner (not verified)" in res.notice
+    # with its time zone: the facility's own clock may be in another (Crux's is UTC), and `qstat` there prints that one
+    zone = time.strftime("%Z", time.localtime(noon))
+    assert f"until 12:11 {zone} (in ~11 min) at the latest, possibly sooner (not verified)" in res.notice
+    assert f"session_spend counts it to 12:11 {zone} (an upper bound" in res.notice
     assert app.left_blocks[-1].until == pytest.approx(bound, abs=0.5)
 
 
@@ -591,9 +594,9 @@ async def test_a_queued_check_is_kept_dated_and_a_block_expires_past_its_walltim
 
 def test_a_clock_time_off_today_carries_its_date(noon):
     now = time.monotonic()
-    assert phrases._clock_time(now + 60, now, rel=False) == "12:01"   # today: the time alone
+    assert phrases._clock_time(now + 60, now, rel=False) == time.strftime("12:01 %Z", time.localtime(noon))   # today
     two_days = phrases._clock_time(now - 2 * 86400, now)
-    assert two_days == time.strftime("%b %d %H:%M", time.localtime(noon - 2 * 86400)) + " (~2880 min ago)"
+    assert two_days == time.strftime("%b %d %H:%M %Z", time.localtime(noon - 2 * 86400)) + " (~2880 min ago)"
 
 
 async def test_a_check_that_answered_after_its_wait_names_its_block(monkeypatch):
