@@ -15,6 +15,7 @@ import importlib
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import time
@@ -83,6 +84,8 @@ def main(target: str, scenario: str, *, dry_run: bool, stopper: Stopper) -> int:
         return NOT_RUN if refusals else 0
     if refusals:
         return _refused(refusals[0])
+    if not plan.ledger.exists():
+        return _refused(_no_ledger(plan.ledger))
     return _run_alone(plan, asked, stopper)
 
 
@@ -103,6 +106,14 @@ def _asked(env: MutableMapping[str, str]) -> Asked:
                  runid=env.get("HPCB_RUNID") or f"{int(time.time())}-{os.getpid()}",
                  settings=facility_plan.settings_file(env), root=root,
                  control_dir=signin.shared_dir(env.get("HPC_BRIDGE_SSH_CONTROL_DIR") or signin.DEFAULT_SHARED))
+
+
+def _no_ledger(ledger: Path) -> str:
+    """Why a run without a ledger is refused, and the command that starts one. It writes over no ledger."""
+    folder, file = shlex.quote(str(ledger.parent)), shlex.quote(str(ledger))
+    start = f"""(umask 077; set -C; mkdir -p {folder} && echo '{{"schema": 1, "entries": []}}' > {file})"""
+    return (f"no spend ledger at {ledger}, so the month would start again at nothing. Set HPC_BRIDGE_LIVE_DIR to the "
+            f"folder that has yours. For the very first run on a real facility, start an empty one: {start}")
 
 
 def _drop_settings(env: MutableMapping[str, str]) -> None:
@@ -147,7 +158,8 @@ def _show(plan: Plan, asked: Asked, refusals: list[str]) -> None:
     """The dry run's answer. The account is masked, as the live runner masks it."""
     limits, unit = plan.limits, plan.limits.unit
     month = f"{plan.left:g} of {runs.MONTHLY_CAP:g} {unit} left in {plan.month} ({plan.ledger}"
-    month += ")" if plan.ledger.exists() else ": NOT THERE YET, so nothing is counted: is HPC_BRIDGE_LIVE_DIR right?)"
+    month += ")" if plan.ledger.exists() else (": NOT THERE YET, so nothing is counted, and a run is refused: is "
+                                               "HPC_BRIDGE_LIVE_DIR right?)")
     rows = [("facility", f"{plan.facility.id} ({plan.facility.name}), {plan.route} route"),
             ("login node", limits.ssh_host or "none: this route has no ssh"),
             ("endpoint", limits.endpoint_name if plan.route == "personal" else "the facility's own"),

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 from dataclasses import dataclass, field, replace
@@ -114,7 +115,6 @@ class Desk:
         return json.loads(self.ledger.read_text())["entries"] if self.ledger.exists() else []
 
     def spent(self, amount: float, facility: str = "crux", unit: str = "node-hours") -> None:
-        self.root.mkdir(exist_ok=True)
         month = host_cell.time.strftime("%Y-%m", host_cell.time.gmtime())
         runs.Ledger(self.ledger).reserve(facility=facility, route="facility", sweep="s", month=month, unit=unit, worst=amount)
 
@@ -127,8 +127,9 @@ def desk(tmp_path, monkeypatch, capsys) -> Desk:
         (tmp_path / "bin").mkdir(exist_ok=True)
         (tmp_path / "bin" / name).write_text(text)
         (tmp_path / "bin" / name).chmod(0o755)
-    for folder in ("home", "scenarios", "cm"):
+    for folder in ("home", "scenarios", "cm", "live"):
         (tmp_path / folder).mkdir(mode=0o700)
+    made.ledger.write_text('{"schema": 1, "entries": []}')
     for name in [n for n in os.environ if n.startswith(("HPCB_", "HPC_BRIDGE_"))]:
         del os.environ[name]
     os.environ.update({"PATH": f"{tmp_path / 'bin'}{os.pathsep}{before['PATH']}", "HOME": str(tmp_path / "home"),
@@ -176,11 +177,14 @@ def test_a_dry_run_says_what_would_run_and_reaches_nothing(desk, monkeypatch, ta
     assert ACCOUNT not in desk.out and rows["account"] == runs.mask(ACCOUNT)
     assert rows["partition"] == "debug" and "at most 1 node(s) for 00:05:00" in rows["block"]
     assert rows["cap"] == "0.25 node-hours for this run" and rows["month"].startswith("20 of 20 node-hours left")
-    assert "NOT THERE YET" in rows["month"]                  # another folder than the live runner's would show a full month
+    assert "NOT THERE" not in rows["month"]
     assert rows["operator"] == "script" and rows["scenario"] == "a_scenario: fits"
     assert rows["sign-ins"] == f"not checked (this route needs: {needs})"
     assert rows["command"] == f"{sys.executable} -m agentic.harness.run a_scenario --operator script"
-    assert not desk.child and not desk.ssh and not _written(desk)
+    desk.ledger.unlink()                                     # another folder than the live runner's would show a full month
+    assert desk.run("--target", target, "--dry-run", "a_scenario") == 0, desk.out
+    assert "NOT THERE YET" in desk.out and "a run is refused" in desk.out
+    assert not desk.child and not desk.ssh and _written(desk) == ["live"]
 
 
 def test_a_dry_run_says_every_reason_a_run_would_be_refused(desk):
@@ -246,9 +250,36 @@ def test_the_live_folder_is_never_hpc_bridges_own_state(desk):
 
 def test_a_ledger_that_cannot_be_read_is_refused(desk):
     """Never taken for a month with nothing spent."""
-    desk.root.mkdir()
     desk.ledger.write_text('{"entries": [{"spe')
     assert "spend.json" in _refused(desk)
+
+
+@pytest.mark.parametrize("named", [True, False])
+def test_a_run_without_a_ledger_is_refused_until_one_is_started(desk, monkeypatch, named):
+    """In another folder than the live runner's, the month would start again at nothing, under a lock of its own."""
+    desk.ledger.unlink()
+    desk.root.rmdir()
+    if not named:
+        monkeypatch.setattr(live, "default_root", lambda: desk.root)
+        del os.environ["HPC_BRIDGE_LIVE_DIR"]
+    said = _refused(desk)
+    assert f"no spend ledger at {desk.ledger}" in said and "HPC_BRIDGE_LIVE_DIR" in said
+    command = said.partition("start an empty one: ")[2].strip()
+    assert subprocess.run(["bash", "-c", command]).returncode == 0
+    assert desk.run("--target", "facility:crux", "a_scenario") == 0, desk.out
+    assert len(desk.entries) == 1
+    assert desk.root.stat().st_mode & 0o777 == 0o700 and desk.ledger.stat().st_mode & 0o777 == 0o600
+    assert subprocess.run(["bash", "-c", command], capture_output=True).returncode != 0      # typed again, it keeps the month
+    assert len(desk.entries) == 1
+
+
+def test_settings_that_are_no_yaml_are_refused_without_a_word_of_them(desk):
+    text = (desk.tmp / "facilities.yaml").read_text()
+    (desk.tmp / "facilities.yaml").write_text(f"facilities:\n  crux:\n    accounts: {{facility: {ACCOUNT}\n    cap: [\n{text}")
+    for more in ((), ("--dry-run",)):
+        said = _refused(desk, "--target", "facility:crux", *more, "a_scenario")
+        assert ACCOUNT not in said and "accounts" not in said
+        assert re.search(r"facilities\.yaml, line \d+: \S", said)
 
 
 def test_a_run_id_is_used_once(desk):

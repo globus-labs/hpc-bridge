@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import re
 import sys
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -109,6 +109,15 @@ def settings_file(env: Mapping[str, str]) -> Path:
     return Path(named).expanduser() if named else manifest.LOCAL
 
 
+def _local(settings: Path, facilities: Sequence[manifest.Facility]) -> manifest.Local:
+    """The settings, or Refused with the line of a mistake and never its text: an account may stand there."""
+    try:
+        return manifest.load_local(settings, facilities)
+    except yaml.MarkedYAMLError as exc:
+        line = f", line {exc.problem_mark.line + 1}" if exc.problem_mark else ""
+        raise Refused(f"{settings}{line}: {exc.problem or 'this is no YAML'}") from None
+
+
 def make_plan(target: str, spec: ScenarioSpec, operator: str, *, runid: str, settings: Path, root: Path,
               month: str) -> Plan:
     """The plan of one run. Raises Refused when there is none to make; every other reason not to run is in
@@ -117,7 +126,7 @@ def make_plan(target: str, spec: ScenarioSpec, operator: str, *, runid: str, set
         fid, named = targets.parse_facility(target)
         entries = manifest.seed_entries()
         facilities = manifest.load_manifest(registry={k: tuple(e.routes()) for k, e in entries.items()})
-        local = manifest.load_local(settings, facilities)
+        local = _local(settings, facilities)
     except (ValueError, OSError, yaml.YAMLError) as exc:   # ManifestError is a ValueError
         raise Refused(" ".join(str(exc).split())) from None
     facility = next((f for f in facilities if f.id == fid), None)
