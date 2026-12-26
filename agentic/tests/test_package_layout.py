@@ -7,6 +7,7 @@ import ast
 import contextlib
 import os
 import re
+import subprocess
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, NoReturn
@@ -148,3 +149,9 @@ def test_a_file_that_is_read_is_never_run(tmp_path):
               f"Z = open({str(ran)!r}, 'w')\nsys.path.insert(0, X)\nsys.path.append()\nsys.path.append(str(Path({str(ran)!r}).write_text('x')))")
     assert _into_agentic(source, REPO / "tests" / "test_x.py") == []
     assert not ran.exists()
+
+
+def test_no_test_here_finds_a_real_ssh():
+    """conftest.py puts one that refuses first on PATH, for the tests and for every program they start."""
+    ran = subprocess.run(["ssh", "-G", "login"], capture_output=True, text=True)
+    assert ran.returncode == 255 and not ran.stdout and "the harness tests have no real ssh" in ran.stderr
