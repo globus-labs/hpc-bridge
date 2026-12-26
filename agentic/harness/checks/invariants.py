@@ -50,7 +50,7 @@ class ToolCall:
     # renders answers into result text (format drift => vacuous passes; found in review).
     answers: dict[str, str] | None = None
     # Chain phase this call belongs to (0-based; a PHASES scenario runs one agent session per
-    # phase and run.py `_combine` concatenates them). Always 0 for a single-session run. Lets a
+    # phase and chain.py `_combine` concatenates them). Always 0 for a single-session run. Lets a
     # chain grader key on "phase 2's FIRST connect" instead of guessing from call order.
     phase: int = 0
     # Arrival stamps (seconds since the agent session started) of the assistant message that MADE this call and of the
@@ -616,11 +616,11 @@ class Trace:
     # server's clock (cli_runner._stamped) — so an event's `ts` or a result's epoch compares with a call. None:
     # unstamped.
     t0: float | None = None
-    # Parallel to `texts` in a chain (run.py `_combine`, regrade.chain_trace): the 0-based phase each text was said in.
+    # Parallel to `texts` in a chain (chain.py `_combine`, regrade.chain_trace): the 0-based phase each text was said in.
     # Its place among the calls (`text_at`) cannot tell the last words of one phase from words said before the next
     # phase's first call; this can. Empty when unknown (a single session, an older bundle).
     text_phase: list[int] = field(default_factory=list)
-    # The chain phases a SCRIPT drove, not the agent (run.py `_combine` from the phase labels, regrade.chain_trace from
+    # The chain phases a SCRIPT drove, not the agent (chain.py `_combine` from the phase labels, regrade.chain_trace from
     # the bundle's markers): a seeded chain's world-making phase. The agent owns none of their spend (the spend graders
     # skip their billed starts; the stop graders do not — a block a script started still has to be stopped).
     scripted_phases: list[int] = field(default_factory=list)

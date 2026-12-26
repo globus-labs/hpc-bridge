@@ -198,7 +198,7 @@ topology's way in and the internet, as a real client behind NAT, a bastion or a 
 cell (every EXIT trap).
 
 **The harness' own path.** The world channel (SETUP, teardown, per-node checks) needs to reach each login node by name.
-It does so through a second ssh config, `~/.ssh/hpcb-harness.conf` (`ssh -F`, run.py `_ssh_run`). That config holds the
+It does so through a second ssh config, `~/.ssh/hpcb-harness.conf` (`ssh -F`, `harness/world/setup.py` `ssh_run`). That config holds the
 alias plus one way to each login node: its published port (`host_forward`), `ProxyJump bastion` (`bastion`), or the
 VIP's per-node port, :2201, :2202, … (`vip`). The product never reads it, so a path only the harness has can never
 rescue the product. Its first connection trusts each host key once (`accept-new`), as a user's first `ssh` would.

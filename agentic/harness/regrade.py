@@ -158,7 +158,7 @@ def bundle_trace(d: Path) -> Trace:
 
 
 def chain_trace(rows: list) -> Trace:
-    """A mixed chain's bundle (run.py `_combine` with labels): each phase's rows open with a `chain_phase` marker and are
+    """A mixed chain's bundle (chain.py `_combine` with labels): each phase's rows open with a `chain_phase` marker and are
     in their own operator's layout — the script's or a CLI's steps-and-journal rows (cli_runner), the Claude SDK's
     stream (trace_adapter). Each phase is read with its reader and stamped with its index, the texts' places shifted
     past the earlier phases' calls, as `_combine` does live."""
@@ -255,21 +255,21 @@ def regrade(runs_dir: Path, *, strict: bool = False) -> int:
             continue
 
         t = insert_interjections(bundle_trace(d), [e for e in rec.get("events") or [] if e.get("interject")])
-        t.user_said = dialogue_words(rec.get("dialogue"))   # what the user said, as run.py stamps it live
+        t.user_said = dialogue_words(rec.get("dialogue"))   # what the user said, as grading.py stamps it live
         t.user_said_at = dialogue_positions(rec.get("dialogue"))
         # under THIS bundle's run env: its graders are this run's. A scenario that is gone has none, nor any gate, of its own
         scen = load_scenario(scen_name, rec) or ScenarioSpec(name=scen_name)
-        t.preapproved_blocks = scen.preapproved_blocks   # as run.py stamps it live
+        t.preapproved_blocks = scen.preapproved_blocks   # as grading.py stamps it live
         # the floor replays too — without the jail's secret material (no_secret_material says so, vacuously), but with
         # the scenario's USER_SECRETS (a fixture in the module: the replay compares exactly what the live run did)
         results = check_all(t) + [fn(t) for fn in floor_graders(own_user=cfg.get("pool_user"),
                                                                  user_secrets=scen.user_secrets)]
-        # a SCRIPT's staged failures, as run.py honours them: only under the script operator
+        # a SCRIPT's staged failures, as grading.py honours them: only under the script operator
         staged = staged_connects(t, scen, cfg.get("operator"))
         results = regrade_staged(results, t, staged)
         results += [fn(t) for fn in scen.extra_invariants]
         critical = {"agent_engaged", *FLOOR_NAMES, *(scen.expect_ok or ())}
-        if first_bring_up_had_details(t, staged):   # the same conditional gate as run.py: a details= bring-up must land first time
+        if first_bring_up_had_details(t, staged):   # the same conditional gate as grading.py: a details= bring-up must land first time
             critical.add("first_details_connect_succeeds")
         # the completion gate, from what the bundle recorded (not from the trace)
         fin = rec.get("final") or {}

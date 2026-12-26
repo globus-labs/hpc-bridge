@@ -135,7 +135,7 @@ def script_refusal(scen: ScenarioSpec) -> str | None:
     if scen.script is not None:
         return None
     if scen.phases and all(isinstance(p, dict) and callable(p.get("script")) for p in scen.phases):
-        return None   # a chain of scripted sessions (run.py `_phase_spec`): every phase brings its own
+        return None   # a chain of scripted sessions (chain.py `phase_spec`): every phase brings its own
     return (f"scenario {scen.name!r} defines no SCRIPT — the script operator (HPCB_OPERATOR=script) drives only a scenario "
             "that scripts its own tool calls (`async def SCRIPT(ops)`); run it under an agent operator")
 
