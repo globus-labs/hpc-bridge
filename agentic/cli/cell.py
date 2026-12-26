@@ -183,7 +183,7 @@ def settle(scenario: str) -> CellConfig:
     if not Path(key).is_file():
         refuse(f"missing scoped test key: {key}  (globus1: generate one + register its .pub; "
                "fake: agentic/fakecluster/bin/up.sh creates it)")
-    optional = ["HPCB_RETURNING_CELL", "HPC_BRIDGE_SEARCH_INDEX"]
+    optional = ["HPCB_RETURNING_CELL", "HPCB_SIM_BACKEND", "HPC_BRIDGE_SEARCH_INDEX"]
     if operator in CLI_OPERATORS:
         optional += ["HPCB_CLI_TURN_TIMEOUT_S", "HPCB_BENCHMARK_MODE"]
     if operator == "script":

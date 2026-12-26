@@ -450,7 +450,7 @@ def test_a_failed_build_launches_nothing(checkout):
 def test_the_jail_is_told_everything_about_its_cell(checkout):
     ran = checkout.run(HPCB_FAKE_PROFILE="totp", HPCB_JAIL_IMAGE="side:1", HPCB_MODEL="m", HPCB_EFFORT="low",
                        HPCB_PERSONA="terse", HPCB_NO_SKILL="1", HPC_BRIDGE_SEARCH_INDEX="idx", HPCB_RETURNING_CELL="c1",
-                       HPCB_CLI_TURN_TIMEOUT_S="4")
+                       HPCB_SIM_BACKEND="alcf", HPCB_CLI_TURN_TIMEOUT_S="4")
     assert ran.rc == 0, ran.out
     fake = targets.load_profile("totp")
     env = dict(e.split("=", 1) for e in ran.option("-e") if "=" in e)
@@ -464,7 +464,8 @@ def test_the_jail_is_told_everything_about_its_cell(checkout):
         "HPCB_TARGET_NODES": "3", "HPCB_FAKE_PROFILE": "totp", "HPCB_HARNESS_SSH_PORT": "2200", "HPCB_OPERATOR": "script",
         "HPC_BRIDGE_EXCHANGE_URL": "http://hpcb-exchange-r1:8700", "HPCB_FAKE_TOPOLOGY": "in_network",
         "HPCB_TOPOLOGY_INTERNAL": ""}
-    assert [e for e in ran.option("-e") if "=" not in e] == ["HPCB_RETURNING_CELL", "HPC_BRIDGE_SEARCH_INDEX"]
+    assert [e for e in ran.option("-e") if "=" not in e] == [
+        "HPCB_RETURNING_CELL", "HPCB_SIM_BACKEND", "HPC_BRIDGE_SEARCH_INDEX"]
     assert ran.option("-v") == [f"{checkout.runs}:/work/hpc-bridge/agentic/runs", f"{checkout.key}:/run/secrets/test_key:ro"]
     assert ran.option("--stop-timeout") == ["120"] and ran.option("--network") == ["hpcb-fake_default"]
     assert ran.jail[ran.jail.index("side:1") + 1:] == ["a_cell", "--operator", "script", "--model", "m", "--effort", "low",

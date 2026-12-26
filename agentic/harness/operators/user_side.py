@@ -2,8 +2,9 @@
 
 The two operators that hold one session open for a whole run share it, the Claude runner (runner.py) and `alcf`
 (alcf_operator.py), so an Esc, an interjection or a prose reply means the same under both. An operator feeds it every
-message (`observe`), says how its turn in progress is interrupted (`interrupt`), and asks it what comes next when a turn
-has ended (`next_words`). A message here is anything with the Agent SDK's shapes; nothing imports the SDK.
+message (`observe`), says how its turn in progress is interrupted (`interrupt`), puts the agent's menus to the user
+(`answer`), and asks it what comes next when a turn has ended (`next_words`). A message here is anything with the Agent
+SDK's shapes; nothing imports the SDK.
 """
 from __future__ import annotations
 
@@ -26,6 +27,9 @@ from agentic.harness.world.midrun_hooks import (
     hook_label,
     trigger_text,
 )
+
+
+NOT_AVAILABLE = "The user is not available."   # what the agent is told of a menu that could not be answered
 
 
 def _say(line: str) -> None:
@@ -51,6 +55,7 @@ class UserSide:
         self._timers: list[asyncio.Task[None]] = []      # during hooks: one timer per matching call that started
         self._background: list[asyncio.Task[None]] = []  # `background` hooks still acting (a poll waits on the world)
         self._remembered: list[str] = []       # a background hook's words: the human-sim remembers having said them
+        self._no_user = ""   # why the simulated user could not be asked: the run ends there, nothing is answered for them
 
     # ---- the hooks ---------------------------------------------------------------------------------------------------
 
@@ -139,6 +144,22 @@ class UserSide:
     def _failed(self, hook: dict, exc: Exception) -> None:
         self._fired.append(fired_record(hook, {"rc": 1, "out": f"the hook failed: {type(exc).__name__}: {exc}"}))
 
+    # ---- a menu ------------------------------------------------------------------------------------------------------
+
+    async def answer(self, tool_input: dict[str, Any]) -> dict[str, str] | None:
+        """The user's answers to an AskUserQuestion menu, {question: answer}. None when the model that plays them did not
+        answer: the user has decided nothing, so the caller ends the turn there, and the run ends with it (`result`)."""
+        human = self.human
+        assert human is not None, "only a run with a user has somebody to ask"
+        _say(f"? gate: {[q.get('question') for q in tool_input.get('questions', [])]}")
+        try:
+            answers = await human.answer(tool_input)
+        except Exception as exc:  # noqa: BLE001 - whatever its model's failure, the user has decided nothing
+            self._no_user = str(exc) or type(exc).__name__
+            return None
+        _say(f"! human({human.persona}): {answers}")
+        return answers
+
     # ---- the end of a turn -------------------------------------------------------------------------------------------
 
     async def next_words(self, final: Any, last_text: str, had_tool: bool, messages: list[Any]) -> tuple[str | None, Any]:
@@ -147,6 +168,8 @@ class UserSide:
         here, and the run's final record."""
         human = self.human
         assert human is not None, "only a run with a user has a next turn"
+        if self._no_user:
+            return None, final   # (`result` puts the run's own end on the record)
         if final is None:
             # the stream ended (EOF, CLI death) without this turn's ResultMessage: the run is
             # TRUNCATED. The previous turn's result must not stand in for it and pass the gate.
@@ -171,7 +194,11 @@ class UserSide:
         # (MAX_PROSE_FOLLOWUPS answers, scripted code answers not counted; MAX_NUDGES nudges) and
         # never nudge past a standing decline. One sim call per such turn end, none for a scripted one.
         n_said = len(human.dialogue)
-        move = await human.move(last_text)
+        try:
+            move = await human.move(last_text)
+        except Exception as exc:  # noqa: BLE001 - as for a menu, above
+            self._no_user = str(exc) or type(exc).__name__
+            return None, final
         if move.action == "conclude":
             if await self._await_background():
                 return self._speak("✋", "says"), final
@@ -221,6 +248,9 @@ class UserSide:
         """The run's record, once it is closed: the trace with the interjections in their places, and what the user and
         the hooks did."""
         human = self.human
+        if self._no_user:   # however well the agent's last turn ended
+            _say(f"⚠ the simulated user did not answer: {self._no_user}")
+            final = _AbortedResult(result=f"the simulated user did not answer: {self._no_user}")
         return RunResult(
             trace=insert_interjections(trace, self._interjections), final=final, messages=messages, arrivals=arrivals,
             dialogue=(human.dialogue if human else []),

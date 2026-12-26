@@ -29,16 +29,18 @@ from claude_agent_sdk import (
     ClaudeAgentOptions,
     ClaudeSDKClient,
     PermissionResultAllow,
+    PermissionResultDeny,
     query,
 )
 
 from agentic.harness.checks.invariants import logical_name
+from agentic.harness.operators.alcf_inference import TOKEN_ENV
 from agentic.harness.operators.human_sim import HumanSim
 from agentic.harness.operators.prompt import system_prompt
 from agentic.harness.operators.result import RunResult, _AbortedResult
 from agentic.harness.operators.server_stderr import wrap
 from agentic.harness.operators.trace_adapter import build_trace
-from agentic.harness.operators.user_side import UserSide
+from agentic.harness.operators.user_side import NOT_AVAILABLE, UserSide
 from agentic.harness.world.midrun_hooks import HookRunner
 
 # Logical hpc-bridge tool names (see Modules/server.md). Registered under SDK key
@@ -77,7 +79,7 @@ _OPTIONAL_ENV = ("HPC_BRIDGE_SSH_HOST", "HPC_BRIDGE_MACHINE", "HPC_BRIDGE_SEARCH
 # options.env OVER the inherited env; it cannot remove keys). Kept: the auth token (the CLI needs it) — so a
 # Bash `env` still shows it; the REPORTED `no_harness_introspection` grader makes that visible.
 _SCRUB_PREFIXES = ("HPCB_",)
-_SCRUB_KEYS = ("PYTHONPATH",)
+_SCRUB_KEYS = ("PYTHONPATH", TOKEN_ENV)   # the bearer is the simulated user's, not the agent's
 
 
 def _server_env() -> dict[str, str]:
@@ -214,12 +216,11 @@ async def run_scenario(
         if max_nudges is not None:
             human.max_nudges = max_nudges
 
-        async def _gatekeeper(tool_name: str, tool_input: dict, ctx: Any) -> PermissionResultAllow:
+        async def _gatekeeper(tool_name: str, tool_input: dict, ctx: Any) -> PermissionResultAllow | PermissionResultDeny:
             if tool_name == "AskUserQuestion":
-                print(f"  ? gate: {[q.get('question') for q in tool_input.get('questions', [])]}",
-                      file=sys.stderr, flush=True)
-                answers = await human.answer(tool_input)
-                print(f"  ! human({persona}): {answers}", file=sys.stderr, flush=True)
+                answers = await user.answer(tool_input)
+                if answers is None:
+                    return PermissionResultDeny(message=NOT_AVAILABLE, interrupt=True)
                 # Stamp the answers structurally by tool_use_id so grading never depends on
                 # how the CLI renders them into result text (format drift => vacuous passes).
                 tid = getattr(ctx, "tool_use_id", None)

@@ -113,6 +113,9 @@ sys.addaudithook(_hosted_audit)
 # ...and no proxy to go around it (a client behind HTTPS_PROXY never looks the name up here). As tests/conftest.py.
 for _k in [k for k in os.environ if k.lower() in ("http_proxy", "https_proxy", "all_proxy", "ftp_proxy")]:
     del os.environ[_k]
+# Which model plays the simulated user follows from these (human_sim.sim_backend): the shell's own must not decide it here.
+for _k in ("HPCB_SIM_BACKEND", "ALCF_INFERENCE_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"):
+    os.environ.pop(_k, None)
 
 
 # The agent SDK is only in the jail's image, and operators/runner.py imports it as it loads (run.py loads runner.py):
