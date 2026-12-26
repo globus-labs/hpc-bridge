@@ -1100,6 +1100,43 @@ def test_a_leaked_manager_after_teardown_fails_a_delete_cell_end_to_end(runner, 
     forget("agentic.scenarios.scen_leak")
 
 
+def test_a_run_interrupted_before_its_world_checks_keeps_the_rows_it_graded(runner, monkeypatch, tmp_path):
+    # the bundle named the failed and the gating rows beside an empty table
+    import asyncio
+
+    import pytest
+
+    from agentic.harness.checks.invariants import Trace
+
+    (tmp_path / "scen_cut.py").write_text('PROMPT = "x"\nEXPECT_OK = ["agent_engaged"]\nTEARDOWN = "keep"\nTRUST_HOST_KEY = False\n')
+    add_scenarios(monkeypatch, tmp_path)
+
+    async def no_calls(prompt, **kw):
+        return RunResult(trace=Trace([]), final=type("F", (), {"is_error": False, "total_cost_usd": 0.0})(), messages=[])
+
+    async def interrupted(_seconds):   # the settle delay
+        raise asyncio.CancelledError()
+
+    recorded = {}
+    monkeypatch.setattr("agentic.harness.operators.runner.run_scenario", no_calls)
+    monkeypatch.setattr(run.asyncio, "sleep", interrupted)
+    monkeypatch.setattr(setup, "ssh_run", lambda cmd, *, timeout=60, host=None: (0, ""))
+    monkeypatch.setattr(teardown, "teardown", lambda scen, res=None, *, budget_s=None: ("", None))
+    monkeypatch.setattr(run, "write_run_record", lambda runs_dir, **kw: recorded.update(kw))
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(run._run("scen_cut", "m", None, None, False))
+    graded = {r.name: r.ok for r in recorded["grading"]}
+    assert recorded["result"] == "INTERRUPTED" and graded["agent_engaged"] is False
+    assert "agent_engaged" in recorded["failed"] and set(recorded["gating"]) <= set(graded)
+    forget("agentic.scenarios.scen_cut")
+
+
+def test_a_run_forgets_why_an_earlier_ones_setup_failed(runner, monkeypatch):
+    monkeypatch.setattr(setup, "SETUP_FAILURE", "setup failed (rc=1): the run before this one")
+    cell = run._Cell(watch=None, secrets_at_start={})
+    assert run._prepare(ScenarioSpec(name="x", trust_host_key=False), cell) == {} and setup.SETUP_FAILURE is None
+
+
 def test_the_first_result_time_reaches_the_bundle_and_the_result_line(runner, monkeypatch, tmp_path, capsys):
     import asyncio
 

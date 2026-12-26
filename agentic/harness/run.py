@@ -296,6 +296,7 @@ def _config(plan: _Plan) -> dict[str, Any]:
 def _prepare(scen: ScenarioSpec, cell: _Cell) -> dict[str, Any] | None:
     """The jail and the cluster as the scenario wants them. Returns what the value study hands the runner (nothing for any
     other scenario), or None: SETUP FAILED."""
+    setup.SETUP_FAILURE = None   # an earlier run's, where one process runs several
     setup.install_topology()   # the ssh configs a topology's jail starts with: before anything connects
     setup.seed_facility_cache(scen)
     setup.trust_host_key(scen)
@@ -360,6 +361,7 @@ def _grade(plan: _Plan, cell: _Cell, res: RunResult) -> grading.Graded:
     graded = grading.grade(plan.scen, res, operator=plan.operator, persona=plan.persona, watch=cell.watch,
                            secrets_at_start=cell.secrets_at_start)
     cell.gating = set(graded.critical)
+    cell.all_results = list(graded.rows)   # an interrupt before the world checks keeps what was graded
     for r in graded.rows:
         tag = "PASS" if r.ok else "FAIL"
         gate = " *critical*" if r.name in graded.critical else (" (report-only)" if r.name in graded.report_only else "")

@@ -17,6 +17,7 @@ from dataclasses import replace
 import pytest
 
 from agentic.cli import suite
+from agentic.cli.cell import build_argv
 from agentic.cli.suite import FAILED, INFRA, OK, RATE_LIMITED, SETUP_FAILED, SKIPPED, CellResult, Job
 from agentic.harness import spec
 from agentic.harness.spec import ScenarioSpec
@@ -61,6 +62,10 @@ def test_a_free_operators_cell_labels_name_its_real_model(monkeypatch, tmp_path)
     (tmp_path / "agentic").mkdir()
     (tmp_path / "agentic" / ".env").write_text("HPCB_ALCF_MODEL=qwen-from-env\n")
     assert suite.short_model(JOB.model) == "qwen-from-env"
+    monkeypatch.delenv("HPCB_OPERATOR")                              # the operator may be named there as well
+    assert suite.free_model() is None
+    (tmp_path / "agentic" / ".env").write_text("HPCB_OPERATOR=pi\nHPCB_ALCF_MODEL=qwen-from-env\n")
+    assert suite.free_model() == "qwen-from-env"
     monkeypatch.setenv("HPCB_OPERATOR", "claude")
     full = Job("happy_path", "claude-opus-5", "high", "budget_hawk", "skill")
     assert full.name == "happy_path · opus/high/budget_hawk ~skill"
@@ -242,12 +247,14 @@ def test_a_probe_that_cannot_be_asked_or_fails_says_nothing(monkeypatch):
 def test_cell_env_strips_stray_settings_but_keeps_credentials_and_the_target(monkeypatch):
     for name, value in {"HPCB_NO_SKILL": "1", "HPCB_EFFORT": "max", "HPCB_PERSONA": "stray",   # a persisted ablation must not
                         "HPCB_TEST_GLOBUS_DB": "/x/storage.db", "HPCB_NODE_PARTITION": "main",   # leak into a baseline cell
-                        "HPCB_TARGET": "fake", "HPCB_FAKE_SSH_PORT": "2222", "HPCB_ALCF_WAIT_S": "300"}.items():
+                        "HPCB_TARGET": "fake", "HPCB_FAKE_SSH_PORT": "2222", "HPCB_ALCF_WAIT_S": "300",
+                        "HPCB_JAIL_CODE": "mount", "HPCB_CLI_TURN_TIMEOUT_S": "900"}.items():
         monkeypatch.setenv(name, value)
     env = suite.cell_env(JOB, "hpcbridge-test-03", "123-4")
     assert not {"HPCB_NO_SKILL", "HPCB_EFFORT", "HPCB_PERSONA"} & set(env)
     assert env["HPCB_TEST_GLOBUS_DB"] == "/x/storage.db" and env["HPCB_NODE_PARTITION"] == "main"
     assert env["HPCB_TARGET"] == "fake" and env["HPCB_FAKE_SSH_PORT"] == "2222" and env["HPCB_ALCF_WAIT_S"] == "300"
+    assert env["HPCB_JAIL_CODE"] == "mount" and env["HPCB_CLI_TURN_TIMEOUT_S"] == "900"   # once dropped without a word
     assert (env["HPCB_TEST_SSH_USER"], env["HPCB_RUNID"], env["HPCB_MODEL"], env["HPCB_SKIP_BUILD"]) == (
         "hpcbridge-test-03", "123-4", "claude-opus-5", "1")
     own = suite.cell_env(Job("happy_path", "m", "low", "budget_hawk", "skill"), "u", "r")
@@ -409,6 +416,18 @@ def test_a_build_that_fails_is_retried_and_names_its_last_error(monkeypatch):
     assert len(ran) == 3
 
 
+def test_the_suite_builds_the_image_a_cell_would(monkeypatch, tmp_path):
+    # its own copy of the command left HPCB_CLAUDE_AGENT_SDK out: the image had another SDK than the one asked for
+    monkeypatch.setattr(suite, "REPO", tmp_path)
+    monkeypatch.setattr(suite, "_git_describe", lambda: "v1")
+    monkeypatch.delenv("HPCB_JAIL_IMAGE", raising=False)
+    (tmp_path / "agentic").mkdir()
+    (tmp_path / "agentic" / ".env").write_text("HPCB_CLAUDE_AGENT_SDK=0.1.2\n")
+    ran = _outputs(monkeypatch, 0)
+    assert asyncio.run(suite.build_image()) is None
+    assert list(ran[0]) == build_argv("hpc-bridge-agentic", "v1", "0.1.2") and "0.1.2" in " ".join(ran[0])
+
+
 @pytest.mark.parametrize(("rcs", "why"), [
     ([1], "the fake cluster did not come up"),
     ([0, 1, 1, 1], "the jail image did not build (ERROR: failed to build: unexpected status: 502 Bad Gateway)"),
@@ -565,6 +584,16 @@ def test_a_second_interrupt_goes_straight_to_the_clean_up_of_the_cells_own_endpo
     assert all("hpc-bridge-fake-" in line and "scancel -u" not in line for line in asked)   # its own endpoint, never the user's
 
 
+def test_what_is_said_when_nobody_reads_it_goes_nowhere_and_leaves_no_file_open():
+    # Ctrl-C also ends a `| tee`: the clean-up goes on printing into a closed pipe
+    reader, writer = os.pipe()
+    os.close(reader)
+    code = "import os, sys; from agentic.cli import say; say('a'); say('b'); print(os.open(os.devnull, 0), file=sys.stderr)"
+    ran = subprocess.run([sys.executable, "-c", code], cwd=REPO, stdout=writer, stderr=subprocess.PIPE, text=True)
+    os.close(writer)
+    assert (ran.returncode, ran.stderr.split()) == (0, ["3"])   # the lowest number still free: nothing but 0, 1 and 2 is open
+
+
 def test_the_clean_up_goes_on_to_the_next_cell_when_one_fails(monkeypatch, capsys):
     ran = []
 
@@ -579,6 +608,23 @@ def test_the_clean_up_goes_on_to_the_next_cell_when_one_fails(monkeypatch, capsy
     suite.emergency_cleanup({"r1": "hpcbridge-test-00", "r2": "hpcbridge-test-01"}, _fake(monkeypatch))
     assert "cleanup failed: TimeoutExpired" in capsys.readouterr().out
     assert len(ran) == 3 and "uep.11111111-2222-3333-4444-555555555555" in ran[-1][-1] and "hpc-bridge-fake-r2" in ran[-1][-1]
+
+
+def test_the_clean_up_signs_in_with_the_key_the_cells_used(monkeypatch, tmp_path):
+    ran = []
+    monkeypatch.setattr(suite.subprocess, "run", lambda argv, **_kw: ran.append(argv) or subprocess.CompletedProcess(argv, 0, "", ""))
+    monkeypatch.setattr(suite, "stop_admin_tap", lambda runid: "no tap")
+    monkeypatch.setattr(suite, "REPO", tmp_path)
+    target = _fake(monkeypatch)
+    (tmp_path / "agentic").mkdir()
+    for in_shell, in_file, key in ((None, "", target.default_key), ("", "", target.default_key), ("", "/k/file", "/k/file"),
+                                   ("/k/shell", "/k/file", "/k/shell")):
+        (tmp_path / "agentic" / ".env").write_text(f"HPCB_TEST_SSH_KEY={in_file}\n")
+        monkeypatch.delenv("HPCB_TEST_SSH_KEY", raising=False)
+        if in_shell is not None:
+            monkeypatch.setenv("HPCB_TEST_SSH_KEY", in_shell)
+        suite.emergency_cleanup({"r1": "hpcbridge-test-00"}, target)
+        assert key in ran[-1], (in_shell, in_file)
 
 
 def test_the_report_of_a_cell_names_its_user_and_its_result(capsys):

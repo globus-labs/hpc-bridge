@@ -165,7 +165,7 @@ def _nothing_started(ran: Ran) -> bool:
 def test_the_env_file_fills_only_what_the_caller_left_open(tmp_path):
     file = tmp_path / ".env"
     file.write_text("# a comment\n\nHPCB_TEST_SSH_USER=from-file\nHPCB_FAKE_PROFILE=site\nEMPTY_HERE=from-file\n"
-                    "PLAIN=a b $HOME \"q\" # x\nWITH_EQUALS=k=v\nEXPORTED\n")
+                    "PLAIN=a b $HOME \"q\" # x\nWITH_EQUALS=k=v\n")
     env = {"HPCB_FAKE_PROFILE": "pbs", "EMPTY_HERE": ""}
     cell.load_env_file(file, env)
     assert env == {"HPCB_FAKE_PROFILE": "pbs", "EMPTY_HERE": "",              # the caller wins, with an empty value too
@@ -184,11 +184,12 @@ def test_the_env_file_never_sets_what_belongs_to_one_cell(tmp_path):
 
 def test_a_line_that_is_no_setting_is_refused_by_its_number_alone(tmp_path, capsys):
     file = tmp_path / ".env"
-    file.write_text(f"A=1\nCLAUDE_CODE_OAUTH_TOKEN {LOGIN}\n")
-    with pytest.raises(SystemExit) as stop:
-        cell.load_env_file(file, {})
-    out = capsys.readouterr().out
-    assert stop.value.code == 1 and "line 2: not NAME=value" in out and LOGIN not in out   # it may be a login
+    for line in (f"CLAUDE_CODE_OAUTH_TOKEN {LOGIN}", LOGIN.replace("-", "_")):   # a bare word may be the login itself
+        file.write_text(f"A=1\n{line}\n")
+        with pytest.raises(SystemExit) as stop:
+            cell.load_env_file(file, {})
+        out = capsys.readouterr().out
+        assert stop.value.code == 1 and "line 2: not NAME=value" in out and line not in out and LOGIN not in out
 
 
 def test_a_cell_reads_the_checkouts_env_file(checkout):

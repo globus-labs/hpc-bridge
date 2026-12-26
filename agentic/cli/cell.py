@@ -214,13 +214,13 @@ def load_env_file(file: Path, env: MutableMapping[str, str]) -> None:
     variable set to nothing included, and the PER_CELL names are never filled."""
     if not file.is_file():
         return
-    for number, line in enumerate(file.read_text().split("\n"), start=1):
+    for number, line in enumerate(file.read_text().splitlines(), start=1):
         if not line or line.startswith("#"):
             continue
         name, is_setting, value = line.partition("=")
-        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
+        if not is_setting or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
             refuse(f"ERROR: {file}, line {number}: not NAME=value")   # never the line itself: it may be a login
-        if is_setting and name not in PER_CELL:
+        if name not in PER_CELL:
             env.setdefault(name, value)
 
 
