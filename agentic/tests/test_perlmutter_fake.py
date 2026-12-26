@@ -137,8 +137,8 @@ def test_a_script_reaches_the_world_channel_and_a_seed_writes_the_login_pin(monk
     assert asyncio.run(script_runner.ScriptOps(None, facility="f", ssh_host="login").world("true"))[0] == 255
     pin = {"endpoint_id": "e", "login_host": "login02.hpcb.test", "alias": "hpcb-cluster", "user": None,
            "key_path": None, "name": "hpc-bridge-fake-1", "provisioned_at": "2026-10-13T00:00:00+00:00"}
-    setup._seed_facility_cache(ScenarioSpec(name="x", seed_facility_cache={"login": {"ssh_host": "login"}},
-                                            seed_login_pins=[pin]))
+    setup.seed_facility_cache(ScenarioSpec(name="x", seed_facility_cache={"login": {"ssh_host": "login"}},
+                                           seed_login_pins=[pin]))
     state = byo_script.state_dir()
     assert json.loads((state / "endpoints.json").read_text()) == {"hpcb-cluster::hpc-bridge-fake-1": pin}
     assert byo_script.login_pin("hpcb-cluster") == "login02.hpcb.test" and byo_script.cached_hosts() == ["login"]
@@ -332,7 +332,7 @@ _KEPT = {"phase": "failed", "notice": ("hpc-bridge error: ConfigStepFailed: remo
 
 
 def _seeded(monkeypatch):
-    setup._seed_facility_cache(ScenarioSpec.from_module(kea))
+    setup.seed_facility_cache(ScenarioSpec.from_module(kea))
     assert byo_script.cached_hosts() == [kea.HOST_A, kea.HOST_B]
 
 

@@ -94,11 +94,11 @@ def test_midrun_hook_fans_out_to_every_login_node(monkeypatch):
     import json
     monkeypatch.setenv("HPCB_TARGET_CAPS", json.dumps({"login_hosts": ["l1", "l2"]}))
     seen = []
-    monkeypatch.setattr(setup, "_ssh_run", lambda cmd, timeout=60, host=None: (seen.append(host), (0, f"ok@{host}"))[1])
-    res = asyncio.run(postchecks._run_hook({"name": "h", "after_tool": "run_shell", "on": "each_login", "cmd": "pkill -STOP x"}))
+    monkeypatch.setattr(setup, "ssh_run", lambda cmd, timeout=60, host=None: (seen.append(host), (0, f"ok@{host}"))[1])
+    res = asyncio.run(postchecks.run_hook({"name": "h", "after_tool": "run_shell", "on": "each_login", "cmd": "pkill -STOP x"}))
     assert seen == ["l1", "l2"] and res["hosts"] == ["l1", "l2"] and res["out"] == "[l1] ok@l1 | [l2] ok@l2"
     seen.clear()
-    res = asyncio.run(postchecks._run_hook({"name": "h", "after_tool": "run_shell", "cmd": "x"}))
+    res = asyncio.run(postchecks.run_hook({"name": "h", "after_tool": "run_shell", "cmd": "x"}))
     assert seen == [None] and res["hosts"] == []
 
 
@@ -109,8 +109,8 @@ def test_midrun_hook_fan_out_survives_the_agent_env_scrub(monkeypatch):
     monkeypatch.setattr(setup, "_LOGIN_HOSTS", ["l1", "l2"])
     monkeypatch.delenv("HPCB_TARGET_CAPS", raising=False)
     seen = []
-    monkeypatch.setattr(setup, "_ssh_run", lambda cmd, timeout=60, host=None: (seen.append(host), (0, "ok"))[1])
-    res = asyncio.run(postchecks._run_hook({"name": "h", "after_tool": "run_shell", "on": "each_login", "cmd": "x"}))
+    monkeypatch.setattr(setup, "ssh_run", lambda cmd, timeout=60, host=None: (seen.append(host), (0, "ok"))[1])
+    res = asyncio.run(postchecks.run_hook({"name": "h", "after_tool": "run_shell", "on": "each_login", "cmd": "x"}))
     assert seen == ["l1", "l2"] and res["hosts"] == ["l1", "l2"]
 
 

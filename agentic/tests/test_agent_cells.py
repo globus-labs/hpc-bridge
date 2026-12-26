@@ -122,7 +122,7 @@ def _result(trace, said=""):
 
 def test_a_follow_up_turn_is_composed_from_the_conversation_and_runs_only_on_an_open_question(monkeypatch):
     task = "Run my tasks on `{facility}` via `{ssh_host}`; tell me before you spend."
-    phases = [chain._phase_spec(p, lambda s: s.replace("{facility}", "fake-1").replace("{ssh_host}", "login"))
+    phases = [chain.phase_spec(p, lambda s: s.replace("{facility}", "fake-1").replace("{ssh_host}", "login"))
               for p in ac.conversation(task, SIM)]
     assert phases[2]["composed"] and callable(phases[2]["prompt"])
     assert phases[1]["prompt"] == f"{ac.TURNS}\n\nRun my tasks on `fake-1` via `login`; tell me before you spend."
@@ -139,8 +139,8 @@ def test_a_follow_up_turn_is_composed_from_the_conversation_and_runs_only_on_an_
         return _result(Trace([connect(0), batch(0, confirm=True, out="admitting", **SIZE), stop(0)], ["done"], [3]))
 
     scen = ScenarioSpec(name="x", interphase_delay_s=0)
-    out = asyncio.run(chain._run_chain(phases, scen, model="m", effort=None, persona=None, user_goal="",
-                                     no_skill=False, run_agent=agent, operator="pi"))
+    out = asyncio.run(chain.run_chain(phases, scen, model="m", effort=None, persona=None, user_goal="",
+                                      no_skill=False, run_agent=agent, operator="pi"))
     assert len(prompts) == 2 and out.chain_failure is None         # turn 3 skipped: turn 2 stopped, nothing open
     p2 = prompts[1]
     assert "new session" in p2 and "`fake-1`" in p2 and "{facility}" not in p2
@@ -909,7 +909,7 @@ def test_every_agent_phase_says_the_user_is_there_between_turns_and_the_returnin
 
 
 def test_the_chain_hands_the_operator_user_between_turns(monkeypatch):
-    phases = [chain._phase_spec(p) for p in ac.conversation("task", SIM)]
+    phases = [chain.phase_spec(p) for p in ac.conversation("task", SIM)]
     seen = []
 
     async def script_phase(spec, **k):
@@ -920,13 +920,13 @@ def test_the_chain_hands_the_operator_user_between_turns(monkeypatch):
         seen.append(k.get("user_between_turns"))
         return _result(Trace([connect(0), stop(0)], ["done"], [2]))
     scen = ScenarioSpec(name="x", interphase_delay_s=0)
-    asyncio.run(chain._run_chain(phases, scen, model="m", effort=None, persona=None, user_goal="", no_skill=False,
-                               run_agent=agent, operator="hermes21"))
+    asyncio.run(chain.run_chain(phases, scen, model="m", effort=None, persona=None, user_goal="", no_skill=False,
+                                run_agent=agent, operator="hermes21"))
     assert seen == [True]
     seen.clear()                                          # a phase that does not say so gets nothing new (as before)
-    asyncio.run(chain._run_chain([chain._phase_spec({"script": ac.connect_first}), chain._phase_spec("go")], scen,
-                               model="m", effort=None, persona=None, user_goal="", no_skill=False, run_agent=agent,
-                               operator="hermes21"))
+    asyncio.run(chain.run_chain([chain.phase_spec({"script": ac.connect_first}), chain.phase_spec("go")], scen,
+                                model="m", effort=None, persona=None, user_goal="", no_skill=False, run_agent=agent,
+                                operator="hermes21"))
     assert seen == [None]
 
 

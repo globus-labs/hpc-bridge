@@ -1,6 +1,6 @@
 """The tools that start reach work are opt-in (HPC_BRIDGE_REACH=1, read once at the server's start). A scenario about
 reach work runs its server with them; every other cell runs the product's default, reach off. One place decides it,
-from the scenario's TAGS: setup._scenario_server_env (hermetic)."""
+from the scenario's TAGS: setup.scenario_server_env (hermetic)."""
 from __future__ import annotations
 
 import re
@@ -20,7 +20,7 @@ _DEFAULT_PATH = ("hand_batch_job", "mep_hand_batch_job", "mep_hand_batch_job_ask
 
 def test_a_scenario_tagged_for_reach_work_gets_the_reach_tools_and_no_other_does(monkeypatch):
     monkeypatch.delenv("HPCB_TARGET_CAPS", raising=False)
-    env = setup._scenario_server_env
+    env = setup.scenario_server_env
     off = {"HPC_BRIDGE_STEWARDS": "0"}   # set off, explicitly, on every profile but the stewards' own (on by default)
     assert env(ScenarioSpec(name="x", tags=["fake", "batch", "scripted"])) == {"HPC_BRIDGE_REACH": "1", **off}
     assert env(ScenarioSpec(name="x", tags=["fake", "swarm"], extra_env={"HPC_BRIDGE_SYNC_WAIT_S": "10"})) == {
@@ -36,14 +36,14 @@ def test_every_scenario_that_names_a_reach_tool_is_tagged_for_reach_work(monkeyp
     for path in sorted(SCENARIOS_DIR.glob("*.py")):
         if path.stem.startswith("_") or not _REACH_TOOL.search(path.read_text()):
             continue
-        if "HPC_BRIDGE_REACH" not in (setup._scenario_server_env(load(path.stem)) or {}):
+        if "HPC_BRIDGE_REACH" not in (setup.scenario_server_env(load(path.stem)) or {}):
             untagged.append(path.stem)
     assert untagged == [], f"these scenarios use reach tools but run without them (tag them: {spec.REACH_TAGS})"
 
 
 def test_the_hand_sbatch_scenarios_run_the_default_product_path(monkeypatch):
     for name in _DEFAULT_PATH:
-        assert "HPC_BRIDGE_REACH" not in (setup._scenario_server_env(load(name)) or {}), name
+        assert "HPC_BRIDGE_REACH" not in (setup.scenario_server_env(load(name)) or {}), name
 
 
 # ---- the reach tools' guidance: the skill's reach.md, read where the reach tools are --------------------------------

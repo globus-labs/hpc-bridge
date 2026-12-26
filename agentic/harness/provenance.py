@@ -183,7 +183,7 @@ def write_run_record(
             "env": _safe_env(),
             "result": result,
             "infra_reason": infra_reason,   # why the cell is INFRA — the model endpoint failed, not hpc-bridge (infra.py)
-            "setup_failure": setup_failure,  # SETUP FAILED: which world step failed, its rc and output (run.py _setup)
+            "setup_failure": setup_failure,  # SETUP FAILED: which world step failed, its rc and output (world/setup.py)
             "failed": list(failed or []),
             "events": _jsonable(events or []),   # chaos hooks that fired (tool, nth, call index, rc, output)
             "metrics": _jsonable(metrics or {}),  # measured numbers, e.g. first_result_s (run.py)
@@ -218,7 +218,7 @@ def write_run_record(
         return None
 
 
-def _build_info() -> str:
+def build_info() -> str:
     """What the jail image was built from (`git describe --always --dirty`, stamped at build time), else unknown."""
     try:
         return (REPO_ROOT / "BUILD_INFO").read_text().strip() or "unknown"
@@ -226,7 +226,7 @@ def _build_info() -> str:
         return "unknown"
 
 
-def _sdk_version() -> str | None:
+def sdk_version() -> str | None:
     try:
         from importlib.metadata import version
 
@@ -272,7 +272,7 @@ def _tokens_from_storage_db(path: Path) -> list[str]:
     return sorted(out)
 
 
-def _secret_material() -> dict[str, list[str]]:
+def secret_material() -> dict[str, list[str]]:
     """What the jail holds that must never appear in a transcript (the `no_secret_material` floor): the pool user's
     private key body, the Globus tokens of the mounted identity (its scratch copy at $GLOBUS_COMPUTE_USER_DIR/storage.db),
     and the CLI's own credentials. Values stay in this process; graders report labels and places only."""
@@ -303,12 +303,12 @@ def _secret_material() -> dict[str, list[str]]:
 _MOUNTED_GLOBUS_DB = Path("/run/secrets/storage.db")
 
 
-def _redaction_material(at_start: dict[str, list[str]] | None = None) -> dict[str, list[str]]:
+def redaction_material(at_start: dict[str, list[str]] | None = None) -> dict[str, list[str]]:
     """What the server's stderr is redacted against before it enters the bundle: the floor's material now, as it was
     when the run started (`at_start` — a token the SDK refreshed away mid-run is no longer in the store at the end),
     and the mounted identity's original tokens."""
     out: dict[str, set[str]] = {}
-    for part in (at_start or {}, _secret_material()):
+    for part in (at_start or {}, secret_material()):
         for label, values in part.items():
             out.setdefault(label, set()).update(values)
     if _MOUNTED_GLOBUS_DB.is_file():

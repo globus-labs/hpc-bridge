@@ -212,14 +212,14 @@ def test_the_stand_in_confirm_is_the_products_own_and_its_token_opens_the_swarm(
 
 def test_run_gives_a_stand_in_cell_the_key_and_the_stand_ins_server_and_confirm():
     stand = ScenarioSpec(name="x", tags=["fake", "swarm", "scripted"], sign_in="stand-in")
-    assert setup._scenario_server_env(stand) == {"HPC_BRIDGE_REACH": "1",   # recorded: never the key
-                                                       "HPC_BRIDGE_STEWARDS": "0"}
-    cmds = setup._signin_cmds(stand)
+    assert setup.scenario_server_env(stand) == {"HPC_BRIDGE_REACH": "1",   # recorded: never the key
+                                                "HPC_BRIDGE_STEWARDS": "0"}
+    cmds = setup.signin_cmds(stand)
     assert cmds["secret_env"] == ss.signin_env()                       # the key: only the server and the confirm
     assert cmds["server_cmd"][-2:] == [str(HARNESS / "world" / "signin_standin.py"), "serve"]
     assert cmds["confirm_cmd"][-2:] == [str(HARNESS / "world" / "signin_standin.py"), "confirm"]
     assert "--offline" not in cmds["server_cmd"] and "integration" in cmds["server_cmd"]
-    assert setup._signin_cmds(ScenarioSpec(name="x")) == {}
+    assert setup.signin_cmds(ScenarioSpec(name="x")) == {}
 
 
 # ---- what the script operator gained ----------------------------------------------------------------------------------
@@ -736,9 +736,9 @@ def test_the_sign_in_key_reaches_the_server_and_the_confirm_but_never_the_record
     _ready(monkeypatch, tmp_path)
     stand = ScenarioSpec(name="x", tags=["fake", "swarm", "scripted"], sign_in="stand-in")
     key = ss.signin_env()[ss.KEY_ENV]
-    cmds = setup._signin_cmds(stand)
+    cmds = setup.signin_cmds(stand)
     assert cmds["secret_env"] == {ss.KEY_ENV: key}
-    recorded = setup._scenario_server_env(stand) or {}          # what run.py writes as config["extra_env"]
+    recorded = setup.scenario_server_env(stand) or {}          # what run.py writes as config["extra_env"]
     assert key not in json.dumps(recorded) and recorded.get("HPC_BRIDGE_REACH") == "1"
     got: list[str | None] = []
     base = _Server({"status": lambda a: {"kind": "list"}})

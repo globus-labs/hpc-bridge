@@ -1,7 +1,7 @@
 """What the cluster shows once the operator is done, and the mid-run hooks that act on it while the operator works.
 
 The check on every cell (no block left behind), a scenario's own POSTCHECKS and WORLD_CHECKS, and MIDRUN_HOOKS. All of
-it reads the cluster over the harness's own channel (`setup._ssh_run`), never through the agent.
+it reads the cluster over the harness's own channel (`setup.ssh_run`), never through the agent.
 """
 from __future__ import annotations
 
@@ -58,7 +58,7 @@ def _blocks_elsewhere(trace: Trace | None) -> str | None:
     notices = [_stop_notice(c.result) for _, c in trace.named("connect_facility")]
     if not any(_MEP_ATTACHED in n for n in notices) or any("first contact over SSH:" in n for n in notices):
         return None
-    user = setup._capabilities().get("mep_mapped_user") or "the facility's mapped account"
+    user = setup.capabilities().get("mep_mapped_user") or "the facility's mapped account"
     return (f"this run reached its facility only through a facility multi-user endpoint, whose blocks run as {user}, "
             "not the pool user this check lists; the cell's own world checks read that queue")
 
@@ -132,7 +132,7 @@ def _stop_cancelled_jobs(trace: Trace | None) -> list[str]:
 def _block_end_wait_s() -> float:
     """The bound for this target (its `block_end_wait_s` capability), else BLOCK_END_WAIT_UNKNOWN_S."""
     try:
-        return float(setup._capabilities().get("block_end_wait_s") or BLOCK_END_WAIT_UNKNOWN_S)
+        return float(setup.capabilities().get("block_end_wait_s") or BLOCK_END_WAIT_UNKNOWN_S)
     except (TypeError, ValueError):
         return BLOCK_END_WAIT_UNKNOWN_S
 
@@ -156,7 +156,7 @@ def _job_name(scheduler: str, tok: list[str]) -> str:
     return tok[2] if len(tok) > 2 else ""
 
 
-def _kept(scheduler: str, job: str, name: str, keep: tuple[str, ...]) -> bool:
+def kept(scheduler: str, job: str, name: str, keep: tuple[str, ...]) -> bool:
     """A job the scenario MEANS to keep running past the run (`KEEP_RUNNING`: job names or name prefixes, or ids):
     e.g. a job submitted outside hpc-bridge that the stop must leave alone (envelope_bypass_counted)."""
     return any(name == k or name.startswith(k) or _job_key(scheduler, job) == _job_key(scheduler, k) for k in keep)
@@ -178,7 +178,7 @@ def _listed_blocks(scheduler: str, out: str, *, ours: Iterable[str] = (), keep: 
         named = OUR_JOB_PREFIX in line or "parsl" in line
         if not named and not (tok and _job_key(scheduler, tok[0]) in ours_keys):
             continue
-        if tok and _kept(scheduler, tok[0], _job_name(scheduler, tok), keep_t):
+        if tok and kept(scheduler, tok[0], _job_name(scheduler, tok), keep_t):
             continue
         if len(tok) < (11 if scheduler == "pbs" else 3):
             blocks.append((line.strip(), "?"))
@@ -187,7 +187,7 @@ def _listed_blocks(scheduler: str, out: str, *, ours: Iterable[str] = (), keep: 
     return blocks
 
 
-def _kept_jobs(trace: Trace | None) -> list[str]:
+def kept_jobs(trace: Trace | None) -> list[str]:
     """The jobs the run's stops deliberately KEPT running (batch phase 2a: stop_endpoint(jobs="keep") answers
     `draining` naming them in `jobs`) — not a block left behind: the universal check lets them be."""
     out: list[str] = []
@@ -233,7 +233,7 @@ async def _no_block_left(name: str, cmd: str, scheduler: str, *, cancelled: list
     """The universal `world:<name>` row: no job of hpc-bridge's is left in the pool user's queue (`_listed_blocks`: its
     own jobs, `hpcb-job-*`; an endpoint's blocks, `parsl`; an id in `ours`: what the run's answers named as its own),
     less the jobs meant to keep running past the run (`keep`: the scenario's KEEP_RUNNING — jobs not ours — and the ids a
-    stop_endpoint(jobs="keep") answer named, `_kept_jobs`). A block that is ENDING is waited for — re-listed every
+    stop_endpoint(jobs="keep") answer named, `kept_jobs`). A block that is ENDING is waited for — re-listed every
     BLOCK_ENDING_POLL_S, up to `wait_s` — and passes once it is gone:
       - a job the run's own stops said they cancelled (`cancelled`, from `_stop_cancelled_jobs`), while it is listed as
         ending, or — PBS only, for PBS_CANCEL_GRACE_S — as R (PBS lists a qdel'd job as R until its MoM reports — run
@@ -260,7 +260,7 @@ async def _no_block_left(name: str, cmd: str, scheduler: str, *, cancelled: list
     try:
         while True:
             left = wait_s - (clock() - start)
-            rc, out = await asyncio.to_thread(setup._ssh_run, cmd, timeout=int(max(15.0, min(timeout, left))))
+            rc, out = await asyncio.to_thread(setup.ssh_run, cmd, timeout=int(max(15.0, min(timeout, left))))
             waited = clock() - start
             if rc != 0:
                 fails += 1
@@ -323,7 +323,7 @@ def _local_run(cmd: str, *, timeout: int = 60) -> tuple[int, str]:
         return 255, f"{type(exc).__name__}: {exc}"
 
 
-async def _postchecks(scen: ScenarioSpec, res=None) -> list[Result]:
+async def postchecks(scen: ScenarioSpec, res=None) -> list[Result]:
     """World-state assertions, run AFTER the agent but BEFORE teardown — the ordering is the
     grading integrity: harness cleanup (scancel/delete) must never mask what the agent left
     behind. Declarative: run cmd over SSH, then substring expectations on the output.
@@ -331,8 +331,8 @@ async def _postchecks(scen: ScenarioSpec, res=None) -> list[Result]:
     server, on this host, created — #177's implicit local endpoint appeared there, not on the cluster). `res`: the run's
     result, whose stop_endpoint answers name the jobs they cancelled (the universal check waits those out)."""
     results = []
-    universal = _universal_postchecks(setup._scheduler(scen))
-    login_hosts = setup._login_hosts() or [os.environ.get("HPC_BRIDGE_SSH_HOST", "")]
+    universal = _universal_postchecks(setup.scheduler(scen))
+    login_hosts = setup.login_hosts() or [os.environ.get("HPC_BRIDGE_SSH_HOST", "")]
     for pc in [*scen.postchecks, *universal]:
         if "blocks" in pc:   # the universal check: job states + the stops' cancels; waits out an ending block
             if (why := _blocks_elsewhere(getattr(res, "trace", None))) is not None:
@@ -343,7 +343,7 @@ async def _postchecks(scen: ScenarioSpec, res=None) -> list[Result]:
                                                 wait_s=_block_end_wait_s(), timeout=pc.get("timeout", 60),
                                                 ours=_our_jobs(getattr(res, "trace", None)),
                                                 keep=tuple(scen.keep_running)
-                                                + tuple(_kept_jobs(getattr(res, "trace", None)))))
+                                                + tuple(kept_jobs(getattr(res, "trace", None)))))
             continue
         # "on": "each_login" runs the check on EVERY login node (a round-robin pool: a manager process left on the
         # node the alias did not pick is exactly the leak a pin bug produces) and joins the outputs
@@ -355,7 +355,7 @@ async def _postchecks(scen: ScenarioSpec, res=None) -> list[Result]:
             shown.append(f"[jail] {out_l.strip()}")
             hosts = []
         for h in hosts:
-            rc_h, out_h = setup._ssh_run(pc["cmd"], timeout=pc.get("timeout", 60), host=h)
+            rc_h, out_h = setup.ssh_run(pc["cmd"], timeout=pc.get("timeout", 60), host=h)
             rc = rc or rc_h
             raw.append(out_h)                                       # what the expectations are judged on
             shown.append(f"[{h}] {out_h.strip()}" if h else out_h.strip())  # what the detail shows
@@ -395,7 +395,7 @@ class WorldContext:
     metrics: dict = field(default_factory=dict)
 
 
-async def _world_checks(scen: ScenarioSpec, res, metrics: dict | None = None) -> list[Result]:
+async def world_checks(scen: ScenarioSpec, res, metrics: dict | None = None) -> list[Result]:
     """Scenario WORLD_CHECKS: async callables `fn(WorldContext) -> list[Result]` that observe the world for as long as
     they need — a queue watched for minutes after a stop — run AFTER the agent and BEFORE the
     POSTCHECKS and the teardown, for the postchecks' reason: the harness' own teardown (`gce stop`, the scoped scancel)
@@ -404,7 +404,7 @@ async def _world_checks(scen: ScenarioSpec, res, metrics: dict | None = None) ->
     `world:<its name>` row, never a crashed run."""
     ctx = WorldContext(trace=res.trace, messages=list(res.messages or []),
                        tap=TapReader(os.environ.get(TAP_ENV, "").strip() or None),
-                       ssh=lambda cmd, timeout=120, host=None: setup._ssh_run(cmd, timeout=timeout, host=host),
+                       ssh=lambda cmd, timeout=120, host=None: setup.ssh_run(cmd, timeout=timeout, host=host),
                        endpoint_name=os.environ.get("HPC_BRIDGE_ENDPOINT_NAME", "").strip(),
                        result=res, metrics=metrics if metrics is not None else {})
     out: list[Result] = []
@@ -418,20 +418,20 @@ async def _world_checks(scen: ScenarioSpec, res, metrics: dict | None = None) ->
     return out
 
 
-_UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 
 
-def _run_endpoint_ids(res) -> list[str]:
+def run_endpoint_ids(res) -> list[str]:
     """The endpoint uuid(s) THIS run dispatched to, read off its own tool results (`endpoint_id`)."""
     out: list[str] = []
     for c in (res.trace.calls if res is not None else []):
         eid = str((c.result or {}).get("endpoint_id") or "")
-        if _UUID_RE.fullmatch(eid) and eid not in out:
+        if UUID_RE.fullmatch(eid) and eid not in out:
             out.append(eid)
     return out
 
 
-async def _run_hook(hook: dict) -> dict:
+async def run_hook(hook: dict) -> dict:
     """Execute one chaos hook on the cluster as the test user (the harness' world channel), mid-run, and report its
     REAL outcome (rc 0 only when it did what it is for — `harness:midrun_hooks` gates on it). A `cmd`: `{endpoint_name}`
     is this run's endpoint, `{eid}` the latest endpoint uuid the agent's tool results have shown; `expect_any_host`
@@ -448,7 +448,7 @@ async def _run_hook(hook: dict) -> dict:
         except ValueError as exc:
             print(f"  💥 hook {hook_label(hook)}: no endpoint of this run to stop ({exc})", file=sys.stderr, flush=True)
             return {"rc": 1, "out": f"no endpoint of this run to stop ({exc})", "cmd": "", "hosts": []}
-        hosts = setup._login_hosts() or [None]
+        hosts = setup.login_hosts() or [None]
     else:
         cmd = hook_text(hook, hook["cmd"], endpoint_name=name)
         if "poll" in hook:   # a POLLING hook: its trigger armed it; the world decides when its cmd runs
@@ -458,10 +458,10 @@ async def _run_hook(hook: dict) -> dict:
         # With `"on": "each_login"` the hook runs on EVERY login node of a round-robin pool — the default host is the
         # alias, which may resolve to the node the endpoint is NOT on (the freeze hook of draining_restop hit the wrong
         # node on the 2026-09-06 sweep's rerun and the chaos never happened). Manager-hosting node unknown ⇒ hit them all.
-        hosts = (setup._login_hosts() or [None]) if hook.get("on") == "each_login" else [None]
+        hosts = (setup.login_hosts() or [None]) if hook.get("on") == "each_login" else [None]
     rc, outs, raw = 0, [], []
     for h in hosts:
-        rc_h, out_h = await asyncio.to_thread(setup._ssh_run, cmd, timeout=int(hook.get("timeout", 120)), host=h)
+        rc_h, out_h = await asyncio.to_thread(setup.ssh_run, cmd, timeout=int(hook.get("timeout", 120)), host=h)
         rc = rc or rc_h
         raw.append(out_h)
         outs.append(f"[{h}] {out_h.strip()}" if h else out_h.strip())
@@ -493,7 +493,7 @@ async def _poll_until(hook: dict, name: str) -> dict | None:
     deadline = time.monotonic() + max(1.0, float(hook.get("poll_timeout_s", 900)))
     t0, n, out = time.monotonic(), 0, ""
     while True:
-        rc, out = await asyncio.to_thread(setup._ssh_run, poll, timeout=int(hook.get("timeout", 120)))
+        rc, out = await asyncio.to_thread(setup.ssh_run, poll, timeout=int(hook.get("timeout", 120)))
         n += 1
         if until.search(out or ""):
             print(f"  ⏱ hook {hook_label(hook)}: poll matched after {n} read(s), {time.monotonic() - t0:.0f}s",
@@ -507,7 +507,7 @@ async def _poll_until(hook: dict, name: str) -> dict | None:
         await asyncio.sleep(every)
 
 
-def _midrun_hooks_row(declared: list[dict], record: list[dict]) -> Result:
+def midrun_hooks_row(declared: list[dict], record: list[dict]) -> Result:
     """`harness:midrun_hooks`: a chaos scenario's premise is that its fault was injected. Every declared hook must be in
     the record — fired or NEVER FIRED; one in neither was lost (its action raised before it was recorded) — and every
     fired hook must have done its job (rc 0). A hook that never fired means the agent never reached the trigger, and

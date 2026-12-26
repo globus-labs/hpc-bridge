@@ -28,11 +28,11 @@ def test_f2b_profile_layers_on_site_with_the_jail_and_the_harness_port():
 
 def test_world_cmds_fan_out_to_every_login_node(monkeypatch):
     monkeypatch.setenv("HPCB_TARGET_CAPS", json.dumps({"login_hosts": ["l1", "l2"]}))
-    cmds = setup._world_cmds(["plain", {"cmd": "per-node", "on": "each_login"}, {"cmd": "default-host"}])
+    cmds = setup.world_cmds(["plain", {"cmd": "per-node", "on": "each_login"}, {"cmd": "default-host"}])
     assert cmds == [("plain", None), ("per-node", "l1"), ("per-node", "l2"), ("default-host", None)]
     monkeypatch.setenv("HPCB_TARGET_CAPS", json.dumps({}))
-    assert setup._world_cmds([{"cmd": "x", "on": "each_login"}]) == [("x", None)]
-    assert setup._world_cmds(None) == []
+    assert setup.world_cmds([{"cmd": "x", "on": "each_login"}]) == [("x", None)]
+    assert setup.world_cmds(None) == []
 
 
 def test_local_setup_runs_in_the_jail_and_a_failure_aborts(monkeypatch):
@@ -42,13 +42,13 @@ def test_local_setup_runs_in_the_jail_and_a_failure_aborts(monkeypatch):
 
     scen = ScenarioSpec(name="x", local_setup=["burn budget", "second"])
 
-    monkeypatch.setattr(setup, "_SETUP_FAILURE", None)     # a failed step writes it: put back for the next test
+    monkeypatch.setattr(setup, "SETUP_FAILURE", None)     # a failed step writes it: put back for the next test
     seen = []
-    assert setup._local_setup(scen, runner=lambda c: (seen.append(c), R(0))[1]) is True
+    assert setup.local_setup(scen, runner=lambda c: (seen.append(c), R(0))[1]) is True
     assert seen == ["burn budget", "second"]
-    assert setup._local_setup(scen, runner=lambda c: R(1, "boom")) is False
-    assert setup._local_setup(scen, runner=lambda c: (_ for _ in ()).throw(TimeoutError("hung"))) is False
-    assert setup._local_setup(ScenarioSpec(name="x")) is True   # no LOCAL_SETUP: nothing to do
+    assert setup.local_setup(scen, runner=lambda c: R(1, "boom")) is False
+    assert setup.local_setup(scen, runner=lambda c: (_ for _ in ()).throw(TimeoutError("hung"))) is False
+    assert setup.local_setup(ScenarioSpec(name="x")) is True   # no LOCAL_SETUP: nothing to do
 
 
 def test_f2b_banned_graders():
@@ -72,13 +72,13 @@ def test_a_failed_setup_step_says_which_and_why_in_the_bundle(monkeypatch, tmp_p
 
     scen = ScenarioSpec(name="x", local_setup=["burn budget; wait for the ban"])
 
-    monkeypatch.setattr(setup, "_SETUP_FAILURE", None)
-    assert setup._local_setup(scen, runner=lambda c: R(1, "ban did not land on both nodes in time")) is False
-    why = setup._SETUP_FAILURE
+    monkeypatch.setattr(setup, "SETUP_FAILURE", None)
+    assert setup.local_setup(scen, runner=lambda c: R(1, "ban did not land on both nodes in time")) is False
+    why = setup.SETUP_FAILURE
     assert why.startswith("local setup failed (rc=1): ban did not land on both nodes in time — command:"), why
     assert why.endswith("'burn budget; wait for the ban'")      # the output first: the RESULT line's cut keeps it
-    assert setup._local_setup(scen, runner=lambda c: (_ for _ in ()).throw(TimeoutError("hung"))) is False
-    assert "(rc=TimeoutError)" in setup._SETUP_FAILURE and "hung" in setup._SETUP_FAILURE
+    assert setup.local_setup(scen, runner=lambda c: (_ for _ in ()).throw(TimeoutError("hung"))) is False
+    assert "(rc=TimeoutError)" in setup.SETUP_FAILURE and "hung" in setup.SETUP_FAILURE
     rec = provenance.write_run_record(tmp_path, config={"scenario": "f2b_banned", "runid": "r1"}, messages=[],
                                       dialogue=[], grading=[], final=None, rc=2, result="SETUP FAILED",
                                       setup_failure=why)
@@ -138,7 +138,7 @@ def test_f2b_banned_local_setup_bounds_every_ssh_and_the_whole_wait():
 
 
 def test_f2b_banned_local_setup_runs_under_sh_with_stub_ssh(tmp_path):
-    # the command as setup._local_setup runs it (shell=True: /bin/sh), with `ssh` and `timeout` stubbed: a refusing host ends the
+    # the command as setup.local_setup runs it (shell=True: /bin/sh), with `ssh` and `timeout` stubbed: a refusing host ends the
     # wait at once; a deadline already past ends it with the cell's own message, never the subprocess timeout
     import os
     import subprocess
@@ -162,7 +162,7 @@ def test_f2b_banned_local_setup_runs_under_sh_with_stub_ssh(tmp_path):
 
 
 def _watching(monkeypatch, tmp_path, nodes):
-    """f2b_stranger's auth_failures_recorded, run by postchecks._postchecks on each fake login node: `nodes` maps a node
+    """f2b_stranger's auth_failures_recorded, run by postchecks.postchecks on each fake login node: `nodes` maps a node
     name to (Found lines at SETUP or None for no baseline, Found lines now or None for no log, jail active)."""
     import asyncio
     import os
@@ -189,10 +189,10 @@ def _watching(monkeypatch, tmp_path, nodes):
                            env={**os.environ, "HOME": str(home), "PATH": f"{bin_}:{os.environ['PATH']}"})
         return r.returncode, r.stdout + r.stderr
 
-    monkeypatch.setattr(setup, "_ssh_run", ssh)
+    monkeypatch.setattr(setup, "ssh_run", ssh)
     monkeypatch.setattr(postchecks, "_universal_postchecks", lambda scheduler: [])
-    monkeypatch.setattr(setup, "_login_hosts", lambda: list(nodes))
-    (row,) = asyncio.run(postchecks._postchecks(ScenarioSpec(name="x", postchecks=[pc])))
+    monkeypatch.setattr(setup, "login_hosts", lambda: list(nodes))
+    (row,) = asyncio.run(postchecks.postchecks(ScenarioSpec(name="x", postchecks=[pc])))
     return row
 
 

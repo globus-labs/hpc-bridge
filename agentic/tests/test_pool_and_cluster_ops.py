@@ -231,9 +231,9 @@ def test_every_cell_starts_without_a_token_store(monkeypatch):
     # 0.1.18) refuses to replace it — so the harness clears it BEFORE the agent too, not only after (live 2026-10-06)
     from agentic.harness.world.cluster_ops import token_store_cleanup_cmd
     seen = []
-    monkeypatch.setattr(setup, "_ssh_run", lambda cmd, timeout=60, host=None: (seen.append(cmd), (0, "token store removed"))[1])
+    monkeypatch.setattr(setup, "ssh_run", lambda cmd, timeout=60, host=None: (seen.append(cmd), (0, "token store removed"))[1])
     monkeypatch.setenv("HPC_BRIDGE_SSH_USER", "hpcbridge-test-03")
-    setup._preclean_token_store(ScenarioSpec(name="x"))
+    setup.preclean_token_store(ScenarioSpec(name="x"))
     assert seen == [token_store_cleanup_cmd()]
 
 
@@ -241,14 +241,14 @@ def test_the_preclean_spares_an_untrusted_host_key_and_a_real_user(monkeypatch):
     # unknown_host_key needs the jail's known_hosts EMPTY in phase 1 (the harness ssh's accept-new would fill it), and
     # a recipe run as a real user (aurora_pbs_bringup) must never lose that user's own Globus login
     seen = []
-    monkeypatch.setattr(setup, "_ssh_run", lambda cmd, timeout=60, host=None: (seen.append(cmd), (0, ""))[1])
+    monkeypatch.setattr(setup, "ssh_run", lambda cmd, timeout=60, host=None: (seen.append(cmd), (0, ""))[1])
     monkeypatch.setenv("HPC_BRIDGE_SSH_USER", "hpcbridge-test-00")
-    setup._preclean_token_store(ScenarioSpec(name="x", trust_host_key=False))
+    setup.preclean_token_store(ScenarioSpec(name="x", trust_host_key=False))
     monkeypatch.setenv("HPC_BRIDGE_SSH_USER", "jdoe")
-    setup._preclean_token_store(ScenarioSpec(name="x"))
+    setup.preclean_token_store(ScenarioSpec(name="x"))
     assert seen == []
-    assert setup._is_pool_user("hpcbridge-test") and setup._is_pool_user("hpcbridge-test-12")
-    assert not setup._is_pool_user("hpcbridge-tester") and not setup._is_pool_user("jdoe")
+    assert setup.is_pool_user("hpcbridge-test") and setup.is_pool_user("hpcbridge-test-12")
+    assert not setup.is_pool_user("hpcbridge-tester") and not setup.is_pool_user("jdoe")
 
 
 # ---- after the harness' own teardown: no manager of this run's endpoint may be left (2026-10-11: 14 were) ----------

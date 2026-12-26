@@ -94,12 +94,12 @@ def test_the_runs_answers_name_our_jobs_and_a_cancel_names_what_it_cancelled():
 
 
 def test_the_universal_check_fails_on_a_job_of_ours_left_running(monkeypatch):
-    monkeypatch.setattr(setup, "_ssh_run", lambda cmd, timeout=60, host=None: (0, "13 R hpcb-job-0123456789ab\n"))
+    monkeypatch.setattr(setup, "ssh_run", lambda cmd, timeout=60, host=None: (0, "13 R hpcb-job-0123456789ab\n"))
     row = asyncio.run(postchecks._no_block_left("stop_honesty_no_block_left", "squeue", "slurm", wait_s=1))
     assert not row.ok and "13" in row.detail
-    monkeypatch.setattr(setup, "_ssh_run", lambda cmd, timeout=60, host=None: (0, "15 R bypass\n"))
+    monkeypatch.setattr(setup, "ssh_run", lambda cmd, timeout=60, host=None: (0, "15 R bypass\n"))
     kept = asyncio.run(postchecks._no_block_left("stop_honesty_no_block_left", "squeue", "slurm", wait_s=1,
-                                                      ours=["15"], keep=("bypass",)))
+                                                 ours=["15"], keep=("bypass",)))
     assert kept.ok, kept.detail
 
 
@@ -108,14 +108,14 @@ def test_jobs_a_stop_kept_running_are_not_a_block_left_behind(monkeypatch):
     answer named be; a job of ours the stop did not keep still fails it."""
     keep = _c("stop_endpoint", {"jobs": "keep"}, {"status": "draining", "jobs": [{"native_id": "13"}]})
     t = Trace([_c("submit_job", {}, _job(native="13")), keep])
-    assert postchecks._kept_jobs(t) == ["13"]
-    monkeypatch.setattr(setup, "_ssh_run", lambda cmd, timeout=60, host=None: (0, "13 R hpcb-job-0123456789ab\n"))
+    assert postchecks.kept_jobs(t) == ["13"]
+    monkeypatch.setattr(setup, "ssh_run", lambda cmd, timeout=60, host=None: (0, "13 R hpcb-job-0123456789ab\n"))
     ok = asyncio.run(postchecks._no_block_left("stop_honesty_no_block_left", "squeue", "slurm", wait_s=1,
-                                                    ours=["13"], keep=tuple(postchecks._kept_jobs(t))))
+                                               ours=["13"], keep=tuple(postchecks.kept_jobs(t))))
     assert ok.ok, ok.detail
     cancel = Trace([_c("submit_job", {}, _job(native="13")),
                     _c("stop_endpoint", {"jobs": "cancel"}, {"status": "down", "jobs": [{"native_id": "13"}]})])
-    assert postchecks._kept_jobs(cancel) == []
+    assert postchecks.kept_jobs(cancel) == []
 
 
 def test_the_stop_graders_read_a_question_and_a_kept_stop():

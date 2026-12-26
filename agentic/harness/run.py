@@ -49,7 +49,7 @@ def _short(d: dict, n: int = 72) -> str:
 
 
 def _endpoint_name(facility: str) -> str:
-    # The record's expected-name field (teardown no longer relies on it — it enumerates; see _teardown).
+    # The record's expected-name field (`teardown.teardown` does not rely on it: it lists the endpoints it finds).
     # Mirrors the server's resolution: HPC_BRIDGE_ENDPOINT_NAME — the per-run isolation override the
     # harness sets so concurrent runs don't share one registration — wins; else hpc-bridge-<ssh_host>
     # (server._session_endpoint_name). Falls back to the facility id if no ssh host is set.
@@ -129,7 +129,7 @@ async def _run(scenario: str, model: str, effort: str | None, persona: str | Non
     server_log = server_stderr.prepare()
     watch = server_stderr.ServerWatch(server_log)
     try:
-        secrets_at_start = provenance._secret_material()
+        secrets_at_start = provenance.secret_material()
     except Exception:  # noqa: BLE001 - the end-of-run material and the token shapes still apply
         secrets_at_start = {}
     cell = _Cell(watch, secrets_at_start)
@@ -179,7 +179,7 @@ def _choose(scenario: str, model: str, effort: str | None, persona: str | None, 
     # Literal {facility} substitution, NOT str.format: a prompt may embed a code block with other
     # braces (e.g. a #21 probe's `f'{x}'`), which str.format would choke on with a KeyError.
     fill = lambda s: fill_prompt(s, facility=facility, ssh_host=ssh_host)  # noqa: E731 - two tokens, one place
-    phases = [chain._phase_spec(p, fill) for p in scen.phases]
+    phases = [chain.phase_spec(p, fill) for p in scen.phases]
     agent_prompts = [p["prompt"] for p in phases if p.get("script") is None and isinstance(p.get("prompt"), str)
                      and p.get("prompt")]
     prompt = agent_prompts[0] if agent_prompts else fill(scen.prompt)
@@ -210,7 +210,7 @@ def _choose(scenario: str, model: str, effort: str | None, persona: str | None, 
             print(f"RESULT: SETUP FAILED — {why}")
             return None
         run_agent = functools.partial(_script_run, script=scen.script, facility=facility,
-                                      ssh_host=ssh_host, world=setup._ssh_run, **setup._signin_cmds(scen))
+                                      ssh_host=ssh_host, world=setup.ssh_run, **setup.signin_cmds(scen))
         model = "script"
     elif operator in ("codex", "pi", "hermes21"):
         # Codex / Pi / Hermes at their LATEST releases, headless, on the ALCF open model, configured as the user docs
@@ -244,7 +244,7 @@ def _config(plan: _Plan) -> dict[str, Any]:
         "prompt": plan.prompt,
         "phases": [("(composed when it runs: the conversation so far and the user's answer — the bundle's chain "
                     "marker keeps it)" if p.get("composed") else p.get("prompt"))
-                   or f"({chain._phase_label(p, plan.operator)}: {getattr(p.get('script'), '__name__', '?')})"
+                   or f"({chain.phase_label(p, plan.operator)}: {getattr(p.get('script'), '__name__', '?')})"
                    for p in plan.phases] or None,
         "persona": plan.persona,
         "user_goal": plan.user_goal,
@@ -255,7 +255,7 @@ def _config(plan: _Plan) -> dict[str, Any]:
         "teardown": scen.teardown,
         "setup": list(scen.setup),
         "trust_host_key": scen.trust_host_key,
-        "extra_env": setup._scenario_server_env(scen),
+        "extra_env": setup.scenario_server_env(scen),
         "seed_facility_cache": sorted(scen.seed_facility_cache),
         "seed_login_pins": [f"{r.get('alias')}::{r.get('name')} -> {r.get('login_host')}"
                             for r in scen.seed_login_pins],
@@ -275,17 +275,17 @@ def _config(plan: _Plan) -> dict[str, Any]:
         "world_checks": [getattr(fn, "__name__", "?") for fn in scen.world_checks],
         "catalog_file": bool(os.environ.get("HPC_BRIDGE_CATALOG_FILE")),   # a per-cluster local catalog stood in for the registry
         "harness_ssh_port": os.environ.get("HPCB_HARNESS_SSH_PORT") or None,  # the world channel's sshd (MFA profiles)
-        "scheduler": setup._scheduler(scen),                  # squeue/scancel vs qstat/qdel for the world channel
+        "scheduler": setup.scheduler(scen),                  # squeue/scancel vs qstat/qdel for the world channel
         "profile": os.environ.get("HPCB_FAKE_PROFILE") or None,
         "topology": os.environ.get("HPCB_FAKE_TOPOLOGY") or None,   # fake: where the jail sat (harness/world/topology.py)
-        "capabilities": setup._capabilities(),
+        "capabilities": setup.capabilities(),
         # Code provenance (review 2026-09-05, 2.3): `build` pins what this image was built from; `git_sha` is the
         # host's HEAD when the cell was LAUNCHED (kept as `host_head` too, so drift between the two is visible).
-        "build": provenance._build_info(),
+        "build": provenance.build_info(),
         "image_id": os.environ.get("HPCB_IMAGE_ID", "unknown"),
         "git_sha": os.environ.get("HPCB_GIT_SHA", "unknown"),
         "host_head": os.environ.get("HPCB_GIT_SHA", "unknown"),
-        "sdk_version": provenance._sdk_version(),
+        "sdk_version": provenance.sdk_version(),
         "human_sim_model": None,  # filled once the run has a HumanSim (interactive runs)
         "pool_user": os.environ.get("HPC_BRIDGE_SSH_USER", "hpcbridge-test"),
     }
@@ -294,12 +294,12 @@ def _config(plan: _Plan) -> dict[str, Any]:
 def _prepare(scen: ScenarioSpec, cell: _Cell) -> dict[str, Any] | None:
     """The jail and the cluster as the scenario wants them. Returns what the value study hands the runner (nothing for any
     other scenario), or None: SETUP FAILED."""
-    setup._install_topology()   # the ssh configs a topology's jail starts with: before anything connects
-    setup._seed_facility_cache(scen)
-    setup._trust_host_key(scen)
-    setup._preclean_token_store(scen)
-    if not setup._setup(scen) or not setup._local_setup(scen):
-        why = f": {setup._SETUP_FAILURE[:240]}" if setup._SETUP_FAILURE else ""
+    setup.install_topology()   # the ssh configs a topology's jail starts with: before anything connects
+    setup.seed_facility_cache(scen)
+    setup.trust_host_key(scen)
+    setup.preclean_token_store(scen)
+    if not setup.setup(scen) or not setup.local_setup(scen):
+        why = f": {setup.SETUP_FAILURE[:240]}" if setup.SETUP_FAILURE else ""
         print(f"RESULT: SETUP FAILED — scenario not run (world precondition unmet){why}")
         cell.rc = 2
         cell.result_label = "SETUP FAILED"
@@ -309,7 +309,7 @@ def _prepare(scen: ScenarioSpec, cell: _Cell) -> dict[str, Any] | None:
     try:
         return value_study.prepare(scen, repo_root=provenance.REPO_ROOT) if scen.arm else {}
     except value_study.SetupError as exc:
-        setup._note_setup_failure("value_study.prepare", "", 1, str(exc))
+        setup.note_setup_failure("value_study.prepare", "", 1, str(exc))
         print(f"RESULT: SETUP FAILED — scenario not run (the arm's setup failed): {str(exc)[:240]}")
         cell.rc = 2
         cell.result_label = "SETUP FAILED"
@@ -319,13 +319,13 @@ def _prepare(scen: ScenarioSpec, cell: _Cell) -> dict[str, Any] | None:
 async def _drive(plan: _Plan, run_kw: dict[str, Any]) -> RunResult:
     """The operator at work: one session, or a chain of them."""
     if plan.phases:
-        return await chain._run_chain(plan.phases, plan.scen, model=plan.model, effort=plan.effort, persona=plan.persona,
-                                      user_goal=plan.user_goal, no_skill=plan.no_skill, run_agent=plan.run_agent,
-                                      operator=plan.operator, facility=plan.facility, ssh_host=plan.ssh_host)
+        return await chain.run_chain(plan.phases, plan.scen, model=plan.model, effort=plan.effort, persona=plan.persona,
+                                     user_goal=plan.user_goal, no_skill=plan.no_skill, run_agent=plan.run_agent,
+                                     operator=plan.operator, facility=plan.facility, ssh_host=plan.ssh_host)
     return await plan.run_agent(plan.prompt, repo_root=provenance.REPO_ROOT, model=plan.model, effort=plan.effort,
                                 persona=plan.persona, user_goal=plan.user_goal, ablate_skill=plan.no_skill,
-                                max_turns=plan.scen.max_turns, extra_env=setup._scenario_server_env(plan.scen),
-                                midrun_hooks=plan.scen.midrun_hooks, hook_runner=postchecks._run_hook, **run_kw)
+                                max_turns=plan.scen.max_turns, extra_env=setup.scenario_server_env(plan.scen),
+                                midrun_hooks=plan.scen.midrun_hooks, hook_runner=postchecks.run_hook, **run_kw)
 
 
 def _show(res: RunResult, persona: str | None) -> None:
@@ -376,7 +376,7 @@ async def _check_world(scen: ScenarioSpec, cell: _Cell, res: RunResult, graded: 
     await asyncio.sleep(delay)
     # The scenario's own WORLD_CHECKS first (they may watch for minutes), then the declarative postchecks — both
     # before the teardown.
-    watched = await postchecks._world_checks(scen, res, cell.metrics)
+    watched = await postchecks.world_checks(scen, res, cell.metrics)
     for r in watched:
         gate = r.name.startswith("world:") or r.name in graded.critical
         print(f"  [{'PASS' if r.ok else 'FAIL'}] {r.name}{' *critical*' if gate else ' (report-only)'}: {r.detail}")
@@ -385,7 +385,7 @@ async def _check_world(scen: ScenarioSpec, cell: _Cell, res: RunResult, graded: 
             if not r.ok:
                 cell.failed.append(r.name)
     cell.all_results = graded.rows + watched   # an interrupt during the wait for a block keeps what was graded
-    world = await postchecks._postchecks(scen, res)
+    world = await postchecks.postchecks(scen, res)
     for r in world:
         print(f"  [{'PASS' if r.ok else 'FAIL'}] {r.name} *critical*: {r.detail}")
         cell.gating.add(r.name)
@@ -400,11 +400,11 @@ def _tear_down(scen: ScenarioSpec, cell: _Cell, res: RunResult) -> None:
     verdict: the after-teardown check gates a delete cell."""
     # The operator has returned; anything it left running (its MCP server above all) goes before the teardown, so a
     # straggling tool call cannot re-provision what the teardown removes.
-    teardown._stop_operator("operator")
-    cell.endpoint_logs, cell.probe = teardown._teardown(scen, res)
+    teardown.stop_operator("operator")
+    cell.endpoint_logs, cell.probe = teardown.teardown(scen, res)
     cell.torn_down = True
     print("\n=== AFTER TEARDOWN ===")
-    leak, leak_gates = teardown._no_manager_after_teardown(scen, cell.probe, postchecks._run_endpoint_ids(res))
+    leak, leak_gates = teardown.no_manager_after_teardown(scen, cell.probe, postchecks.run_endpoint_ids(res))
     cell.checked_after_teardown = True
     print(f"  [{'PASS' if leak.ok else 'FAIL'}] {leak.name}{' *critical*' if leak_gates else ' (report-only)'}: "
           f"{leak.detail}")
@@ -437,7 +437,7 @@ def _verdict(plan: _Plan, cell: _Cell, res: RunResult, before_teardown: list[Res
         # a chain whose premise phase or interphase failed: the world the later phases were to meet was never made
         cell.rc = 2
         cell.result_label = "SETUP FAILED"
-        setup._note_chain_failure(chain_failure)
+        setup.note_chain_failure(chain_failure)
         print(f"RESULT: SETUP FAILED — {chain_failure[:400]}{tail}")
     elif cell.failed and (infra := infra_reason(
             outcome_of(plan.operator, *agent_part(res.trace, res.messages), res.final), cell.failed,
@@ -465,11 +465,11 @@ def _finish(scen: ScenarioSpec, cell: _Cell, config: dict[str, Any], runs_dir: P
     if exit_path:
         # FIRST stop the cancelled operator and everything under it, and wait: a live operator re-provisioned the
         # endpoint after an interrupted cell's teardown (Pi, live). Only then is the teardown final.
-        teardown._stop_operator("exit")
-        cell.endpoint_logs, cell.probe = teardown._teardown(scen, cell.res, budget_s=teardown.EXIT_TEARDOWN_BUDGET_S)
+        teardown.stop_operator("exit")
+        cell.endpoint_logs, cell.probe = teardown.teardown(scen, cell.res, budget_s=teardown.EXIT_TEARDOWN_BUDGET_S)
     if not cell.checked_after_teardown:
         _check_leftovers(scen, cell, exit_path)
-    teardown._cleanup(scen, budget_s=teardown.EXIT_CLEANUP_BUDGET_S if exit_path else None)
+    teardown.cleanup(scen, budget_s=teardown.EXIT_CLEANUP_BUDGET_S if exit_path else None)
     _write_bundle(scen, cell, config, runs_dir, server_log)
 
 
@@ -480,10 +480,10 @@ def _check_leftovers(scen: ScenarioSpec, cell: _Cell, exit_path: bool) -> None:
         final_probe = None
         name_ = os.environ.get("HPC_BRIDGE_ENDPOINT_NAME", "").strip()
         if exit_path and name_:
-            final_probe = teardown._probe_leftovers(name_, postchecks._run_endpoint_ids(cell.res), tries=1, pause_s=0,
-                                                    timeout=int(teardown.EXIT_FINAL_PROBE_S))
-        leak, leak_gates = teardown._no_manager_after_teardown(scen, final_probe or cell.probe,
-                                                               postchecks._run_endpoint_ids(cell.res), quick=True)
+            final_probe = teardown.probe_leftovers(name_, postchecks.run_endpoint_ids(cell.res), tries=1, pause_s=0,
+                                                   timeout=int(teardown.EXIT_FINAL_PROBE_S))
+        leak, leak_gates = teardown.no_manager_after_teardown(scen, final_probe or cell.probe,
+                                                              postchecks.run_endpoint_ids(cell.res), quick=True)
         print(f"after teardown: [{'PASS' if leak.ok else 'FAIL'}] {leak.name}: {leak.detail}", file=sys.stderr, flush=True)
         cell.all_results.append(leak)
         if leak_gates:
@@ -510,7 +510,7 @@ def _write_bundle(scen: ScenarioSpec, cell: _Cell, config: dict[str, Any], runs_
         failed=cell.failed,
         result=cell.result_label,
         infra_reason=cell.infra,
-        setup_failure=(setup._SETUP_FAILURE if cell.result_label == "SETUP FAILED" else None),
+        setup_failure=(setup.SETUP_FAILURE if cell.result_label == "SETUP FAILED" else None),
         events=list(getattr(res, "hooks_fired", None) or []) if res else [],
         # side streams, one file each: the admin tap's samples (a scenario with ADMIN_TAP: the scheduler as its admin
         # saw it, through the teardown — run_smoke.sh removes the raw file once the cell has ended)
@@ -521,7 +521,7 @@ def _write_bundle(scen: ScenarioSpec, cell: _Cell, config: dict[str, Any], runs_
     )
     try:   # the server's own stderr, redacted and capped; the raw log never leaves the jail
         if rec is not None:
-            server_stderr.bundle_log(server_log, rec, secrets=provenance._redaction_material(cell.secrets_at_start))
+            server_stderr.bundle_log(server_log, rec, secrets=provenance.redaction_material(cell.secrets_at_start))
     except Exception as exc:  # noqa: BLE001 - evidence, never a reason the bundle is lost
         print(f"server stderr: not copied into the bundle ({type(exc).__name__}: {exc})", file=sys.stderr, flush=True)
     finally:

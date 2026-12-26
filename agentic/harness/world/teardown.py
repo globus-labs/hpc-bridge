@@ -31,18 +31,18 @@ from agentic.harness.world.cluster_ops import (
 )
 
 
-def _cleanup(scen: ScenarioSpec, budget_s: float | None = None) -> None:
+def cleanup(scen: ScenarioSpec, budget_s: float | None = None) -> None:
     """Scenario-declared CLEANUP commands (the mirror of SETUP), run as the test user AFTER postchecks and
     the run-scoped teardown, whatever the outcome — for the world state a scenario itself created (saturation's
     sleepers), which the run-scoped teardown deliberately never touches. Best-effort; `budget_s` bounds it on an exit
     path (see EXIT_TEARDOWN_BUDGET_S)."""
     budget = _Budget(budget_s)
-    for c, host in setup._world_cmds(scen.cleanup):
+    for c, host in setup.world_cmds(scen.cleanup):
         t = budget.timeout(120)
         if t is None:
             print(f"cleanup: SKIPPED (the exit budget is spent) — {c[:100]}", file=sys.stderr, flush=True)
             continue
-        rc, out = setup._ssh_run(c, timeout=t, host=host)
+        rc, out = setup.ssh_run(c, timeout=t, host=host)
         where = f" [{host}]" if host else ""
         print(f"cleanup{where}: {'ok' if rc == 0 else f'rc={rc}'} — {out.strip()[:160]}", file=sys.stderr, flush=True)
 
@@ -56,7 +56,7 @@ EXIT_FINAL_PROBE_S = 15.0
 EXIT_CLEANUP_BUDGET_S = 15.0
 
 
-def _stop_operator(where: str, *, budget_s: float = EXIT_STOP_OPERATOR_S) -> list[int]:
+def stop_operator(where: str, *, budget_s: float = EXIT_STOP_OPERATOR_S) -> list[int]:
     """Stop the operator's whole process tree — the agent CLI and the hpc-bridge MCP server under it,
     orphans included (run.py is their subreaper on Linux) — and WAIT for it, before the teardown. Returns the pids
     still running afterwards. Why: an operator that outlived a cancelled run made a tool call after the teardown and
@@ -95,9 +95,9 @@ class _Budget:
 def _on_hosts(cmd: str, hosts: list[str | None], timeout: int) -> list[tuple[int, str]]:
     """One command on several login nodes at once (results in `hosts` order)."""
     if len(hosts) == 1:
-        return [setup._ssh_run(cmd, timeout=timeout, host=hosts[0])]
+        return [setup.ssh_run(cmd, timeout=timeout, host=hosts[0])]
     with ThreadPoolExecutor(max_workers=len(hosts)) as pool:
-        return list(pool.map(lambda h: setup._ssh_run(cmd, timeout=timeout, host=h), hosts))
+        return list(pool.map(lambda h: setup.ssh_run(cmd, timeout=timeout, host=h), hosts))
 
 
 RUN_STARTED = time.time()   # a job in the ledger from before is no job of this run's
@@ -110,11 +110,11 @@ def _own_job_names(scen: ScenarioSpec, trace: Trace | None, scheduler: str) -> t
     if not own_jobs.ledger_path().exists():
         return [], ""
     tables, why = own_jobs.tables()
-    keep = (*scen.keep_running, *postchecks._kept_jobs(trace))
+    keep = (*scen.keep_running, *postchecks.kept_jobs(trace))
     rows = [(f"hpcb-{r['id']}", str(r["native_id"] or "")) for r in tables.get("job", [])
             if r["created_at"] >= RUN_STARTED]
     return [name for name, native in rows
-            if own_jobs.NAME.match(name) and not postchecks._kept(scheduler, native, name, keep)], why
+            if own_jobs.NAME.match(name) and not postchecks.kept(scheduler, native, name, keep)], why
 
 
 def _own_block_scripts(last: int = 20) -> list[str]:
@@ -127,13 +127,13 @@ def _own_block_scripts(last: int = 20) -> list[str]:
     return [str(r["script_path"]) for r in rows if r["script_path"]][-last:]
 
 
-def _teardown(scen: ScenarioSpec, res=None, *,
-              budget_s: float | None = None) -> tuple[str, tuple[list[str], list[str]] | None]:
+def teardown(scen: ScenarioSpec, res=None, *,
+             budget_s: float | None = None) -> tuple[str, tuple[list[str], list[str]] | None]:
     """Tear down THIS RUN's endpoint and blocks — and nothing else the pool user owns — unless the
     scenario keeps state for a reuse chain (TEARDOWN != 'delete'). Runs AFTER postchecks so cleanup
     can't mask agent failures. Best-effort: never fails the run by itself. Returns (the captured endpoint logs —
     manager + UEPs + block stdout/stderr, filed into the provenance bundle by the caller — and the after-teardown
-    probe `(left, unverifiable)`, which `_no_manager_after_teardown` grades; None when nothing was torn down).
+    probe `(left, unverifiable)`, which `no_manager_after_teardown` grades; None when nothing was torn down).
 
     Run-scoped: the endpoint is deleted BY NAME (this run's HPC_BRIDGE_ENDPOINT_NAME), blocks are cancelled by
     the `uep.<eid>` StdOut marker of this run's uuid(s) only (never `scancel -u`: a user-wide cancel once killed
@@ -157,26 +157,26 @@ def _teardown(scen: ScenarioSpec, res=None, *,
             skipped.append(label)
         return t
 
-    scheduler = setup._scheduler(scen)
+    scheduler = setup.scheduler(scen)
     name = os.environ.get("HPC_BRIDGE_ENDPOINT_NAME", "").strip()
-    eids = postchecks._run_endpoint_ids(res)
+    eids = postchecks.run_endpoint_ids(res)
     if name and (t := step("uuid lookup", 30, 15)):  # the registered uuid, from the endpoint's own endpoint.json
-        _rc, out = setup._ssh_run(endpoint_uuid_cmd(name), timeout=t)
-        m = postchecks._UUID_RE.search(out)
+        _rc, out = setup.ssh_run(endpoint_uuid_cmd(name), timeout=t)
+        m = postchecks.UUID_RE.search(out)
         if m and m.group(0) not in eids:
             eids.append(m.group(0))
     logs = ""
     if (name or eids) and (t := step("log capture", 90, 20)):  # capture BEFORE delete erases the evidence
-        _rc, logs = setup._ssh_run(capture_logs_cmd(name or "no-endpoint-name", eids, jobs=_own_block_scripts()),
-                                   timeout=t)
+        _rc, logs = setup.ssh_run(capture_logs_cmd(name or "no-endpoint-name", eids, jobs=_own_block_scripts()),
+                                  timeout=t)
     print(f"teardown: endpoint {name or '<unknown>'}; cancelling blocks of uuid(s) {eids or 'none'} …",
           file=sys.stderr, flush=True)
-    store = token_store_cleanup_cmd() if setup._is_pool_user() else 'echo "token store left: not a harness pool user"'
+    store = token_store_cleanup_cmd() if setup.is_pool_user() else 'echo "token store left: not a harness pool user"'
     deleted_on_node: bool | None = None
     probe: tuple[list[str], list[str]] | None = None
     delete = 'echo "no HPC_BRIDGE_ENDPOINT_NAME: endpoint left in place (never enumerate-delete; see agentic/sweep_pool_user.sh)"'
     delete_host: str | None = None
-    hosts = setup._login_hosts() or [None]
+    hosts = setup.login_hosts() or [None]
     if name:
         try:
             stop_cmd = stop_here_cmd(name)
@@ -200,7 +200,7 @@ def _teardown(scen: ScenarioSpec, res=None, *,
     if t := step("delete + block cancel + cleanup", 120, 25):
         names, unread = _own_job_names(scen, getattr(res, "trace", None), scheduler)
         own = f"; {cancel_named_cmd(scheduler, names)}" if names else ""
-        rc, out = setup._ssh_run(
+        rc, out = setup.ssh_run(
             f"{delete}; {scoped_cancel_cmd(scheduler, eids)}{own}; {uep_dirs_cleanup_cmd(eids)}; {store}",
                            timeout=t, host=delete_host)
         dline = next((ln for ln in out.splitlines() if ln.startswith("HPCB_DELETE ")), "")
@@ -221,7 +221,7 @@ def _teardown(scen: ScenarioSpec, res=None, *,
             print(f"teardown: hpc-bridge's own jobs — {said}", file=sys.stderr, flush=True)
     if name:
         if t := step("verify", 120, 15):
-            probe = _probe_leftovers(name, eids, tries=3 if quick else 10, pause_s=2 if quick else 3, timeout=t)
+            probe = probe_leftovers(name, eids, tries=3 if quick else 10, pause_s=2 if quick else 3, timeout=t)
         else:
             probe = ([], ["every login node (not checked: the exit budget was spent)"])
         left, unverifiable = probe
@@ -264,8 +264,8 @@ def _registration_verdict(deleted_on_node: bool | None, eids: list[str], dereg: 
 NO_MANAGER_AFTER_TEARDOWN = "harness:no_manager_after_teardown"
 
 
-def _probe_leftovers(name: str, eids: list[str] | None = None, *, tries: int = 10, pause_s: int = 3,
-                     timeout: int = 120) -> tuple[list[str], list[str]]:
+def probe_leftovers(name: str, eids: list[str] | None = None, *, tries: int = 10, pause_s: int = 3,
+                    timeout: int = 120) -> tuple[list[str], list[str]]:
     """Every process of the endpoint `name` (or of a user endpoint it forked, `uep.<eid>` for `eids`) still running as
     the pool user, on every login node at once (retried a short while: a manager still exiting gets its chance) —
     (lines `[host] pid args`, nodes it could not look at)."""
@@ -276,7 +276,7 @@ def _probe_leftovers(name: str, eids: list[str] | None = None, *, tries: int = 1
         return [], [f"all (bad name: {exc})"]
     left: list[str] = []
     unverifiable: list[str] = []
-    hosts = setup._login_hosts() or [None]
+    hosts = setup.login_hosts() or [None]
     for h, (rc, out) in zip(hosts, _on_hosts(cmd, hosts, timeout), strict=True):
         if rc != 0 or "HPCB_UNVERIFIABLE" in out:
             unverifiable.append(f"{h or 'login'} ({f'ssh rc={rc}' if rc else 'no ps there'})")
@@ -288,8 +288,8 @@ def _probe_leftovers(name: str, eids: list[str] | None = None, *, tries: int = 1
     return left, unverifiable
 
 
-def _no_manager_after_teardown(scen: ScenarioSpec, probe: tuple[list[str], list[str]] | None = None,
-                               eids: list[str] | None = None, *, quick: bool = False) -> tuple[Result, bool]:
+def no_manager_after_teardown(scen: ScenarioSpec, probe: tuple[list[str], list[str]] | None = None,
+                              eids: list[str] | None = None, *, quick: bool = False) -> tuple[Result, bool]:
     """The world AFTER the harness' own teardown: no process of this run's endpoint (its manager — `globus-compute-
     endpoint start <name>` — or a user endpoint it forked) may remain on ANY login node for this run's pool user.
     Returns (row, gates): it GATES a TEARDOWN="delete" cell (the teardown said it deleted the endpoint, so a live
@@ -302,7 +302,7 @@ def _no_manager_after_teardown(scen: ScenarioSpec, probe: tuple[list[str], list[
     if not name:
         return Result(NO_MANAGER_AFTER_TEARDOWN, True, "no endpoint name for this run — nothing to look for"), not keep
     left, unverifiable = probe if probe is not None else (
-        _probe_leftovers(name, eids, tries=1, pause_s=0, timeout=20) if quick else _probe_leftovers(name, eids))
+        probe_leftovers(name, eids, tries=1, pause_s=0, timeout=20) if quick else probe_leftovers(name, eids))
     ok = not left and not unverifiable
     detail = (f"ok: no process of {name} left on the login node(s)" if ok else
               "; ".join(([f"{len(left)} process(es) of {name} still running after teardown: " + " | ".join(left)[:300]]

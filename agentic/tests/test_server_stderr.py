@@ -470,12 +470,12 @@ def _drive_run(monkeypatch, tmp_path, *, server_mode, client_mode, trace=None, m
     monkeypatch.setattr(asyncio, "sleep", quick_sleep)
     add_scenarios(monkeypatch, scen_dir)
     monkeypatch.setattr(run, "run_scenario", operator)
-    monkeypatch.setattr(setup, "_ssh_run", lambda *a, **k: (0, ""))
-    monkeypatch.setattr(teardown, "_stop_operator", lambda *a, **k: [])
-    monkeypatch.setattr(teardown, "_teardown", lambda *a, **k: ("", None))
-    monkeypatch.setattr(teardown, "_no_manager_after_teardown",
+    monkeypatch.setattr(setup, "ssh_run", lambda *a, **k: (0, ""))
+    monkeypatch.setattr(teardown, "stop_operator", lambda *a, **k: [])
+    monkeypatch.setattr(teardown, "teardown", lambda *a, **k: ("", None))
+    monkeypatch.setattr(teardown, "no_manager_after_teardown",
                         lambda *a, **k: (Result("harness:no_manager_after_teardown", True, "ok"), False))
-    monkeypatch.setattr(teardown, "_cleanup", lambda *a, **k: None)
+    monkeypatch.setattr(teardown, "cleanup", lambda *a, **k: None)
     monkeypatch.setattr(server_stderr, "INTERVAL_S", 0.1)
     monkeypatch.setattr(server_stderr, "GRACE_S", 1.0)
     monkeypatch.setenv("HPCB_RUNS_DIR", str(tmp_path / "runs"))

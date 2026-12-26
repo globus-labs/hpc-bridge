@@ -152,15 +152,15 @@ def test_the_world_channel_takes_the_harness_config(monkeypatch, tmp_path):
     monkeypatch.setattr(setup, "_HARNESS_SSH_CONFIG", None)
     seen = []
     monkeypatch.setattr(setup.subprocess, "run", lambda argv, **kw: (seen.append(argv),
-                                                                   subprocess.CompletedProcess(argv, 0, "ok", ""))[1])
-    setup._ssh_run("true", host="login")
+                                                                     subprocess.CompletedProcess(argv, 0, "ok", ""))[1])
+    setup.ssh_run("true", host="login")
     assert "-F" not in seen[-1]                                        # in_network: as it always was
     monkeypatch.setenv("HPC_BRIDGE_SSH_USER", "hpcbridge-test-07")
     monkeypatch.setenv("HPC_BRIDGE_SSH_KEY", "/home/agent/.ssh/test_key")
     monkeypatch.setenv("HPC_BRIDGE_SSH_HOST", "hpcb-fake")
     monkeypatch.setenv(topology.PLAN_ENV, _plan("bastion").to_json())
-    path = setup._install_topology(home=tmp_path)
-    setup._ssh_run("true", host="login")
+    path = setup.install_topology(home=tmp_path)
+    setup.ssh_run("true", host="login")
     assert seen[-1][:3] == ["ssh", "-F", path] and seen[-1][-2] == "hpcbridge-test-07@login"
     assert "User hpcbridge-test-07\n    IdentityFile /home/agent/.ssh/test_key" in (tmp_path / ".ssh" / "config").read_text()
 

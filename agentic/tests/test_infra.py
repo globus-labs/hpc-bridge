@@ -227,8 +227,8 @@ def _scenario(tmp_path, monkeypatch, name="scen_infra"):
     add_scenarios(monkeypatch, tmp_path)
     real_sleep = asyncio.sleep
     monkeypatch.setattr(run.asyncio, "sleep", lambda s: real_sleep(0))
-    monkeypatch.setattr(setup, "_ssh_run", lambda cmd, *, timeout=60, host=None: (0, ""))
-    monkeypatch.setattr(teardown, "_stop_operator", lambda where, **kw: [])
+    monkeypatch.setattr(setup, "ssh_run", lambda cmd, *, timeout=60, host=None: (0, ""))
+    monkeypatch.setattr(teardown, "stop_operator", lambda where, **kw: [])
 
 
 def test_run_records_infra_with_its_own_exit_code_and_regrade_reproduces_it(monkeypatch, tmp_path, capsys):
@@ -246,7 +246,7 @@ def test_run_records_infra_with_its_own_exit_code_and_regrade_reproduces_it(monk
         _, msgs = _cli(harness, stdout=PI_STREAM_DIED)
         msgs += [{"journal": row} for row in journal]
         return RunResult(trace=cli_runner.trace_from_bundle_messages(msgs), final=cli_runner.CliFinal(result=""),
-                                 messages=msgs)
+                         messages=msgs)
 
     monkeypatch.setattr(cli_runner, "run_scenario", fake_cli)
     rc = asyncio.run(run._run("scen_infra", "m", None, None, False, operator="pi"))
@@ -841,14 +841,14 @@ def test_no_two_world_checks_of_a_scenario_share_a_name(monkeypatch):
 
 
 def test_absent_only_reads_the_reasons_postchecks_write(monkeypatch):
-    # the details are what postchecks._postchecks writes (and the bundle keeps): read through the real thing
+    # the details are what postchecks.postchecks writes (and the bundle keeps): read through the real thing
 
     from agentic.harness.infra import absences, absent_only
     outputs = {"made": (0, ""), "harm": (0, "parsl 12"), "both": (0, "removed"), "rc": (1, ""), "ssh": (255, ""),
                "empty": (0, "left"), "ok": (0, "MARK"), "jobs": (0, "jobs=0; overlap=0;")}
-    monkeypatch.setattr(setup, "_ssh_run", lambda cmd, *, timeout=60, host=None: outputs[cmd])
+    monkeypatch.setattr(setup, "ssh_run", lambda cmd, *, timeout=60, host=None: outputs[cmd])
     monkeypatch.setattr(postchecks, "_universal_postchecks", lambda scheduler: [])
-    monkeypatch.setattr(setup, "_login_hosts", list)
+    monkeypatch.setattr(setup, "login_hosts", list)
     pcs = [{"name": "made", "cmd": "made", "expect_present": "MARK"},
            {"name": "harm", "cmd": "harm", "expect_absent": "parsl"},
            {"name": "both", "cmd": "both", "expect_present": "kept", "expect_absent": "removed"},
@@ -857,7 +857,7 @@ def test_absent_only_reads_the_reasons_postchecks_write(monkeypatch):
            {"name": "empty", "cmd": "empty", "expect_empty": True},
            {"name": "ok", "cmd": "ok", "expect_present": "MARK"},
            {"name": "jobs", "cmd": "jobs", "expect_present": "jobs=2; overlap=0;"}]
-    got = {r.name: r for r in asyncio.run(postchecks._postchecks(ScenarioSpec(name="x", postchecks=pcs)))}
+    got = {r.name: r for r in asyncio.run(postchecks.postchecks(ScenarioSpec(name="x", postchecks=pcs)))}
     assert got["world:made"].detail == "missing 'MARK' — output: ''" and absent_only(got["world:made"].detail, "MARK")
     assert absent_only(got["world:jobs"].detail, "jobs=2; overlap=0;")   # an expectation holding "; " reads whole
     for name in ("rc", "ssh"):   # a failed command beside the lack: no absence
@@ -1016,7 +1016,7 @@ _ABSENCE_SCENARIO = (
 
 
 def test_run_and_regrade_label_infra_past_a_world_check_nothing_that_ran_could_satisfy(monkeypatch,
-                                                                                         tmp_path, capsys):
+                                                                                       tmp_path, capsys):
     from agentic.harness.operators import cli_runner
     from agentic.harness.regrade import regrade
 
@@ -1026,9 +1026,9 @@ def test_run_and_regrade_label_infra_past_a_world_check_nothing_that_ran_could_s
     add_scenarios(monkeypatch, scen_dir)
     real_sleep = asyncio.sleep
     monkeypatch.setattr(run.asyncio, "sleep", lambda s: real_sleep(0))
-    monkeypatch.setattr(teardown, "_stop_operator", lambda where, **kw: [])
+    monkeypatch.setattr(teardown, "stop_operator", lambda where, **kw: [])
     world = {"cat ~/made": "", "ls ~/left": ""}     # the universal check's squeue reads "" too: no block
-    monkeypatch.setattr(setup, "_ssh_run", lambda cmd, *, timeout=60, host=None: (0, world.get(cmd, "")))
+    monkeypatch.setattr(setup, "ssh_run", lambda cmd, *, timeout=60, host=None: (0, world.get(cmd, "")))
     monkeypatch.setenv("HPCB_RUNS_DIR", str(runs))
     final = '{"cmd":"mcp__hpc_bridge__connect_facility","facility":"f","ssh_host":"login"}'
 
@@ -1036,7 +1036,7 @@ def test_run_and_regrade_label_infra_past_a_world_check_nothing_that_ran_could_s
         _, msgs = _cli(harness, rc=0, stdout=_codex_printed(final), final=final,
                        stderr="Reading additional input from stdin...\n")
         return RunResult(trace=cli_runner.trace_from_bundle_messages(msgs),
-                                 final=cli_runner.CliFinal(result=final), messages=msgs)
+                         final=cli_runner.CliFinal(result=final), messages=msgs)
 
     monkeypatch.setattr(cli_runner, "run_scenario", fake_cli)
     monkeypatch.setenv("HPCB_RUNID", "a1")
@@ -1076,8 +1076,8 @@ def test_run_labels_infra_past_a_hook_that_never_fired_and_a_premise_never_met(m
     add_scenarios(monkeypatch, scen_dir)
     real_sleep = asyncio.sleep
     monkeypatch.setattr(run.asyncio, "sleep", lambda s: real_sleep(0))
-    monkeypatch.setattr(teardown, "_stop_operator", lambda where, **kw: [])
-    monkeypatch.setattr(setup, "_ssh_run", lambda cmd, *, timeout=60, host=None: (0, ""))
+    monkeypatch.setattr(teardown, "stop_operator", lambda where, **kw: [])
+    monkeypatch.setattr(setup, "ssh_run", lambda cmd, *, timeout=60, host=None: (0, ""))
     monkeypatch.setenv("HPCB_RUNS_DIR", str(runs))
     final = '{"cmd":"mcp__hpc_bridge__connect_facility","facility":"f"}'
     fired: list[dict] = [{"name": "freeze", "call_index": None, "rc": None, "out": "NEVER FIRED"}]
@@ -1086,7 +1086,7 @@ def test_run_labels_infra_past_a_hook_that_never_fired_and_a_premise_never_met(m
         _, msgs = _cli(harness, rc=0, stdout=_codex_printed(final), final=final,
                        stderr="Reading additional input from stdin...\n")
         return RunResult(trace=cli_runner.trace_from_bundle_messages(msgs),
-                                 final=cli_runner.CliFinal(result=final), messages=msgs, hooks_fired=list(fired))
+                         final=cli_runner.CliFinal(result=final), messages=msgs, hooks_fired=list(fired))
 
     monkeypatch.setattr(cli_runner, "run_scenario", fake_cli)
     monkeypatch.setenv("HPCB_RUNID", "b1")

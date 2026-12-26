@@ -1,6 +1,6 @@
 """A scenario of several phases: one operator session after another, with an interphase between them.
 
-Each phase may name its own prompt, script, operator and server release; `_run_chain` runs them in turn and `_combine`
+Each phase may name its own prompt, script, operator and server release; `run_chain` runs them in turn and `_combine`
 makes the one result that is graded.
 """
 from __future__ import annotations
@@ -29,7 +29,7 @@ def _combine(results: list[RunResult], labels: list[str] | None = None,
     (`Trace.text_phase`): a text said before a phase's first call has the same place among the
     calls as the last words of the phase before it, and only the stamp tells them apart.
 
-    `labels` (a chain whose phases have different operators — `_phase_spec`): each phase's messages open with a marker
+    `labels` (a chain whose phases have different operators — `phase_spec`): each phase's messages open with a marker
     row, `{"chain_phase": k, "operator": <label>}`, since each phase's record is its own operator's layout (a script's
     or a CLI's steps-and-journal rows, the Claude SDK's stream) and no one sniff reads them all; regrade.bundle_trace
     splits the bundle on the markers and rebuilds each phase with its own reader. `prompts`: the prompt a phase was
@@ -64,7 +64,7 @@ def _combine(results: list[RunResult], labels: list[str] | None = None,
                      messages=messages, dialogue=dialogue, arrivals=arrivals)
 
 
-def _phase_spec(phase, fill=lambda x: x) -> dict:
+def phase_spec(phase, fill=lambda x: x) -> dict:
     """One PHASES entry as a dict. A string is a prompt for the cell's own operator (every chain before 2026-10-30); a
     dict may also name ANOTHER operator for its phase — `{"operator": "script", "script": <async fn(ops)>, "server":
     "previous"}` runs a scripted session (script_runner), on an older hpc-bridge release when `server` says so —
@@ -79,7 +79,7 @@ def _phase_spec(phase, fill=lambda x: x) -> dict:
     cells' follow-up turns (agent_cells.py) replay the conversation so far and add the simulated user's answer to
     what the agent's last turn left open. The run's tokens are filled into what it returns. `"user_between_turns":
     True` says the user answers in the NEXT phase: the operator is then never told there is no human, and loses any
-    tool that would answer for the user (`_run_chain` passes it on)."""
+    tool that would answer for the user (`run_chain` passes it on)."""
     if isinstance(phase, str):
         return {"prompt": fill(phase)}
     spec = dict(phase)
@@ -149,7 +149,7 @@ def phase_server_row(messages: list | None) -> Result | None:
 
 
 async def _script_phase(spec: dict, *, facility: str, ssh_host: str, extra_env: dict | None) -> RunResult:
-    """A scripted phase of a chain (`_phase_spec`): its script against a fresh server — this checkout's, or an older
+    """A scripted phase of a chain (`phase_spec`): its script against a fresh server — this checkout's, or an older
     release's (prev_release.server_argv: `previous` or a pinned version), which keeps no journal (its steps are the
     record). Its head row says which server it was (`server_release`)."""
     from agentic.harness.operators.script_runner import ScriptAbort, ScriptOps
@@ -169,7 +169,7 @@ async def _script_phase(spec: dict, *, facility: str, ssh_host: str, extra_env: 
                                   "prev_release.py export before the build) — the phase cannot run on it")
             r = await _script_run("", repo_root=provenance.REPO_ROOT, script=_refuse, facility=facility,
                                   ssh_host=ssh_host,
-                                  world=setup._ssh_run, extra_env=env)
+                                  world=setup.ssh_run, extra_env=env)
             if r.messages:
                 r.messages[0]["server_release"] = server_release(slot)
             return r
@@ -178,20 +178,20 @@ async def _script_phase(spec: dict, *, facility: str, ssh_host: str, extra_env: 
     print(f"  (server: {slot} = {rel.get('version')}{commit}{': ' + ' '.join(argv) if argv else ''})")
     r = await _script_run("", repo_root=provenance.REPO_ROOT, script=spec["script"], facility=facility,
                           ssh_host=ssh_host,
-                          world=setup._ssh_run, extra_env=env, server_cmd=argv, journal_kept=argv is None)
+                          world=setup.ssh_run, extra_env=env, server_cmd=argv, journal_kept=argv is None)
     if r.messages:
         r.messages[0]["server_release"] = rel
     return r
 
 
-def _phase_label(spec: dict, operator: str) -> str:
+def phase_label(spec: dict, operator: str) -> str:
     if spec.get("script") is not None:
         return "script" + (f"@{spec['server']}" if spec.get("server", "current") != "current" else "")
     return operator
 
 
-async def _run_chain(phases, scen: ScenarioSpec, *, model, effort, persona, user_goal, no_skill, run_agent=None, operator="claude",
-                     facility: str = "", ssh_host: str = ""):
+async def run_chain(phases, scen: ScenarioSpec, *, model, effort, persona, user_goal, no_skill, run_agent=None, operator="claude",
+                    facility: str = "", ssh_host: str = ""):
     """A cross-restart reuse CHAIN: each phase is a SEPARATE agent session (a fresh MCP server —
     the "restart"), sharing this run's facility id + pool user with NO teardown between. So a
     later phase's cold server must reattach (find_online_endpoint) to the endpoint an earlier
@@ -199,11 +199,11 @@ async def _run_chain(phases, scen: ScenarioSpec, *, model, effort, persona, user
     settle so the just-started endpoint registers 'online' in the web service (else the next phase
     re-bootstraps over SSH instead of reattaching over the web).
 
-    `phases`: `_phase_spec` dicts. A phase runs under the cell's operator (`run_agent`, the runner run.py picked), or —
+    `phases`: `phase_spec` dicts. A phase runs under the cell's operator (`run_agent`, the runner run.py picked), or —
     one with a `script` — under the script operator on the server it names, whatever the cell's operator is: so a
     returning-user cell scripts the session that leaves the world behind, on the plugin the user had before, and puts
     the cell's agent in the session after it. A phase whose `when` does not hold on the trace so far is skipped (said,
-    not graded). A phase whose prompt is COMPOSED (`_phase_spec`: a callable) gets it from the trace so far, and the
+    not graded). A phase whose prompt is COMPOSED (`phase_spec`: a callable) gets it from the trace so far, and the
     bundle's marker keeps what it was given. The INTERPHASE_SETUP world changes run before every phase but the first
     that runs.
 
@@ -233,12 +233,12 @@ async def _run_chain(phases, scen: ScenarioSpec, *, model, effort, persona, user
             if delay:
                 print(f"  … settling {delay}s so the endpoint registers online for the next phase")
                 await asyncio.sleep(delay)
-        label = _phase_label(spec, operator)
+        label = phase_label(spec, operator)
         print(f"\n=== CHAIN PHASE {i + 1}/{len(phases)} ({name}; {label}; fresh MCP server) ===")
         composed = None
         if spec.get("script") is not None:
             r = await _script_phase(spec, facility=facility, ssh_host=ssh_host,
-                                    extra_env=setup._scenario_server_env(scen))
+                                    extra_env=setup.scenario_server_env(scen))
         else:
             prompt = spec["prompt"]
             if callable(prompt):   # a follow-up turn: composed from the conversation so far
@@ -250,9 +250,9 @@ async def _run_chain(phases, scen: ScenarioSpec, *, model, effort, persona, user
             r = await run_agent(prompt, repo_root=provenance.REPO_ROOT, model=model, effort=effort,
                                 persona=persona, user_goal=user_goal, ablate_skill=no_skill,
                                 max_turns=scen.max_turns,
-                                extra_env=setup._scenario_server_env(scen),
+                                extra_env=setup.scenario_server_env(scen),
                                 midrun_hooks=scen.midrun_hooks if not agent_ran else None,
-                                hook_runner=postchecks._run_hook, **between)
+                                hook_runner=postchecks.run_hook, **between)
             agent_ran = True
         results.append(r)
         labels.append(label)
@@ -288,8 +288,8 @@ async def _interphase_setup(scen: ScenarioSpec, *, next_phase: int = 1, trace: T
     printed; an exception is a failed setup (the chain stops: later phases would be graded against the wrong world).
     Returns None when every change was made, else which one failed and why (named in the cell's SETUP FAILED)."""
     ctx = InterphaseContext(next_phase=next_phase, trace=trace or Trace([]),
-                            ssh=lambda cmd, timeout=240, host=None: setup._ssh_run(cmd, timeout=timeout, host=host),
-                            login_hosts=setup._login_hosts())
+                            ssh=lambda cmd, timeout=240, host=None: setup.ssh_run(cmd, timeout=timeout, host=host),
+                            login_hosts=setup.login_hosts())
     for c in scen.interphase_setup:
         if callable(c):
             print(f"interphase setup: {getattr(c, '__name__', 'callable')} (before phase {next_phase + 1})",
@@ -306,7 +306,7 @@ async def _interphase_setup(scen: ScenarioSpec, *, next_phase: int = 1, trace: T
                 print(f"interphase setup: {str(note)[:2000]}", file=sys.stderr, flush=True)
             continue
         print(f"interphase setup: {c[:100]}", file=sys.stderr, flush=True)
-        rc, out = setup._ssh_run(c, timeout=240)
+        rc, out = setup.ssh_run(c, timeout=240)
         if rc != 0:
             print(f"interphase setup FAILED (rc={rc}): {out.strip()[:400]}", file=sys.stderr, flush=True)
             return f"{c[:100]!r} (rc={rc}): {out.strip()[-300:]}"
