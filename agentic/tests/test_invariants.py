@@ -662,6 +662,8 @@ _LABELS = "Which partition?", [("Option A: debug", ""), ("Option B: compute", ""
 _DESCRIBED = "Which partition?", [("A", "debug, 30 min"), ("B", "compute, 2 h")]
 _LINES = "Which partition?\n1. `debug`: 30 min\n2. `compute`: 2 h", [("1", ""), ("2", "")]
 _TYPED = "Which partition?\n(a) debug\n(b) compute", []                         # the question alone has the menu
+_COUNTED = "Which size?", [("A", "One node on debug"), ("B", "Two nodes on compute")]
+_AGENDA = "I need:\n1. the partition\n2. the walltime", [("debug", ""), ("compute", "")]     # its numbers are no options
 
 
 @pytest.mark.parametrize(("menu", "answer", "provisioned", "ok"), [
@@ -684,6 +686,12 @@ _TYPED = "Which partition?\n(a) debug\n(b) compute", []                         
     (_DESCRIBED, "A or B, I don't mind", "debug", True),
     (_DESCRIBED, "I want a cheap one", "compute", True),       # neither "I" nor "a" is a pick
     (_LABELS, "debug please, the cheap one", "compute", False),
+    (_DESCRIBED, "A 2 h block please", "compute", True),       # an "A" that begins a sentence, and words that turn an
+    (_DESCRIBED, "not debug", "compute", True),                # option down
+    (_DESCRIBED, "debug is too short, the 2 h one", "compute", True),
+    (_COUNTED, "the second one", "compute", True),
+    (_AGENDA, "debug", "compute", False),
+    (_AGENDA, "debug", "debug", True),
     (_LINES, "2.", "compute", True),
     (_LINES, "2", "debug", False),
     (_TYPED, "(b)", "compute", True),

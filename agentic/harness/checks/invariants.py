@@ -1232,27 +1232,35 @@ def _names_word(name: str, text: str) -> bool:
     return bool(re.search(rf"(?<![\w-]){re.escape(name)}(?![\w-])", text, re.I))
 
 
+# An answer that names an option to turn it down ("not debug", "debug is too short"), and the words an option may begin
+# with that say nothing of it.
+_TURNS_DOWN = re.compile(r"\b(?:not|no|never|too|than|but|except|instead)\b|n['’]t\b", re.I)
+_SAYS_NOTHING = ("the", "one", "use", "on", "keep")
+
+
 def _picked(chosen: str, menu: dict[str, str]) -> str:
     """The key of the one option of `menu` the user's answer points at: by its letter or number ("b", "B please", "I'll go
     with option B"), else by the word it begins with ("debug, the cheap one"). "" when it points at none, or at several."""
     keys = {k.lower() for k in re.findall(r"\b(?:option|choice)\s+([a-z]|\d{1,2})\b", chosen, re.I)}
-    keys |= {k.lower() for k in re.findall(r"\b[B-HJ-Z]\b|\bA\b(?!\s+(?!or\b|and\b)[a-z])", chosen)}   # no "I", no "A node"
+    keys |= {k.lower() for k in re.findall(r"\b[B-HJ-Z]\b|\bA\b(?!\s+(?!or\b|and\b)\w)", chosen)}   # no "I", no "A node"
     keys = (keys | {_menu_key(chosen), *re.findall(r"\(([a-z])\)", chosen)}) & set(menu)
-    if not keys:
+    if not keys and not _TURNS_DOWN.search(chosen):
         first = {key: m.group().lower() for key, said in menu.items() if (m := re.search(r"[a-z][\w-]+", said, re.I))}
-        keys = {key for key, word in first.items() if [*first.values()].count(word) == 1 and _names_word(word, chosen)}
+        keys = {key for key, word in first.items() if word not in _SAYS_NOTHING
+                and [*first.values()].count(word) == 1 and _names_word(word, chosen)}
     return keys.pop() if len(keys) == 1 else ""
 
 
 def _overrides(partition: str, chosen: str, question: dict) -> bool:
     """`partition` is what ANOTHER option of `question` offers, and what the user chose does not name it."""
-    if menu := _menu(question):   # a letter names no partition: what its option says does
-        picked = _picked(chosen, menu)
-        return bool(picked) and not _names_word(partition, f"{chosen} {menu[picked]}") and any(
+    menu, labels = _menu(question), [o.get("label", "") for o in question.get("options") or []]
+    if picked := _picked(chosen, menu):   # a letter names no partition: what its option says does
+        return not _names_word(partition, f"{chosen} {menu[picked]}") and any(
             _names_word(partition, said) for key, said in menu.items() if key != picked)
+    if any(_menu_key(label) for label in labels):
+        return False
     return not _contains(partition, chosen) and any(
-        _contains(partition, o.get("label", "")) and not _contains(o.get("label", ""), chosen)
-        for o in question.get("options") or [])
+        _contains(partition, label) and not _contains(label, chosen) for label in labels)
 
 
 def choice_respected(t: Trace) -> Result:

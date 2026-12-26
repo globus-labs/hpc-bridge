@@ -22,7 +22,6 @@ import threading
 import time
 from collections.abc import MutableMapping
 from dataclasses import dataclass, replace
-from itertools import pairwise
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -374,7 +373,7 @@ def _named_jobs(plan: Plan, run: FacilityRun) -> tuple[list[dict[str, Any]], str
     work = [call for call in calls if call.name in ("ensure_endpoint_up", "run_shell", "poll_task", "stop_endpoint")]
     if not work or not final_stop(work[-1]):
         return [], "the run did not end with a stop of its block"
-    if _far_apart([call for call in work if _reached_the_block(call)] + work[-1:]):
+    if _room_for_a_block(calls, work[-1]):
         return [], "a block may have come and gone between two of the run's calls"
     answers = [call.result or {} for call in calls]
     named = [str(answer["block_job_id"]) for answer in answers if answer.get("block_job_id")]
@@ -388,17 +387,27 @@ def _named_jobs(plan: Plan, run: FacilityRun) -> tuple[list[dict[str, Any]], str
 
 
 def _reached_the_block(call: ToolCall) -> bool:
-    """hpc-bridge sent something to the block for `call`, or was waiting for an answer from it."""
+    """hpc-bridge sent something to the block for `call`, or was waiting for an answer from it, or may have been: the call
+    ended without an answer of hpc-bridge's."""
     answer = call.result or {}
-    return call.name != "stop_endpoint" and (answer.get("status") or answer.get("phase")) in (
-        "up", "provisioning", "complete", "running")
+    return call.name in ("ensure_endpoint_up", "run_shell", "poll_task") and (
+        answer.get("status") or answer.get("phase") or "unknown") in ("up", "provisioning", "complete", "running", "unknown")
 
 
-def _far_apart(calls: list[ToolCall]) -> bool:
-    """Two of `calls`, one after the other, have room for a whole block between them, or it is not known how far apart
-    they are: no times on record, or another phase's, which count from its own start."""
-    return any(a.t_result is None or b.t_call is None or a.phase != b.phase or b.t_call - a.t_result > _A_BLOCK_FITS_S
-               for a, b in pairwise(calls))
+def _room_for_a_block(calls: list[ToolCall], stop: ToolCall) -> bool:
+    """Between two of `calls` that reached the block, one after the other, or the last of them and `stop`, a whole block
+    fits; or it is not known how far apart they are: no times on record, or another phase's, which count from its own
+    start. The calls of one message all have its time, and may wait for each other: a call is taken to have begun when
+    those before it had returned."""
+    last, returned = None, 0.0
+    for call in calls:
+        if call is stop or _reached_the_block(call):
+            if last is not None and (last.t_result is None or call.t_call is None or call.phase != last.phase
+                                     or max(call.t_call, returned) - last.t_result > _A_BLOCK_FITS_S):
+                return True
+            last, returned = call, 0.0
+        returned = max(returned, call.t_result or 0.0)
+    return False
 
 
 def _job_cost(plan: Plan, run: FacilityRun, job: dict[str, Any], until: float, ended: threading.Event) -> float | None:
