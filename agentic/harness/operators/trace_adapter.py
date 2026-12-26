@@ -62,8 +62,9 @@ def build_trace(
 
     ``injected_answers`` (tool_use_id -> answers) is the harness' structural record of what
     the human-sim answered — attached to the matching ToolCall so grading is independent of
-    the CLI's answer-rendering. (The `alcf` operator's result blocks carry theirs, `answers`, into the bundle too.) ``arrivals`` (parallel to ``messages``: seconds since the session
-    started) stamps each call's ``t_call`` / ``t_result``; absent => the stamps stay None."""
+    the CLI's answer-rendering. (The `alcf` operator's result blocks carry theirs, `answers`, into the bundle too.)
+    ``arrivals`` (parallel to ``messages``: seconds since the session started) stamps each call's ``t_call`` /
+    ``t_result``; absent => the stamps stay None."""
     injected_answers = injected_answers or {}
     arrivals = arrivals or []
     calls: list[ToolCall] = []
