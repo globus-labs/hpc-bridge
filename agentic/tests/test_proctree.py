@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import os
+import signal
+import subprocess
 import time
 from pathlib import Path
 
@@ -83,6 +85,24 @@ def test_a_timed_out_cli_turn_keeps_what_it_printed(tmp_path):
     rc, out, err = asyncio.run(cli_runner.run_turn_process(argv, cwd=str(tmp_path), env=dict(os.environ), timeout_s=1))
     assert rc == 124 and '"tool_execution_start"' in out
     assert err.splitlines() == ["warn", "timed out after 1 s"]
+
+
+def test_a_group_has_ended_when_only_its_dead_are_left_in_it():
+    group = subprocess.Popen(["sh", "-c", "sleep 60 & echo up; exec sleep 60"], start_new_session=True,
+                             stdout=subprocess.PIPE)
+    try:
+        assert group.stdout.readline() == b"up\n"
+        assert not proctree.group_ended(group.pid)
+        os.kill(group.pid, signal.SIGKILL)
+        assert not proctree.group_ended(group.pid)   # its first process is dead, and what that one started goes on
+    finally:
+        proctree.kill_group(group.pid, grace_s=0.1)
+    end = time.monotonic() + 30
+    while not proctree.group_ended(group.pid):       # nobody has waited for the first one yet
+        assert time.monotonic() < end
+        time.sleep(0.02)
+    group.wait()
+    assert proctree.group_ended(group.pid)
 
 
 def test_kill_group_takes_eperm_from_an_all_exited_group_as_gone(monkeypatch):

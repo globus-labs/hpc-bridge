@@ -36,6 +36,7 @@ agentic/
     grading.py           ← the verdicts of one run's trace, and which of them gate the cell
     regrade.py           ← `regrade [runs_dir]`: replay stored bundles through the CURRENT invariants (offline)
     provenance.py        ← per-run provenance bundle writer (see runs/)
+    output.py            ← a facility run writes on when nobody reads its output any more, so that its teardown goes through
     infra.py             ← the INFRA verdict: the operator produced nothing to grade because its model endpoint failed
     operators/           ← who drives hpc-bridge in a cell, and what is read of it
       runner.py          ← drive the headless agent (autonomous query / interactive ClaudeSDKClient)
@@ -1095,9 +1096,11 @@ The teardown first ends the run's hpc-bridge server, so that nothing submits any
 run's own record, by id, and stops and deletes the run's endpoint by its name; a job that is slow to go does not use up
 the endpoint's time. It never acts on all of your jobs, processes or files, and it leaves the login on the login node
 alone. When the record cannot be read it cancels nothing, says so, and prints the command to look with. When the server
-cannot be shown to have ended, it says that and looks at the jobs once more at the end. A block on the facility's own
-endpoint cannot be cancelled from here: it bills until its idle release. If `run.py` itself is killed, the command that
-started it does this teardown, and names what may be left where it cannot.
+cannot be shown to have ended, it says that, names its pid and how to look, and looks at the jobs once more at the end. A
+block on the facility's own endpoint cannot be cancelled from here: it bills until its idle release. If `run.py` itself is
+killed, the command that started it does this teardown, puts the endpoint's logs in the run's folder, and names what may be
+left where it cannot. A Ctrl-C with the output in a pipe (`| tee log`) and a closed terminal window lead to the same
+teardown and the same booking, though nobody reads what they say.
 
 **The bill.** The run's cap is booked in the month's ledger before anything starts. Afterwards the booking becomes what the
 scheduler's own record says the jobs cost, or 0 when nothing was approved. The run says how long it waits for that record

@@ -22,7 +22,7 @@ from typing import Any
 
 from agentic.harness.checks import own_jobs
 from agentic.harness.checks.invariants import Result, skipped
-from agentic.harness.operators.proctree import command_line
+from agentic.harness.operators.proctree import command_line, group_ended, kill_group
 from agentic.harness.world import postchecks, real_facility, setup, teardown
 from agentic.harness.world.cluster_ops import (
     cancel_named_cmd,
@@ -42,6 +42,7 @@ ENDING_WAIT_S = 60.0   # a cancelled job gets this long to leave the queue
 ENDING_POLL_S = 5.0
 _MAY_BILL = "A compute block that it still has ends at its idle release, and bills until then"
 SERVER_END_S = 15.0    # a spend guard ends its server within about 2 s of the signal, and later under load
+KILL_AFTER_S = 5.0     # a server whose guard is gone gets this long to end after a SIGTERM, and as long after a SIGKILL
 LOOK_S = 15            # what a stopped run gives a look at the endpoint, so that its stop and delete have their turn
 
 
@@ -104,8 +105,9 @@ def nothing_left(run: real_facility.FacilityRun, probe: Probe | None) -> tuple[R
 def _end_server(run: real_facility.FacilityRun) -> str:
     """End hpc-bridge's server through its spend guard, and wait for it. Returns "", or why it may still run.
 
-    A guard writes `exit` once nothing of its server's process group is left, so that entry is the proof, and a guard that
-    was killed leaves none. On macOS neither is run.py's any more once the operator's own process is dead (`proctree`)."""
+    A guard writes `exit` once nothing of its server's process group is left, so that entry is the proof. A guard that was
+    killed leaves none, and its server is ended from here. On macOS neither is run.py's any more once the operator's own
+    process is dead (`proctree`)."""
     end = time.monotonic() + SERVER_END_S
     signalled: list[int] = []
     while True:
@@ -121,33 +123,54 @@ def _end_server(run: real_facility.FacilityRun) -> str:
     unended = _guards_without_an_end(run)   # read again: the last entry comes just before a guard's own end
     if unended is None:
         why = f"{run.guard_log} could not be read"
-    elif unended:
-        why = "; ".join(f"its spend guard (pid {pid}) " + ("did not end" if pid in running else "ended without saying so")
-                        for pid in unended)
     else:
-        if signalled:
-            _say(f"the server ended, with its spend guard (pid {', '.join(map(str, signalled))})")
-        return ""
+        if ended := [str(pid) for pid in signalled if pid not in unended]:
+            _say(f"the server ended, with its spend guard (pid {', '.join(ended)})")
+        why = "; ".join(filter(None, (
+            _end_without_guard(f"its spend guard (pid {pid}) " + ("did not end" if pid in running else "ended without saying so"),
+                               server) for pid, server in unended.items())))
+        if not why:
+            return ""
     why = f"hpc-bridge's server may still run on this machine: {why}"
     _say(why)
     return why
 
 
-def _guards_without_an_end(run: real_facility.FacilityRun) -> list[int] | None:
-    """The run's guards whose log has a start and no end, by pid, or None when it cannot be read."""
+def _end_without_guard(guard: str, server: int | None) -> str:
+    """End the server that a guard left behind, with its process group. Returns "", or why it may still run: what `guard`
+    says of the guard, and how to look."""
+    if server is None:   # the guard was killed as it started the server
+        return f"{guard}, nor which pid its server has. Look with: ps -Ao pid,pgid,args | grep '[h]pc_bridge.server'"
+    ours = " ".join(real_facility.SERVER[1:]) in command_line(server)   # the number of one that ended may be another program's
+    if ours:
+        kill_group(server, grace_s=KILL_AFTER_S)
+    end = time.monotonic() + KILL_AFTER_S
+    while not (ended := group_ended(server)) and time.monotonic() < end:
+        time.sleep(0.1)
+    if ended:
+        _say(f"the server (pid {server}) " + ("was ended here" if ours else "had ended") + f": {guard}")
+        return ""
+    return f"{guard}, and its server's process group {server} is still there. Look with: ps -Ao pid,pgid,args | grep -w {server}"
+
+
+def _guards_without_an_end(run: real_facility.FacilityRun) -> dict[int, int | None] | None:
+    """The run's guards whose log has a start and no end, by pid, each with its server's pid where the log has it. None
+    when the log cannot be read."""
     if not run.guard_log.exists():   # no server was started
-        return []
-    pids: list[int] = []
+        return {}
+    guards: dict[int, int | None] = {}
     try:
         for line in run.guard_log.read_text(encoding="utf-8").splitlines():
             entry = json.loads(line)
             if entry["event"] == "start":
-                pids.append(int(entry["pid"]))
+                guards[int(entry["pid"])] = None
+            elif entry["event"] == "server":
+                guards[int(entry["pid"])] = int(entry["server"])
             elif entry["event"] == "exit":
-                pids.remove(int(entry["pid"]))
+                del guards[int(entry["pid"])]
     except (OSError, ValueError, KeyError, TypeError):
         return None
-    return pids
+    return guards
 
 
 def _is_guard(pid: int, run: real_facility.FacilityRun) -> bool:

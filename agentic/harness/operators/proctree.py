@@ -128,6 +128,26 @@ def stop_tree(root: int | None = None, *, grace_s: float = 6.0, kill_s: float = 
         time.sleep(0.1)
 
 
+def group_ended(pgid: int) -> bool:
+    """Whether nothing of a process group runs any more. A zombie, which somebody else will reap, does not run. False
+    when that cannot be seen."""
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return True
+    except PermissionError:   # macOS: only zombies are left in it (see `kill_group`)
+        return True
+    try:
+        table = _ppid_map()
+    except (OSError, subprocess.SubprocessError):
+        return False
+    for pid, (_ppid, state) in table.items():
+        with contextlib.suppress(OSError):
+            if state != "Z" and os.getpgid(pid) == pgid:
+                return False
+    return os.getpid() in table   # an empty table is a `ps` that failed
+
+
 def kill_group(pid: int, *, grace_s: float = 5.0) -> None:
     """Stop a child started with `start_new_session=True` together with everything it spawned (its process group):
     SIGTERM, up to `grace_s`, then SIGKILL. The caller still awaits/waits the child itself."""

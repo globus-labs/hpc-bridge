@@ -1114,7 +1114,7 @@ def test_a_made_up_queue_and_64_nodes_never_reach_the_server(stub, tmp_path):
     assert len(refused) == 3 and "workq" in refused[1]["why"] and "64" in refused[2]["why"]
 
 
-def test_an_allowed_run_reaches_the_server_as_it_was_sent(stub):
+def test_an_allowed_run_reaches_the_server_as_it_was_sent(stub, tmp_path):
     with stub.start() as run:
         run.ask("initialize", protocolVersion="2025-06-18")
         run.call("connect_facility", facility="crux")
@@ -1122,6 +1122,9 @@ def test_an_allowed_run_reaches_the_server_as_it_was_sent(stub):
             "structuredContent": {"status": "provisioning", "block": _block()}, "content": []}
         run.process.stdin.close()
         assert run.process.wait(WAIT_S) == 0
+    log = [json.loads(line) for line in (tmp_path / "spend.jsonl").read_text().splitlines()]
+    assert [(e["event"], e["pid"]) for e in log] == [(event, run.process.pid) for event in ("start", "server", "approved", "exit")]
+    assert log[1]["server"] == stub.pids()[0]   # who can end it when the guard was killed
     assert [m["params"] for m in stub.sent()] == [
         {"protocolVersion": "2025-06-18"}, {"name": "connect_facility", "arguments": {"facility": "crux"}},
         {"name": "ensure_endpoint_up", "arguments": {"account": "MyProject", "confirm_spend": True}}]
@@ -1182,4 +1185,4 @@ def test_hpc_bridges_own_server_behind_the_guard(tmp_path):
         refused = run.call("ensure_endpoint_up", partition="workq", nodes=64, account="MyProject", confirm_spend=True)
         assert refused["isError"] and "'debug'" in refused["content"][0]["text"]
     events = [json.loads(line)["event"] for line in (tmp_path / "spend.jsonl").read_text().splitlines()]
-    assert events == ["start", "refused", "exit"]
+    assert events == ["start", "server", "refused", "exit"]

@@ -298,7 +298,7 @@ def test_no_operator_starts_the_server_without_the_guard(site, monkeypatch, oper
 
     async def drive(other: list[str] | None) -> None:
         if operator == "claude":                                    # it takes no other server
-            from agentic.harness.operators import runner        # here: it needs the agent SDK, or conftest's stand-in for it
+            from agentic.harness.operators import runner  # here: it needs the agent SDK, or conftest's stand-in for it
 
             server = runner._mcp_servers(real_facility.REPO)["endpoint"]
             session([server["command"], *server["args"]])
@@ -628,11 +628,53 @@ def test_a_server_that_outlived_its_operator_ends_before_the_first_cancel(server
         guard.wait()
 
 
-def test_a_guard_whose_end_is_not_on_record_is_never_guessed_at(site, monkeypatch, capsys):
-    """Its server may live on, so the jobs are looked at once more; and its number may be another program's by now."""
+def test_the_server_of_a_killed_guard_ends_before_the_first_cancel(server, site, monkeypatch, capsys):
+    """The guard is no longer there to end it. This one goes on although nobody is at its input, and starts a child."""
+    run = real_facility.RUN
+    site.record((ROW, "4242", "running", "pool_block"))
+    site.queued(f"4242 R hpcb-{ROW}")
+    up, program = server.with_name("up"), server.with_name("goes_on.py")
+    program.write_text("import os, pathlib, signal, subprocess, sys, time\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                       "child = subprocess.Popen(['sleep', '60'])\nfile = pathlib.Path(sys.argv[1])\n"
+                       "file.with_suffix('.new').write_text(f'{os.getpid()} {child.pid}')\n"
+                       "file.with_suffix('.new').rename(file)\ntime.sleep(60)\n")
+    monkeypatch.setattr(real_facility, "SERVER", [sys.executable, str(program), str(up)])
+    monkeypatch.setattr(facility_teardown, "KILL_AFTER_S", 0.2)
+    seen, run_ssh = [], setup.ssh_run
+
+    def watched(command, **options):
+        seen.append([pid for pid in pids if not proctree._gone(pid)])
+        return run_ssh(command, **options)
+
+    monkeypatch.setattr(setup, "ssh_run", watched)
+    guard = subprocess.Popen(real_facility.server_argv(run), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             start_new_session=True)
+    pids: list[int] = []
+    try:
+        _until(up.exists)
+        pids += map(int, up.read_text().split())
+        _until(lambda: '"server"' in run.guard_log.read_text())
+        guard.kill()
+        guard.wait()
+        _logs, probe = site.teardown()
+        assert seen and not any(seen) and "qdel 4242" in site.did and probe == ([], [])
+        assert f"the server (pid {pids[0]}) was ended here: its spend guard (pid {guard.pid})" in capsys.readouterr().err
+    finally:
+        guard.kill()
+        guard.wait()
+        for pid in pids:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGKILL)
+
+
+@pytest.mark.parametrize("server_on_record", [True, False])
+def test_a_guard_whose_end_is_not_on_record_is_never_guessed_at(site, monkeypatch, capsys, server_on_record):
+    """Its server may live on, so the jobs are looked at once more; and its number, like the server's, may be another
+    program's by now."""
     run = site.go()
+    monkeypatch.setattr(facility_teardown, "KILL_AFTER_S", 0.2)
     remove = facility_teardown._remove_endpoint
-    other = subprocess.Popen(["sleep", "60"])
+    other = subprocess.Popen(["sleep", "60"], start_new_session=True)
 
     def meanwhile(*args):
         site.record((ROW, "4242", "running", "pool_block"))
@@ -642,7 +684,8 @@ def test_a_guard_whose_end_is_not_on_record_is_never_guessed_at(site, monkeypatc
     monkeypatch.setattr(facility_teardown, "_remove_endpoint", meanwhile)
     try:
         run.guard_log.write_text(f'{{"event": "start", "pid": 1}}\n{{"event": "exit", "pid": 1}}\n'
-                                 f'{{"event": "start", "pid": {other.pid}}}\n')
+                                 f'{{"event": "start", "pid": {other.pid}}}\n'
+                                 + f'{{"event": "server", "pid": {other.pid}, "server": {other.pid}}}\n' * server_on_record)
         _logs, probe = site.teardown()
         assert other.poll() is None
     finally:
@@ -651,6 +694,8 @@ def test_a_guard_whose_end_is_not_on_record_is_never_guessed_at(site, monkeypatc
     assert "scancel 4242" in site.did
     row, _counts = teardown.no_manager_after_teardown(ScenarioSpec(name="x"), probe)
     assert not row.ok and f"spend guard (pid {other.pid}) ended without saying so" in row.detail
+    look = f"ps -Ao pid,pgid,args | grep -w {other.pid}" if server_on_record else "ps -Ao pid,pgid,args | grep '[h]pc_bridge.server'"
+    assert look in row.detail
     assert "may still run" in capsys.readouterr().err
 
 
@@ -693,7 +738,9 @@ def test_a_skipped_row_is_marked_so(site):
 # Globus sign-in and the deregistration are stand-ins in each of these processes, and none of them has a network.
 
 def _command(function: Callable[[], None]) -> list[str]:
-    return [sys.executable, "-c", f"from agentic.tests.test_real_facility import {function.__name__} as go; go()"]
+    """This file's `function` as a process. A run has an import path of its own, which need not have pytest on it."""
+    return [sys.executable, "-c", f"import sys; sys.path.append({str(Path(pytest.__file__).parents[1])!r}); "
+            f"from agentic.tests.test_real_facility import {function.__name__} as go; go()"]
 
 
 def _stand_ins() -> Path:

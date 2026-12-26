@@ -647,7 +647,9 @@ A model is less predictable than the runner's own steps, so three things are str
 refuses a spend outside the settings. The model has hpc-bridge's tools and no shell, because there is no container
 round it. And its catalog holds one facility, whose personal endpoint is the run's own, `hpc-bridge-eval-<id>-<run id>`.
 The teardown ends that server before it cancels anything, and the process that books the cost does the teardown itself
-when the run was killed (the run leaves a `torn-down` file in its folder when it did its own).
+when the run was killed (the run leaves a `torn-down` file in its folder when it did its own). A guard that was killed
+cannot end its server, so its log has the server's pid and the teardown ends that process group, once its command line shows
+that it is still the server. No part of this depends on anybody reading the output: a closed pipe or terminal is written past.
 Its results are bundles in `agentic/runs/`: they never touch the badges. How to use it, and what it refuses, is in
 `agentic/README.md`, "A real facility". It has not run on a real facility yet.
 

@@ -45,7 +45,8 @@ What this guard cannot stop:
 - More nodes than `max_nodes` over several approvals at once. That limit is on one block or job; the cap is what
   bounds them together.
 - Anything a client does past this proxy, such as a shell of its own on this machine.
-- Its own SIGKILL: the server then reads the end of its input, and ending is up to the server.
+- Its own SIGKILL: the server then reads the end of its input, and ending is up to the server. The log has the server's
+  pid (`server`), by which the run's teardown ends it.
 
 Stdlib only, and nothing of the harness or hpc-bridge is imported: the guard does not share a mistake with the server
 it guards, and it can also be started by its path.
@@ -1095,7 +1096,9 @@ def main(argv: list[str]) -> int:
     except OSError as exc:
         _say(f"cannot run {command[0]!r}: {exc}")
         return 127
-    return Proxy(Guard(limits, book), server, events).run()
+    guard = Guard(limits, book)
+    guard._log("server", server=server.pid)   # its process group too: the teardown ends it when this guard was killed
+    return Proxy(guard, server, events).run()
 
 
 if __name__ == "__main__":
