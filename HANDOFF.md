@@ -203,7 +203,7 @@ python -m live.run --only crux --level runs --dry-run     # show partition, size
 - "Provisioning" is inferred on a facility endpoint; the service's task status could make it partly observed.
 - A production-named registry index with a named curator (vault `Planned/V1 release.md`).
 - Retire `docs/design/` into the vault.
-- Cross-harness: interactive persona cells under Codex, Pi and Hermes (only the Claude operator drives a persona);
+- Cross-harness: interactive persona cells under Codex, Pi and Hermes (only `claude` and `alcf` drive a persona);
   report the Codex and vLLM gaps upstream.
 
 ### On GitHub

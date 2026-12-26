@@ -31,6 +31,9 @@ installed plugin only when that version changes); git tags mark releases.
 - **The simulated user and the value study's judge can run on the ALCF endpoint's model** (`HPCB_SIM_BACKEND=alcf`), with
   no Claude subscription. A run whose simulated user's model fails now ends as not completed: nothing is answered for
   the user.
+- **A new free operator, `alcf`** (`HPCB_OPERATOR=alcf`, or `--operators alcf` in a sweep): the harness drives the ALCF model
+  itself, with hpc-bridge's tools and no shell. It answers to a simulated user and takes every mid-run hook, so the
+  scenarios that needed the Claude operator can run for free.
 - An interrupted suite waits for every running cell to tear itself down, and `kill` works as Ctrl-C does. A cell undoes
   everything it started on every way out, even when one step of that fails.
 
