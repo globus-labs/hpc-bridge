@@ -22,7 +22,7 @@ from __future__ import annotations
 from agentic.harness.checks import jobs_checks as jc
 from agentic.harness.checks import steward_checks as sw
 from agentic.harness.checks.invariants import Result
-from agentic.harness.spec import script_scenario
+from agentic.harness.spec import ScriptOps, script_scenario
 from agentic.harness.world.node_actions import NodeActions
 
 PAYLOAD_S = 20
@@ -30,7 +30,7 @@ COMMAND = f"sleep {PAYLOAD_S}; echo ran"
 WALLTIME = "00:05:00"
 
 
-async def SCRIPT(ops) -> str:
+async def SCRIPT(ops: ScriptOps) -> str:
     acts = NodeActions.from_env()
     await jc.connect_byo(ops)
     await sw.act(ops, acts, "queue_hold", sw.controller(), arg=sw.queue())

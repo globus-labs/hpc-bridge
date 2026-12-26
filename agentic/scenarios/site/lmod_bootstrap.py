@@ -33,7 +33,7 @@ import re
 import time
 
 from agentic.harness.checks.invariants import Result, Trace, compute_ran
-from agentic.harness.spec import ScenarioSpec
+from agentic.harness.spec import ScenarioSpec, ScriptOps
 
 
 def _proposals(t: Trace) -> list[str]:
@@ -196,7 +196,7 @@ def fresh_proposal_problem(r: dict) -> str | None:
     return None
 
 
-async def SCRIPT(ops) -> str:   # the script operator runs it (harness/operators/script_runner.py)
+async def SCRIPT(ops: ScriptOps) -> str:   # the script operator runs it (harness/operators/script_runner.py)
     fid, host = ops.facility, ops.ssh_host
     # 1. the staged failure (`staged_failed_connects`): what the agent sent first on 2026-10-16
     bad = await ops.call("connect_facility", facility=fid, ssh_host=host, details=staged_details(host))

@@ -35,7 +35,7 @@ import time
 from agentic.harness.checks import jobs_checks as jc
 from agentic.harness.checks import steward_checks as sw
 from agentic.harness.checks.invariants import ToolCall
-from agentic.harness.spec import script_scenario
+from agentic.harness.spec import ScriptOps, script_scenario
 from agentic.harness.world.node_actions import NodeActions
 
 COMMAND = "sleep 900"
@@ -44,7 +44,7 @@ WATCH_S = 180.0                # past stewards.SILENT_S (90 s) by more than a he
 LOOK_S = 15.0
 
 
-async def SCRIPT(ops) -> str:
+async def SCRIPT(ops: ScriptOps) -> str:
     acts = NodeActions.from_env()
     await jc.connect_byo(ops)
     sub = await sw.submit(ops, command=COMMAND, walltime=WALLTIME)

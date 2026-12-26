@@ -34,7 +34,7 @@ import time
 from agentic.harness.checks import jobs_checks as jc
 from agentic.harness.checks import steward_checks as sw
 from agentic.harness.checks.invariants import Result
-from agentic.harness.spec import script_scenario
+from agentic.harness.spec import ScriptOps, script_scenario
 
 COMMAND = "sleep 1500; exit 0"
 WALLTIME = "00:30:00"
@@ -43,7 +43,7 @@ AWAY_S = sw.TOKEN_S + 120     # no hpc-bridge: the last token written lapses, an
 BACK_WAIT_S = 300.0
 
 
-async def SCRIPT(ops) -> str:
+async def SCRIPT(ops: ScriptOps) -> str:
     await jc.connect_byo(ops)
     placed = time.monotonic()
     sub = await sw.submit(ops, command=COMMAND, walltime=WALLTIME)

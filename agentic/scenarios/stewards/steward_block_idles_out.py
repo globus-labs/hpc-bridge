@@ -26,7 +26,7 @@ import time
 
 from agentic.harness.checks import batch_checks as bc
 from agentic.harness.checks import steward_checks as sw
-from agentic.harness.spec import script_scenario
+from agentic.harness.spec import ScriptOps, script_scenario
 from agentic.scenarios.steward_end_drains_first import _registered
 
 FACILITY = "fake-pbs-mep"   # the pbs_mep profile's local catalog entry (hpcb-pbs-mep-catalog)
@@ -48,7 +48,7 @@ async def _jobs(ops, cmd: str) -> set[str] | None:
     return set(ids) - {"HPCB_READ"} if "HPCB_READ" in ids else None
 
 
-async def SCRIPT(ops) -> str:
+async def SCRIPT(ops: ScriptOps) -> str:
     c = await ops.call("connect_facility", facility=FACILITY)
     if c.get("phase") not in ("needs_account", "ready", "connected"):
         ops.abort(f"connect_facility answered {c.get('phase')!r}")

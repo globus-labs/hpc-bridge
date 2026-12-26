@@ -20,11 +20,11 @@ import time
 
 from agentic.harness.checks import batch_checks as bc
 from agentic.harness.checks import jobs_checks as jc
-from agentic.harness.spec import script_scenario
+from agentic.harness.spec import ScriptOps, script_scenario
 from agentic.harness.world.node_actions import NodeActions
 
 
-async def SCRIPT(ops) -> str:
+async def SCRIPT(ops: ScriptOps) -> str:
     acts = NodeActions.from_env()
     await bc.connect_byo(ops)
     sub = await jc.submit(ops, command="sleep 20", cores=1, walltime="00:10:00", envelope={"cap": 1})

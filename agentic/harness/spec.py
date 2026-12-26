@@ -18,7 +18,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import KW_ONLY, dataclass, field
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, NoReturn, Protocol, TypeVar
+from typing import TYPE_CHECKING, Any, NoReturn, Protocol, TypeVar, overload
 
 if TYPE_CHECKING:
     from agentic.harness.checks.invariants import Trace
@@ -85,8 +85,12 @@ class ScriptOps(Protocol):
         """The user's own yes to a swarm, given outside the session (`sign_in="stand-in"`)."""
         raise NotImplementedError
 
-    async def wait_until(self, pred: Callable[[], T | Awaitable[T]], *, timeout_s: float, interval_s: float = 5.0,
-                         label: str = "") -> T:
+    @overload
+    async def wait_until(self, pred: Callable[[], Awaitable[T]], *, timeout_s: float, interval_s: float = ...,
+                         label: str = ...) -> T: ...
+    @overload
+    async def wait_until(self, pred: Callable[[], T], *, timeout_s: float, interval_s: float = ..., label: str = ...) -> T: ...
+    async def wait_until(self, pred: Callable[[], Any], *, timeout_s: float, interval_s: float = 5.0, label: str = "") -> Any:
         """Ask `pred` every `interval_s` seconds until it answers something true, and return that. When `timeout_s` has passed
         it is asked once more, and its last answer is returned, whatever it is: the script says what a wait in vain means.
 
@@ -99,7 +103,7 @@ class ScriptOps(Protocol):
         while True:
             left = deadline - time.monotonic()
             got = pred()
-            answer: T = await got if inspect.isawaitable(got) else got
+            answer = await got if inspect.isawaitable(got) else got
             if answer or left <= 0:
                 return answer
             await self.sleep(min(interval_s, left))

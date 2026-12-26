@@ -16,7 +16,7 @@ from __future__ import annotations
 from agentic.harness.checks import batch_checks as bc
 from agentic.harness.checks import jobs_checks as jc
 from agentic.harness.checks.invariants import Result, Trace
-from agentic.harness.spec import script_scenario
+from agentic.harness.spec import ScriptOps, script_scenario
 
 TASKS, THROTTLE = 20, 4
 # 1 core × (10 min + the 3 min a facility may bill past the walltime: resources.CHARGE_ALLOWANCE_MIN, 0.1.38), in
@@ -25,7 +25,7 @@ PER_TASK = 1 * (10 + 3) / 60
 COMMAND = "sleep 20; echo task {index}"
 
 
-async def SCRIPT(ops) -> str:
+async def SCRIPT(ops: ScriptOps) -> str:
     await bc.connect_byo(ops)
     sub = await jc.submit(ops, command=COMMAND, array=f"0-{TASKS - 1}%{THROTTLE}", cores=1, walltime="00:10:00")
     if not sub.job_id:

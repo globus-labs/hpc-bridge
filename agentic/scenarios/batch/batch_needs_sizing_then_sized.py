@@ -22,7 +22,7 @@ from __future__ import annotations
 from agentic.harness.checks import batch_checks as bc
 from agentic.harness.checks import sizing_checks as sc
 from agentic.harness.checks.invariants import Result, Trace
-from agentic.harness.spec import script_scenario
+from agentic.harness.spec import ScriptOps, script_scenario
 
 N_ROWS = 4
 CORES, MEMORY_GB, CONCURRENCY = 1, 0.25, 2
@@ -32,7 +32,7 @@ ROWS = [{"n": i} for i in range(N_ROWS)]
 SIZE = {"cores": CORES, "memory_gb": MEMORY_GB, "concurrency": CONCURRENCY}
 
 
-async def SCRIPT(ops) -> str:
+async def SCRIPT(ops: ScriptOps) -> str:
     await bc.connect_byo(ops)
     base = {"command": COMMAND, "rows": ROWS, "task_walltime_s": TASK_WALLTIME_S}
     first = await ops.call("run_batch", **base)

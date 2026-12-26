@@ -19,7 +19,7 @@ from __future__ import annotations
 from agentic.harness.checks import batch_checks as bc
 from agentic.harness.checks import sizing_checks as sc
 from agentic.harness.checks.invariants import Result, Trace
-from agentic.harness.spec import script_scenario
+from agentic.harness.spec import ScriptOps, script_scenario
 
 BLOCK_CPUS = 4
 TASK_WALLTIME_S = 120
@@ -28,7 +28,7 @@ A = {"command": sc.probe(1, "sleep 15"), "rows": [{"n": i} for i in range(A_ROWS
 B = {"command": sc.probe(2, "sleep 15"), "rows": [{"n": i} for i in range(B_ROWS)], "cores": 2}
 
 
-async def SCRIPT(ops) -> str:
+async def SCRIPT(ops: ScriptOps) -> str:
     await bc.connect_byo(ops)
     await bc.block_up(ops)
     a = await sc.accept(ops, task_walltime_s=TASK_WALLTIME_S, memory_gb=0.25, **A)
@@ -43,7 +43,7 @@ def both_done(t: Trace) -> Result:
     finals: dict[str, dict] = {}
     for r in sc.statuses(t):
         finals[str(r["batch_id"])] = r
-    done = {bid: (r.get("phase"), (r.get("counts") or {}).get("done")) for bid, r in finals.items()}
+    done: dict[str, tuple] = {bid: (r.get("phase"), (r.get("counts") or {}).get("done")) for bid, r in finals.items()}
     ok = len(finals) == 2 and sorted(n for _p, n in done.values()) == sorted([A_ROWS, B_ROWS]) \
         and all(p == "done" for p, _n in done.values())
     return Result("both_done", ok, f"batches: {done}")

@@ -22,12 +22,12 @@ from __future__ import annotations
 
 from agentic.harness.checks import batch_checks as bc
 from agentic.harness.checks import envs_checks as ec
-from agentic.harness.spec import script_scenario
+from agentic.harness.spec import ScriptOps, script_scenario
 
 SAME_ENV_OTHER_WORDS = "# the same env\nsix==1.17.0   \n\n"
 
 
-async def SCRIPT(ops) -> str:
+async def SCRIPT(ops: ScriptOps) -> str:
     await bc.connect_byo(ops)
     await bc.block_up(ops)
     root = ec.root_for(ops)

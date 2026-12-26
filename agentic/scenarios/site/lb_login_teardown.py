@@ -51,7 +51,7 @@ from pathlib import Path
 
 from agentic.harness.checks.byo_script import PROPOSED, UP, brief, proposal_details, state_dir, until_settled
 from agentic.harness.checks.invariants import Result, Trace
-from agentic.harness.spec import script_scenario
+from agentic.harness.spec import ScriptOps, script_scenario
 from agentic.harness.world.cluster_ops import leftover_manager_cmd
 
 UP_WAIT_S = 480.0
@@ -174,7 +174,7 @@ async def _until_settled(ops, t: dict) -> dict:
     return t
 
 
-async def SCRIPT(ops) -> str:   # the script operator runs it (harness/operators/script_runner.py)
+async def SCRIPT(ops: ScriptOps) -> str:   # the script operator runs it (harness/operators/script_runner.py)
     alias, fid = ops.ssh_host, ops.facility
     if (os.environ.get("HPCB_FAKE_TOPOLOGY") or "") != "vip":
         ops.abort("this cell needs the vip topology (HPCB_FAKE_TOPOLOGY=vip): a load balancer in front of the login nodes")

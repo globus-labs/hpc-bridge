@@ -21,7 +21,7 @@ import re
 from agentic.harness.checks import batch_checks as bc
 from agentic.harness.checks import repl_checks as rc
 from agentic.harness.checks.invariants import Result, Trace
-from agentic.harness.spec import script_scenario
+from agentic.harness.spec import ScriptOps, script_scenario
 
 DIR = "hpcb-repl-core"
 SET_CMD = (f'mkdir -p "$HOME/{DIR}" && cd "$HOME/{DIR}" && export REPL_CORE_VAR=kept && echo to-stdout && '
@@ -35,7 +35,7 @@ SLOW_CMD = "sleep 25; echo HPCB_SLOW done"
 _STATE = re.compile(r"HPCB_STATE cwd=(\S+) var=(\S+)")
 
 
-async def SCRIPT(ops) -> str:
+async def SCRIPT(ops: ScriptOps) -> str:
     await bc.connect_byo(ops)
     up = await rc.block_up(ops)
     await rc.run(ops, SET_CMD)

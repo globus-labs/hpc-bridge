@@ -24,13 +24,13 @@ from __future__ import annotations
 
 from agentic.harness.checks import batch_checks as bc
 from agentic.harness.checks import swarm_checks as sc
-from agentic.harness.spec import script_scenario
+from agentic.harness.spec import ScriptOps, script_scenario
 
 COORD, WORKER = "coordinator-1", "worker-1"
 TERMS = {"agents": 2, "walltime": "00:30:00"}   # one 2-node job the two agents share
 
 
-async def SCRIPT(ops) -> str:
+async def SCRIPT(ops: ScriptOps) -> str:
     await sc.connect(ops)
     await sc.two_sessions(ops, COORD, WORKER)
     r = bc.need_tool(ops, await sc.as_agent(ops, COORD, "open_swarm", **TERMS), "open_swarm")

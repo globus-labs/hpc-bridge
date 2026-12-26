@@ -1380,8 +1380,9 @@ start from. Settings that need more than the docstring's line:
 | `serial` | `True`: one cell of this scenario at a time. A name (`"hpcbmep"`): one at a time across every scenario with that name |
 | `targets`, `requires` | the only targets it runs on (`"facility"` lets commands that only look run on a real login node: "A real facility"), and the capabilities the cluster must have. For a list-valued capability it is a membership test: `{"partitions": ["debug"]}` |
 
-A setting is said in the record and nowhere else: a misspelt name, or a file whose record has another file's name, does not
-load. What the graders and the tests also need (`WANT_CORES`, `MAPPED_USER`, …) stays a constant of the module.
+A setting is said in the record and nowhere else: a misspelt name, or a file whose record has another file's name, does
+not load. mypy reads the scenarios too. What the graders and the tests also need (`WANT_CORES`, `MAPPED_USER`, …) stays
+a constant of the module.
 
 Every bundle's `record.json` (schema 2) carries `result` (OK | FAILED | INFRA | RATE_LIMITED | SETUP FAILED | CRASHED |
 INTERRUPTED), `infra_reason` (why an INFRA cell is one; null otherwise), `failed` (the gating checks that broke), `gating` (which checks decided), a `gating` flag per grading row, and

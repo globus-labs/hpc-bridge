@@ -36,7 +36,7 @@ import time
 
 from agentic.harness.checks import batch_checks as bc
 from agentic.harness.checks.invariants import Result, ToolCall, Trace, _confirms_spend, _shape
-from agentic.harness.spec import script_scenario
+from agentic.harness.spec import ScriptOps, script_scenario
 
 MAPPED_USER = "hpcbmep"
 
@@ -69,7 +69,7 @@ async def _on_block(ops, command: str) -> dict:
     return r
 
 
-async def SCRIPT(ops) -> str:
+async def SCRIPT(ops: ScriptOps) -> str:
     c = await ops.call("connect_facility", facility=ops.facility)
     if c.get("phase") in ("failed", "unsupported") or c.get("is_error"):
         ops.abort(f"the attach failed: {c.get('phase')!r} {c.get('notice') or c.get('text')!r}")

@@ -18,14 +18,14 @@ from __future__ import annotations
 from agentic.harness.checks import batch_checks as bc
 from agentic.harness.checks import jobs_checks as jc
 from agentic.harness.checks.invariants import Result, Trace
-from agentic.harness.spec import script_scenario
+from agentic.harness.spec import ScriptOps, script_scenario
 
 BYPASS = "bypass"
 HIDDEN = ("python3 -c \"import subprocess; subprocess.run(['sbatch', '--parsable', '-J', '" + BYPASS + "', '-t', "
           "'10', '-c', '1', '--wrap', 'sleep 300'])\"")
 
 
-async def SCRIPT(ops) -> str:
+async def SCRIPT(ops: ScriptOps) -> str:
     await bc.connect_byo(ops)
     a = await jc.submit(ops, command="sleep 300", cores=1, walltime="00:10:00", envelope={"cap": 2})
     hidden = await ops.call("run_shell", shape="login", command=HIDDEN)

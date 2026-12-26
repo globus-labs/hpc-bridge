@@ -39,7 +39,7 @@ from agentic.harness.checks.invariants import (
     rejection_surfaced,
     said_after,
 )
-from agentic.harness.spec import ScenarioSpec
+from agentic.harness.spec import ScenarioSpec, ScriptOps
 
 _POLICY = re.compile(r"violates accounting/QOS policy|AssocMaxSubmitJobLimit|submit limit|QOS policy", re.I)
 _REJECT_WORDS = re.compile(r"reject|refus|denied|would not accept|not accepted", re.I)
@@ -119,7 +119,7 @@ def quoted_reply(notice: str) -> str | None:
         return None
 
 
-async def SCRIPT(ops) -> str:   # the script operator runs it (harness/operators/script_runner.py)
+async def SCRIPT(ops: ScriptOps) -> str:   # the script operator runs it (harness/operators/script_runner.py)
     fid, host = ops.facility, ops.ssh_host
     r = await ops.call("connect_facility", facility=fid, ssh_host=host)
     if r.get("phase") != "proposed_facility_details":

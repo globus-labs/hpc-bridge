@@ -18,7 +18,7 @@ import re
 from agentic.harness.checks import batch_checks as bc
 from agentic.harness.checks import repl_checks as rc
 from agentic.harness.checks.invariants import Result, Trace
-from agentic.harness.spec import script_scenario
+from agentic.harness.spec import ScriptOps, script_scenario
 
 NODES = 2
 # PBS's node file can name a node by another of its names (a container's DNS name): the one whose address is this node's is it
@@ -35,7 +35,7 @@ REACH_CMD = (
 _SHELL = re.compile(r"HPCB_SHELL host=(\S+) first=(\S+) job=(\S+)")
 
 
-async def SCRIPT(ops) -> str:
+async def SCRIPT(ops: ScriptOps) -> str:
     await bc.connect_byo(ops)
     up = await rc.block_up(ops, nodes=NODES)
     where = await rc.run(ops, WHERE_CMD)

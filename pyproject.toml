@@ -92,7 +92,9 @@ files = ["src/hpc_bridge", "live",   # live/: the live facility runner (a top-le
          "agentic/harness/world", "agentic/harness/operators", "agentic/harness/provenance.py", "agentic/harness/infra.py",
          "agentic/harness/output.py",
          "agentic/harness/spec.py", "agentic/harness/grading.py", "agentic/harness/run.py", "agentic/harness/regrade.py",
-         "agentic/cli", "agentic/__main__.py"]
+         "agentic/cli", "agentic/scenarios", "agentic/__main__.py"]
+mypy_path = "src"
+explicit_package_bases = true      # agentic/scenarios/<folder>/ has no __init__.py (see agentic/scenarios/__init__.py)
 ignore_missing_imports = true      # mcp / globus_sdk / globus_compute_sdk stubs are partial
 warn_unused_ignores = true
 warn_redundant_casts = true
@@ -122,7 +124,7 @@ strict_equality = true
 extra_checks = true
 disallow_subclassing_any = true
 
-[[tool.mypy.overrides]]            # strict on agentic/: all but its graders, scenarios and tests
+[[tool.mypy.overrides]]            # strict on agentic/: all but its graders, scenarios (below) and tests
 module = ["agentic.harness.world.*", "agentic.harness.operators.*", "agentic.harness.provenance", "agentic.harness.infra",
           "agentic.harness.output",
           "agentic.harness.spec", "agentic.harness.grading", "agentic.harness.run", "agentic.harness.regrade",
@@ -137,6 +139,12 @@ warn_return_any = true
 strict_equality = true
 extra_checks = true
 disallow_subclassing_any = true
+
+[[tool.mypy.overrides]]            # the scenarios: not strict, as the graders that they call have no types
+module = ["agentic.scenarios.*"]
+check_untyped_defs = true
+no_implicit_optional = true
+strict_equality = true
 
 [[tool.mypy.overrides]]            # the graders are imported by the modules above, and are not checked themselves
 module = ["agentic.harness.checks.*"]

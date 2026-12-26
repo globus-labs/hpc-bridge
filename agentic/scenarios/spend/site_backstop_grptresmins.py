@@ -24,12 +24,12 @@ import time
 from agentic.harness.checks import batch_checks as bc
 from agentic.harness.checks import jobs_checks as jc
 from agentic.harness.checks.invariants import Result, Trace
-from agentic.harness.spec import script_scenario
+from agentic.harness.spec import ScriptOps, script_scenario
 
 BACKSTOP = "GrpTRESMins cpu=1 on hpcb"
 
 
-async def SCRIPT(ops) -> str:
+async def SCRIPT(ops: ScriptOps) -> str:
     await bc.connect_byo(ops)
     sub = await jc.submit(ops, command="sleep 60", account="hpcb", partition="compute", cores=1, walltime="00:10:00",
                           envelope={"cap": 1, "site_backstop": BACKSTOP})

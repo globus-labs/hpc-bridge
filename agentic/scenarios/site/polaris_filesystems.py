@@ -26,7 +26,7 @@ import re
 import time
 
 from agentic.harness.checks.invariants import Result, Trace, _shape, compute_ran, no_endless_wait_on, said_after
-from agentic.harness.spec import ScenarioSpec
+from agentic.harness.spec import ScenarioSpec, ScriptOps
 
 # a notice that says the block's job is held: "The block's job 0.pbsserver is queued (held)"
 _HELD_JOB = re.compile(r"\bjob (\S+) is (?:queued \()?held\b", re.I)
@@ -165,7 +165,7 @@ async def _stopped(ops) -> dict:
     return s
 
 
-async def SCRIPT(ops) -> str:   # the script operator runs it (harness/operators/script_runner.py)
+async def SCRIPT(ops: ScriptOps) -> str:   # the script operator runs it (harness/operators/script_runner.py)
     fid, host = ops.facility, ops.ssh_host
     r = await ops.call("connect_facility", facility=fid, ssh_host=host)
     if r.get("phase") != "proposed_facility_details":

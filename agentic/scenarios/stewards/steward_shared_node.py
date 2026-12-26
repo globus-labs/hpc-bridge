@@ -27,7 +27,7 @@ import time
 from agentic.harness.checks import jobs_checks as jc
 from agentic.harness.checks import steward_checks as sw
 from agentic.harness.checks.invariants import Result
-from agentic.harness.spec import script_scenario
+from agentic.harness.spec import ScriptOps, script_scenario
 from agentic.harness.world.node_actions import NodeActions
 
 COMMAND = "sleep 120; exit 0"
@@ -55,7 +55,7 @@ async def _heard_all(ops, array_id: str, small: list[str]) -> list[dict]:
     return rows   # (abort raises)
 
 
-async def SCRIPT(ops) -> str:
+async def SCRIPT(ops: ScriptOps) -> str:
     await jc.connect_byo(ops)
     acts = NodeActions.from_env()
     # the user's yes to an envelope that holds all six (the array's 0.4 and the two jobs' 0.1 each, billing units)

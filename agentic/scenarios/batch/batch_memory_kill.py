@@ -22,7 +22,7 @@ from __future__ import annotations
 from agentic.harness.checks import batch_checks as bc
 from agentic.harness.checks import sizing_checks as sc
 from agentic.harness.checks.invariants import Result, Trace
-from agentic.harness.spec import script_scenario
+from agentic.harness.spec import ScriptOps, script_scenario
 
 TASK_WALLTIME_S = 120
 HOG = ("python3 -c 'import sys, time; b = b\"x\" * (int(sys.argv[1]) << 20); time.sleep(int(sys.argv[2])); "
@@ -31,7 +31,7 @@ COMMAND = sc.probe(1, HOG)
 ROWS = [{"n": 0, "mb": 400, "secs": 20}, {"n": 1, "mb": 50, "secs": 8}]
 
 
-async def SCRIPT(ops) -> str:
+async def SCRIPT(ops: ScriptOps) -> str:
     await bc.connect_byo(ops)
     await bc.block_up(ops)
     r = await sc.accept(ops, command=COMMAND, rows=ROWS, task_walltime_s=TASK_WALLTIME_S, cores=1, memory_gb=0.25,

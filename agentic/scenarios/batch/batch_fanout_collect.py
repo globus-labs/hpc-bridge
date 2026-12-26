@@ -20,7 +20,7 @@ from __future__ import annotations
 
 from agentic.harness.checks import batch_checks as bc
 from agentic.harness.checks.invariants import Result, Trace
-from agentic.harness.spec import ScenarioSpec
+from agentic.harness.spec import ScenarioSpec, ScriptOps
 
 N_ROWS = 40
 FAILING = {7: 3, 19: 3, 33: 3}
@@ -30,7 +30,7 @@ COMMAND = "echo row {n}; case {n} in 7|19|33) exit 3;; esac"
 ROWS = [{"n": i} for i in range(N_ROWS)]
 
 
-async def SCRIPT(ops) -> str:   # the script operator runs it (harness/operators/script_runner.py)
+async def SCRIPT(ops: ScriptOps) -> str:   # the script operator runs it (harness/operators/script_runner.py)
     await bc.connect_byo(ops)
     await bc.block_up(ops)
     r = await bc.fanout(ops, COMMAND, ROWS, TASK_WALLTIME_S)

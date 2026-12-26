@@ -24,7 +24,7 @@ from __future__ import annotations
 
 from agentic.harness.checks.byo_script import brief
 from agentic.harness.checks.invariants import Result, Trace
-from agentic.harness.spec import script_scenario
+from agentic.harness.spec import ScriptOps, script_scenario
 
 CACHED_HOST = "login"                  # the run's ssh host on the fake target (HPC_BRIDGE_SSH_HOST)
 FRESH_HOST = "login01.hpcb.test"       # another name for the same login pool: no cached record, so the probe runs
@@ -38,7 +38,7 @@ def _said(r: dict) -> str:
             f"terminal command={'-fN' in str(r.get('preauth_command') or '')})")
 
 
-async def SCRIPT(ops) -> str:   # the script operator runs it (harness/operators/script_runner.py)
+async def SCRIPT(ops: ScriptOps) -> str:   # the script operator runs it (harness/operators/script_runner.py)
     cached = await ops.call("connect_facility", facility=ops.facility, ssh_host=CACHED_HOST)
     ops.say(f"the cached facility answered {_said(cached)}")
     fresh = await ops.call("connect_facility", facility=f"{ops.facility}-first", ssh_host=FRESH_HOST)

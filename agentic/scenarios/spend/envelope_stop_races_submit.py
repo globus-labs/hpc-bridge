@@ -18,15 +18,16 @@ says the ordering holds in the live stack; tests/test_batch_phase2a_r2_review.py
 from __future__ import annotations
 
 import asyncio
+from typing import Any
 
 from agentic.harness.checks import batch_checks as bc
 from agentic.harness.checks import jobs_checks as jc
-from agentic.harness.spec import script_scenario
+from agentic.harness.spec import ScriptOps, script_scenario
 
-JOB = {"command": "sleep 300", "cores": 1, "walltime": "00:10:00"}
+JOB: dict[str, Any] = {"command": "sleep 300", "cores": 1, "walltime": "00:10:00"}
 
 
-async def SCRIPT(ops) -> str:
+async def SCRIPT(ops: ScriptOps) -> str:
     await bc.connect_byo(ops)
     a = await jc.submit(ops, envelope={"cap": 1}, **JOB)
     if a.job_id:

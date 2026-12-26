@@ -19,7 +19,7 @@ from __future__ import annotations
 from agentic.harness.checks import batch_checks as bc
 from agentic.harness.checks import sizing_checks as sc
 from agentic.harness.checks.invariants import Result, Trace
-from agentic.harness.spec import script_scenario
+from agentic.harness.spec import ScriptOps, script_scenario
 
 N_ROWS = 3
 TASK_WALLTIME_S = 120
@@ -29,7 +29,7 @@ COMMAND = WORK + "; echo row {n} done"
 ROWS = [{"n": i} for i in range(N_ROWS)]
 
 
-async def SCRIPT(ops) -> str:
+async def SCRIPT(ops: ScriptOps) -> str:
     await bc.connect_byo(ops)
     await bc.block_up(ops, whole_node=True)     # PBS gives half a node by default: the pilot's two CPUs would be all
     r = await sc.accept(ops, command=COMMAND, rows=ROWS, task_walltime_s=TASK_WALLTIME_S, pilot=1)

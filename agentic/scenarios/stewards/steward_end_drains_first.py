@@ -38,7 +38,7 @@ import re
 import time
 
 from agentic.harness.checks.invariants import Result, Trace
-from agentic.harness.spec import script_scenario
+from agentic.harness.spec import ScriptOps, script_scenario
 
 FACILITY = "fake-pbs-mep"   # the pbs_mep profile's local catalog entry (hpcb-pbs-mep-catalog)
 MAPPED_USER = "hpcbmep"
@@ -84,7 +84,7 @@ async def _registered(ops) -> str:
     return "NONE"
 
 
-async def SCRIPT(ops) -> str:
+async def SCRIPT(ops: ScriptOps) -> str:
     c = await ops.call("connect_facility", facility=FACILITY)
     if c.get("phase") not in ("needs_account", "ready", "connected"):
         ops.abort(f"connect_facility answered {c.get('phase')!r}")

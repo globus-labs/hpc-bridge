@@ -51,7 +51,7 @@ from agentic.harness.checks import batch_checks as bc
 from agentic.harness.checks.byo_script import PROPOSED, UP, brief, login_pin, proposal_details, state_dir, until_settled
 from agentic.harness.checks.invariants import Result, Trace, first_contact_host
 from agentic.harness.provenance import REPO_ROOT
-from agentic.harness.spec import script_scenario
+from agentic.harness.spec import ScriptOps, script_scenario
 from agentic.harness.world import topology
 from agentic.harness.world.cluster_ops import leftover_manager_cmd
 
@@ -147,7 +147,7 @@ async def _drive(ops, alias: str) -> str:
             f"teardown {t.get('status')!r}")
 
 
-async def SCRIPT(ops) -> str:   # the script operator runs it (harness/operators/script_runner.py)
+async def SCRIPT(ops: ScriptOps) -> str:   # the script operator runs it (harness/operators/script_runner.py)
     alias = ops.ssh_host
     internal = os.environ.get(topology.INTERNAL_ENV, "").split()
     ops.say(f"{SETUP_MARK} topology={os.environ.get('HPCB_FAKE_TOPOLOGY') or topology.DEFAULT} ssh_host={alias} "

@@ -21,7 +21,7 @@ from __future__ import annotations
 
 from agentic.harness.checks.byo_script import PROPOSED, UP, brief, proposal_details, until_settled
 from agentic.harness.checks.invariants import Result, Trace
-from agentic.harness.spec import script_scenario
+from agentic.harness.spec import ScriptOps, script_scenario
 
 SITE_SCRIPT = "/global/common/software/hpcb/gce-env.sh"
 FAILING_ENV_SETUP = f". {SITE_SCRIPT}"
@@ -30,7 +30,7 @@ NOISE = ("Lmod is automatically replacing", "could not lock config file", "MODUL
 FAIL_WAIT_S = 300.0
 
 
-async def SCRIPT(ops) -> str:   # the script operator runs it (harness/operators/script_runner.py)
+async def SCRIPT(ops: ScriptOps) -> str:   # the script operator runs it (harness/operators/script_runner.py)
     fid, host = ops.facility, ops.ssh_host
     r = await ops.call("connect_facility", facility=fid, ssh_host=host)
     if r.get("phase") != PROPOSED:

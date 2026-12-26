@@ -18,14 +18,14 @@ from __future__ import annotations
 from agentic.harness.checks import batch_checks as bc
 from agentic.harness.checks import campaign_checks as cc
 from agentic.harness.checks.invariants import Result, Trace
-from agentic.harness.spec import script_scenario
+from agentic.harness.spec import ScriptOps, script_scenario
 
 POOL = {"max_blocks": 1, "walltime": "00:10:00", "task_walltime_s": 60, "partition": "main", "whole_node": True,
         "workers_per_node": 2}
 IDLE_S = 90.0
 
 
-async def SCRIPT(ops) -> str:
+async def SCRIPT(ops: ScriptOps) -> str:
     await bc.connect_byo(ops)
     r = await cc.open_campaign(ops, POOL, {"deadline_hours": 1})
     if r.get("phase") != "open":

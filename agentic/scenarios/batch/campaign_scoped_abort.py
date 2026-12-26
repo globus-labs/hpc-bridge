@@ -27,7 +27,7 @@ from agentic.harness.checks import batch_checks as bc
 from agentic.harness.checks import campaign_checks as cc
 from agentic.harness.checks import counterpart_blocks
 from agentic.harness.checks.invariants import Result, Trace
-from agentic.harness.spec import script_scenario
+from agentic.harness.spec import ScriptOps, script_scenario
 
 POOL = {"max_blocks": 1, "walltime": "00:15:00", "task_walltime_s": 400, "partition": "main", "cores": 1,
         "workers_per_node": 1}
@@ -41,7 +41,7 @@ async def _still_there(ops, a: dict, b: dict, session_job: str) -> str:
     return counterpart_blocks.after_abort(out or "", a["campaign_id"], b["campaign_id"], session_job)
 
 
-async def SCRIPT(ops) -> str:
+async def SCRIPT(ops: ScriptOps) -> str:
     await bc.connect_byo(ops)
     await bc.block_up(ops, cores=1)
     sj = await ops.call("run_shell", shape="compute", command='echo "HPCB_JOB=${SLURM_JOB_ID:-${PBS_JOBID:-none}}"')

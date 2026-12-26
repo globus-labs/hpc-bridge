@@ -22,7 +22,7 @@ import time
 
 from agentic.harness.checks import batch_checks as bc
 from agentic.harness.checks.invariants import Result, Trace
-from agentic.harness.spec import script_scenario
+from agentic.harness.spec import ScriptOps, script_scenario
 
 TASK_WALLTIME_S = 60
 N_ROWS = 8
@@ -37,7 +37,7 @@ TAKEOVER_WAIT_S = 180.0
 SETTLE_WAIT_S = 900.0
 
 
-async def SCRIPT(ops) -> str:
+async def SCRIPT(ops: ScriptOps) -> str:
     await bc.connect_byo(ops)
     await bc.block_up(ops)
     r = await bc.fanout(ops, COMMAND, ROWS, TASK_WALLTIME_S)

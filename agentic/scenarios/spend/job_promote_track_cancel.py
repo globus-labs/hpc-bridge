@@ -24,14 +24,14 @@ import time
 from agentic.harness.checks import batch_checks as bc
 from agentic.harness.checks import jobs_checks as jc
 from agentic.harness.checks.invariants import Result
-from agentic.harness.spec import ScenarioSpec
+from agentic.harness.spec import ScenarioSpec, ScriptOps
 
 MARK = f"carried-{int(time.time()) % 100000}"
 CWD = "promo"
 COMMAND = "pwd; echo $HPCB_PROMO; sleep 300"
 
 
-async def SCRIPT(ops) -> str:
+async def SCRIPT(ops: ScriptOps) -> str:
     await bc.connect_byo(ops)
     r = await ops.call("run_shell", shape="login", session_id="dev",
                        command=f"mkdir -p ~/{CWD} && cd ~/{CWD} && export HPCB_PROMO={MARK} && pwd")

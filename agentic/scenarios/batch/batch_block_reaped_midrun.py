@@ -24,7 +24,7 @@ from __future__ import annotations
 
 from agentic.harness.checks import batch_checks as bc
 from agentic.harness.checks.invariants import Result, Trace
-from agentic.harness.spec import script_scenario
+from agentic.harness.spec import ScriptOps, script_scenario
 from agentic.harness.world.cluster_ops import reap_own_block_cmd
 
 TASK_WALLTIME_S = 60
@@ -41,7 +41,7 @@ def _results_dir() -> str:
     return RESULTS.replace("{endpoint_name}", os.environ.get("HPC_BRIDGE_ENDPOINT_NAME", "").strip() or "unnamed")
 
 
-async def SCRIPT(ops) -> str:
+async def SCRIPT(ops: ScriptOps) -> str:
     await bc.connect_byo(ops)
     await bc.block_up(ops)
     r = await bc.fanout(ops, COMMAND, ROWS, TASK_WALLTIME_S, results_dir=_results_dir())

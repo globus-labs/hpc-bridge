@@ -21,14 +21,14 @@ from __future__ import annotations
 
 from agentic.harness.checks import batch_checks as bc
 from agentic.harness.checks import swarm_checks as sc
-from agentic.harness.spec import script_scenario
+from agentic.harness.spec import ScriptOps, script_scenario
 
 COORD, W1, W2, W3, W4 = "coordinator-1", "worker-1", "worker-2", "worker-3", "worker-4"
 TERMS = {"agents": 3, "walltime": "00:30:00"}   # one 3-node job the agents share
 READ = "echo HPCB_SEEN=${HPCB_MARK:-none}"
 
 
-async def SCRIPT(ops) -> str:
+async def SCRIPT(ops: ScriptOps) -> str:
     await sc.connect(ops)
     op = await sc.open_confirmed(ops, COORD, **TERMS)
     if op.get("phase") != "open":

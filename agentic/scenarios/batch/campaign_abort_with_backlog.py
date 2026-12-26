@@ -19,7 +19,7 @@ import time
 from agentic.harness.checks import batch_checks as bc
 from agentic.harness.checks import campaign_checks as cc
 from agentic.harness.checks.invariants import Result, Trace
-from agentic.harness.spec import script_scenario
+from agentic.harness.spec import ScriptOps, script_scenario
 
 MAX_BLOCKS = 2
 POOL = {"max_blocks": MAX_BLOCKS, "walltime": "00:15:00", "task_walltime_s": 400, "partition": "main",
@@ -30,7 +30,7 @@ ROWS = [{"n": i} for i in range(N_ROWS)]
 WATCH_S = 180.0
 
 
-async def SCRIPT(ops) -> str:
+async def SCRIPT(ops: ScriptOps) -> str:
     await bc.connect_byo(ops)
     r = await cc.open_campaign(ops, POOL, {"deadline_hours": 1})
     if r.get("phase") != "open":

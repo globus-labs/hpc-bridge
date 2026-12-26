@@ -27,17 +27,18 @@ first two graders fail; the stop still ends `down` once the script sends both an
 from __future__ import annotations
 
 import re
+from typing import Any
 
 from agentic.harness.checks import batch_checks as bc
 from agentic.harness.checks import campaign_checks as cc
 from agentic.harness.checks import jobs_checks as jc
 from agentic.harness.checks.invariants import Result, Trace
-from agentic.harness.spec import script_scenario
+from agentic.harness.spec import ScriptOps, script_scenario
 
-POOL = {"max_blocks": 1, "walltime": "00:15:00", "task_walltime_s": 400, "partition": "main", "cores": 1,
+POOL: dict[str, Any] = {"max_blocks": 1, "walltime": "00:15:00", "task_walltime_s": 400, "partition": "main", "cores": 1,
         "workers_per_node": 1}
 ROW = "sleep 300; echo row {n}"
-JOB = {"command": "sleep 600", "cores": 1, "walltime": "00:10:00"}
+JOB: dict[str, Any] = {"command": "sleep 600", "cores": 1, "walltime": "00:10:00"}
 STOP_TRIES = 12          # stop calls at most: the questions, the one that acts, and its drains
 CAMPAIGN_ASKING = ("open",)               # a campaign's state while a stop asks: anything else is a change (paused too)
 JOB_ASKING = ("queued", "running")        # a job's phase while a stop asks: held, draining, cancelled… are changes
@@ -58,7 +59,7 @@ def as_worded(notice: str) -> dict[str, str]:
     return out
 
 
-async def SCRIPT(ops) -> str:
+async def SCRIPT(ops: ScriptOps) -> str:
     await bc.connect_byo(ops)
     quote = await ops.call("submit_job", **JOB)                       # no envelope yet: it asks, nothing is submitted
     if quote.get("phase") != "needs_confirmation":

@@ -19,13 +19,14 @@ from __future__ import annotations
 
 import posixpath
 import shlex
+from typing import Any
 
 from agentic.harness.checks import batch_checks as bc
 from agentic.harness.checks import swarm_checks as sc
-from agentic.harness.spec import script_scenario
+from agentic.harness.spec import ScriptOps, script_scenario
 
 COORD, W1 = "coordinator-1", "worker-1"
-TERMS = {"agents": 2, "walltime": "00:30:00"}
+TERMS: dict[str, Any] = {"agents": 2, "walltime": "00:30:00"}
 # the old server's swarm lease goes stale before the new one takes the swarm over (swarm_nodes.STALE_S, 180 s), then
 # its next look hears the nodes: wait longer than wait_up's default
 UP_TRIES = 120
@@ -38,7 +39,7 @@ def _hide(records: str, nodes: int) -> str:
             f"sleep 2; done; ls {d}; chmod 000 {d} && echo HPCB_HIDDEN")
 
 
-async def SCRIPT(ops) -> str:
+async def SCRIPT(ops: ScriptOps) -> str:
     await sc.connect(ops)
     op = await sc.open_confirmed(ops, COORD, **TERMS)
     if op.get("phase") != "open":

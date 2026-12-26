@@ -738,7 +738,7 @@ async def listing(ops, agent: str) -> dict:
     return await as_agent(ops, agent, "run_shell", shape="login", command=LISTING)
 
 
-async def on_node(ops, agent: str, handle: str, command: str, **kw: Any) -> dict:
+async def on_node(ops, agent: str, handle: str | None, command: str, **kw: Any) -> dict:
     return await as_agent(ops, agent, "run_shell", command=command, node=handle, **kw)
 
 

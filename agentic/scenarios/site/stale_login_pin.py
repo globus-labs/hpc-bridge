@@ -34,7 +34,7 @@ import os
 
 from agentic.harness.checks.byo_script import PROPOSED, UP, brief, login_pin, proposal_details, until_settled
 from agentic.harness.checks.invariants import Result, Trace
-from agentic.harness.spec import script_scenario
+from agentic.harness.spec import ScriptOps, script_scenario
 from agentic.harness.world.cluster_ops import stop_here_cmd, stop_outcome
 from agentic.harness.world.node_actions import NodeActions
 
@@ -46,7 +46,7 @@ OFFLINE_WAIT_S = 20.0          # after the clean stop: the service has the endpo
 _REACHED = (UP, "provisioning")
 
 
-async def SCRIPT(ops) -> str:   # the script operator runs it (harness/operators/script_runner.py)
+async def SCRIPT(ops: ScriptOps) -> str:   # the script operator runs it (harness/operators/script_runner.py)
     fid = ops.facility
     r = await ops.call("connect_facility", facility=fid, ssh_host=ALIAS)
     if r.get("phase") != PROPOSED:

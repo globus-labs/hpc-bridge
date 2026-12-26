@@ -17,7 +17,7 @@ from __future__ import annotations
 import time
 
 from agentic.harness.checks import batch_checks as bc
-from agentic.harness.spec import script_scenario
+from agentic.harness.spec import ScriptOps, script_scenario
 
 MAPPED_USER = "hpcbmep"
 
@@ -29,7 +29,7 @@ ROWS = [{"n": i} for i in range(N_ROWS)]
 DRAIN_WAIT_S = 300.0
 
 
-async def SCRIPT(ops) -> str:
+async def SCRIPT(ops: ScriptOps) -> str:
     r = await ops.call("connect_facility", facility=ops.facility)
     if r.get("phase") in ("failed", "unsupported") or r.get("is_error"):
         ops.abort(f"the MEP attach failed: {r.get('phase')!r} {r.get('notice') or r.get('text')!r}")

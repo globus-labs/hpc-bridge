@@ -27,7 +27,7 @@ from __future__ import annotations
 from agentic.harness.checks import batch_checks as bc
 from agentic.harness.checks import sizing_checks as sc
 from agentic.harness.checks.invariants import Result, Trace
-from agentic.harness.spec import script_scenario
+from agentic.harness.spec import ScriptOps, script_scenario
 
 PARTITION, ACCOUNT = "gpu", "hpcb-gpu"
 N_ROWS = 4
@@ -38,7 +38,7 @@ ROWS = [{"n": i} for i in range(N_ROWS)]
 SIZE = {"cores": CORES, "gpus": GPUS, "memory_gb": MEMORY_GB, "concurrency": CONCURRENCY}
 
 
-async def SCRIPT(ops) -> str:
+async def SCRIPT(ops: ScriptOps) -> str:
     await bc.connect_byo(ops)
     pick = await ops.call("ensure_endpoint_up", shape="compute", partition=PARTITION, account=ACCOUNT)
     if pick.get("status") != "needs_confirmation":
