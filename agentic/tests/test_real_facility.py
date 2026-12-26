@@ -12,6 +12,7 @@ import json
 import os
 import re
 import sqlite3
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -250,6 +251,24 @@ def test_an_open_models_made_up_queue_and_64_nodes_never_reach_the_server(server
     assert list(Path.home().iterdir()) == []
 
 
+@pytest.mark.parametrize("route", ["personal", "facility"])
+def test_the_servers_environment_is_the_runs_own(site, monkeypatch, route):
+    """Each line keeps the server off something of the maintainer's: a state folder, a sign-in, stewards, an endpoint."""
+    run, own = site.go(route=route), site.folder
+    monkeypatch.setenv("SSH_AUTH_SOCK", "/made/up/agent")
+    env = {"PYTHONPATH": f"{real_facility.REPO / 'src'}{os.pathsep}{real_facility.REPO}", "PYTHONSAFEPATH": "1",
+           "HPC_BRIDGE_STATE_DIR": str(own / "state"), "CLAUDE_PLUGIN_DATA": str(own / "plugin-data"),
+           "HPC_BRIDGE_CATALOG_FILE": str(own / "catalog.yaml"), "HPC_BRIDGE_SSH_CONTROL_DIR": str(site.root / "cm"),
+           "HPC_BRIDGE_TEST_GUARD": "1", "HPC_BRIDGE_STEWARDS": "0", "SSH_AUTH_SOCK": "/made/up/agent",
+           **({"HPC_BRIDGE_ENDPOINT_NAME": NAME} if route == "personal" else {})}
+    assert real_facility.server_env(run) == env
+    argv = real_facility.server_argv(run)
+    assert argv[0] == "/usr/bin/env" and {f"{k}={v}" for k, v in env.items()} <= set(argv[:argv.index(sys.executable)])
+    monkeypatch.delenv("SSH_AUTH_SOCK")
+    del env["SSH_AUTH_SOCK"]
+    assert real_facility.server_env(run) == env
+
+
 @pytest.mark.parametrize("operator", real_facility.OPERATORS)
 def test_no_operator_starts_the_server_without_the_guard(site, monkeypatch, operator):
     """Not this checkout's, and not another one either: an older release or a stand-in would run outside the guard."""
@@ -303,6 +322,19 @@ def test_a_command_rides_the_maintainers_open_sign_in(site, monkeypatch):
     assert argv[-3:] == ["--", "made-up-crux", "echo hello"]
     assert {"BatchMode=yes", "ControlMaster=no", f"ControlPath={site.root / 'cm'}/%C", "StrictHostKeyChecking=yes"} <= set(argv)
     assert "-i" not in argv and "/made/up/key" not in argv
+
+
+def test_a_command_on_the_login_node_never_reads_the_terminal(site, monkeypatch):
+    """ssh would take what the maintainer types, a Ctrl-C's confirmation with it."""
+    site.go()
+    given, run = [], subprocess.run
+
+    def watched(argv, **options):
+        given.append(options.get("stdin"))
+        return run(argv, **options)
+
+    monkeypatch.setattr(subprocess, "run", watched)
+    assert setup.ssh_run("cat; echo end") == (0, "end\n") and given == [subprocess.DEVNULL]
 
 
 def test_a_script_reaches_the_login_node_only_when_its_scenario_names_the_facility_target(site, monkeypatch):
