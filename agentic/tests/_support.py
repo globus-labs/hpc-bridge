@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import copy
+import http.server
 import importlib
 import json
 import os
@@ -12,11 +13,13 @@ import re
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 import types
 import uuid
 from pathlib import Path
 from types import SimpleNamespace
+from typing import NamedTuple
 
 import agentic.scenarios
 from agentic.harness.checks import batch_checks as bc
@@ -775,6 +778,65 @@ def _spawn_operator(tmp_path: Path, delay_s: float = 2.5, go: Path | None = None
     while not (pidfile.exists() and pidfile.read_text().strip()) and time.monotonic() - t0 < 10:
         time.sleep(0.05)
     return op, int(pidfile.read_text()), marker
+
+
+# ---- a stand-in ALCF endpoint ----------------------------------------------------------------------------------------
+
+class FakeAlcf(NamedTuple):
+    base_url: str          # what HPCB_ALCF_BASE_URL names
+    requests: list[dict]   # each request it got, in order: {"path", "headers", "body"}, the body parsed
+
+
+def completion(content=None, *, calls=(), finish=None, **message) -> dict:
+    """A chat completion as vLLM writes it. `calls`: (tool name, arguments as text) pairs; `message`: more of its
+    message's fields (reasoning_content=…)."""
+    tool_calls = [{"id": f"call-{n}", "type": "function", "function": {"name": name, "arguments": args}}
+                  for n, (name, args) in enumerate(calls, start=1)]
+    return {"id": "chatcmpl-1", "object": "chat.completion", "model": "stand-in",
+            "choices": [{"index": 0, "finish_reason": finish or ("tool_calls" if tool_calls else "stop"),
+                         "message": {"role": "assistant", "content": content, "tool_calls": tool_calls, **message}}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}}
+
+
+@contextlib.contextmanager
+def fake_alcf(replies):
+    """An OpenAI-compatible server on this machine: a FakeAlcf. Each request takes the next of `replies` (a list, or any
+    iterable): a dict is a chat completion, answered with 200; an `(int status, body)` pair, or `(status, body,
+    headers)`, is sent as it is (a dict body as JSON, else text or bytes); a callable is given the request, as
+    `requests` keeps it, and returns one of those. A request past the last reply is refused with 400."""
+    queue, turn, got = iter(replies), threading.Lock(), []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            request = {"path": self.path, "headers": dict(self.headers), "body": body}
+            with turn:
+                got.append(request)
+                reply = next(queue, (400, {"error": {"message": "fake_alcf: no reply left for this request"}}))
+            if callable(reply):
+                reply = reply(request)
+            status, answer, *more = reply if isinstance(reply, tuple) else (200, reply)
+            data = answer if isinstance(answer, bytes) else (
+                answer if isinstance(answer, str) else json.dumps(answer)).encode()
+            with contextlib.suppress(BrokenPipeError, ConnectionResetError):   # the client's own time limit passed
+                self.send_response(status)
+                for name, value in {"Content-Length": str(len(data)), **(more[0] if more else {})}.items():
+                    self.send_header(name, value)
+                self.end_headers()
+                self.wfile.write(data)
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield FakeAlcf(f"http://127.0.0.1:{server.server_port}/v1", got)
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
 
 
 # ---- a script's own steps -------------------------------------------------------------------------------------------

@@ -1,18 +1,28 @@
-"""Hermetic: the ALCF inference wrapper's config parsing, list-endpoints parsing, and secret hygiene.
-No network, no token — urlopen is stubbed and the vendored auth helper is never called."""
+"""Hermetic: the ALCF inference wrapper's config parsing, list-endpoints parsing, and secret hygiene; `chat` and
+`json_reply` against a stand-in endpoint on this machine (`_support.fake_alcf`). No network, no token: the vendored
+auth helper is never called."""
 from __future__ import annotations
 
+import contextlib
 import io
 import json
+import threading
+import traceback
 from pathlib import Path
 
 import pytest
 
+from agentic.harness import infra
 from agentic.harness.operators import alcf_inference as a
+from agentic.tests._support import completion, fake_alcf
 
 HERE = Path(__file__).resolve().parent
 
 BASE = "https://inference-api.alcf.anl.gov/resource_server/sophia/vllm/v1"
+BEARER = "made-up-bearer-value"
+ASK = [{"role": "user", "content": "which queue?"}]
+JSON_MODE = {"type": "json_object"}
+COLD = (503, {"error": {"message": "the model is online but not ready"}})
 
 
 def test_base_url_requires_config(monkeypatch):
@@ -57,3 +67,234 @@ def test_token_env_is_never_recorded_by_provenance(monkeypatch):
     env = p._safe_env()
     assert "super-secret-bearer-value" not in json.dumps(env)      # value never present
     assert env.get("HPCB_ALCF_MODEL") == "meta-llama/Llama-3.3-70B-Instruct"  # non-secret config IS recorded
+
+
+# ---- one chat completion, from a stand-in endpoint -------------------------------------------------------------------
+
+@pytest.fixture
+def ask(monkeypatch):
+    """`ask(replies)`: the settings name a stand-in endpoint that gives those replies."""
+    with contextlib.ExitStack() as servers:
+        def start(replies, **settings):
+            fake = servers.enter_context(fake_alcf(replies))
+            for name, value in {a.BASE_URL_ENV: fake.base_url, a.TOKEN_ENV: BEARER, a.MODEL_ENV: "org/model",
+                                **settings}.items():
+                monkeypatch.setenv(name, value)
+            return fake
+
+        yield start
+
+
+def test_a_chat_is_one_plain_request_and_only_the_answer_is_content(ask):
+    fake = ask([completion("debug", reasoning_content="the user wants a queue; not the answer")])
+    reply = a.chat(ASK)
+    assert (reply.content, reply.tool_calls, reply.finish_reason) == ("debug", [], "stop")
+    assert reply.usage["total_tokens"] == 15 and reply.raw["id"] == "chatcmpl-1"
+    assert [r["path"] for r in fake.requests] == ["/v1/chat/completions"]
+    assert fake.requests[0]["headers"]["Authorization"] == f"Bearer {BEARER}"
+    # nothing that was not asked for: some servers refuse a null `tools`
+    assert fake.requests[0]["body"] == {"model": "org/model", "messages": ASK, "stream": False, "max_tokens": 4096}
+
+
+def test_what_a_caller_asks_for_reaches_the_endpoint_and_tool_arguments_stay_as_written(ask):
+    tools = [{"type": "function", "function": {"name": "run_shell", "parameters": {}}}]
+    fake = ask([completion(calls=[("run_shell", '{"command": "hostname"'), ("status", "")])])
+    reply = a.chat(ASK, tools=tools, tool_choice="auto", response_format=JSON_MODE, model="org/other", max_tokens=99)
+    assert reply.tool_calls == [a.ToolCallWanted("call-1", "run_shell", '{"command": "hostname"'),
+                                a.ToolCallWanted("call-2", "status", "")]
+    assert reply.content == "" and reply.finish_reason == "tool_calls"
+    assert fake.requests[0]["body"] == {"model": "org/other", "messages": ASK, "stream": False, "max_tokens": 99,
+                                        "tools": tools, "tool_choice": "auto", "response_format": JSON_MODE}
+
+
+def test_no_model_named_is_the_harness_default(ask):
+    fake = ask([completion("ok")], **{a.MODEL_ENV: ""})
+    a.chat(ASK)
+    assert fake.requests[0]["body"]["model"] == "openai/gpt-oss-120b"
+
+
+@pytest.mark.parametrize("content", [None, "", " \n"])
+def test_a_reasoning_model_that_ran_out_of_tokens_is_asked_again_with_more_room(ask, content):
+    fake = ask([completion(content, finish="length", reasoning_content="debug? or batch?"), completion("debug")])
+    assert a.chat(ASK, max_tokens=2048).content == "debug"
+    assert [r["body"]["max_tokens"] for r in fake.requests] == [2048, 4096]
+
+
+def test_a_reasoning_model_that_never_gets_to_an_answer_is_said_not_read_as_one(ask):
+    fake = ask([completion("", finish="length")] * 3)
+    with pytest.raises(a.InferenceRefused, match=r"org/model wrote no answer: it used up 2048 tokens, then 4096"):
+        a.chat(ASK, max_tokens=2048)
+    assert len(fake.requests) == 2
+
+
+def test_an_answer_cut_at_the_limit_or_a_tool_call_is_the_callers_to_judge(ask):
+    fake = ask([completion("debug, becau", finish="length"), completion(calls=[("status", "{}")], finish="length")])
+    assert a.chat(ASK).finish_reason == "length"
+    assert a.chat(ASK).tool_calls[0].name == "status"
+    assert len(fake.requests) == 2
+
+
+def test_a_cold_model_is_waited_for(ask):
+    waits = []
+    fake = ask([COLD, (504, "<html>gateway</html>"), completion("ok")])
+    assert a.chat(ASK, sleep=waits.append).content == "ok"
+    assert waits == [2, 5] and len(fake.requests) == 3
+
+
+@pytest.mark.parametrize("reply,reason", [
+    (COLD, "HTTP 503: .*online but not ready"),
+    ((429, "slow down"), "HTTP 429: slow down"),
+    ((408, ""), "HTTP 408"),
+    ((200, {"error": {"type": "StreamingTimeoutError", "code": 504, "message": "no data"}}),
+     "HTTP 200 with an error: StreamingTimeoutError 504 no data"),
+    ((200, "<html>busy</html>"), "the answer is not a JSON object: '<html>busy"),
+    ((200, {"choices": []}), "the answer has no finish_reason"),
+    ((200, '{"choi', {"Content-Length": "500"}), "the answer was cut off: IncompleteRead"),
+])
+def test_an_endpoint_that_stays_down_is_given_up_within_a_bound(ask, reply, reason):
+    waits = []
+    fake = ask([reply] * 20)
+    with pytest.raises(a.InferenceDown, match=reason + r".* \(asked 7 times over \d+ s\)$") as down:
+        a.chat(ASK, sleep=waits.append)
+    assert waits == list(a.RETRY_WAITS_S) and len(fake.requests) == 7
+    assert sum(waits) <= a.GIVE_UP_AFTER_S and down.value.reason == str(down.value)
+
+
+def test_retry_after_is_honoured_inside_the_bound(ask):
+    waits = []
+    fake = ask([(429, "", {"Retry-After": "40"}), (503, "", {"Retry-After": "1"}),
+                (503, "", {"Retry-After": "Fri, 25 Dec 2026 12:00:00 GMT"}), (429, "", {"Retry-After": "86400"}), (429, "")])
+    with pytest.raises(a.InferenceDown, match="HTTP 429"):
+        a.chat(ASK, sleep=waits.append)
+    assert waits[:3] == [40, 5, 10]
+    assert 0 < waits[3] <= a.GIVE_UP_AFTER_S - 55 and sum(waits) <= a.GIVE_UP_AFTER_S   # a day is not waited out
+    assert len(fake.requests) == 5
+
+
+def test_tries_that_got_no_answer_count_towards_the_bound(ask, monkeypatch):
+    clock = iter(range(0, 100_000, 100))   # each try takes 100 s of this clock
+    monkeypatch.setattr(a, "time", type("Clock", (), {"monotonic": staticmethod(lambda: next(clock))}))
+    fake = ask([COLD] * 9)
+    with pytest.raises(a.InferenceDown, match=r"asked 2 times over 202 s"):
+        a.chat(ASK, sleep=lambda s: None)
+    assert len(fake.requests) == 2
+
+
+def test_an_endpoint_that_does_not_answer_in_time_or_is_not_there_is_down(ask, monkeypatch):
+    monkeypatch.setattr(a, "RETRY_WAITS_S", ())
+    asked_enough = threading.Event()
+    ask([lambda request: asked_enough.wait(30) and completion("late")])
+    with pytest.raises(a.InferenceDown, match=r"^Request timed out: no answer within 1 s$") as late:
+        a.chat(ASK, timeout_s=1)
+    asked_enough.set()
+    assert infra.signature(late.value.reason)
+    with fake_alcf([]) as gone:
+        pass
+    with pytest.raises(a.InferenceDown, match=r"unreachable: .*refused"):
+        a.chat(ASK, endpoint=a.Endpoint(gone.base_url, "org/model", BEARER))
+
+
+def test_the_reasons_of_an_outage_are_ones_infra_knows(ask):
+    for reply in (COLD, (429, ""), (200, {"error": {"code": 504, "type": "StreamingTimeoutError"}})):
+        ask([reply] * 20)
+        with pytest.raises(a.InferenceDown) as down:
+            a.chat(ASK, sleep=lambda s: None)
+        assert infra.signature(down.value.reason), down.value.reason
+
+
+@pytest.mark.parametrize("reply,reason", [
+    ((401, "expired"), "HTTP 401: expired"),
+    ((404, {"error": {"message": "no such model"}}), "HTTP 404: .*no such model"),
+    ((400, {"error": {"message": "bad schema"}}), "HTTP 400: bad schema"),
+    ((500, {"error": {"message": "API request failed with status code: 400. Response text: bad tool message"}}),
+     "HTTP 500 wrapping 400: bad tool message"),
+    ((200, {"error": {"code": 400, "message": "bad schema"}}), "HTTP 200 with an error: 400 bad schema"),
+])
+def test_a_request_that_is_wrong_is_refused_at_once(ask, reply, reason):
+    fake = ask([reply, completion("never asked for")])
+    with pytest.raises(a.InferenceRefused, match=reason) as refused:
+        a.chat(ASK, sleep=lambda s: pytest.fail("waited"))
+    assert len(fake.requests) == 1 and refused.value.reason == str(refused.value)
+
+
+@pytest.mark.parametrize("name", [a.TOKEN_ENV, a.BASE_URL_ENV])
+def test_a_missing_setting_is_refused_by_name_and_no_token_is_minted(ask, monkeypatch, name):
+    monkeypatch.setattr(a, "access_token", lambda: pytest.fail("minted a token"))
+    fake = ask([completion("ok")], **{name: ""})
+    with pytest.raises(a.InferenceRefused, match=f"{name} is unset"):
+        a.chat(ASK)
+    assert fake.requests == []
+
+
+def _told(exc) -> str:
+    """All that a log could hold of an exception: its words, its fields and those of its chain."""
+    chain = []
+    while exc is not None:
+        chain += [str(exc), repr(exc), repr(vars(exc))]
+        exc = exc.__cause__ or exc.__context__
+    return "\n".join(chain)
+
+
+@pytest.mark.parametrize("bearer", [BEARER, "made-up\nbearer", "made-up-…-bearer"])
+def test_the_bearer_is_in_no_reason_no_traceback_and_no_output(ask, monkeypatch, capfd, bearer):
+    # an endpoint that quotes the header back, and a bearer that http.client itself refuses to send (and quotes)
+    def quotes_it(status):
+        return lambda r: (status, {"error": {"code": status, "message": "x" * 120 + r["headers"]["Authorization"]}})
+
+    monkeypatch.setattr(a, "RETRY_WAITS_S", ())
+    for replies in ([quotes_it(s)] * 2 for s in (400, 401, 503, 200)):
+        ask(replies, **{a.TOKEN_ENV: bearer})
+        with pytest.raises((a.InferenceDown, a.InferenceRefused)) as failed:
+            a.chat(ASK)
+        told = _told(failed.value) + "".join(traceback.format_exception(failed.value)) + "".join(capfd.readouterr())
+        assert "made-up" not in told
+    assert "made-up" not in repr(a.endpoint_from_env())
+
+
+# ---- an answer that is one JSON object -------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("text", [
+    '{"action": "reply", "reply": "use {debug}"}',
+    '```json\n{"action": "reply", "reply": "use {debug}"}\n```\nI chose {debug} because it is {}.',
+    'A draft: {"action": "conclude"}. No:\n{"action": "reply", "reply": "use {debug}"}',
+    'The {user} says: {"action": "reply", "reply": "use {debug}"}',
+])
+def test_the_json_object_is_found_in_the_text_round_it(ask, text):
+    fake = ask([completion(text)])
+    assert a.json_reply(ASK) == {"action": "reply", "reply": "use {debug}"}
+    assert [r["body"]["response_format"] for r in fake.requests] == [JSON_MODE]
+
+
+def test_an_open_models_raw_newline_in_a_string_is_read(ask):
+    ask([completion('{"reply": "line one\nline two"}')])
+    assert a.json_reply(ASK) == {"reply": "line one\nline two"}
+
+
+@pytest.mark.parametrize("first", [
+    (400, {"error": {"message": "response_format is not supported"}}),
+    (500, {"error": {"message": "API request failed with status code: 400. Response text: guided decoding"}}),
+    completion("I would say yes."),
+    completion('A draft: {"action": "conclude"}. No, bet', finish="length"),
+])
+def test_without_json_mode_or_a_whole_object_it_is_asked_once_more_in_plain_text(ask, first):
+    fake = ask([first, completion('{"action": "reply"}')])
+    assert a.json_reply(ASK, max_tokens=2048, model="org/other") == {"action": "reply"}
+    assert [r["body"].get("response_format") for r in fake.requests] == [JSON_MODE, None]
+    assert {(r["body"]["model"], r["body"]["max_tokens"]) for r in fake.requests} == {("org/other", 2048)}
+
+
+@pytest.mark.parametrize("text", ["no", "{}", "[1, 2]", '{"action": "reply"', "{" * 5000 + '"a":' * 3])
+def test_no_json_object_is_none(ask, text):
+    ask([completion(text)] * 2)
+    assert a.json_reply(ASK) is None
+
+
+def test_json_mode_is_not_blamed_for_an_outage_or_a_bad_bearer(ask, monkeypatch):
+    monkeypatch.setattr(a, "RETRY_WAITS_S", ())
+    fake = ask([COLD])
+    with pytest.raises(a.InferenceDown):
+        a.json_reply(ASK)
+    assert len(fake.requests) == 1
+    ask([(401, "expired")] * 2)
+    with pytest.raises(a.InferenceRefused, match="HTTP 401: expired"):
+        a.json_reply(ASK)
