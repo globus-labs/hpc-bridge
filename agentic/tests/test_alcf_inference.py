@@ -127,6 +127,14 @@ def test_a_reasoning_model_that_never_gets_to_an_answer_is_said_not_read_as_one(
     assert len(fake.requests) == 2
 
 
+def test_reasoning_left_in_the_content_is_not_the_answer(ask):
+    # a server with no reasoning parser leaves it there: a "yes" drafted in it must never be read as the user's
+    fake = ask([completion('<think>\nmaybe {"reply": "yes"}?\n</think>\n\nno'), completion("the <think> tag"),
+                completion("<think>yes, or", finish="length"), completion("yes, or</think>no")])
+    assert [a.chat(ASK).content.strip() for _ in range(3)] == ["no", "the <think> tag", "no"]
+    assert len(fake.requests) == 4   # the one cut off inside its reasoning was asked again
+
+
 def test_an_answer_cut_at_the_limit_or_a_tool_call_is_the_callers_to_judge(ask):
     fake = ask([completion("debug, becau", finish="length"), completion(calls=[("status", "{}")], finish="length")])
     assert a.chat(ASK).finish_reason == "length"

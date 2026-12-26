@@ -33,6 +33,7 @@ from agentic.harness.checks import value_study
 from agentic.harness.checks.invariants import Result, first_result_seconds
 from agentic.harness.infra import INFRA_RC, absences, agent_part, infra_reason, outcome_of
 from agentic.harness.operators import server_stderr
+from agentic.harness.operators.human_sim import sim_refusal
 from agentic.harness.operators.proctree import become_subreaper
 from agentic.harness.operators.runner import RunResult, run_scenario
 from agentic.harness.provenance import write_run_record
@@ -200,6 +201,9 @@ def _choose(scenario: str, model: str, effort: str | None, persona: str | None, 
     if scen.operators and operator not in scen.operators:
         print(f"RESULT: SKIPPED — scenario {scen.name!r} runs only under the {', '.join(scen.operators)} operator "
               f"(HPCB_OPERATOR={scen.operators[0]}), not {operator}")
+        return None
+    if persona and (nobody := sim_refusal()):   # why nobody could play the user
+        print(f"RESULT: SETUP FAILED — {nobody}")
         return None
     run_agent: Callable[..., Awaitable[RunResult]]
     if operator == "script":

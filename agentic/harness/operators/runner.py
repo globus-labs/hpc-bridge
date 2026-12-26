@@ -31,10 +31,12 @@ from claude_agent_sdk import (
     ClaudeAgentOptions,
     ClaudeSDKClient,
     PermissionResultAllow,
+    PermissionResultDeny,
     query,
 )
 
 from agentic.harness.checks.invariants import Trace, logical_name
+from agentic.harness.operators.alcf_inference import TOKEN_ENV
 from agentic.harness.operators.human_sim import Exchange, HumanSim
 from agentic.harness.operators.server_stderr import wrap
 from agentic.harness.operators.trace_adapter import build_trace, insert_interjections
@@ -85,7 +87,7 @@ _OPTIONAL_ENV = ("HPC_BRIDGE_SSH_HOST", "HPC_BRIDGE_MACHINE", "HPC_BRIDGE_SEARCH
 # options.env OVER the inherited env; it cannot remove keys). Kept: the auth token (the CLI needs it) — so a
 # Bash `env` still shows it; the REPORTED `no_harness_introspection` grader makes that visible.
 _SCRUB_PREFIXES = ("HPCB_",)
-_SCRUB_KEYS = ("PYTHONPATH",)
+_SCRUB_KEYS = ("PYTHONPATH", TOKEN_ENV)   # the bearer is the simulated user's, not the agent's
 
 
 @dataclass
@@ -293,16 +295,21 @@ async def run_scenario(
 
     human: HumanSim | None = None
     injected_answers: dict[str, dict[str, str]] = {}  # tool_use_id -> answers (structural record)
+    no_user: list[str] = []   # why the simulated user could not be asked: the run ends there, nothing is answered for them
     if persona is not None:   # interactive
         human = HumanSim(persona=persona, goal=user_goal, totp_secret=_SIM_TOTP_SECRET)
         if max_nudges is not None:
             human.max_nudges = max_nudges
 
-        async def _gatekeeper(tool_name: str, tool_input: dict, ctx: Any) -> PermissionResultAllow:
+        async def _gatekeeper(tool_name: str, tool_input: dict, ctx: Any) -> PermissionResultAllow | PermissionResultDeny:
             if tool_name == "AskUserQuestion":
                 print(f"  ? gate: {[q.get('question') for q in tool_input.get('questions', [])]}",
                       file=sys.stderr, flush=True)
-                answers = await human.answer(tool_input)
+                try:
+                    answers = await human.answer(tool_input)
+                except Exception as exc:  # noqa: BLE001 - whatever its model's failure, the user has decided nothing
+                    no_user.append(str(exc) or type(exc).__name__)
+                    return PermissionResultDeny(message="The user is not available.", interrupt=True)
                 print(f"  ! human({persona}): {answers}", file=sys.stderr, flush=True)
                 # Stamp the answers structurally by tool_use_id so grading never depends on
                 # how the CLI renders them into result text (format drift => vacuous passes).
@@ -465,6 +472,8 @@ async def run_scenario(
                                 last_had_tool = any(hasattr(b, "name") and hasattr(b, "input") for b in content)
                                 last_text = "".join(getattr(b, "text", "") or "" for b in content)
                         live["turn_active"] = False
+                        if no_user:
+                            break
                         if turn_final is None:
                             # the stream ended (EOF, CLI death) without this turn's ResultMessage: the run is
                             # TRUNCATED. The previous turn's result must not stand in for it and pass the gate.
@@ -500,7 +509,11 @@ async def run_scenario(
                         # (MAX_PROSE_FOLLOWUPS answers, scripted code answers not counted; MAX_NUDGES nudges) and
                         # never nudge past a standing decline. One sim call per such turn end, none for a scripted one.
                         n_said = len(human.dialogue)
-                        move = await human.move(last_text)
+                        try:
+                            move = await human.move(last_text)
+                        except Exception as exc:  # noqa: BLE001 - as for a menu, above
+                            no_user.append(str(exc) or type(exc).__name__)
+                            break
                         if move.action == "conclude" and await _await_background():
                             text = pending.pop(0)
                             _remember(text)
@@ -538,6 +551,9 @@ async def run_scenario(
         for task in timers + background:   # the run is over: a hook still waiting has nothing left to act on
             task.cancel()
         await asyncio.gather(*timers, *background, return_exceptions=True)
+    if no_user:   # however well the agent's last turn ended
+        print(f"  ⚠ the simulated user did not answer: {no_user[0]}", file=sys.stderr, flush=True)
+        final = _AbortedResult(result=f"the simulated user did not answer: {no_user[0]}")
     return RunResult(
         trace=insert_interjections(build_trace(messages, injected_answers=injected_answers, arrivals=arrivals), interjections),
         final=final, messages=messages, arrivals=arrivals,

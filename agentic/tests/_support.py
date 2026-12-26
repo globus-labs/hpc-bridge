@@ -786,6 +786,10 @@ class FakeAlcf(NamedTuple):
     base_url: str          # what HPCB_ALCF_BASE_URL names
     requests: list[dict]   # each request it got, in order: {"path", "headers", "body"}, the body parsed
 
+    def settings(self) -> dict[str, str]:
+        """The environment that names this endpoint, as a jail gets it."""
+        return {"HPCB_ALCF_BASE_URL": self.base_url, "HPCB_ALCF_MODEL": "org/model", "ALCF_INFERENCE_TOKEN": "made-up"}
+
 
 def completion(content=None, *, calls=(), finish=None, **message) -> dict:
     """A chat completion as vLLM writes it. `calls`: (tool name, arguments as text) pairs; `message`: more of its

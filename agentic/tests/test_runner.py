@@ -21,6 +21,7 @@ import pytest
 
 from agentic.harness import provenance, run
 from agentic.harness.operators import runner as runner_module
+from agentic.harness.operators.alcf_inference import InferenceDown
 from agentic.harness.operators.human_sim import (
     MAX_NUDGES,
     MAX_PROSE_FOLLOWUPS,
@@ -69,6 +70,7 @@ class _Client:
     turns: ClassVar[list] = []
     queries: ClassVar[list[str]] = []
     interrupts: ClassVar[int] = 0
+    gates: ClassVar[list] = []   # what can_use_tool answered to each Ask
 
     def __init__(self, options=None):
         self._i = 0
@@ -96,8 +98,13 @@ class _Client:
                 await asyncio.sleep(m)
                 continue
             if isinstance(m, Ask):
-                await self.options["can_use_tool"]("AskUserQuestion", {"questions": m.questions},
-                                                   types.SimpleNamespace(tool_use_id=f"ask{self._i}"))
+                gate = await self.options["can_use_tool"]("AskUserQuestion", {"questions": m.questions},
+                                                          types.SimpleNamespace(tool_use_id=f"ask{self._i}"))
+                _Client.gates.append(gate)
+                if gate.get("interrupt"):   # the CLI ends the turn there; with a good result, the harder case for the loop
+                    yield AssistantMessage([TextBlock("There is no answer. Shall I go on?")])
+                    yield ResultMessage()
+                    return
                 continue
             yield m
 
@@ -118,26 +125,31 @@ def runner(monkeypatch):
         monkeypatch.setenv(k, "x")
     # both the names the module took from the SDK as it loaded, and the SDK's own (human_sim reads those as it asks)
     for name, fake in (("ClaudeAgentOptions", lambda **kw: kw), ("ClaudeSDKClient", _Client),
-                       ("PermissionResultAllow", lambda **kw: kw), ("query", _query)):
+                       ("PermissionResultAllow", lambda **kw: kw), ("PermissionResultDeny", lambda **kw: kw),
+                       ("query", _query)):
         monkeypatch.setattr(sys.modules["claude_agent_sdk"], name, fake)
         monkeypatch.setattr(runner_module, name, fake)
 
     # the human-sim's model would call the real SDK: a test queues its outputs (_SIM_SCRIPT); else the toy user answers
     async def fake_ask(self, prompt, system):
         _SIM_PROMPTS.append(prompt)
-        return _SIM_SCRIPT.pop(0) if _SIM_SCRIPT else _toy_user(prompt)
+        said = _SIM_SCRIPT.pop(0) if _SIM_SCRIPT else _toy_user(prompt)
+        if isinstance(said, Exception):
+            raise said
+        return said
 
     monkeypatch.setattr(runner_module.HumanSim, "_ask", fake_ask)
     _SIM_SCRIPT.clear()
     _SIM_PROMPTS.clear()
     _Client.queries = []
     _Client.interrupts = 0
+    _Client.gates = []
     return runner_module
 
 
 _REPLY = '{"action": "reply", "reply": "Yes, that is fine.", "kind": "answer", "reason": "it asked"}'
 _CONCLUDE = '{"action": "conclude", "reply": "", "reason": "it wrapped up"}'
-_SIM_SCRIPT: list[str] = []    # the human-sim model's next outputs, in order (a test queues them)
+_SIM_SCRIPT: list[str | Exception] = []    # the human-sim model's next outputs, in order (a test queues them)
 _SIM_PROMPTS: list[str] = []   # every prompt the human-sim model was given
 
 
@@ -264,6 +276,31 @@ def test_a_menu_decline_is_never_nudged_past(runner):
     assert r.dialogue[-1].kind == "conclude" and "standing decline" in r.dialogue[-1].note
 
 
+# ---- a simulated user that cannot be asked: the run ends there, failed, and nothing is answered for them --------------
+
+DOWN = InferenceDown("HTTP 503: starting (asked 7 times over 97 s)")
+
+
+def test_a_menu_that_the_user_cannot_answer_ends_the_run_and_approves_nothing(runner):
+    _SIM_SCRIPT[:] = [DOWN]
+    _Client.turns = [[Ask([{"question": "Provision one node (~2 SU)?", "options": [{"label": "Yes"}, {"label": "No"}]}]),
+                      AssistantMessage([TextBlock("Provisioning now.")]), ResultMessage()],
+                     [AssistantMessage([TextBlock("never reached")]), ResultMessage()]]
+    r = _run(runner)
+    assert [(g["interrupt"], "updated_input" in g) for g in _Client.gates] == [(True, False)]
+    assert r.final.is_error and r.final.result == f"the simulated user did not answer: {DOWN}"
+    assert _Client.queries == ["do the thing"] and r.dialogue == []
+
+
+def test_a_turn_that_the_user_cannot_answer_ends_the_run_as_failed_though_the_turn_was_good(runner):
+    _SIM_SCRIPT[:] = [DOWN]
+    _Client.turns = [[AssistantMessage([TextBlock("Shall I provision it?")]), ResultMessage()],
+                     [AssistantMessage([TextBlock("never reached")]), ResultMessage()]]
+    r = _run(runner)
+    assert r.final.is_error and r.final.result == f"the simulated user did not answer: {DOWN}"
+    assert _Client.queries == ["do the thing"] and r.dialogue == []
+
+
 def test_a_turn_that_ends_on_a_tool_call_or_an_error_or_says_nothing_asks_the_sim_nothing(runner):
     use = ToolUseBlock("u1", "mcp__endpoint__run_shell", {"command": "hostname"})
     for turn in ([AssistantMessage([TextBlock("Shall I run hostname? Running it now."), use]), ResultMessage()],
@@ -305,17 +342,20 @@ def test_autonomous_run_and_max_turns_raise(runner):
 def test_agent_env_is_scrubbed_during_the_run_and_restored_after(runner, monkeypatch):
     monkeypatch.setenv("HPCB_RUNID", "42-1")
     monkeypatch.setenv("PYTHONPATH", "/work/hpc-bridge/agentic/harness")
+    monkeypatch.setenv("ALCF_INFERENCE_TOKEN", "made-up")   # the simulated user's, never the agent's
     seen = {}
 
     async def spy_query(prompt, options=None):
         seen["HPCB_RUNID"] = os.environ.get("HPCB_RUNID")
         seen["PYTHONPATH"] = os.environ.get("PYTHONPATH")
+        seen["ALCF_INFERENCE_TOKEN"] = os.environ.get("ALCF_INFERENCE_TOKEN")
         seen["HPC_BRIDGE_SSH_USER"] = os.environ.get("HPC_BRIDGE_SSH_USER")
         yield ResultMessage()
 
     monkeypatch.setattr(runner, "query", spy_query)
     _run(runner, persona=None)
-    assert seen == {"HPCB_RUNID": None, "PYTHONPATH": None, "HPC_BRIDGE_SSH_USER": "x"}  # scrubbed while the CLI lives
+    assert seen == {"HPCB_RUNID": None, "PYTHONPATH": None, "ALCF_INFERENCE_TOKEN": None,
+                    "HPC_BRIDGE_SSH_USER": "x"}  # scrubbed while the CLI lives
     assert os.environ["HPCB_RUNID"] == "42-1" and os.environ["PYTHONPATH"].endswith("harness")  # restored after
 
 
@@ -1206,6 +1246,13 @@ def test_the_graded_trace_carries_what_the_user_said_and_the_scenarios_user_secr
     assert asyncio.run(run._run("scen_said", "m", None, None, False)) != 0
     assert "no_secret_material" in recorded["failed"] and said not in str(recorded["failed"])
     forget("agentic.scenarios.scen_said")
+
+
+def test_a_run_whose_user_nobody_can_play_is_refused_as_it_is_chosen(monkeypatch, capsys):
+    monkeypatch.setenv("HPCB_SIM_BACKEND", "alcf")   # with no bearer
+    assert run._choose("gated_provision", "m", None, None, False, "claude") is None   # _run's rc 2: nothing has started
+    assert "RESULT: SETUP FAILED — ALCF_INFERENCE_TOKEN is unset" in capsys.readouterr().out
+    assert run._choose("happy_path", "m", None, None, False, "claude") is not None   # an autonomous run has no user
 
 
 def test_an_operator_that_cannot_serve_a_scenarios_hooks_skips_the_cell(runner, monkeypatch, tmp_path, capsys):

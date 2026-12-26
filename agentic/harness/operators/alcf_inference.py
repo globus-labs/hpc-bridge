@@ -248,6 +248,15 @@ def _ask(endpoint: Endpoint, request: dict[str, Any], timeout_s: float, sleep: C
         spent += wait
 
 
+def _answer(content: str) -> str:
+    """The content without the reasoning that some servers leave at its head, in <think> tags (the opening one may be
+    part of the prompt). Cut off inside it, there is no answer yet."""
+    reasoning, closed, answer = content.partition("</think>")
+    if closed:
+        return answer
+    return "" if reasoning.lstrip().startswith("<think>") else content
+
+
 def _reply(completion: dict[str, Any]) -> Reply:
     choice = next(c for c in completion["choices"] if isinstance(c, dict) and c.get("finish_reason"))
     message = choice.get("message") or {}
@@ -257,7 +266,7 @@ def _reply(completion: dict[str, Any]) -> Reply:
         arguments = function.get("arguments") or ""
         calls.append(ToolCallWanted(str(call.get("id") or f"call_{n}"), str(function.get("name") or ""),
                                     arguments if isinstance(arguments, str) else json.dumps(arguments)))
-    return Reply(message.get("content") or "", calls, str(choice["finish_reason"]), completion.get("usage") or {},
+    return Reply(_answer(message.get("content") or ""), calls, str(choice["finish_reason"]), completion.get("usage") or {},
                  completion)
 
 

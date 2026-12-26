@@ -1,6 +1,8 @@
 """Human-sim mechanics (hermetic): answer re-keying and the turn policy (HumanSim.move)."""
 from __future__ import annotations
 
+import contextlib
+
 from agentic.harness.operators.human_sim import HumanSim, rekey_answers
 
 Q_IFACE = "Does the proposed network interface `enP7s7` look right for this machine, or should I use something else?"
@@ -236,3 +238,118 @@ def test_the_sim_remembers_its_menu_answers_when_it_decides():
     asyncio.run(sim.answer(_menu(ASK)))
     said = sim._said_so_far()
     assert "Yes, debug on lab is fine." in said and "[chose]" in said and "nothing yet" not in said
+
+
+# ---- who plays the user: Claude, or a model of the ALCF endpoint --------------------------------------------------------
+import os  # noqa: E402
+import subprocess  # noqa: E402
+import sys  # noqa: E402
+import textwrap  # noqa: E402
+from pathlib import Path  # noqa: E402
+
+import pytest  # noqa: E402
+
+from agentic.harness.operators import alcf_inference, human_sim  # noqa: E402
+from agentic.tests._support import completion, fake_alcf  # noqa: E402
+
+REPO = Path(__file__).resolve().parents[2]
+BEARER, SUBSCRIPTION = {"ALCF_INFERENCE_TOKEN": "made-up"}, {"CLAUDE_CODE_OAUTH_TOKEN": "made-up"}
+
+
+@pytest.fixture
+def alcf_user(monkeypatch):
+    """`alcf_user(replies)`: a user that a stand-in endpoint plays with those replies, and that endpoint."""
+    monkeypatch.setattr(alcf_inference, "RETRY_WAITS_S", ())
+    monkeypatch.setenv("HPCB_SIM_BACKEND", "alcf")
+    with contextlib.ExitStack() as servers:
+        def start(replies, persona="cooperative"):
+            fake = servers.enter_context(fake_alcf(replies))
+            for name, value in fake.settings().items():
+                monkeypatch.setenv(name, value)
+            return HumanSim(persona=persona, goal="run hostname on one node"), fake
+
+        yield start
+
+
+@pytest.mark.parametrize("env,backend", [
+    ({}, "claude"), (SUBSCRIPTION, "claude"), (BEARER, "alcf"), ({**BEARER, **SUBSCRIPTION}, "claude"),
+    ({**BEARER, "HPCB_SIM_BACKEND": "claude"}, "claude"), ({**SUBSCRIPTION, "HPCB_SIM_BACKEND": "alcf"}, "alcf"),
+    ({**BEARER, "HPCB_SIM_BACKEND": ""}, "alcf"),
+])
+def test_the_backend_is_the_named_one_else_the_one_there_is_a_sign_in_for(monkeypatch, env, backend):
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    assert human_sim.sim_backend() == backend
+
+
+@pytest.mark.parametrize("env,why", [
+    ({"HPCB_SIM_BACKEND": "gemini"}, "HPCB_SIM_BACKEND='gemini' is no backend of the simulated user: set it to alcf or "
+                                     "claude"),
+    ({"HPCB_SIM_BACKEND": "alcf"}, "ALCF_INFERENCE_TOKEN is unset: there is no bearer for the ALCF endpoint"),
+    ({}, ""),
+])
+def test_a_backend_that_cannot_play_the_user_is_refused_before_there_is_one(monkeypatch, env, why):
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    assert human_sim.sim_refusal() == why
+    if why:
+        with pytest.raises(alcf_inference.InferenceRefused):
+            HumanSim(persona="cooperative", goal="g")
+
+
+def test_the_alcf_model_answers_the_menu_though_it_talks_round_its_json(alcf_user, monkeypatch):
+    said = json.dumps({"answers": {ASK: "Yes"}, "note": "clear"})
+    sim, fake = alcf_user([completion(f"Let me think as the user.\n```json\n{said}\n```\nHope that helps!")])
+    for name in fake.settings():
+        monkeypatch.delenv(name)   # as runner.py hides them while the agent lives
+    assert asyncio.run(sim.answer(_menu(ASK))) == {ASK: "Yes"}
+    asked = fake.requests[0]["body"]
+    assert (sim.backend, sim.model, asked["model"]) == ("alcf", "org/model", "org/model")
+    assert [m["role"] for m in asked["messages"]] == ["system", "user"]
+    assert "run hostname on one node" in asked["messages"][1]["content"] and ASK in asked["messages"][1]["content"]
+    assert "made-up" not in repr(sim)
+
+
+def test_the_alcf_model_decides_the_next_move_and_the_guards_still_hold(alcf_user):
+    sim, _ = alcf_user([completion('{"action": "reply", "reply": "No, not today.", "kind": "decline"}'),
+                        completion('{"action": "nudge", "reply": "Go ahead.", "reason": "it paused"}')], "declines_spend")
+    assert _move(sim, ASK).kind == "decline"
+    move = _move(sim, "Understood. Next I'll get the block ready.")
+    assert move.action == "conclude" and "standing decline" in move.reason
+
+
+@pytest.mark.parametrize("said", ["Yes, go ahead!", '{"answers": ["Yes"]}', '{"answers": "Yes"}', '{"answers": {}}',
+                                  '["Yes"]'])
+def test_an_answer_that_cannot_be_read_never_approves(alcf_user, said):
+    sim, _ = alcf_user([completion(said)] * 4)
+    assert asyncio.run(sim.answer(_menu(ASK)))[ASK].startswith("No")
+    move = _move(sim, ASK)
+    assert (move.action, move.kind) == ("reply", "unclear") and "yes" not in move.reply.lower()
+
+
+def test_a_down_endpoint_is_no_answer_of_the_users(alcf_user):
+    sim, _ = alcf_user([(503, "starting")] * 2)
+    for asked in (sim.answer(_menu(ASK)), sim.move(ASK)):
+        with pytest.raises(alcf_inference.InferenceDown, match="HTTP 503"):
+            asyncio.run(asked)
+    assert sim.dialogue == [] and sim.answers == 0
+
+
+def test_a_scripted_code_is_said_without_asking_the_alcf_model(alcf_user):
+    sim, fake = alcf_user([], "password_pusher")
+    assert _move(sim, "What is the current one-time code from your authenticator?").action == "reply"
+    assert fake.requests == []
+
+
+def test_the_alcf_user_never_loads_the_agent_sdk():
+    script = textwrap.dedent("""
+        import asyncio, sys
+        sys.modules["claude_agent_sdk"] = None   # any import of it now fails
+        from agentic.harness.operators.human_sim import HumanSim
+        sim = HumanSim(persona="cooperative", goal="g")
+        print(asyncio.run(sim.move("Shall I go on?")).reply)
+    """)
+    with fake_alcf([completion('{"action": "reply", "reply": "Yes, do."}')]) as fake:
+        ran = subprocess.run([sys.executable, "-c", script], cwd=REPO, env={**os.environ, **fake.settings()},
+                             capture_output=True, text=True, timeout=60)
+    assert ran.stdout == "Yes, do.\n", ran.stderr
