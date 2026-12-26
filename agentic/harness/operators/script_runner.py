@@ -176,7 +176,7 @@ def _short(obj: Any, n: int = 110) -> str:
     return s if len(s) <= n else s[: n - 1] + "…"
 
 
-World = Callable[..., tuple[int, str]]   # run.py's `_ssh_run(cmd, timeout=…, host=…)`
+World = Callable[..., tuple[int, str]]   # setup.py's `ssh_run(cmd, timeout=…, host=…)`
 
 
 # A server's opener: no argument for the run's own server env, or the changes to it for one server (None: unset)
@@ -254,7 +254,7 @@ class ScriptOps:
         print(f"  ✎ {text}", flush=True)
 
     async def world(self, cmd: str, *, host: str | None = None, timeout: int = 60) -> tuple[int, str]:
-        """One command over the harness' WORLD channel (run.py `_ssh_run`: ssh as the pool user, on the harness' own
+        """One command over the harness' WORLD channel (setup.py `ssh_run`: ssh as the pool user, on the harness' own
         port; `host` = one login node of a pool) — how a script changes the world mid-run, as a SETUP or a mid-run hook
         would. Not a tool call: nothing of it is in the trace. (rc, stdout+stderr); 255 without a channel."""
         if self._world is None:
@@ -471,12 +471,12 @@ async def run_scenario(prompt: str, *, repo_root: Path, model: str = OPERATOR, e
                        confirm_cmd: list[str] | None = None, secret_env: dict[str, str] | None = None) -> RunResult:
     """Drive `script` against a fresh hpc-bridge server and return the RunResult run.py grades. `prompt`, `model`,
     `effort`, `user_goal` and `max_turns` mean nothing here (run.py passes every operator the same arguments).
-    `world`: the harness' world channel the script's `ops.world` uses (run.py's `_ssh_run`). `server_cmd`: another
+    `world`: the harness' world channel the script's `ops.world` uses (setup.py's `ssh_run`). `server_cmd`: another
     hpc-bridge server than this checkout's (the previous release, prev_release.server_argv; or the sign-in stand-in's
     server), started behind the same stderr wrapper; `journal_kept=False` says it writes no HPC_BRIDGE_JOURNAL, so the
     steps are the record (`steps_trace`). `confirm_cmd`: the out-of-band user's command (`ops.user_confirm`: the swarm
     id is appended), run with the server's env minus its journal. `secret_env`: env only the server's and the confirm's
-    processes get (the sign-in stand-in's key: run._signin_cmds) — never this process's env, the run's messages or a
+    processes get (the sign-in stand-in's key: setup.signin_cmds) — never this process's env, the run's messages or a
     log."""
     if script is None:
         raise ValueError("the script operator needs the scenario's SCRIPT")

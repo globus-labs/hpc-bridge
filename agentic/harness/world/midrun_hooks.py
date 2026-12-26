@@ -42,7 +42,7 @@ a tool whose answer carries the field: `when_phase` on the tools that answer a `
 could never fire is refused by `hook_problems`, review of e126f41).
 
 And one or more ACTIONS — what the hook carries:
-- `cmd` — a shell command run on the cluster as the pool user (run.py `_run_hook`; `"on": "each_login"` fans it out).
+- `cmd` — a shell command run on the cluster as the pool user (postchecks.py `run_hook`; `"on": "each_login"` fans it out).
   `expect_any_host` (a substring) makes it report its REAL outcome: the hook fails unless some node printed it.
 - `poll` (with a `cmd`) — a POLLING hook: once its trigger fires, run.py runs the `poll` command on the cluster every
   `every_s` seconds (default 5) until its output matches the regex `until`, then runs the `cmd`; past `poll_timeout_s`
@@ -283,7 +283,7 @@ ANSWER_PHASES: dict[str, tuple[str, ...]] = {
     "run_batch": _BATCH_PHASES, "status": _BATCH_PHASES,
 }
 ENDPOINT_ANSWERS = ("ensure_endpoint_up", "stop_endpoint", "teardown_endpoint")
-WORLD_ACTIONS = ("stop_manager",)   # `world` hooks: the harness builds the command (run.py _run_hook); they count as cmd
+WORLD_ACTIONS = ("stop_manager",)   # `world` hooks: the harness builds the command (postchecks.py `run_hook`); they count as cmd
 DURING_TOOL = "during_tool"   # a need, beside the actions: a trigger only a live view of call STARTS can serve
 
 # What each operator can serve: the actions, and DURING_TOOL for a hook timed from a call's start.
@@ -454,9 +454,9 @@ def unsupported_hook_needs(operator: str, hooks: Iterable[dict] | None) -> set[s
 
 
 def seeded_chain(phases: Any) -> bool:
-    """A chain whose FIRST phase is scripted (`{"script": …}`: run.py `_phase_spec`) — the world before the agent made by
+    """A chain whose FIRST phase is scripted (`{"script": …}`: chain.py `phase_spec`) — the world before the agent made by
     a script, on the plugin the user had before (the returning-user cells). The cell's own operator then runs only
-    fresh one-shot sessions after it, which every CLI operator can (run.py's `_run_chain` runs each phase with the
+    fresh one-shot sessions after it, which every CLI operator can (chain.py's `run_chain` runs each phase with the
     cell's runner); a plain prompt chain stays the Claude operator's, the only one its cells were proven under."""
     if not isinstance(phases, list | tuple) or not phases:
         return False
@@ -498,7 +498,7 @@ def fired_record(hook: dict, outcome: dict | None) -> dict:
     return {**rec, **(outcome or {})}
 
 
-HookRunner = Callable[[dict], Awaitable[dict | None]]   # run.py's `_run_hook`: a hook's action, and its outcome
+HookRunner = Callable[[dict], Awaitable[dict | None]]   # postchecks.py's `run_hook`: a hook's action, and its outcome
 
 
 class HookWatcher:

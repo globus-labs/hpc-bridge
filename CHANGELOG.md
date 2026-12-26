@@ -19,6 +19,12 @@ installed plugin only when that version changes); git tags mark releases.
 - **`agentic/` is a Python package** (the second step). The harness is in `agentic/harness/{operators,world,checks}` and
   its tests are in `agentic/tests`: run them with `python -m pytest agentic/tests` from the checkout's root. Harness tools
   run as modules, e.g. `python -m agentic.harness.regrade`. A test refuses a `sys.path` entry into `agentic/`.
+- **`run.py` is a quarter of its size, and a scenario's settings are checked** (the third step). `harness/spec.py` reads a
+  scenario into one typed record, and a setting it does not know stops the run and is named. What happens round a cell
+  is in `harness/world/{setup,chain,postchecks,teardown}.py`, and the grading of a trace in `harness/grading.py`.
+- The graders and scripts lost the path they took when a server had no `run_batch`, `submit_job` or campaigns. Without
+  `HPC_BRIDGE_REACH=1`, a script that needs one of them now stops and says so.
+- `topology_roundtrip` checks a recorded login pin again. Its check had passed without looking at the pin since #244.
 
 ## 0.2.0 — 2026-12-25 — compute over SSH runs as hpc-bridge's own batch jobs; several facilities in one session; one queue and one spend record
 

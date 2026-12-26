@@ -102,7 +102,7 @@ class RunResult:
     hooks_fired: list[dict] | None = None    # chaos: the MIDRUN_HOOKS that fired (tool, nth, call index, rc, output)
     interjections: list[dict] | None = None  # `interject` hooks: what the USER said mid-run, and after which call (stamped into the trace)
     arrivals: list[float | None] | None = None  # parallel to `messages`: seconds since the session started (turn latency; bundle `__t__`)
-    chain_failure: str | None = None  # a chain stopped on its premise or interphase (run.py `_run_chain`): SETUP FAILED
+    chain_failure: str | None = None  # a chain stopped on its premise or interphase (chain.py `run_chain`): SETUP FAILED
     started_at: float | None = None   # wall clock (epoch) when the agent session started — `arrivals` count from it
     ended_at: float | None = None     # wall clock when the session ended (the value study's metrics window)
 
