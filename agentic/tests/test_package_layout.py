@@ -7,6 +7,7 @@ import ast
 import contextlib
 import os
 import re
+import shutil
 import subprocess
 from collections.abc import Iterator
 from pathlib import Path
@@ -151,7 +152,9 @@ def test_a_file_that_is_read_is_never_run(tmp_path):
     assert not ran.exists()
 
 
-def test_no_test_here_finds_a_real_ssh():
+def test_no_test_here_finds_a_real_ssh_or_browser():
     """conftest.py puts one that refuses first on PATH, for the tests and for every program they start."""
     ran = subprocess.run(["ssh", "-G", "login"], capture_output=True, text=True)
     assert ran.returncode == 255 and not ran.stdout and "the harness tests have no real ssh" in ran.stderr
+    refusing = os.path.dirname(shutil.which("ssh") or "")
+    assert {os.path.dirname(shutil.which(name) or "") for name in ("scp", "sftp", "osascript", "open", "xdg-open")} == {refusing}

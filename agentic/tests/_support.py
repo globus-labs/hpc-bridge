@@ -58,7 +58,8 @@ def add_scenarios(monkeypatch, folder: Path) -> None:
 
 _STUB_SERVER = '''#!{python}
 """A stand-in for the hpc-bridge server, over real MCP stdio: answers.json beside it has each tool's answers, in order (the
-last one repeats). It keeps the journal the real server keeps, and calls.jsonl beside it is what reached it."""
+last one repeats). It keeps the journal the real server keeps. Beside it, calls.jsonl is what reached it, and env.json the
+names in its environment (never their values)."""
 import json, os, time
 from pathlib import Path
 
@@ -69,6 +70,7 @@ from mcp.server.stdio import stdio_server
 
 HERE = Path(__file__).resolve().parent
 ANSWERS = json.loads((HERE / "answers.json").read_text())
+(HERE / "env.json").write_text(json.dumps(sorted(os.environ)))
 server = Server("endpoint", instructions="stub server")
 seen = []
 
@@ -128,6 +130,11 @@ def stub_calls(program: Path) -> list[dict]:
     """What reached the stub server, in order."""
     log = program.with_name("calls.jsonl")
     return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+
+
+def stub_env(program: Path) -> set[str]:
+    """The names in the environment that the stub server was started with."""
+    return set(json.loads(program.with_name("env.json").read_text()))
 
 
 _RUN_WITHOUT_SDK = '''

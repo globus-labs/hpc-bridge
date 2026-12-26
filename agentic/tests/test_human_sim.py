@@ -318,7 +318,9 @@ def test_the_alcf_model_decides_the_next_move_and_the_guards_still_hold(alcf_use
     assert move.action == "conclude" and "standing decline" in move.reason
 
 
-@pytest.mark.parametrize("said", ["Yes, go ahead!", '{"answers": ["Yes"]}', '{"answers": "Yes"}', '{"answers": {}}',
+@pytest.mark.parametrize("said", ["Yes, go ahead!", f'{{"answers": {{"{ASK}": "No"}}}} or, with a budget, '
+                                  f'{{"answers": {{"{ASK}": "Yes, start it"}}, "action": "reply", "reply": "Yes"}}',
+                                  '{"answers": ["Yes"]}', '{"answers": "Yes"}', '{"answers": {}}',
                                   '["Yes"]'])
 def test_an_answer_that_cannot_be_read_never_approves(alcf_user, said):
     sim, _ = alcf_user([completion(said)] * 4)

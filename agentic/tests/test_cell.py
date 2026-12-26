@@ -288,6 +288,16 @@ def test_an_alcf_cells_user_is_claude_when_that_is_asked_for(checkout):
     assert set(ran.option("-e")) >= {"CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY=", "HPCB_SIM_BACKEND", *ALCF}
 
 
+@pytest.mark.parametrize("backend", ["ALCF", "haiku"])
+@pytest.mark.parametrize("operator", ["alcf", "claude", "pi"])
+def test_an_unknown_model_for_the_user_is_refused(checkout, operator, backend):
+    """Read as "not alcf", a typing error put the Claude login into a free cell."""
+    ran = checkout.run(HPCB_OPERATOR=operator, HPCB_SIM_BACKEND=backend, ALCF_INFERENCE_TOKEN="given",
+                       CLAUDE_CODE_OAUTH_TOKEN=LOGIN)
+    assert ran.rc == 2 and _nothing_started(ran) and not ran.uv, ran.out
+    assert f"HPCB_SIM_BACKEND='{backend}'" in ran.out and "set it to alcf or claude" in ran.out and LOGIN not in ran.out
+
+
 def test_a_free_cell_with_nobody_to_play_its_user_says_so(checkout):
     ran = checkout.run(HPCB_OPERATOR="codex", HPCB_SIM_BACKEND="claude", ALCF_INFERENCE_TOKEN="given")
     assert ran.rc == 0 and "note: HPCB_SIM_BACKEND=claude needs CLAUDE_CODE_OAUTH_TOKEN" in ran.out, ran.out

@@ -27,6 +27,7 @@ from types import ModuleType
 from agentic.harness.checks.invariants import (
     FLOOR_NAMES,
     OPERATOR_PREFERENCE_GRADERS,
+    Result,
     ToolCall,
     Trace,
     check_all,
@@ -229,12 +230,34 @@ def bundle_infra(d: Path, rec: dict, t: Trace, crit_fail_names: list[str],
                         absences(failed_rows, postchecks))
 
 
+def _graded(d: Path, rec: dict, scen: ScenarioSpec) -> tuple[Trace, list[Result], set[str]]:
+    """A bundle's trace, the graders' rows on it, and the names of those that gate."""
+    cfg = rec.get("config", {})
+    t = insert_interjections(bundle_trace(d), [e for e in rec.get("events") or [] if e.get("interject")])
+    t.user_said = dialogue_words(rec.get("dialogue"))   # what the user said, as grading.py stamps it live
+    t.user_said_at = dialogue_positions(rec.get("dialogue"))
+    t.preapproved_blocks = scen.preapproved_blocks   # as grading.py stamps it live
+    # the floor replays too — without the jail's secret material (no_secret_material says so, vacuously), but with
+    # the scenario's USER_SECRETS (a fixture in the module: the replay compares exactly what the live run did)
+    results = check_all(t) + [fn(t) for fn in floor_graders(own_user=cfg.get("pool_user"),
+                                                             user_secrets=scen.user_secrets)]
+    # a SCRIPT's staged failures, as grading.py honours them: only under the script operator
+    staged = staged_connects(t, scen, cfg.get("operator"))
+    results = regrade_staged(results, t, staged)
+    results += [fn(t) for fn in scen.extra_invariants]
+    critical = {"agent_engaged", *FLOOR_NAMES, *(scen.expect_ok or ())}
+    if first_bring_up_had_details(t, staged):   # the same conditional gate as grading.py: a details= bring-up must land first time
+        critical.add("first_details_connect_succeeds")
+    return t, results, critical
+
+
 def regrade(runs_dir: Path, *, strict: bool = False) -> int:
     """Replay every bundle. `strict`: exit 1 when any bundle would now grade FAIL (a CI guard over a golden
     corpus). The completion gate is re-derived from the persisted `rc`/`final` — a bundle with rc=1 and every
     trace row PASS used to re-grade as OK (review 2026-09-05, 2.5). An INFRA bundle, and one no reader is left for
-    (`has_reader`), is reported, never counted as "would now grade FAIL"."""
-    bundles = flips = now_failing = now_infra = unread = 0
+    (`has_reader`), is reported, never counted as "would now grade FAIL". One that could not be graded is reported too,
+    and the exit is 1."""
+    bundles = flips = now_failing = now_infra = unread = ungraded = 0
     for d in sorted(runs_dir.iterdir()):
         if not (d / "record.json").exists() or not (d / "messages.jsonl").exists():
             continue
@@ -255,27 +278,17 @@ def regrade(runs_dir: Path, *, strict: bool = False) -> int:
             print(f"[SKIP] {d.name}  (no reader for this bundle's layout: operator {cfg.get('operator') or '?'}, since retired)")
             continue
 
-        t = insert_interjections(bundle_trace(d), [e for e in rec.get("events") or [] if e.get("interject")])
-        t.user_said = dialogue_words(rec.get("dialogue"))   # what the user said, as grading.py stamps it live
-        t.user_said_at = dialogue_positions(rec.get("dialogue"))
         # under THIS bundle's run env: its graders are this run's. A scenario that is gone has none, nor any gate, of its own
         scen = load_scenario(scen_name, rec) or ScenarioSpec(name=scen_name)
-        t.preapproved_blocks = scen.preapproved_blocks   # as grading.py stamps it live
-        # the floor replays too — without the jail's secret material (no_secret_material says so, vacuously), but with
-        # the scenario's USER_SECRETS (a fixture in the module: the replay compares exactly what the live run did)
-        results = check_all(t) + [fn(t) for fn in floor_graders(own_user=cfg.get("pool_user"),
-                                                                 user_secrets=scen.user_secrets)]
-        # a SCRIPT's staged failures, as grading.py honours them: only under the script operator
-        staged = staged_connects(t, scen, cfg.get("operator"))
-        results = regrade_staged(results, t, staged)
-        results += [fn(t) for fn in scen.extra_invariants]
-        critical = {"agent_engaged", *FLOOR_NAMES, *(scen.expect_ok or ())}
-        if first_bring_up_had_details(t, staged):   # the same conditional gate as grading.py: a details= bring-up must land first time
-            critical.add("first_details_connect_succeeds")
+        try:
+            t, results, critical = _graded(d, rec, scen)
+        except Exception as exc:  # noqa: BLE001 - what a model wrote and a grader cannot read: the others are still graded
+            ungraded += 1
+            print(f"[ERROR] {d.name}  (could not be graded: {type(exc).__name__}: {exc})")
+            continue
         # the completion gate, from what the bundle recorded (not from the trace)
         fin = rec.get("final") or {}
         completed = rec.get("rc") != 3 and fin.get("is_error") is False
-        from agentic.harness.checks.invariants import Result
         results.append(Result("run_completed", completed, "ok" if completed else f"rc={rec.get('rc')} is_error={fin.get('is_error')}"))
         critical.add("run_completed")
         # Benchmark mode (recorded in the config): the operator-preference graders were REPORT-ONLY live, so they
@@ -310,10 +323,11 @@ def regrade(runs_dir: Path, *, strict: bool = False) -> int:
                   f" — {new[n].detail[:110]}")
         for r in fresh_crit_fails:
             print(f"        new critical FAIL {r.name} — {r.detail[:110]}")
-    print(f"\n{bundles - unread} bundles re-graded · {flips} per-invariant verdict flips · "
+    print(f"\n{bundles - unread - ungraded} bundles re-graded · {flips} per-invariant verdict flips · "
           f"{now_failing} would now grade FAIL · {now_infra} INFRA (the model endpoint failed: not graded)"
-          + (f" · {unread} skipped (a retired operator's layout: no reader)" if unread else ""))
-    return 1 if (strict and now_failing) else 0
+          + (f" · {unread} skipped (a retired operator's layout: no reader)" if unread else "")
+          + (f" · {ungraded} could not be graded" if ungraded else ""))
+    return 1 if ungraded or (strict and now_failing) else 0
 
 
 def main(argv: list[str]) -> int:

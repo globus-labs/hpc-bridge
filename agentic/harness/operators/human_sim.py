@@ -17,7 +17,6 @@ user is gone has to end, and no answer is made up for them.
 """
 from __future__ import annotations
 
-import asyncio
 import json
 import os
 import re
@@ -30,6 +29,7 @@ from agentic.harness.operators.alcf_inference import (
     Endpoint,
     InferenceRefused,
     endpoint_from_env,
+    in_thread,
     json_reply,
 )
 from agentic.harness.world import real_facility
@@ -366,7 +366,7 @@ class HumanSim:
         endpoint does not answer."""
         if self.backend == "alcf":
             messages = [{"role": "system", "content": system}, {"role": "user", "content": prompt}]
-            found = await asyncio.to_thread(json_reply, messages, model=self.model, endpoint=self.endpoint)
+            found = await in_thread(json_reply, messages, model=self.model, endpoint=self.endpoint)
             return json.dumps(found) if found else ""
         from claude_agent_sdk import ClaudeAgentOptions, query
 
