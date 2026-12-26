@@ -49,7 +49,7 @@ agentic/
                            bundle (redacted, capped), the report-only `harness:server_*` rows
       proctree.py        ← the operator's whole process tree, found and stopped before a teardown
       alcf_probe.py      ← cli/cell.py's check that the ALCF endpoint answers, before a free operator's cell
-      alcf_inference.py  ← the ALCF endpoint: its token, its models
+      alcf_inference.py  ← the ALCF endpoint: its token, its models, and the harness's own questions to it
       inference_auth_token.py ← ALCF's own sign-in script (vendored, unmodified)
     world/               ← the cluster round a cell: what it is, what is changed in it, what is cleaned up
       setup.py           ← before the agent: the harness' ssh channel, SETUP, the server's settings and seeded state
@@ -213,6 +213,13 @@ python -m agentic suite --scenarios happy_path,gated_provision \
 ```
 Every run writes a provenance bundle to `agentic/runs/<runid>-<scenario>/` — start with its
 `transcript.md`. Env knobs per run: `HPCB_MODEL`, `HPCB_EFFORT`, `HPCB_PERSONA`, `HPCB_NO_SKILL`.
+
+**Who plays the simulated user.** A scenario with a persona has a second model answer the agent's questions.
+`HPCB_SIM_BACKEND` says which: `claude` (Haiku, on the subscription) or `alcf` (the `HPCB_ALCF_*` model, free). Unset, it
+is `claude`, or `alcf` when there is an ALCF bearer and no `CLAUDE_CODE_OAUTH_TOKEN`. The value study's judge runs on the
+same backend. A run whose user nobody can play (an unknown backend, no ALCF bearer) is refused before the agent starts:
+`RESULT: SETUP FAILED`, exit 2. A model that stops answering in mid-run ends the run, which counts as not completed; no
+answer is made up for the user, and nothing is approved. The bundle's `human_sim_model` names the model.
 
 **Other harnesses.** `HPCB_OPERATOR=codex|pi|hermes21 python -m agentic run <scenario>` runs the scenario under
 Codex, Pi or Hermes at the versions pinned in the Dockerfile, on the ALCF model (`HPCB_ALCF_*` in `.env`; the token is
@@ -841,7 +848,8 @@ python -m agentic.value_report agentic/runs        # one table per hypothesis: a
 Each cell runs ONE AT A TIME: two cells share three compute nodes, and a block that waited for a core another cell held
 was a queue wait the arm did not cause (the pilot's T1-B smoke). A cell's metrics (`record.json` → `metrics.value`) come
 from: the dialogue and the trace (H1, H7), the SDK's result (tokens), check.py's own run log (H2), the scheduler's
-record as the admin sees it (H3, H4, H6), an LLM judge reading the final report beside that record (H9), and the HOST
+record as the admin sees it (H3, H4, H6), an LLM judge reading the final report beside that record (H9; on the simulated
+user's backend, and `judge.backend` and `judge.model` say which one judged), and the HOST
 collector (`value_collect.py`, started by cli/cell.py for `VALUE_COLLECT = True`): the login nodes' processes (F1, H6),
 sshd's own log (F2) and a WRAPPER SCRIPT in front of every Slurm client command on every node, which logs each call
 with its sshd port — the harness' own calls on :2200 are left out — and a submit's exit status and error (F3, H3). The
