@@ -14,17 +14,15 @@ import time
 from collections import Counter
 from collections.abc import Awaitable, Callable, Iterable, Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from agentic.harness.checks.invariants import Result, Trace, result_json
+from agentic.harness.operators.result import RunResult
 from agentic.harness.spec import ScenarioSpec
 from agentic.harness.world import setup
 from agentic.harness.world.admin_tap import TAP_ENV, TapReader
 from agentic.harness.world.cluster_ops import stop_here_cmd, stop_outcome
 from agentic.harness.world.midrun_hooks import hook_label, hook_text
-
-if TYPE_CHECKING:   # the agent SDK that runner.py imports is only in the jail's image
-    from agentic.harness.operators.runner import RunResult
 
 
 # Applied to every scenario. Keys on the job's NAME (`hpcb-job-*`, hpc-bridge's own; `parsl.*`, a Globus Compute

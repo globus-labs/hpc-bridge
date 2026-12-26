@@ -21,7 +21,7 @@ from agentic.harness.checks.invariants import (
     staged_connects,
 )
 from agentic.harness.operators import server_stderr
-from agentic.harness.operators.runner import RunResult
+from agentic.harness.operators.result import RunResult
 from agentic.harness.spec import ScenarioSpec
 from agentic.harness.world import chain, postchecks
 

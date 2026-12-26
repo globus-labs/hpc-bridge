@@ -23,7 +23,6 @@ import os
 import sys
 import time
 from collections.abc import Iterator
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -34,8 +33,9 @@ from claude_agent_sdk import (
     query,
 )
 
-from agentic.harness.checks.invariants import Trace, logical_name
+from agentic.harness.checks.invariants import logical_name
 from agentic.harness.operators.human_sim import Exchange, HumanSim
+from agentic.harness.operators.result import RunResult, _AbortedResult, _EndedByHook
 from agentic.harness.operators.server_stderr import wrap
 from agentic.harness.operators.trace_adapter import build_trace, insert_interjections
 
@@ -86,44 +86,6 @@ _OPTIONAL_ENV = ("HPC_BRIDGE_SSH_HOST", "HPC_BRIDGE_MACHINE", "HPC_BRIDGE_SEARCH
 # Bash `env` still shows it; the REPORTED `no_harness_introspection` grader makes that visible.
 _SCRUB_PREFIXES = ("HPCB_",)
 _SCRUB_KEYS = ("PYTHONPATH",)
-
-
-@dataclass
-class RunResult:
-    trace: Trace
-    final: Any            # the SDK ResultMessage (cost, is_error, session_id, ...)
-    messages: list[Any]   # raw messages, kept for the LLM-judge / debugging
-    dialogue: list[Any] | None = None  # interactive mode: the human-sim's Q&A Exchanges
-    prose_followups: int = 0          # interactive: prose questions the sim answered (client.query follow-ups)
-    followups_capped: bool = False    # the run ended because MAX_PROSE_FOLLOWUPS was hit — the agent kept asking
-    nudges: int = 0                   # interactive: mid-task pauses the sim told the operator to carry on from
-    nudges_capped: bool = False       # the nudge budget ran out — the operator kept pausing without finishing (diagnostic)
-    human_sim_model: str | None = None  # interactive: which model played the user (bundle provenance)
-    hooks_fired: list[dict] | None = None    # chaos: the MIDRUN_HOOKS that fired (tool, nth, call index, rc, output)
-    interjections: list[dict] | None = None  # `interject` hooks: what the USER said mid-run, and after which call (stamped into the trace)
-    arrivals: list[float | None] | None = None  # parallel to `messages`: seconds since the session started (turn latency; bundle `__t__`)
-    chain_failure: str | None = None  # a chain stopped on its premise or interphase (chain.py `run_chain`): SETUP FAILED
-    started_at: float | None = None   # wall clock (epoch) when the agent session started — `arrivals` count from it
-    ended_at: float | None = None     # wall clock when the session ended (the value study's metrics window)
-
-
-@dataclass
-class _EndedByHook:
-    """Stand-in `final` when an `interrupt`-only hook ended the run (Esc with nothing said after it): the interrupted
-    turn's error-subtype result is the harness's doing, so the run did complete; graders judge what happened."""
-    result: str
-    is_error: bool = False
-
-
-@dataclass
-class _AbortedResult:
-    """Stand-in `final` when the SDK stream dies mid-run (max_turns / budget / transport error)
-    instead of yielding a ResultMessage. `is_error=True` routes it to run.py's completion gate as a
-    hard FAIL while the PARTIAL trace is still graded + recorded — an overrun must not crash the
-    harness or vanish without evidence. `result` carries the reason (the rate-limit sniff reads it).
-    Downstream reads every ResultMessage attr via getattr(default=None), so absent fields are fine."""
-    result: str
-    is_error: bool = True
 
 
 def _server_env() -> dict[str, str]:

@@ -111,7 +111,7 @@ def sized_run(*, yes_phase=2, said="It would start a block of 3 CPUs and 1.5 GB 
 # ---- the chain machinery ------------------------------------------------------------------------------------------
 
 def _result(trace, said=""):
-    from agentic.harness.operators.runner import RunResult
+    from agentic.harness.operators.result import RunResult
 
     class Final:
         is_error = False

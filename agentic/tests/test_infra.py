@@ -22,7 +22,7 @@ from agentic.harness.infra import (
     signature,
     stream_death,
 )
-from agentic.harness.operators.runner import RunResult
+from agentic.harness.operators.result import RunResult
 from agentic.harness.spec import ScenarioSpec
 from agentic.harness.world import postchecks, setup, teardown
 from agentic.tests._support import add_scenarios, forget
@@ -316,7 +316,7 @@ def test_the_claude_operator_without_an_api_error_stays_failed(monkeypatch, tmp_
     async def fake_run_scenario(prompt, **kw):
         return RunResult(trace=Trace([], []), final=final["v"], messages=[])
 
-    monkeypatch.setattr(run, "run_scenario", fake_run_scenario)
+    monkeypatch.setattr("agentic.harness.operators.runner.run_scenario", fake_run_scenario)
     monkeypatch.setattr(run, "write_run_record", lambda runs_dir, **kw: recorded.update(kw))
     assert asyncio.run(run._run("scen_quiet", "m", None, None, False)) == 1
     assert recorded["result"] == "FAILED" and recorded["infra_reason"] is None

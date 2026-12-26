@@ -11,12 +11,13 @@ import sys
 import time
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from agentic.harness import provenance
 from agentic.harness.checks import own_jobs
 from agentic.harness.checks.invariants import Result, Trace
 from agentic.harness.operators.proctree import stop_tree
+from agentic.harness.operators.result import RunResult
 from agentic.harness.spec import ScenarioSpec
 from agentic.harness.world import postchecks, setup
 from agentic.harness.world.cluster_ops import (
@@ -31,9 +32,6 @@ from agentic.harness.world.cluster_ops import (
     token_store_cleanup_cmd,
     uep_dirs_cleanup_cmd,
 )
-
-if TYPE_CHECKING:   # the agent SDK that runner.py imports is only in the jail's image
-    from agentic.harness.operators.runner import RunResult
 
 
 def cleanup(scen: ScenarioSpec, budget_s: float | None = None) -> None:

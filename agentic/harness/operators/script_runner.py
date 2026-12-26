@@ -58,7 +58,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, NoReturn
+from typing import Any, NoReturn
 
 from agentic.harness.checks.invariants import ToolCall, Trace, result_json
 from agentic.harness.operators.cli_runner import (
@@ -73,6 +73,7 @@ from agentic.harness.operators.cli_runner import (
     build_trace,
     label_servers,
 )
+from agentic.harness.operators.result import RunResult
 from agentic.harness.operators.server_stderr import wrap
 from agentic.harness.spec import ScenarioSpec
 from agentic.harness.world.midrun_hooks import (
@@ -83,9 +84,6 @@ from agentic.harness.world.midrun_hooks import (
     hook_label,
     trigger_text,
 )
-
-if TYPE_CHECKING:
-    from agentic.harness.operators.runner import RunResult
 
 OPERATOR = "script"
 # One tool call: Codex's tool_timeout_sec and Hermes's timeout (cli_runner). hpc-bridge bounds its own waits (the
@@ -482,9 +480,6 @@ async def run_scenario(prompt: str, *, repo_root: Path, model: str = OPERATOR, e
         raise ValueError("the script operator needs the scenario's SCRIPT")
     if persona:   # run.py reports such a cell SKIPPED first; this keeps a direct caller honest too
         raise NotImplementedError("the script operator takes no persona")
-    from agentic.harness.operators.runner import (
-        RunResult,  # jail-only import chain (the Claude Agent SDK), as cli_runner keeps it
-    )
 
     runs = Path.home() / ".hpcb-cli-runs"
     runs.mkdir(parents=True, exist_ok=True)
