@@ -232,6 +232,8 @@ def sign_in(operator: str, env: MutableMapping[str, str]) -> tuple[str, ...]:
     subscription: tuple[str, ...] = ("-e", "CLAUDE_CODE_OAUTH_TOKEN", "-e", "ANTHROPIC_API_KEY=")
     alcf = ("-e", "ALCF_INFERENCE_TOKEN", "-e", "HPCB_ALCF_BASE_URL", "-e", "HPCB_ALCF_MODEL")
     user = env.get("HPCB_SIM_BACKEND", "").strip()
+    if user not in ("", "alcf", "claude"):   # (human_sim.py refuses it too, in a jail that has the logins by then)
+        refuse(f"ERROR: HPCB_SIM_BACKEND={user!r} is no backend of the simulated user: set it to alcf or claude", 2)
     if operator == "script":
         say("operator: script (the scenario's own tool-call SCRIPT) — no model, no auth needed")
         return ()
