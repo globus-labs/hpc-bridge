@@ -1900,15 +1900,23 @@ def _fresh_block(app: AppCtx, shape: str, rt: ShapeRuntime) -> None:
     rt.runner_stale = True
 
 
-def _batch_rows_refusal(app: AppCtx, shape: str, what: str) -> str | None:
-    """A block switch (`what`: the change, said) refused while batch rows are in flight on the compute block, naming
-    them and how to end them, as stop_endpoint is (live_work.in_flight_note): the run_shell task handles do not count
-    them, and the block they are on would go on billing for them beside the new one (review R2-H). None: nothing holds
-    it."""
+def switch_refusal(app: AppCtx, shape: str, rt: ShapeRuntime, what: str) -> str | None:
+    """Why this shape's block cannot be switched for another now (`what`: the change, said), or None: a task is still
+    running on it (the runner swap would cancel it); a command is inside its sync-wait (the swap would orphan it, and
+    its count would vouch for the new block); or batch rows are in flight on the compute block, named with how to end
+    them, as stop_endpoint does (live_work.in_flight_note: the run_shell task handles do not count them, and their block
+    would go on billing for them beside the new one, review R2-H)."""
+    if live := _live_task_handles(app, shape):
+        return (f"can't change {what}: a task is still running (task_id={live[0][0]!r}) on shape {shape!r}. poll_task "
+                "it to completion first (stop_endpoint refuses while it runs).")
+    if rt.inflight:
+        return (f"can't change {what}: a command is still running on shape {shape!r} (inside run_shell's wait). Let it "
+                "return, then change it.")
     if shape != "compute":
         return None
     held = live_work.in_flight_note(app, then="ask for the new block again", paused=False)
     return None if held is None else f"can't change {what}: {held}."
+
 
 def _apply_partition(app: AppCtx, shape: str, rt: ShapeRuntime, partition: str | None) -> str | None:
     """Point this shape's next provision at `partition`, invalidating a stale runner. Returns a
@@ -1926,16 +1934,7 @@ def _apply_partition(app: AppCtx, shape: str, rt: ShapeRuntime, partition: str |
     if rt.user_endpoint_config.get("partition") == partition:
         app.compute_choice["partition"] = partition  # named, though unchanged: the session's choice now (its source)
         return None
-    live = _live_task_handles(app, shape)
-    if live:
-        return (f"can't change partition to {partition!r}: a task is still running "
-                f"(task_id={live[0][0]!r}) on shape {shape!r}. poll_task it to completion first (stop_endpoint "
-                "refuses while it runs).")
-    # a command inside its sync-wait: the swap would orphan it, and its count would vouch for the new block
-    if rt.inflight:
-        return (f"can't change partition to {partition!r}: a command is still running on shape {shape!r} "
-                "(inside run_shell's wait). Let it return, then change it.")
-    if (held := _batch_rows_refusal(app, shape, f"partition to {partition!r}")) is not None:
+    if (held := switch_refusal(app, shape, rt, f"partition to {partition!r}")) is not None:
         return held
     _repoint(app, shape, rt, {"partition": partition})
     return None
@@ -1951,16 +1950,7 @@ def _apply_account(app: AppCtx, shape: str, rt: ShapeRuntime, account: str | Non
     if rt.user_endpoint_config.get("account") == account:
         app.compute_choice["account"] = account  # named, though unchanged: the session's choice now (its source)
         return None
-    live = _live_task_handles(app, shape)
-    if live:
-        return (f"can't change account to {account!r}: a task is still running "
-                f"(task_id={live[0][0]!r}) on shape {shape!r}. poll_task it to completion first (stop_endpoint "
-                "refuses while it runs).")
-    # a command inside its sync-wait: the swap would orphan it, and its count would vouch for the new block
-    if rt.inflight:
-        return (f"can't change account to {account!r}: a command is still running on shape {shape!r} "
-                "(inside run_shell's wait). Let it return, then change it.")
-    if (held := _batch_rows_refusal(app, shape, f"account to {account!r}")) is not None:
+    if (held := switch_refusal(app, shape, rt, f"account to {account!r}")) is not None:
         return held
     _repoint(app, shape, rt, {"account": account})
     return None
@@ -1979,15 +1969,7 @@ def _apply_walltime(app: AppCtx, shape: str, rt: ShapeRuntime, walltime: str | N
     if now == walltime or (now and _parse_hhmmss(now) == _parse_hhmmss(walltime)):
         app.compute_choice["walltime"] = now  # named, though unchanged: the session's choice now (its source)
         return None
-    live = _live_task_handles(app, shape)
-    if live:
-        return (f"can't change walltime to {walltime!r}: a task is still running "
-                f"(task_id={live[0][0]!r}) on shape {shape!r}. poll_task it to completion first (stop_endpoint "
-                "refuses while it runs).")
-    if rt.inflight:
-        return (f"can't change walltime to {walltime!r}: a command is still running on shape {shape!r} "
-                "(inside run_shell's wait). Let it return, then change it.")
-    if (held := _batch_rows_refusal(app, shape, f"walltime to {walltime!r}")) is not None:
+    if (held := switch_refusal(app, shape, rt, f"walltime to {walltime!r}")) is not None:
         return held
     _repoint(app, shape, rt, {"walltime": walltime})
     return None
@@ -2029,14 +2011,7 @@ def _apply_resources(app: AppCtx, shape: str, rt: ShapeRuntime, updates: dict[st
         return None
     what = ", ".join(f"{resources.KEY_ARGS.get(k, k)}={v!r}" for k, v in updates.items()
                      if k in changed and (v is not None or k not in (resources.WHOLE, resources.WORKERS)))
-    live = _live_task_handles(app, shape)
-    if live:
-        return (f"can't change the block's size ({what}): a task is still running (task_id={live[0][0]!r}) on shape "
-                f"{shape!r}. poll_task it to completion first (stop_endpoint refuses while it runs).")
-    if rt.inflight:
-        return (f"can't change the block's size ({what}): a command is still running on shape {shape!r} (inside "
-                "run_shell's wait). Let it return, then change it.")
-    if (held := _batch_rows_refusal(app, shape, f"the block's size ({what})")) is not None:
+    if (held := switch_refusal(app, shape, rt, f"the block's size ({what})")) is not None:
         return held
     app.compute_choice.update({k: v for k, v in chosen.items() if k not in changed})
     _repoint(app, shape, rt, changed)

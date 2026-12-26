@@ -10,6 +10,7 @@ from typing import Any, Literal, ParamSpec, TypeVar
 from . import (
     live_work,
     login_gate,
+    resources,
     sched_channel,
     swarm,
     swarm_nodes,
@@ -46,7 +47,9 @@ from .notices.spend import (
 )
 from .spend_view import with_session_spend, write_clocks
 from .terms import (
+    beyond,
     block_terms,
+    same_block,
 )
 from .warmth import (
     _live_task_handles,
@@ -97,6 +100,8 @@ def _fills_spend(tool: Callable[_P, Awaitable[_R]]) -> Callable[_P, Awaitable[_R
             for note in _behind_notes(app) if outer else []:
                 if note not in (out.notice or ""):
                     out.notice = f"{out.notice} {note}" if out.notice else note
+            if outer and isinstance(agent := getattr(args[0], "agent", None), Agent):
+                note_stated(app, agent, out.block)
             if outer and (woke := warmth.take_wake_note(app)) is not None:   # said once, at the head of the answer
                 out.notice = f"{woke} {out.notice}" if out.notice else woke
         return out
@@ -127,6 +132,20 @@ def _said_landed(app: AppCtx, out: _Noticed) -> _Noticed:
     if asked := login_gate.take_consent_note(app):
         out.notice = f"{out.notice} {asked}" if out.notice else asked
     return out
+
+
+def note_stated(app: AppCtx, agent: Agent, block: BlockTerms | None) -> None:
+    """The terms of a block that an answer states to `agent`'s conversation, kept for the yes that may follow
+    (`FacilityContext.stated_terms`). Called where the tools' answers leave, so only what an agent read counts. While
+    another conversation's block is up, every command of this one is answered with that block's terms: they do not take
+    the place of a bigger one its user is being asked about."""
+    if block is None:
+        return
+    stated, other = app.stated_terms.get(agent.consent), _agent_not_covered(app, DEFAULT_SHAPE, agent)
+    if (stated is not None and other is not None and same_block(block, block_terms(app, other))
+            and not beyond(block, stated, (*resources.SIZE_KEYS, "walltime"))):
+        return
+    app.stated_terms[agent.consent] = block
 
 
 def _set_nothing(st: EndpointStatus) -> EndpointStatus:

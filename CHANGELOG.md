@@ -5,7 +5,19 @@ installed plugin only when that version changes); git tags mark releases.
 
 ## Unreleased
 
+### Spend
+
+- **A yes covers the block it was asked for.** `ensure_endpoint_up(confirm_spend=True)` for a block bigger than the terms
+  last stated in the conversation (more nodes, cores, memory or GPUs, a longer walltime, or a higher cost) now starts
+  nothing, and a block that is up stays up. It answers `needs_confirmation` with the bigger block's own terms, and the
+  next yes starts it. A smaller block, or a first call that names its block where no terms were stated yet, starts as
+  before. The driving-hpc skill tells the agent to get a bigger block's terms first, so the user is asked once.
+
 ### For people who work on hpc-bridge
+
+- **`python -m live.run … | tee log` finishes its work after a Ctrl-C.** The Ctrl-C ends `tee` as well, and the runner then
+  stopped at its next line of output, before it had published the results, printed its summary or set its exit code. The
+  facilities' clean-up ran all the same.
 
 - **`agentic/` is smaller** (the first of seven steps). Removed:
   - the one-off live checks and `registry_reprove.py`, which `live/` replaced: prove a registry entry with

@@ -113,7 +113,10 @@ start, an error of its own: then it stops them as a Ctrl-C would). Each worker s
 hpc-bridge names it, so even a worker that hands back nothing names the job to cancel. A run in the background
 leaves the terminal alone, and so does git (which never prompts: a push that needs you to authenticate fails fast and
 says how to publish later). What finished is written; at the end every warning (an endpoint left on a login node, a
-block that may still bill) is said again in one place. Everything else the runner keeps is under `<root>`
+block that may still bill) is said again in one place. A Ctrl-C also ends the reader of a piped run (`… | tee log`): what
+the runner still writes is then lost, but it finishes, publishes what it did and exits with its own code.
+
+Everything else the runner keeps is under `<root>`
 (`hpcb-live` in your user cache, or `--root` / `HPC_BRIDGE_LIVE_DIR`; never inside `~/.hpc-bridge`): hpc-bridge's
 state, one dir per facility so no two share a session (`HPC_BRIDGE_STATE_DIR=<root>/state/<facility>`), its plugin
 data (`CLAUDE_PLUGIN_DATA`), the `facility-status` worktree, each sweep's results and its raw log (local only: each
