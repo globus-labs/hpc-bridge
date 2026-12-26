@@ -31,6 +31,7 @@ from agentic.tests._support import (
     forget,
     run_without_the_sdk,
     stub_calls,
+    stub_env,
     stub_server,
 )
 
@@ -46,10 +47,12 @@ MENU = ("AskUserQuestion", json.dumps({"questions": [{
 
 @dataclass
 class Played:
-    """A run, what the model was sent (one request body per reply), and what reached the MCP server."""
+    """A run, what the model was sent (one request body per reply), and what reached the MCP server: the calls, and the
+    names in its environment."""
     res: RunResult
     sent: list[dict]
     served: list[dict]
+    server_env: set[str] = field(default_factory=set)
     out: str = ""
     told: list[list[str]] = field(default_factory=list)
 
@@ -60,6 +63,15 @@ class Played:
     def results(self) -> list[str]:
         """What the model was handed back, over the whole run."""
         return [m["content"] for m in self.sent[-1]["messages"] if m["role"] == "tool"]
+
+    @property
+    def system(self) -> str:
+        return self.sent[0]["messages"][0]["content"]
+
+    @property
+    def failed_calls(self) -> list[bool]:
+        """Of each call on the record, whether its result is an error."""
+        return [b.is_error for m in self.res.messages if isinstance(m, alcf_operator.UserMessage) for b in m.content]
 
 
 @pytest.fixture
@@ -73,7 +85,7 @@ def play(tmp_path, monkeypatch):
             for name, value in alcf.settings().items():
                 monkeypatch.setenv(name, value)
             res = asyncio.run(alcf_operator.run_scenario("Run hostname.", repo_root=REPO, server_cmd=[str(server)], **kw))
-        return Played(res, [r["body"] for r in alcf.requests], stub_calls(server))
+        return Played(res, [r["body"] for r in alcf.requests], stub_calls(server), stub_env(server))
     return go
 
 
@@ -120,7 +132,8 @@ def test_the_model_has_the_servers_tools_and_nothing_else_and_its_calls_run_in_o
     assert [m["tool_call_id"] for m in said[3:]] == [c["id"] for c in said[2]["tool_calls"]]
     assert json.loads(said[4]["content"]) == DONE
     final = got.res.final
-    assert (final.is_error, final.result, final.num_turns) == (False, "It ran on node-1.", 2)
+    assert (final.is_error, final.result, final.num_turns, final.stop_reason) == (False, "It ran on node-1.", 2, "stop")
+    assert got.failed_calls == [False, False]
     assert final.usage == {"input_tokens": 20, "output_tokens": 10}
 
 
@@ -128,6 +141,29 @@ def test_the_question_tool_is_there_only_with_a_user(play, user_says):
     user_says(OVER)
     got = play([completion("Hello.")], persona="cooperative")
     assert [t["function"]["name"] for t in got.sent[0]["tools"]] == ["connect_facility", "run_shell", "AskUserQuestion"]
+
+
+def test_the_server_gets_what_the_scenario_sets_and_no_secret(play, user_says, monkeypatch):
+    asked = user_says(OVER)
+    secrets = {"HPCB_SIM_TOTP_SECRET": "JBSWY3DPEHPK3PXP", "SOME_KEY_OF_THE_SHELL": "made-up"}
+    for name, value in secrets.items():
+        monkeypatch.setenv(name, value)
+    got = play([completion("Hello.")], persona="cooperative", extra_env={"HPC_BRIDGE_CANARY_TIMEOUT_S": "7"})
+    assert {"HPC_BRIDGE_CANARY_TIMEOUT_S", "HPC_BRIDGE_USER_DIR"} <= got.server_env
+    assert not got.server_env & {*secrets, "ALCF_INFERENCE_TOKEN"}
+    assert "YOUR AUTHENTICATOR APP" in asked[0]   # the code is the user's to give
+
+
+def test_the_model_is_told_what_the_cell_is_about(play):
+    guides = REPO / "skills" / "driving-hpc"
+    skill, reach = ((guides / name).read_text() for name in ("SKILL.md", "reach.md"))
+    got = play([completion("Hello.")])
+    assert skill in got.system and reach not in got.system and "There is no human" in got.system
+    assert reach in play([completion("Hello.")], extra_env={"HPC_BRIDGE_REACH": "1"}).system
+    assert "answers BETWEEN your turns" in play([completion("Hello.")], user_between_turns=True).system
+    # without the skill, the server leaves its own guidance out too
+    bare = play([completion("Hello.")], ablate_skill=True)
+    assert skill not in bare.system and "HPC_BRIDGE_OMIT_INSTRUCTIONS" in bare.server_env - got.server_env
 
 
 def test_a_call_that_cannot_be_made_is_on_the_trace_and_the_run_goes_on(play):
@@ -148,7 +184,7 @@ def test_a_call_that_cannot_be_made_is_on_the_trace_and_the_run_goes_on(play):
     calls = got.res.trace.calls
     assert got.names == ["Bash", "run_shell", "run_shell", "AskUserQuestion", "run_shell"]
     assert calls[1].input == {"unparsed_arguments": '{"command": "hostname"'}
-    assert [_never_made(c) for c in calls] == [True] * 4 + [False]
+    assert [_never_made(c) for c in calls] == got.failed_calls == [True] * 4 + [False]
     # what the model wrote is not repeated to a server that would parse it
     history = got.sent[1]["messages"][2]["tool_calls"]
     assert [json.loads(c["function"]["arguments"]) for c in history] == [{"command": "ssh login"}, {}, {}, {}]
@@ -164,7 +200,7 @@ def test_a_run_shell_that_was_never_made_is_no_compute_work(play):
 def test_a_tool_that_fails_is_told_to_the_model(play):
     got = play([completion(calls=[RUN]), completion("It failed.")], {"run_shell": ["no such partition"]})
     assert "no such partition" in got.results()[0] and "no such partition" in str(got.res.trace.calls[0].result)
-    assert not got.res.final.is_error
+    assert got.failed_calls == [True] and not got.res.final.is_error
 
 
 # ---- its limits -------------------------------------------------------------------------------------------------------
@@ -293,6 +329,20 @@ def test_an_interjection_between_calls_stops_the_turn_before_the_model_is_asked_
     assert got.sent[1]["messages"][-1] == {"role": "user", "content": "Do not start anything."}
 
 
+def test_words_that_come_once_the_run_is_over_were_not_said(play, user_says):
+    user_says()
+    hook = {"name": "late", "after_tool": "run_shell", "background": True, "cmd": "wait", "interject": "Stop that."}
+
+    async def runner(h):
+        try:
+            await asyncio.sleep(60)
+        except asyncio.CancelledError:   # the run is over; the command had just come to its end
+            return {"rc": 0, "out": ""}
+    got = play([completion(calls=[RUN]), (400, "refused")], persona="cooperative", midrun_hooks=[hook], hook_runner=runner)
+    assert got.names == ["run_shell"] and got.res.interjections == []
+    assert [(h["name"], h["rc"]) for h in got.res.hooks_fired] == [("late", 1)]
+
+
 # ---- outages, and calls that came out as text -------------------------------------------------------------------------
 
 def _infra(got: Played, failed=("agent_engaged", "run_completed")):
@@ -350,6 +400,7 @@ def test_a_run_that_ends_on_no_whole_answer_did_not_complete(play, user_says, re
     for before in ([completion(calls=[RUN])], []):
         got = play([*before, reply], persona="cooperative")
         assert got.res.final.is_error and why in got.res.final.result and asked == []
+        assert got.res.final.stop_reason == reply["choices"][0]["finish_reason"]
         assert _infra(got) is None
 
 
