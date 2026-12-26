@@ -251,11 +251,13 @@ def _scenario_refusals(plan: Plan) -> Iterator[str]:
         yield f"{spec.name} leaves its endpoint running (TEARDOWN)"
     if spec.keep_running:
         yield f"{spec.name} leaves jobs running (KEEP_RUNNING)"
-    if "HPC_BRIDGE_REACH" in spec.extra_env:
+    phases_env = {name for p in spec.phases if isinstance(p, dict) for name in p.get("env") or {}}
+    if "HPC_BRIDGE_REACH" in {*spec.extra_env, *phases_env}:
         yield (f"{spec.name} needs the batch, job, campaign or swarm tools (HPC_BRIDGE_REACH), which a run on a real "
                "facility does not have")
-    if other := sorted(set(spec.extra_env) - SERVER_SETTINGS - {"HPC_BRIDGE_REACH"}):
-        yield f"{spec.name} sets {', '.join(other)} in the server's environment (EXTRA_ENV)"
+    for where, names in (("EXTRA_ENV", set(spec.extra_env)), ("PHASES", phases_env)):
+        if other := sorted(names - SERVER_SETTINGS - {"HPC_BRIDGE_REACH"}):
+            yield f"{spec.name} sets {', '.join(other)} in the server's environment ({where})"
     if any(isinstance(p, dict) and p.get("server", "current") != "current" for p in spec.phases):
         yield f"{spec.name} starts an older hpc-bridge, which would run outside the spend guard (PHASES)"
     if any(check.get("on") == "local" for check in spec.postchecks):

@@ -298,6 +298,9 @@ def test_only_an_operator_known_to_act_through_hpc_bridge_alone_is_let_through(d
     ('TEARDOWN = "leave"\n', "leaves its endpoint running"),
     ('KEEP_RUNNING = ["mine"]\n', "leaves jobs running"),
     ('PHASES = [{"script": SCRIPT, "server": "0.1.39"}, {"script": SCRIPT}]\n', "would run outside the spend guard"),
+    ('PHASES = [{"script": SCRIPT, "env": {"HPC_BRIDGE_USER_DIR": "/x"}}, "go"]\n',
+     "sets HPC_BRIDGE_USER_DIR in the server's environment (PHASES)"),
+    ('PHASES = [{"script": SCRIPT, "env": {"HPC_BRIDGE_REACH": "1"}}]\n', "needs the batch, job, campaign or swarm tools"),
     ('OPERATORS = ["claude"]\n', "is for the operators claude, not script"),
     ('SCRIPT = None\n', "operator script cannot drive a_scenario"),
     ('PERSONA = "cooperative"\n', "operator script cannot drive a_scenario: an interactive persona")])

@@ -296,7 +296,7 @@ class ScriptOps:
         port; `host` = one login node of a pool) — how a script changes the world mid-run, as a SETUP or a mid-run hook
         would. Not a tool call: nothing of it is in the trace. (rc, stdout+stderr); 255 without a channel."""
         if self._world is None:
-            return 255, "no world channel (run.py passes one)"
+            return 255, "no world channel (on a real facility only a scenario whose TARGETS name `facility` has one)"
         print(f"  ⚙ world{f' [{host}]' if host else ''}: {cmd[:100]}", flush=True)
         return await asyncio.to_thread(self._world, cmd, timeout=timeout, host=host)
 

@@ -25,7 +25,7 @@ from agentic.harness.grading import Graded
 from agentic.harness.operators import alcf_inference, alcf_operator, cli_runner, runner, script_runner
 from agentic.harness.operators.result import RunResult
 from agentic.harness.spec import ScenarioSpec
-from agentic.harness.world import facility_teardown, postchecks, real_facility, setup, teardown
+from agentic.harness.world import chain, facility_teardown, postchecks, prev_release, real_facility, setup, teardown
 from agentic.harness.world.spend_guard import Limits
 from agentic.tests._support import completion, fake_alcf, stub_calls, stub_server
 
@@ -303,6 +303,36 @@ def test_a_command_rides_the_maintainers_open_sign_in(site, monkeypatch):
     assert argv[-3:] == ["--", "made-up-crux", "echo hello"]
     assert {"BatchMode=yes", "ControlMaster=no", f"ControlPath={site.root / 'cm'}/%C", "StrictHostKeyChecking=yes"} <= set(argv)
     assert "-i" not in argv and "/made/up/key" not in argv
+
+
+def test_a_script_reaches_the_login_node_only_when_its_scenario_names_the_facility_target(site, monkeypatch):
+    """`ops.world` runs any command over the maintainer's sign-in: the one session's script, and a phase's."""
+    given: list[Any] = []
+
+    async def capture(prompt: str, **options: Any) -> RunResult:
+        given.append(options["world"])
+        return RunResult(trace=Trace([]), final=None, messages=[])
+
+    async def script(ops: Any) -> str:
+        return " ".join(map(str, await ops.world("squeue --me")))
+
+    monkeypatch.setattr(script_runner, "run_scenario", capture)
+    monkeypatch.setattr(prev_release, "server_argv", lambda slot: None)     # an image without it
+    for targets, channel in (((), None), (("fake", "facility"), setup.ssh_run)):
+        scen = ScenarioSpec(name="x", script=script, targets=targets)
+        monkeypatch.setattr(run_py, "load", lambda name, scen=scen: scen)
+        for run, wanted in ((site.go(), channel), (None, setup.ssh_run)):     # a cluster of the harness' own is as before
+            monkeypatch.setattr(real_facility, "RUN", run)
+            plan = run_py._choose("x", "", None, None, False, "script")
+            asyncio.run(plan.run_agent("go"))
+            for server in ("current", "previous"):
+                asyncio.run(chain.run_chain([chain.phase_spec({"script": script, "server": server})], scen, model="",
+                                            effort=None, persona=None, user_goal="", no_skill=False, run_agent=capture))
+            assert given == [wanted] * 3, (targets, run)
+            given.clear()
+    ops = script_runner.ScriptOps.__new__(script_runner.ScriptOps)
+    ops._world = None
+    assert "TARGETS name `facility`" in asyncio.run(script(ops)) and site.calls == []
 
 
 def test_a_facility_route_has_no_ssh_at_all(site):

@@ -16,7 +16,7 @@ from typing import Any
 
 from agentic.harness import provenance
 from agentic.harness.spec import ScenarioSpec
-from agentic.harness.world import real_facility, topology
+from agentic.harness.world import real_facility, targets, topology
 from agentic.harness.world.cluster_ops import token_store_cleanup_cmd
 
 
@@ -146,6 +146,12 @@ def ssh_run(remote: str, *, timeout: int = 60, host: str | None = None) -> tuple
         return r.returncode, r.stdout + r.stderr
     except Exception as exc:  # noqa: BLE001 - callers decide how a transport error grades
         return 255, f"{type(exc).__name__}: {exc}"
+
+
+def script_world(scen: ScenarioSpec) -> Callable[..., tuple[int, str]] | None:
+    """What a SCRIPT's `ops.world` runs its commands by, or None. On a real facility that is the maintainer's own
+    sign-in, so only a scenario whose TARGETS name `facility` has it, as with its other commands (cli/facility_plan)."""
+    return ssh_run if real_facility.RUN is None or targets.FACILITY in scen.targets else None
 
 
 def _ssh_facility(run: real_facility.FacilityRun, remote: str, *, timeout: int, node: str | None) -> tuple[int, str]:

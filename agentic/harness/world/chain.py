@@ -151,7 +151,8 @@ def phase_server_row(messages: list | None) -> Result | None:
     return Result("harness:phase_server", all(r.get("ok") for r in rows), said + f" — this checkout: {rows[0].get('current')}")
 
 
-async def _script_phase(spec: dict, *, facility: str, ssh_host: str, extra_env: dict | None) -> RunResult:
+async def _script_phase(spec: dict, *, facility: str, ssh_host: str, extra_env: dict | None,
+                        world: Callable[..., tuple[int, str]] | None) -> RunResult:
     """A scripted phase of a chain (`phase_spec`): its script against a fresh server — this checkout's, or an older
     release's (prev_release.server_argv: `previous` or a pinned version), which keeps no journal (its steps are the
     record). Its head row says which server it was (`server_release`)."""
@@ -172,7 +173,7 @@ async def _script_phase(spec: dict, *, facility: str, ssh_host: str, extra_env: 
                                   "prev_release.py export before the build) — the phase cannot run on it")
             r = await _script_run("", repo_root=provenance.REPO_ROOT, script=_refuse, facility=facility,
                                   ssh_host=ssh_host,
-                                  world=setup.ssh_run, extra_env=env)
+                                  world=world, extra_env=env)
             if r.messages:
                 r.messages[0]["server_release"] = server_release(slot)
             return r
@@ -181,7 +182,7 @@ async def _script_phase(spec: dict, *, facility: str, ssh_host: str, extra_env: 
     print(f"  (server: {slot} = {rel.get('version')}{commit}{': ' + ' '.join(argv) if argv else ''})")
     r = await _script_run("", repo_root=provenance.REPO_ROOT, script=spec["script"], facility=facility,
                           ssh_host=ssh_host,
-                          world=setup.ssh_run, extra_env=env, server_cmd=argv, journal_kept=argv is None)
+                          world=world, extra_env=env, server_cmd=argv, journal_kept=argv is None)
     if r.messages:
         r.messages[0]["server_release"] = rel
     return r
@@ -241,7 +242,7 @@ async def run_chain(phases: list[dict], scen: ScenarioSpec, *, model: str, effor
         composed = None
         if spec.get("script") is not None:
             r = await _script_phase(spec, facility=facility, ssh_host=ssh_host,
-                                    extra_env=setup.scenario_server_env(scen))
+                                    extra_env=setup.scenario_server_env(scen), world=setup.script_world(scen))
         else:
             prompt = spec["prompt"]
             if callable(prompt):   # a follow-up turn: composed from the conversation so far

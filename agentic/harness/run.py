@@ -225,7 +225,7 @@ def _choose(scenario: str, model: str, effort: str | None, persona: str | None, 
             print(f"RESULT: SETUP FAILED — {why}")
             return None
         run_agent = functools.partial(_script_run, script=scen.script, facility=facility,
-                                      ssh_host=ssh_host, world=setup.ssh_run, **setup.signin_cmds(scen))
+                                      ssh_host=ssh_host, world=setup.script_world(scen), **setup.signin_cmds(scen))
         model = "script"
     elif operator == "alcf":
         # An open model with hpc-bridge's tools and nothing else, driven by the harness itself (alcf_operator)
