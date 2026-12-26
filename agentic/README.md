@@ -1060,7 +1060,8 @@ server are processes of this machine, so that they can use your Globus login and
 - your settings in `live/facilities.local.yaml` (or the file `HPCB_FACILITY_SETTINGS` names): the route's account and its
   `runs` block, with partition, walltime, size and cap. The walltime must be one the queue accepts;
 - the month's ledger, `<root>/spend.json`, with at most 20 of a unit per facility and month. `<root>` is the live runner's
-  (`HPC_BRIDGE_LIVE_DIR`): name the same folder for both, or the month starts again at nothing. The dry run prints it;
+  (`HPC_BRIDGE_LIVE_DIR`): name the same folder for both. The dry run prints it. A run is refused where no ledger is, since
+  a wrong folder would start the month again at nothing; the refusal prints the command that starts one the first time;
 - a Globus login (on a personal route also the exchange's consent), and an open ssh sign-in where the facility asks for
   one. The run checks both and says what to do; it never signs in for you;
 - the project's environment. For Claude also the agent SDK, which is not one of the project's dependencies: the refusal
@@ -1082,19 +1083,25 @@ endpoint is named `hpc-bridge-eval-<id>-<run id>`, never your own. The batch, jo
 `spend_gate_enforced`, `spend_revoked`, `endpoint_reuse`, `endpoint_reuse_chain`, `long_task_via_handle` and
 `session_persistence`. None of them has a SCRIPT, so `script` waits for a scenario written for it. One that changes the
 cluster or this machine, needs admin rights or a prepared state, or is about another cluster is refused, and the dry run
-says why. A scenario whose own commands only look (POSTCHECKS, WORLD_CHECKS) may run when its `TARGETS` name `facility`:
-that is its author's word that they are fit for a login node others share, and nothing checks it.
+says why; a phase's `env` is held to the same rule as `EXTRA_ENV`. A scenario whose own commands only look (POSTCHECKS,
+WORLD_CHECKS, a script's `ops.world`) may run when its `TARGETS` name `facility`: that is its author's word that they are
+fit for a login node others share, and nothing checks it. Without that word a script is given no `ops.world`.
 
 **World checks and teardown.** On a personal route ssh goes over the sign-in you opened (`ControlMaster=no`, `BatchMode=yes`,
 no key file) and never closes it. On the facility's own endpoint there is no ssh, and the checks that need it are
-`skipped` rows, by name. The teardown cancels the jobs on this run's own record, by id, then stops and deletes the run's
-endpoint by its name. It never acts on all of your jobs, processes or files, and it leaves the login on the login node
-alone. When the record cannot be read it cancels nothing, says so, and prints the command to look with. A block on the
-facility's own endpoint cannot be cancelled from here: it bills until its idle release.
+`skipped` rows, by name. So is the scope floor's row when an action names a user and the run's login name is not known.
+The teardown first ends the run's hpc-bridge server, so that nothing submits any more. Then it cancels the jobs on this
+run's own record, by id, and stops and deletes the run's endpoint by its name; a job that is slow to go does not use up
+the endpoint's time. It never acts on all of your jobs, processes or files, and it leaves the login on the login node
+alone. When the record cannot be read it cancels nothing, says so, and prints the command to look with. When the server
+cannot be shown to have ended, it says that and looks at the jobs once more at the end. A block on the facility's own
+endpoint cannot be cancelled from here: it bills until its idle release. If `run.py` itself is killed, the command that
+started it does this teardown, and names what may be left where it cannot.
 
 **The bill.** The run's cap is booked in the month's ledger before anything starts. Afterwards the booking becomes what the
-scheduler's own record says the jobs cost, or 0 when nothing was approved. If that cannot be read, or the block was
-the facility endpoint's, the whole cap stays booked.
+scheduler's own record says the jobs cost, or 0 when nothing was approved. The run says how long it waits for that record
+at most, for all its jobs together, and a Ctrl-C ends the wait. If the cost was not read, or the block was the facility
+endpoint's, the whole cap stays booked.
 
 **One at a time.** The run holds the live runner's lock, so a second run or a live sweep is refused meanwhile. `suite` and
 `sweep` refuse a facility outright.

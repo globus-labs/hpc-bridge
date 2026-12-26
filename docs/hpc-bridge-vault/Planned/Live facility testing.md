@@ -640,11 +640,14 @@ and publishes once; the hand-over files are removed.
 scenario at a time, by hand. It is `agentic/`'s, but the money and the sign-ins are this runner's, by import: the settings
 (`manifest.load_local`), the month (`runs.Ledger`, `MONTHLY_CAP`), the lock (`run.take_lock`: a sweep and a scenario never run
 together), the isolation (`run.isolate`), the login check (`run.globus_state`) and the shared ssh folder (`signin`). An entry in
-the ledger says `agentic-<run id>` as its sweep.
+the ledger says `agentic-<run id>` as its sweep. A sweep starts a ledger where there is none; a scenario refuses to, because
+a wrong folder would give it a new, empty month and a lock of its own.
 
 A model is less predictable than the runner's own steps, so three things are stricter. Its server runs behind a guard that
 refuses a spend outside the settings. The model has hpc-bridge's tools and no shell, because there is no container
 round it. And its catalog holds one facility, whose personal endpoint is the run's own, `hpc-bridge-eval-<id>-<run id>`.
+The teardown ends that server before it cancels anything, and the process that books the cost does the teardown itself
+when the run was killed (the run leaves a `torn-down` file in its folder when it did its own).
 Its results are bundles in `agentic/runs/`: they never touch the badges. How to use it, and what it refuses, is in
 `agentic/README.md`, "A real facility". It has not run on a real facility yet.
 
