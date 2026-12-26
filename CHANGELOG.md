@@ -43,6 +43,11 @@ installed plugin only when that version changes); git tags mark releases.
   <scenario>`, on your own machine, with the live runner's settings, monthly ledger and lock. `--dry-run` shows the plan and
   reaches nothing. Only operators that act through hpc-bridge's tools alone may drive it, and the teardown removes only
   what the run made. It has not run on a real facility yet.
+- The suite's clean-up after a cell that did not end also cancels the jobs hpc-bridge submitted itself, before it deletes
+  the endpoint, and names those it left. They were all left to run, and to bill, since 0.2.0.
+- **A spend guard for runs on a real facility** (`agentic/harness/world/spend_guard.py`): a program between the model and
+  hpc-bridge's server that refuses every call outside the run's account, partition, nodes, walltime and total cost before
+  the server sees it. Campaigns and swarms are closed there.
 
 ## 0.2.0 — 2026-12-25 — compute over SSH runs as hpc-bridge's own batch jobs; several facilities in one session; one queue and one spend record
 

@@ -150,6 +150,32 @@ def cancel_named_cmd(scheduler: str, names: list[str]) -> str:
                            "HPCB_OWN_JOBS ")
 
 
+def cancel_own_since_cmd(scheduler: str, since: str) -> str:
+    """Cancel each job hpc-bridge submitted as this user since `since` (UTC, `YYYYmmddHHMMSS`): `hpcb-job-<…>`, and a
+    swarm's `hpcb-swm-<…>`. For a cell that was abandoned: the ledger that names its jobs is in its container, and nothing in
+    the queue says whose they are but their user and their time. An earlier run's jobs are left and named, and so is one with
+    no time to read; one that is ending is let be. Prints one or two lines, `HPCB_OWN_JOBS <outcome>`."""
+    if scheduler == "pbs":   # `qstat -f` lists everybody's jobs, and prints `ctime = Sat Dec 26 10:00:00 2026`
+        queue, cancel = "env TZ=UTC0 qstat -f", "qdel"
+        own = ("sed ':a;N;$!ba;s/\\n\\t//g' "
+               "| awk -v u=\"Job_Owner = $(whoami)@\" 'BEGIN{RS=\"Job Id: \"} "
+               "index($0,u) && /Job_Name = hpcb-(job|swm)-[0-9a-f]+\\n/ && !/job_state = E/ {at=\"?\"; if (match($0,/ctime = [^\\n]+/)) "
+               "{split(substr($0,RSTART+8,RLENGTH-8),t,/[ :]+/); month=(index(\"JanFebMarAprMayJunJulAugSepOctNovDec\",t[2])+2)/3; "
+               "at=sprintf(\"%04d%02d%02d%02d%02d%02d\",t[7],month,t[3],t[4],t[5],t[6])} print $1,at}'")
+    else:   # %F: a job array's own id, once. A Slurm that knows no SLURM_TIME_FORMAT prints 2026-12-26T10:00:00: the same digits
+        queue = "env TZ=UTC0 SLURM_TIME_FORMAT=%Y%m%d%H%M%S squeue -u \"$(whoami)\" -h -o '%F %t %j %V'"
+        cancel = "scancel"
+        own = ("awk '$3 ~ /^hpcb-(job|swm)-[0-9a-f]+$/ && $2 != \"CG\" && !seen[$1]++ "
+               "{at=$4; gsub(/[^0-9]/,\"\",at); print $1, (length(at) == 14 ? at : \"?\")}'")
+    since_then = f"awk -v since={since} '$2 != \"?\" && $2 >= since \"\" {{print $1}}'"
+    left = (f"awk -v since={since} 'NF && ($2 == \"?\" || $2 < since \"\") "
+            "{printf \" %s (submitted %s)\", $1, ($2 == \"?\" ? \"at a time that could not be read\" : $2 \" UTC\")}'")
+    return (f'if queue=$({queue} 2>/dev/null); then own=$(printf "%s\\n" "$queue" | {own}); '
+            + _cancel_and_say(f'printf "%s\\n" "$own" | {since_then}', cancel, "HPCB_OWN_JOBS ")
+            + f'; left=$(printf "%s\\n" "$own" | {left}); [ -z "$left" ] || echo "HPCB_OWN_JOBS left:$left"; '
+            'else echo "HPCB_OWN_JOBS NOT KNOWN: the queue could not be read (rc=$?)"; fi')
+
+
 def reap_own_block_cmd(scheduler: str) -> str:
     """A mid-run hook's command: cancel the compute block hpc-bridge submitted itself — the user's running `hpcb-job-*`
     — and print `reaped <ids>`; nothing where there was none, or the scheduler refused."""

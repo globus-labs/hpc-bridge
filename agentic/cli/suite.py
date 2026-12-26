@@ -35,6 +35,7 @@ from agentic.harness.infra import INFRA_RC
 from agentic.harness.world import targets
 from agentic.harness.world.admin_tap import pid_path, tap_files
 from agentic.harness.world.cluster_ops import (
+    cancel_own_since_cmd,
     delete_endpoint_cmd,
     endpoint_uuid_cmd,
     scoped_cancel_cmd,
@@ -515,7 +516,8 @@ class Suite:
             try:
                 return await self._cell(job, user)
             finally:
-                self.claims.release(user)
+                if user not in self.inflight.values():   # an abandoned cell's user stays claimed until its clean-up is over
+                    self.claims.release(user)
 
     @staticmethod
     async def _start(job: Job, user: str, runid: str) -> tuple[asyncio.subprocess.Process, asyncio.Task[tuple[bytes, bytes]]]:
@@ -561,23 +563,58 @@ class Suite:
 # ---- after an interrupt ----------------------------------------------------------------------------------------------
 
 def emergency_cleanup(inflight: Mapping[str, str], target: Target) -> None:
-    """Clean up after the cells that did not end by themselves: stop and delete each one's own endpoint and cancel that
-    endpoint's blocks, as its pool user. Never anything else of the user's, and never an exception."""
+    """Clean up after the cells that did not end by themselves: cancel each one's jobs, and stop and delete its endpoint, as
+    its pool user. Never anything else of the user's, and never an exception."""
     key = setting("HPCB_TEST_SSH_KEY") or target.default_key
     for runid, user in inflight.items():
         name = f"{target.endpoint_prefix}-{runid}"
         say(f"🧹 cleanup {user}: endpoint {name} + its blocks (abandoned cell {runid})")
         stop_admin_tap(runid)
-        ssh = target.cleanup_argv(user, key)
         try:
-            eid = subprocess.run([*ssh, endpoint_uuid_cmd(name)], capture_output=True, text=True, timeout=60).stdout.strip()
-            eids = [eid] if eid else []
-            scheduler = str(target.capabilities.get("scheduler", "slurm"))
-            command = f"{delete_endpoint_cmd(name)}; {scoped_cancel_cmd(scheduler, eids)}; {uep_dirs_cleanup_cmd(eids)}"
-            r = subprocess.run([*ssh, command], capture_output=True, text=True, timeout=120)
-            say(f"   {r.stdout.strip()[:160] or f'rc={r.returncode}'}")
+            clean_up_cell(target.cleanup_argv(user, key), name, started=int(runid.split("-")[0]),
+                          scheduler=str(target.capabilities.get("scheduler", "slurm")))
         except Exception as exc:  # noqa: BLE001 - the other cells' clean-up must still run
             say(f"   cleanup failed: {type(exc).__name__}: {exc}")
+
+
+def clean_up_cell(ssh: list[str], name: str, started: int, scheduler: str) -> None:
+    """Cancel the blocks of the endpoint `name` and the jobs hpc-bridge submitted itself, then stop and delete the endpoint.
+    The jobs go first, so that a slow delete cannot keep them running, and are looked for once more after it: until then
+    the endpoint, or the cell itself, can submit another.
+
+    hpc-bridge's own jobs do not say which cell they are of, but the user does (`run` holds the claim on it until this is
+    over, so no other cell has it), and so does their time: an earlier cell may have left a job on purpose. The cell's
+    start is `started` by this machine's clock; on the login node it is as long ago, by that node's."""
+    asked = subprocess.run([*ssh, f'echo "$(date +%s)"; {endpoint_uuid_cmd(name)}'], capture_output=True, text=True, timeout=60)
+    clock, *eids = asked.stdout.splitlines() or [""]
+    cancel = scoped_cancel_cmd(scheduler, eids)
+    if clock.isdigit():
+        began = time.strftime("%Y%m%d%H%M%S", time.gmtime(int(clock) - (int(time.time()) - started)))
+        cancel = f"{cancel_own_since_cmd(scheduler, began)}; {cancel}"
+    else:
+        say(f"   hpc-bridge's own jobs — NOT KNOWN to be cancelled: the login node did not tell its time (rc={asked.returncode})")
+
+    def on_login_node(command: str, timeout_s: int, what: str) -> list[str]:
+        """The lines it printed. A step that does not answer is said, and does not stop the next."""
+        try:
+            r = subprocess.run([*ssh, command], capture_output=True, text=True, timeout=timeout_s)
+            lines, ended = r.stdout.splitlines(), f"rc={r.returncode}"
+        except subprocess.TimeoutExpired:
+            lines, ended = [], f"no answer in {timeout_s} s"
+        if not lines:
+            say(f"   {what} ({ended})")
+        return lines
+
+    def tell(lines: list[str]) -> None:
+        for line in lines:
+            own = line.startswith("HPCB_OWN_JOBS ")
+            say(f"   hpc-bridge's own jobs — {line.removeprefix('HPCB_OWN_JOBS ')}" if own else f"   its endpoint — {line[:240]}")
+
+    before = on_login_node(cancel, 60, "its jobs — NOT KNOWN to be cancelled")
+    tell(before)
+    tell(on_login_node(delete_endpoint_cmd(name), 120, "its endpoint — NOT KNOWN to be stopped and deleted"))
+    after = on_login_node(f"{cancel}; {uep_dirs_cleanup_cmd(eids)}", 60, "its jobs — NOT KNOWN to be cancelled since")
+    tell([line for line in after if line not in before and not (before and line.endswith("cancelled: none"))])
 
 
 def stop_admin_tap(runid: str, runs: Path = RUNS, kill: Callable[[int, int], None] = os.kill) -> str:
