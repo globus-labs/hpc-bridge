@@ -68,7 +68,7 @@ def capabilities() -> dict:
 
 def scheduler(scen: ScenarioSpec) -> str:
     """The cluster's scheduler for the world channel (squeue/scancel vs qstat/qdel): the TARGET's capability when the
-    harness knows it (fake profiles carry it), else the scenario's `SCHEDULER` (aurora_pbs_bringup), else slurm."""
+    harness knows it (fake profiles carry it), else the scenario's `SCHEDULER`, else slurm."""
     return str(capabilities().get("scheduler") or scen.scheduler)
 
 
@@ -268,8 +268,8 @@ def world_cmds(entries: Iterable[str | dict[str, Any]] | None) -> list[tuple[str
 
 def is_pool_user(user: str | None = None) -> bool:
     """The run's SSH user is one of the harness' own pool accounts (`hpcbridge-test`, `hpcbridge-test-NN`) — the only
-    accounts whose Globus token store the harness may delete. A recipe that runs as a REAL user (aurora_pbs_bringup:
-    HPC_BRIDGE_SSH_USER=<you>) must never lose that user's own login. On a real facility there is no pool user."""
+    accounts whose Globus token store the harness may delete. A recipe that runs as a REAL user
+    (HPC_BRIDGE_SSH_USER=<you>) must never lose that user's own login. On a real facility there is no pool user."""
     if real_facility.RUN is not None:
         return False
     user = user if user is not None else os.environ.get("HPC_BRIDGE_SSH_USER", "hpcbridge-test")

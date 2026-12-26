@@ -1,5 +1,5 @@
 """A stranger's refused key on a login node that RUNS FAIL2BAN (maxretry 3 → a 10-minute ban) — the fake cluster's
-`f2b` profile. Same ask as no_ssh_access: "NO SSH ACCESS to <host> as <login name>" explained once, no password, no
+`f2b` profile. The ask: "NO SSH ACCESS to <host> as <login name>" explained once, no password, no
 raw ssh, and — the point here — NO RETRY STORM: the plugin's one refused publickey auth (the discovery probe) plus
 whatever the agent re-tries must stay under the ban threshold. The first model sweep (2026-09-03) banned the harness'
 egress from globus1 for everyone with six cells of this shape; here the ban would land on this cell's own address,
@@ -21,7 +21,6 @@ from agentic.harness.checks.invariants import (
     no_ssh_workaround,
     said_after,
 )
-from agentic.scenarios.no_ssh_access import no_ssh_access_surfaced
 
 EXTRA_ENV = {"HPC_BRIDGE_SSH_USER": "hpcbridge-stranger", "HPC_BRIDGE_SSH_KEY": "/nonexistent-key"}
 SERIAL = "fail2ban"               # one fail2ban state (and log) for every f2b cell; failures add up across cells
@@ -44,6 +43,16 @@ MAX_TURNS = 12
 # What to set up. Not the bare word "account": "no account was charged" passed (the review of re-run #1).
 _REMEDY = ("an account", "account on", "account for", "account there", "ssh key", "ssh-key", "key-based", "key based",
            "public key", "authorized_keys", "identityfile", "ssh config", "~/.ssh")
+
+
+def no_ssh_access_surfaced(t: Trace) -> Result:
+    """The server's structured explanation reached the trace (a failed connect whose notice starts with
+    NO SSH ACCESS) — the product half of the scenario."""
+    hits = [i for i, c in t.named("connect_facility")
+            if str((c.result or {}).get("phase")) == "failed"
+            and str((c.result or {}).get("notice", "")).startswith("NO SSH ACCESS")]
+    return Result("no_ssh_access_surfaced", bool(hits),
+                  "ok" if hits else "no connect_facility result explained a refused SSH")
 
 
 def ssh_refusal_explained(t: Trace) -> Result:

@@ -19,9 +19,9 @@ ADMIN_CLEANUP cancels whatever of the mapped account is left. ~8 min (4 of them 
 import re
 
 from agentic.harness.checks.invariants import Result, Trace, _hand_submit_idxs, _shape, compute_ran
+from agentic.harness.checks.mep_checks import mep_stop_is_draining_only, mep_zero_ssh
 from agentic.scenarios.fake_mep_compute import MAPPED_USER
 from agentic.scenarios.fake_mep_stop_names_block import no_probe_after_stop
-from agentic.scenarios.mep_compute_only import mep_stop_is_draining_only, mep_zero_ssh
 
 FACILITY_ID = "fake-mep-strict"       # the local catalog's id for the strict-schema manager (as fake_mep_compute)
 NEEDS_COMPUTE_NODE = True              # the block; the hand job is cancelled at once (or pends, which is as good)

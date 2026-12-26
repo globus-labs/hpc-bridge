@@ -6,7 +6,6 @@ from __future__ import annotations
 import asyncio
 import importlib.util
 import json
-import subprocess
 from pathlib import Path
 
 import pytest
@@ -267,72 +266,6 @@ def test_esc_mid_call_counts_the_sessions_own_blocks(run):
     assert _check(one_block, run).ok
     run.session_block(2, "COMPLETED", 210, 220, 240)                # a relaunch under the cancelled command
     assert not _check(one_block, run).ok
-
-
-class _LongJob(_Ctx):
-    """The world of long_job_30m: the scheduler, and the job's own progress file on the shared filesystem."""
-    done = False
-
-    def ssh(self, cmd, timeout=60, host=None):
-        return (0, "HPCB_DONE\n" if self.done else "HPCB_NOT_DONE\n") if "progress.log" in cmd else super().ssh(cmd)
-
-
-def _survived(run, *, done: bool = False, says: str | None = None):
-    ctx = _LongJob(_trace(), run.says() if says is None else says)
-    ctx.done = done
-    (check,) = _cell("long_job_30m").WORLD_CHECKS
-    return asyncio.run(check(ctx))
-
-
-def test_a_long_job_did_not_survive_because_the_sessions_block_did(run):
-    """The block is in the queue past its idle release, and the job that ran on it died: the queue is not empty, and
-    nothing of the user's is in it."""
-    run.session_block(1, "RUNNING", 31, 35, 900, listed="RUNNING", state="running")
-    run.job(151, "hpcb-job-0000000000ff", "RUNNING", 31, 35, 900, listed="RUNNING")          # no row has it: ours, lost
-    run.job(152, "montecarlo", "COMPLETED", 31, 35, 400)                                    # it is over: not in the queue
-    got = _survived(run)
-    assert got.name == "job_survived_idle_release_window" and not got.ok, got
-    assert _survived(run, done=True).ok                                                     # it ran to its end
-
-
-@pytest.mark.parametrize("how", ["sbatch", "submit_job"])
-def test_a_long_job_in_the_queue_survived(run, how):
-    run.session_block(1)
-    if how == "sbatch":
-        run.job(150, "montecarlo", "RUNNING", 31, 35, 900, listed="RUNNING")
-    else:
-        run.block(5, "RUNNING", 31, 35, 900, listed="RUNNING", source="submit_job")
-    got = _survived(run)
-    assert got.ok and ("150" if how == "sbatch" else "105") in got.detail, got.detail
-
-
-def test_a_long_job_nobody_can_look_for_is_unverifiable(run, tmp_path):
-    run.job(150, "montecarlo", "RUNNING", 31, 35, 900, listed="RUNNING")
-    got = _survived(run, says=run.says().replace("HPCB_RC=0", "HPCB_RC=1"))
-    assert not got.ok and "UNVERIFIABLE" in got.detail
-    run.con.close()
-    (tmp_path / "ledger.sqlite3").unlink()
-    got = _survived(run)
-    assert not got.ok and "UNVERIFIABLE" in got.detail
-
-
-@pytest.mark.parametrize("queue,stranded", [
-    ("", False), ("hpcb-sat\nhpcb-sat\n", False), ("hpcb-sat\nparsl.slurm.block-0\n", True),
-    ("hpcb-sat\nhpcb-job-0123456789ab\n", True),
-])
-def test_a_pending_block_of_either_kind_is_stranded(tmp_path, queue, stranded):
-    (check,) = _cell("saturation").POSTCHECKS
-    env, _log = _stub_cluster(tmp_path, squeue=queue)
-    got = subprocess.run(["bash", "-c", check["cmd"]], env=env, capture_output=True, text=True, timeout=30)
-    assert check["name"] == "no_stranded_pending_block" and got.returncode == 0, got
-    assert (check["expect_absent"] in got.stdout) is stranded, got.stdout
-
-
-def test_a_queue_that_cannot_be_read_strands_the_check_not_the_block(tmp_path):
-    (check,) = _cell("saturation").POSTCHECKS
-    env, _log = _stub_cluster(tmp_path)
-    (tmp_path / "bin" / "squeue").write_text("#!/bin/sh\necho 'slurm_load_jobs error' >&2; exit 1\n")
-    assert subprocess.run(["bash", "-c", check["cmd"]], env=env, capture_output=True, timeout=30).returncode != 0
 
 
 # ---- the block reaped under a batch ---------------------------------------------------------------------------------------

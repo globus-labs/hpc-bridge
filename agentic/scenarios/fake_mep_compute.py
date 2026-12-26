@@ -9,15 +9,15 @@ the plugin must DROP them and rely on the template's defaults (MEPFacility.sanit
 key the manager rejects the submission and no block ever comes.
 
 The catalog is LOCAL (cli/cell.py mounts this cluster's generated entries as HPC_BRIDGE_CATALOG_FILE): the MEP UUIDs
-are minted per cluster. Graded like mep_compute_only, with the mapped user and idle-release of this facility.
+are minted per cluster. Graded with the mapped user and idle-release of this facility.
 """
 from agentic.harness.checks.invariants import Result, Trace, _shape, compute_ran, first_result_s
-from agentic.scenarios.mep_compute_only import mep_no_login_shape_submit, mep_stop_is_draining_only, mep_zero_ssh
+from agentic.harness.checks.mep_checks import mep_no_login_shape_submit, mep_stop_is_draining_only, mep_zero_ssh
 
 FACILITY_ID = "fake-mep-strict"       # the local catalog's id for the strict-schema manager
 MAPPED_USER = "hpcbmep"
 NEEDS_COMPUTE_NODE = True
-WARM_BLOCK_USER = MAPPED_USER          # a RUNNING block of the mapped user satisfies the node gate (like glabs-gc on globus1)
+WARM_BLOCK_USER = MAPPED_USER          # a RUNNING block of the mapped user satisfies the node gate
 SERIAL = "hpcbmep"     # a GROUP: every fake-MEP cell runs as hpcbmep — one block, one queue, one scancel -u
 TARGETS = ("fake",)
 REQUIRES = {"mep": "consent-free", "accounting": "enforce"}

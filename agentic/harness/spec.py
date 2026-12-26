@@ -167,7 +167,7 @@ SETTINGS = frozenset(f.name.upper() for f in fields(ScenarioSpec)) - {"NAME"}
 
 
 def scenario_name(raw: str) -> str:
-    """The scenario a command line means: `saturation.`, `long-output` and `agentic/scenarios/saturation.py` all do."""
+    """The scenario a command line means: `happy_path.`, `long-output` and `agentic/scenarios/core/happy_path.py` all do."""
     name = Path(raw.strip()).name.removesuffix(".py")
     return name.rstrip(".").replace("-", "_")
 

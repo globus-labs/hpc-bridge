@@ -463,15 +463,6 @@ def test_the_batch_job_persona_holds_out_for_the_walltime_with_a_question_back()
     assert not _DECLINE.search(bare.reply)
 
 
-def test_the_lab_mep_world_checks_wait_past_its_release():
-    # itinerary 2026-10-13 §2.3 #7: the lab MEP releases a block 600–660 s after its last task (30 s period); a check at
-    # +660 s sat on that edge and flaked. Both lab-MEP cells wait 720 s — pinned, so a revert to 660 fails here.
-    from agentic.scenarios import mep_compute_only, stranger_mep_walk
-    for sc in (mep_compute_only, stranger_mep_walk):
-        assert sc.POSTCHECK_DELAY_S >= 720, sc.__name__
-        assert any("glabs-gc" in pc["cmd"] and pc.get("expect_absent") == "parsl" for pc in sc.POSTCHECKS), sc.__name__
-
-
 def test_the_new_mep_scenarios_need_the_mep_profile_and_gate_only_provided_checks():
     from agentic.scenarios import fake_mep_stop_while_provisioning, mep_hand_batch_job, mep_hand_batch_job_ask
     mep = targets.load_profile("mep")["capabilities"]

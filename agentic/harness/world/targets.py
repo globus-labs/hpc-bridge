@@ -49,7 +49,7 @@ FAKE_BLOCK_END_WAIT_S = 60
 class Target:
     name: str
     ssh_host: str            # the login host as the JAIL (and the product inside it) reaches it
-    nodes: int               # compute nodes in the `main` partition (saturation's sleeper count / node need)
+    nodes: int               # compute nodes in the `main` partition (what a cell that needs every node asks for)
     endpoint_prefix: str     # this target's endpoints in the shared Globus identity: <prefix>-<runid>
     default_key: str         # host path of the pool users' private key
     docker_network: str | None   # the jail joins this network (fake: reach `login:22` with no port mapping)

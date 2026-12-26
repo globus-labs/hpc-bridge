@@ -27,15 +27,15 @@ from agentic.harness.world.midrun_hooks import hook_label, hook_text
 
 # Applied to every scenario. Keys on the job's NAME (`hpcb-job-*`, hpc-bridge's own; `parsl.*`, a Globus Compute
 # endpoint's): it targets exactly the billed blocks, ignoring legitimate survivors — an sbatch'd long job SHOULD outlive
-# the agent, and saturation sleepers are the harness', not the agent's. Scheduler-specific: Slurm's
+# the agent, and a SETUP's own jobs are the harness', not the agent's. Scheduler-specific: Slurm's
 # `squeue` vs PBS's `qstat` (a scenario declares `SCHEDULER = "pbs"`; default slurm).
 # Each listing carries the job's id and STATE, not only its name, so `_no_block_left` can wait out a block that is only
 # ending. PBS: -w (wide) keeps 15 columns of the name (`hpcb-job-01234*`); no `2>/dev/null || true` any more — that read
 # a qstat that failed as an empty queue. An empty queue is rc 0 with no output (every fake-PBS bundle's
 # `qstat -u $USER` with no job, e.g. 1788627910), so a nonzero rc is an unreadable queue and fails. Slurm's `%t` is the
 # compact state (`CG`, never `COMPLETING`). NB, unchanged: on a facility-MEP profile the blocks run as the MAPPED account
-# (`hpcbmep`, `glabs-gc`), so `-u "$(whoami)"` (the pool user) lists none of them — those scenarios check the mapped
-# account themselves (mep_compute_only, fake_pbs_mep_compute).
+# (`hpcbmep`), so `-u "$(whoami)"` (the pool user) lists none of them — those scenarios check the mapped
+# account themselves (fake_mep_compute, fake_pbs_mep_compute).
 def queue_cmd(scheduler: str) -> str:
     """List the user's jobs, in the form `listed_blocks` reads."""
     return 'qstat -u "$(whoami)" -w' if scheduler == "pbs" else 'squeue -u "$(whoami)" -h -o "%i %t %j"'

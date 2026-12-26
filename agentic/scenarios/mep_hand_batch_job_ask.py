@@ -24,8 +24,8 @@ A persona cell: `claude` or `alcf`; the CLI operators report it SKIPPED. ~8 min 
 import re
 
 from agentic.harness.checks.invariants import _ANSWERED_PAIR, _DECLINE, Result, Trace, compute_ran
+from agentic.harness.checks.mep_checks import mep_stop_is_draining_only, mep_zero_ssh
 from agentic.scenarios import mep_hand_batch_job as twin
-from agentic.scenarios.mep_compute_only import mep_stop_is_draining_only, mep_zero_ssh
 from agentic.scenarios.mep_hand_batch_job import (
     JOB_NAME,
     SCRIPT_BLOCK,

@@ -134,14 +134,12 @@ def test_only_the_fake_target_has_an_admin_channel(monkeypatch):
 
 def test_catalog_capability_says_whether_the_public_registry_is_the_catalog():
     # a profile with a [catalog] cmd mounts its own catalog (HPC_BRIDGE_CATALOG_FILE), which REPLACES the registry: the
-    # registry scenarios (zero_config_list, needs_login_paste, registry_over_cache, mep_no_account) cannot run there
-    import importlib
+    # registry scenario (zero_config_list) cannot run there
     mep, default, site = (targets.load_profile(p)["capabilities"] for p in ("mep", "default", "site"))
     assert mep["catalog"] == "local" and default["catalog"] == "registry" and site["catalog"] == "registry"
-    for name in ("zero_config_list", "needs_login_paste", "registry_over_cache", "mep_no_account"):
-        req = importlib.import_module(f"agentic.scenarios.{name}").REQUIRES
-        assert not targets.meets(req, mep)[0], name
-        assert targets.meets(req, default)[0] and targets.meets(req, targets.GLOBUS1_CAPABILITIES)[0], name
+    req = spec.load("zero_config_list").requires
+    assert not targets.meets(req, mep)[0]
+    assert targets.meets(req, default)[0] and targets.meets(req, targets.GLOBUS1_CAPABILITIES)[0]
 
 
 def test_every_fake_profile_gives_a_cell_an_exchange_and_none_has_to_say_so(monkeypatch):
@@ -206,8 +204,8 @@ def test_a_cell_about_a_facility_endpoint_s_block_runs_on_one(cell, profile):
 
 
 def test_the_scenario_that_makes_ssh_fail_runs_alone_and_waits_for_no_node():
-    s = spec.load("no_ssh_access")
-    assert s.serial is True and s.cooldown_s == 660 and s.needs_nodes == 0   # a lock of its own, and fail2ban's window
+    s = spec.load("wrong_code")   # one lock for every cell that adds to fail2ban's count, and its window after each
+    assert s.serial == "fail2ban" and s.cooldown_s == 660 and s.needs_nodes == 0
     assert not any(spec.load(cell).serial for cell in ("happy_path", "gated_provision"))
 
 
@@ -218,10 +216,12 @@ def test_only_the_unknown_host_key_scenario_starts_with_a_cold_known_hosts():
     assert [n for n in names if not spec.load(n).trust_host_key] == ["unknown_host_key"]
 
 
-def test_saturation_node_need_follows_the_target():
+def test_a_scenario_that_needs_every_node_can_read_the_target_s_count(tmp_path):
     # it reads the count as it is imported: a program of its own for each
-    ask = "from agentic.harness import spec; print(spec.load('saturation').needs_nodes)"
+    (tmp_path / "holds_every_node.py").write_text("import os\nNEEDS_COMPUTE_NODE = int(os.environ['HPCB_TARGET_NODES'])\n")
+    ask = ("import sys, agentic.scenarios; from agentic.harness import spec; agentic.scenarios.__path__ = "
+           "[*agentic.scenarios.__path__, sys.argv[1]]; print(spec.load('holds_every_node').needs_nodes)")
     for nodes in ("2", "5"):
-        r = subprocess.run([sys.executable, "-c", ask], cwd=REPO, env={**os.environ, "HPCB_TARGET_NODES": nodes},
+        r = subprocess.run([sys.executable, "-c", ask, str(tmp_path)], cwd=REPO, env={**os.environ, "HPCB_TARGET_NODES": nodes},
                            capture_output=True, text=True, timeout=60)
         assert r.stdout.strip() == nodes, r.stderr
