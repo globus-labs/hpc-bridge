@@ -642,7 +642,9 @@ def test_a_command_whose_output_nobody_reads_any_more_is_no_success(tmp_path):
 @pytest.mark.parametrize("sig, rc", _ENDS)
 def test_a_cut_command_under_set_e_exits_with_the_signal_s_status_though_it_cannot_be_written(tmp_path, sig, rc):
     """Its results directory is gone, so the write fails, and `set -e` would end the shell with that failure's 1."""
-    r = _Running('set -e; rm -r "${__hb_rcf%/rc}"; touch MARK; sleep 0.7; true', tmp_path / "root")
+    # the wrapper makes `tail` there beside the command: made while `rm` is at work, it fails the `rm` (seen on CI)
+    r = _Running('set -e; d=${__hb_rcf%/rc}; until [ -e "$d/tail" ]; do sleep 0.01; done; rm -r "$d"; touch MARK; '
+                 'sleep 0.7; true', tmp_path / "root")
     r.send(sig)
     assert r.ended() is None and r.proc.returncode == rc
 
