@@ -1,6 +1,7 @@
 """One cell: run one scenario in a fresh jail (a container) against globus1 or the fake cluster, and undo what that took.
 
     python -m agentic run [scenario]          # from the repo root; default happy_path
+    python -m agentic run --target facility:<id> [--dry-run] <scenario>     # a real facility, and no jail: host_cell.py
 
 Everything else is an environment variable, or a line of agentic/.env (gitignored, chmod 600, plain NAME=value). The ones
 to set once:
@@ -776,12 +777,12 @@ class Stopper:
         for signum in self._before:
             signal.signal(signum, signal.SIG_IGN)
 
-    def run_jail(self, argv: Sequence[str]) -> int:
-        """Run the jail to its end; its exit code. `docker run` passes a SIGTERM on into the container. It has a process
-        group of its own, so that a Ctrl-C at the terminal reaches it once, from here."""
+    def run_jail(self, argv: Sequence[str], **options: Any) -> int:
+        """Run the jail (on a real facility, run.py itself) to its end; its exit code. `docker run` passes a SIGTERM on into
+        the container. It has a process group of its own, so that a Ctrl-C at the terminal reaches it once, from here."""
         self._starting = True
         try:
-            self._jail = subprocess.Popen(argv, stdin=subprocess.DEVNULL, process_group=0)
+            self._jail = subprocess.Popen(argv, stdin=subprocess.DEVNULL, process_group=0, **options)
         except OSError as exc:
             refuse(f"ERROR: {argv[0]} could not be started ({exc.strerror})", CANNOT_START)
         if self._asked:   # while it was being started
@@ -825,10 +826,34 @@ def run(cfg: CellConfig, stopper: Stopper) -> int:
         return stopper.run_jail(jail_argv(cfg, beside))
 
 
+def run_on_facility(target: str, scenario: str, *, dry_run: bool, stopper: Stopper) -> int:
+    """host_cell.py runs in the project's environment, which the rest of this module does without, and on this checkout's
+    code (the environment of a worktree may hold another checkout's)."""
+    sys.path[:0] = [str(REPO / "src"), str(REPO)]
+    try:
+        from agentic.cli import host_cell
+    except ModuleNotFoundError as exc:
+        refuse(f"RESULT: NOT RUN — a real facility needs the project's environment ({exc.name} is missing): start it with "
+               f"`uv run python -m agentic run --target {target} {scenario}`", 2)
+    return host_cell.main(target, scenario, dry_run=dry_run, stopper=stopper)
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="python -m agentic run", allow_abbrev=False, description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("scenario", nargs="?", default="happy_path", help="a file of agentic/scenarios (default: happy_path)")
-    scenario = parser.parse_args(argv).scenario or "happy_path"
+    parser.add_argument("--target", help="globus1, fake, or a real facility: facility:<id>, with :personal or :facility for "
+                        "its route (default: HPCB_TARGET, else globus1)")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="on a real facility: print what would run, and why it would not, and reach nothing")
+    args = parser.parse_args(argv)
+    scenario = args.scenario or "happy_path"
+    if args.target:
+        os.environ["HPCB_TARGET"] = args.target
+    target = os.environ.get("HPCB_TARGET")
     with Stopper() as stopper:
+        if targets.is_facility(target):
+            return run_on_facility(str(target), scenario, dry_run=args.dry_run, stopper=stopper)
+        if args.dry_run:
+            refuse("ERROR: --dry-run is for a real facility: --target facility:<id>", 2)
         return run(settle(scenario), stopper)
