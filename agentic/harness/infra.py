@@ -78,8 +78,8 @@ _GEMINI_OUTAGE = (
                r"\b(?:quota|capacity|rate limit)\s+(?:\w+\s+){0,2}(?:reached|exceeded|exhausted)\b", re.I),
     re.compile(r"\bmodel\s+(?:is\s+)?(?:\w+\s+)?(?:overloaded|unavailable)\b|\btemporarily unavailable\b", re.I),
 )
-# …but an account that may not use the model is no outage: the next run would end the same way.
-_NO_ACCESS = re.compile(r"\bfor (?:your|this)(?: \w+){0,2} account\b|\blicen[sc]e\b", re.I)
+# …but an account that may not use the model is no outage: the next run would end the same way. (Its quota used up is one.)
+_NO_ACCESS = re.compile(r"^(?!.*\bquota\b).*(?:\bfor (?:your|this)(?: \w+){0,2} account\b|\blicen[sc]e\b)", re.I | re.S)
 # A final answer that is a tool call which never became one (live 2026-10-15, Codex on ALCF's gpt-oss: six cells ended
 # after one model response, with no call of any kind and this as the final message; the relay's log shows vLLM's
 # output as `["reasoning", "message"]`, no function_call item). Two forms, told apart in the reason:

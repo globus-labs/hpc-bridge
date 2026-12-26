@@ -747,7 +747,7 @@ def _agy_end(status="ERROR", error=None, **more):
     ("Agent execution terminated due to error.", 'AGY_ERROR: {"short_error": "RESOURCE_EXHAUSTED (code 429)"}', True),
     ("Agent execution terminated due to error.", 'AGY_ERROR: {"short_error": "UNAVAILABLE (code 503)"}\nbye', True),
     ("You exceeded your current quota, please check your plan and billing details.", "", True),
-    ("Individual quota reached.", "", True),
+    ("Individual quota reached.", "", True), ("Quota exceeded for this account.", "", True),
     ("The model is overloaded. Please try again later.", "", True),
     ("HTTP 500 Internal Server Error", "", True),
     ("DEADLINE_EXCEEDED", "", True), ("MODEL_CAPACITY_EXHAUSTED", "", True),
@@ -757,7 +757,7 @@ def _agy_end(status="ERROR", error=None, **more):
     # the request's own fault, a refused login, an account without the model, an error that names nothing: a verdict
     ("This model is unavailable for your account.", "", False),
     ("The model is temporarily unavailable for this Google Cloud account.", "", False),
-    ("UNAVAILABLE: no licence for the model", "", False), ("Your license quota is exceeded.", "", False),
+    ("UNAVAILABLE: no licence for the model", "", False),
     ("Agent execution terminated due to error.", 'AGY_ERROR: {"short_error": "INVALID_ARGUMENT (code 400): API key not valid"}',
      False),
     ("Agent execution terminated due to error.", 'AGY_ERROR: {"short_error": "PERMISSION_DENIED (code 403): quota project '
