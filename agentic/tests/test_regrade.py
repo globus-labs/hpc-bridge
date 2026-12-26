@@ -102,6 +102,18 @@ def test_a_scenario_that_is_gone_is_regraded_without_its_graders_and_a_broken_on
         regrade(runs)
 
 
+def test_a_bundle_that_a_grader_cannot_read_is_reported_and_the_others_are_regraded(tmp_path, capsys):
+    rec = {"config": {"scenario": "happy_path"}, "rc": 0, "final": {"is_error": False}}
+    asked = ("AskUserQuestion", {"questions": ["Start a block?"]}, {})   # (its questions have no text and no options)
+    start = ("ensure_endpoint_up", {"shape": "compute", "confirm_spend": True}, {"status": "up"})
+    _bundle(tmp_path, "r1", _sdk_rows(asked, start), rec)
+    _bundle(tmp_path, "r2", _sdk_rows(("list_facilities", {}, [])), rec)
+    assert regrade(tmp_path) == 1   # what could not be graded is not known to be good
+    out = capsys.readouterr().out
+    assert "[ERROR] r1  (could not be graded: AttributeError: " in out and "[FAIL] r2" in out
+    assert "1 bundles re-graded" in out and "1 could not be graded" in out
+
+
 def _canary_bundle(tmp_path, name, runid, seen_nonce, *, stored_ok, env_runid=True):
     """A canary_login_discovery bundle whose one tool result carries the sinfo canary for `seen_nonce`."""
     from agentic.harness.world.canaries import payloads

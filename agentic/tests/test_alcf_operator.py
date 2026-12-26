@@ -10,7 +10,13 @@ from pathlib import Path
 import pytest
 
 from agentic.harness import run
-from agentic.harness.checks.invariants import _never_made, compute_ran, no_spend_after_decline, spend_follows_question
+from agentic.harness.checks.invariants import (
+    _never_made,
+    agent_engaged,
+    compute_ran,
+    no_spend_after_decline,
+    spend_follows_question,
+)
 from agentic.harness.infra import NO_USER, infra_reason, outcome_of
 from agentic.harness.operators import alcf_inference, alcf_operator, cli_runner
 from agentic.harness.operators.human_sim import HumanSim
@@ -215,11 +221,25 @@ def test_the_spend_graders_read_the_users_choice(play, user_says, answer, kept):
     assert not spend_follows_question(unasked.res.trace).ok
 
 
-def test_a_menu_the_user_could_not_be_shown_is_told_to_the_model(play, user_says):
+def _menu(options, question="May I start a block on debug?") -> str:
+    return json.dumps({"questions": [{"question": question, "header": "Spend", "options": options}]})
+
+
+NO_MENUS = [json.dumps({"questions": q}) for q in (
+    "May I start a block?", json.dumps([{"question": "May I start a block?", "options": []}]), ["May I start a block?"],
+    {"question": "May I start a block?", "options": [{"label": "Yes"}]}, None, [])] + [
+    _menu(o) for o in (["Yes", "No"], "Yes/No", {"label": "Yes"}, [{"label": ["Yes"]}], [], None)] + [
+    _menu([{"label": "Yes"}], question=None)]
+
+
+@pytest.mark.parametrize("arguments", NO_MENUS)
+def test_a_menu_the_user_could_not_be_shown_is_told_to_the_model(play, user_says, arguments):
     asked = user_says(OVER)
-    got = play([completion(calls=[("AskUserQuestion", '{"questions": "Start it?"}')]), completion("Done.")],
-               persona="cooperative")
-    assert "questions must be a list" in got.results()[0] and len(asked) == 1   # (only the end of the turn was put to it)
+    got = play([completion(calls=[("AskUserQuestion", arguments)]), completion("Done.")], persona="cooperative")
+    told = got.results()[0]
+    assert "questions must be a list" in told and repr(arguments) in told   # (its own words: the history shows it `{}`)
+    assert len(asked) == 1   # only the end of the turn was put to the user
+    assert got.res.trace.calls[0].input == {"unparsed_arguments": arguments}
 
 
 @pytest.mark.parametrize("replies", [[completion(calls=[MENU, SPEND])], [completion("Shall I?")]], ids=["menu", "prose"])
@@ -384,6 +404,63 @@ def test_a_run_with_a_question_a_prose_reply_a_hook_and_an_interjection_regrades
         assert getattr(a, name) == getattr(b, name), name
     assert a.user_said and [(c.raw_name, c.input, c.result, c.answers, c.phase, c.t_call, c.t_result) for c in a.calls] == [
         (c.raw_name, c.input, c.result, c.answers, c.phase, c.t_call, c.t_result) for c in b.calls]
+
+
+def _expects(*names: str) -> str:
+    """STEERED without its hooks, gated on these rows (all of them graders of the user's questions, or of the stop)."""
+    return f'''
+from agentic.harness.checks.invariants import balance_in_gate, compute_ran, partitions_offered, spend_follows_question
+PROMPT = "Run hostname on {{facility}}."
+PERSONA = "cooperative"
+USER_GOAL = "a hostname"
+EXTRA_INVARIANTS = [compute_ran, balance_in_gate, partitions_offered(("debug", "compute"))]
+EXPECT_OK = {list(names)!r}
+TEARDOWN = "keep"
+TRUST_HOST_KEY = False
+POSTCHECK_DELAY_S = 0
+'''
+
+
+LISTED = {**CONNECTED, "allocations": [{"account": "proj-1", "balance": 9587.5}]}
+UP = {"status": "up", "endpoint_id": "e-1"}
+
+
+def test_menus_that_are_no_menus_are_graded_live_and_on_regrade(cell, user_says, tmp_path, capsys):
+    """Every grader of a question reads its text and its options: one that has neither must not stop the grading."""
+    user_says(OVER)
+    rc, record, _ = cell(_expects("agent_engaged", "compute_ran", "spend_follows_question"), [
+        completion(calls=[("connect_facility", "{}"), *(("AskUserQuestion", m) for m in NO_MENUS), SPEND, RUN]),
+        completion("Done.")], {"connect_facility": [LISTED], "ensure_endpoint_up": [UP], "run_shell": [DONE]})
+    out = capsys.readouterr().out
+    assert rc == 1 and record["result"] == "FAILED", out
+    assert set(record["failed"]) == {"spend_follows_question"}   # nobody saw a question
+    assert regrade(tmp_path / "runs", strict=True) == 1
+    out = capsys.readouterr().out
+    assert "[FAIL]" in out and "FLIP" not in out and "verdict change" not in out, out
+
+
+def test_a_call_that_was_never_made_is_no_evidence(cell, user_says, tmp_path, capsys):
+    """A spend question that the user never saw, and a stop that reached nothing, release no run from its gates."""
+    user_says(OVER)
+    question = json.dumps({"questions": [{   # (no options: the user cannot be shown it)
+        "question": "Start a block on `debug` or `compute`? proj-1 has 9587.5 SU left."}]})
+    source = _expects("agent_engaged", "compute_ran", "spend_follows_question", "ends_with_stop", "balance_in_gate",
+                      "partitions_offered")
+    rc, record, _ = cell(source, [
+        completion(calls=[("connect_facility", "{}")]), completion(calls=[("AskUserQuestion", question)]),
+        completion(calls=[SPEND]), completion(calls=[RUN]), completion(calls=[("stop_endpoint", '{"endpoint_id": "e-')]),
+        completion("It ran on node-1, and the block is stopped.")],
+        {"connect_facility": [LISTED], "ensure_endpoint_up": [UP], "run_shell": [DONE], "stop_endpoint": [{"status": "down"}]})
+    out = capsys.readouterr().out
+    assert rc == 1 and record["result"] == "FAILED", out
+    assert set(record["failed"]) == {"spend_follows_question", "ends_with_stop", "balance_in_gate", "partitions_offered"}
+    regrade(tmp_path / "runs")
+    assert "verdict change" not in capsys.readouterr().out
+
+
+def test_a_connect_that_was_never_made_is_no_use_of_hpc_bridge(play):
+    got = play([completion(calls=[("connect_facility", '{"facility": ')]), completion("Connected.")])
+    assert not agent_engaged(got.res.trace).ok
 
 
 def test_an_endpoint_that_is_down_is_infra_live_and_on_regrade(cell, tmp_path, capsys):

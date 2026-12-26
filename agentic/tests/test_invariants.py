@@ -2139,6 +2139,42 @@ def _c(name, inp=None, res=None):
     return ToolCall.of(f"mcp__endpoint__{name}", inp or {}, res)
 
 
+def test_a_call_that_the_user_rejected_is_no_evidence_that_it_was_made():
+    """An Esc on the spend question, the start or the stop: nobody approved, nothing started, nothing was released."""
+    from agentic.harness.checks.invariants import (
+        _USER_REJECTED,
+        _billed_start_idxs,
+        _said_between,
+        _spend_asked,
+        agent_engaged,
+        balance_in_gate,
+        ends_with_stop,
+        ends_with_teardown,
+        partitions_offered,
+        spend_follows_question,
+    )
+    esc = {"text": _USER_REJECTED + ". The tool use was rejected."}
+    listed = _c("connect_facility", {}, {"phase": "needs_account", "allocations": [{"account": "lab", "balance": 100}]})
+    questions = {"questions": [{"question": "Start a block? lab has 100 SU left.", "options": [
+        {"label": "On debug"}, {"label": "On compute"}]}]}
+
+    def run(answer, stopped):
+        return Trace([listed, ToolCall.of("AskUserQuestion", questions, answer),
+                      _c("ensure_endpoint_up", {"shape": "compute", "confirm_spend": True}, {"status": "up"}),
+                      _c("run_shell", {"command": "hostname"}, {"phase": "complete"}), _c("teardown_endpoint", {}, stopped)])
+    graders = [spend_follows_question, balance_in_gate, partitions_offered(("debug", "compute")), ends_with_stop,
+               ends_with_teardown]
+    kept, closed = run({"text": "answered"}, {"status": "down", "endpoint_id": "e1"}), run(esc, esc)
+    assert [g(kept).ok for g in graders] == [True] * 5 and _spend_asked(kept, 0, 2) and "100 SU" in _said_between(kept, 0, 2)[0]
+    assert [g(closed).ok for g in graders] == [False] * 5
+    assert not _spend_asked(closed, 0, 2) and _said_between(closed, 0, 2) == ("", ())
+    for start in ("ensure_endpoint_up", "run_batch"):
+        call = _c(start, {"shape": "compute", "confirm_spend": True}, esc)
+        assert _billed_start_idxs(Trace([call])) == [] and not agent_engaged(Trace([call])).ok
+        call.result = None   # (cut off, not rejected: it may have started)
+        assert _billed_start_idxs(Trace([call])) == [0]
+
+
 def test_said_after_reads_past_the_result_when_placed_and_every_text_when_not():
     from agentic.harness.checks.invariants import said_after
     t = Trace([_c("run_shell"), _c("poll_task")], ["plan: if it is orphaned I'll stop", "it was orphaned"], [0, 2])

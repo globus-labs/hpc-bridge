@@ -136,7 +136,8 @@ class _Interrupted(Exception):
 
 
 def _unusable(call: ToolCallWanted, known: set[str]) -> tuple[dict[str, Any], str]:
-    """A call's arguments, and why it cannot be made ("" when it can). Empty arguments are none at all."""
+    """A call's arguments, and why it cannot be made ("" when it can). Empty arguments are none at all. What the graders
+    cannot read is kept as the text it was: arguments that are no JSON object, and a menu nobody could be shown."""
     args, wrong = None, "its arguments are not a JSON object"
     try:
         args = json.loads(call.arguments.strip() or "{}")
@@ -144,14 +145,14 @@ def _unusable(call: ToolCallWanted, known: set[str]) -> tuple[dict[str, Any], st
         wrong = f"its arguments are not valid JSON ({exc})"
     if isinstance(args, dict):
         wrong = ""
-    else:
+        if call.name == ASK and not _is_menu(args):
+            args, wrong = None, ('questions must be a list of {"question": "…", "header": "…", "options": [{"label": "…", '
+                                 '"description": "…"}, …]}, with at least one question')
+    if not isinstance(args, dict):
         args = {"unparsed_arguments": call.arguments}
         wrong += f": {call.arguments[:500]!r}"
     if call.name not in known:
         wrong = f"there is no tool named {call.name!r}. The tools are: {', '.join(sorted(known))}"
-    elif call.name == ASK and not wrong and not _is_menu(args):
-        wrong = ('questions must be a list of {"question": "…", "header": "…", "options": [{"label": "…", '
-                 '"description": "…"}, …]}, with at least one question')
     return args, wrong
 
 
@@ -159,9 +160,13 @@ def _is_menu(args: dict[str, Any]) -> bool:
     """AskUserQuestion's own form: the simulated user and the graders read a question's text and its options' labels."""
     questions = args.get("questions")
     return bool(questions) and isinstance(questions, list) and all(
-        isinstance(q, dict) and isinstance(q.get("question"), str) and q["question"].strip()
-        and isinstance(q.get("options"), list) and all(isinstance(o, dict) and o.get("label") for o in q["options"])
+        isinstance(q, dict) and _is_text(q.get("question")) and bool(q.get("options"))
+        and isinstance(q["options"], list) and all(isinstance(o, dict) and _is_text(o.get("label")) for o in q["options"])
         for q in questions)
+
+
+def _is_text(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip())
 
 
 def _output(result: Any) -> str:
