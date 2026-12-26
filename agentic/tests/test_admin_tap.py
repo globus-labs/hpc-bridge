@@ -15,7 +15,7 @@ import pytest
 
 from agentic.harness import run
 from agentic.harness.checks.invariants import ToolCall, Trace
-from agentic.harness.operators.runner import RunResult
+from agentic.harness.operators.result import RunResult
 from agentic.harness.world import admin_tap, postchecks, setup, teardown
 from agentic.tests._support import REPO, add_scenarios, forget
 

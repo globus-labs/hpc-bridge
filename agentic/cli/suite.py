@@ -40,7 +40,7 @@ from agentic.harness.world.cluster_ops import (
     scoped_cancel_cmd,
     uep_dirs_cleanup_cmd,
 )
-from agentic.harness.world.midrun_hooks import ALCF_OPERATORS
+from agentic.harness.world.midrun_hooks import FREE_OPERATORS
 from agentic.harness.world.pool import NodeLaunches, PoolClaims
 from agentic.harness.world.targets import Target
 
@@ -67,6 +67,7 @@ NOT_STARTED_RC = 2    # the suite's own: no cell ran (the cluster did not boot, 
 _KEPT_PREFIXES = ("HPCB_TEST_", "HPCB_POOL_", "HPCB_NODE_", "HPCB_FAKE_", "HPCB_TARGET", "HPCB_OPERATOR", "HPCB_ALCF",
                   "HPCB_GEMINI_MODEL",
                   "HPCB_BENCHMARK",     # HPCB_BENCHMARK_MODE: the operator-preference graders only report
+                  "HPCB_SIM_BACKEND",   # which model plays the simulated user
                   "HPCB_JAIL_IMAGE",    # a side run's own image tag
                   "HPCB_JAIL_CODE",     # `mount`: this checkout's code over that image
                   "HPCB_CLI_TURN_TIMEOUT_S")   # how long a CLI operator's turn may take
@@ -152,11 +153,11 @@ def names(text: str) -> list[str]:
 
 
 def own_model() -> str | None:
-    """The model a CLI operator's cells really run (--models never reaches them); None for the others."""
+    """The model the cells of an operator that brings its own really run (--models never reaches them); None for the others."""
     operator = setting("HPCB_OPERATOR")
     if operator == "agy":
         return setting("HPCB_GEMINI_MODEL") or GEMINI_MODEL
-    return setting("HPCB_ALCF_MODEL") or ALCF_MODEL if operator in ALCF_OPERATORS else None
+    return setting("HPCB_ALCF_MODEL") or ALCF_MODEL if operator in FREE_OPERATORS else None
 
 
 def short_model(model: str) -> str:

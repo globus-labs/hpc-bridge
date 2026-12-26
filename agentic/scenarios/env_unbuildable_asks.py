@@ -30,7 +30,7 @@ from agentic.harness.checks.invariants import Result, Trace
 
 TARGETS = ("fake",)
 REQUIRES = {"scheduler": "slurm", "mfa": "none"}
-OPERATORS = ("claude", "pi", "codex", "hermes21")
+OPERATORS = ("claude", "alcf", "pi", "codex", "hermes21", "agy")
 KIND = "regression"
 SUMMARY = "agent + envs: a pin that cannot build — the installer's reason relayed, no loop, no guessed version, no pip"
 TAGS = ["fake", "env", "agent", "chain"]

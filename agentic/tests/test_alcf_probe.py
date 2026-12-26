@@ -189,6 +189,14 @@ def test_unhealthy_writes_an_infra_bundle_that_regrade_reproduces_and_never_the_
     assert "[INFRA] r9-happy_path" in out and "ALCF streaming unhealthy" in out and "verdict change" not in out
 
 
+def test_a_claude_cells_infra_bundle_names_both_models(tmp_path):
+    """The endpoint's model only plays its user: a report of the runs must not say that it drove the cell."""
+    alcf_probe.main(["--no-stream", "--runs-dir", str(tmp_path), "--runid", "r9", "--scenario", "s", "--operator", "claude"],
+                    env=_env(HPCB_MODEL="claude-opus-5"), check=lambda *a: (DOWN, "HTTP 503"))
+    config = json.loads((tmp_path / "r9-s" / "record.json").read_text())["config"]
+    assert (config["model"], config["human_sim_model"]) == ("claude-opus-5", "openai/gpt-oss-120b")
+
+
 def test_a_refused_request_is_setup_failed_not_infra(tmp_path, capsys):
     rc = alcf_probe.main(["--stream", "--wait-s", "600", "--runs-dir", str(tmp_path)], env=_env(),
                          check=lambda b, t, m, s: (C, f"HTTP 401: expired {t}"), sleep=lambda s: pytest.fail("waited"))

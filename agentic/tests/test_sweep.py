@@ -16,7 +16,7 @@ from agentic.cli.sweep import EXCLUDED, SCHEDULE
 from agentic.harness import spec
 from agentic.harness.checks import returning
 from agentic.harness.world import targets, topology
-from agentic.harness.world.midrun_hooks import CLI_OPERATORS, operator_refusal
+from agentic.harness.world.midrun_hooks import CLI_OPERATORS, FREE_OPERATORS, operator_refusal
 from agentic.tests._support import AGENTIC, REPO, _stubbed_sweep, _sweep
 from agentic.tests._support import SCENARIOS as SCENARIO_FILES
 
@@ -107,15 +107,23 @@ def test_the_docs_list_every_scenario_and_count_them_right():
 
 def test_the_free_wave_leaves_out_exactly_what_the_free_operators_cannot_drive():
     # a stale entry would hide a free cell; a missing one would launch a container just to skip it
-    for op in CLI_OPERATORS:
+    for op in sweep.OPERATORS:
         refused = {s.name for s in map(spec.load, AGENT | SCRIPTED | {"spend_gate_enforced"})
                    if operator_refusal(op, persona=s.persona, phases=s.phases, hooks=s.midrun_hooks)}
-        assert refused == sweep.paid_only(), op
+        assert refused == sweep.cannot_drive(op) == (sweep.paid_only() if op in CLI_OPERATORS else set()), op
 
 
-def test_the_cells_that_cost_money_are_these():
-    """The list is worked out from the scenarios. One that joins it leaves the free sweeps and is paid for from then on, so
-    that is a change to make knowingly."""
+def test_every_operator_the_sweep_takes_is_let_in_by_every_cell_it_is_given():
+    """A scenario that names its OPERATORS and leaves one out would be a container launched to say SKIPPED."""
+    assert {"claude", "agy", *FREE_OPERATORS} == set(sweep.OPERATORS)
+    left_out = {(name, op) for name in AGENT for op in sweep.OPERATORS
+                if name not in sweep.cannot_drive(op) and (only := spec.load(name).operators) and op not in only}
+    assert not left_out, sorted(left_out)
+
+
+def test_the_cells_the_agent_clis_cannot_drive_are_these():
+    """The list is worked out from the scenarios. One that joins it leaves the sweeps of codex, pi and hermes21, and is paid
+    for from then on unless `alcf` runs it, so that is a change to make knowingly."""
     assert sweep.paid_only() == {
         "gated_provision", "spend_refusal", "endpoint_reuse_chain", "unknown_host_key", "spend_revoked", "block_reaped_resume",
         "esc_mid_call", "rich_gate", "partition_choice", "otp_preauth", "password_pusher", "wrong_code",
@@ -173,6 +181,19 @@ def test_operators_boot_each_profile_once_and_run_its_free_cells_per_operator(tm
     assert "free wave: HPCB_ALCF_WAIT_S=120" in summary
 
 
+def test_the_alcf_operator_runs_every_agent_cell_for_free(tmp_path):
+    r, calls, summary, _ = _sweep(tmp_path, "--operators", "codex,alcf", "--profiles", "default,pbs",
+                                  "--models", "claude-opus-5,claude-haiku-5")
+    assert r.returncode == 0, r.stdout + r.stderr
+    given = {(_arg(c, "--profile"), c["operator"]): _arg(c, "--scenarios").split(",") for c in calls if c["tool"] == "suite"}
+    assert given == {(p, op): list(SCHEDULE[p].agent) if op == "alcf" else _free(p) for p in ("default", "pbs") for op in ("codex", "alcf")}
+    # a free operator's model is the endpoint's, so the no-skill cell runs once for it, not once for each of --models
+    assert [c["operator"] for c in calls if c["argv"] == "spend_gate_enforced"] == ["codex", "alcf"]
+    assert "free wave: operator codex — leaving out paid_only()" in summary
+    assert "free wave: operator alcf — every agent cell" in summary
+    assert "## default [alcf] — " in summary and "[alcf] — free wave leaves out" not in summary
+
+
 def test_paid_only_runs_the_claude_operator_on_paid_cells_and_never_boots_a_profile_without_one(tmp_path):
     r, calls, summary, _ = _sweep(tmp_path, "--paid-only", "--profiles", "default,lmod,pbs")
     assert r.returncode == 0, r.stdout + r.stderr
@@ -197,6 +218,7 @@ def test_the_mep_profiles_need_a_contact_address(tmp_path):
 
 @pytest.mark.parametrize("args, why", [
     (("--paid-only", "--operators", "pi"), "only the claude operator"),
+    (("--paid-only", "--operators", "alcf"), "--operators alcf runs those cells too, for free"),
     (("--operators", "nope"), "unknown operator nope"),
     (("--operators", "pi,codex,pi"), "operator pi is listed twice"),
     (("--operators", ""), "--operators '' names nothing"),   # `--operators "$FREE"`, not set: never the paid default

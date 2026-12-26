@@ -33,7 +33,7 @@ import uuid
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import yaml
 
@@ -41,6 +41,7 @@ from agentic.harness.checks.invariants import ToolCall, Trace, result_json, stri
 from agentic.harness.infra import agy_result, ended_on, failed_to_complete
 from agentic.harness.operators.proctree import kill_group
 from agentic.harness.operators.responses_relay import start_relay
+from agentic.harness.operators.result import RunResult
 from agentic.harness.operators.server_stderr import wrap
 from agentic.harness.provenance import hide_gemini_login
 from agentic.harness.world.midrun_hooks import (
@@ -53,9 +54,6 @@ from agentic.harness.world.midrun_hooks import (
     trigger_text,
     unsupported_hook_needs,
 )
-
-if TYPE_CHECKING:
-    from agentic.harness.operators.runner import RunResult
 
 HARNESSES = CLI_OPERATORS
 
@@ -909,9 +907,6 @@ async def run_scenario(prompt: str, *, repo_root: Path, model: str = "default", 
         raise NotImplementedError(f"the {harness} operator cannot serve mid-run hooks that need {sorted(missing)}: a "
                                   "one-shot turn takes no user message mid-turn, and the journal sees a call only "
                                   "once it has returned")
-    from agentic.harness.operators.runner import (
-        RunResult,  # jail-only import chain (the Claude Agent SDK); kept off module import
-    )
     repo = str(repo_root)
     # under HOME, not /tmp: Codex refuses to put its helper binaries under a temporary dir. The RECORD (journal, relay
     # log, harness configs) lives in `rec`; the agent works in an empty ~/project-* — not in, or above, what grades it.

@@ -33,8 +33,9 @@ from agentic.harness.checks import value_study
 from agentic.harness.checks.invariants import Result, first_result_seconds
 from agentic.harness.infra import INFRA_RC, absences, agent_part, infra_reason, outcome_of
 from agentic.harness.operators import server_stderr
+from agentic.harness.operators.human_sim import sim_refusal
 from agentic.harness.operators.proctree import become_subreaper
-from agentic.harness.operators.runner import RunResult, run_scenario
+from agentic.harness.operators.result import RunResult
 from agentic.harness.provenance import write_run_record
 from agentic.harness.spec import ScenarioSpec, UnknownScenario, load
 from agentic.harness.world import chain, postchecks, setup, teardown
@@ -190,7 +191,7 @@ def _choose(scenario: str, model: str, effort: str | None, persona: str | None, 
     user_goal = fill(scen.user_goal)
 
     # Operator dispatch: every operator drives the SAME scenario + graders.
-    # What an operator cannot drive yet is SKIPPED, never graded vacuously (midrun_hooks.operator_refusal): the CLI
+    # What an operator cannot drive is SKIPPED, never graded vacuously (midrun_hooks.operator_refusal): the CLI
     # operators are autonomous-only and serve `cmd` hooks through the server's journal.
     reason = operator_refusal(operator, persona=persona, phases=scen.phases, hooks=scen.midrun_hooks)
     if reason:
@@ -200,6 +201,9 @@ def _choose(scenario: str, model: str, effort: str | None, persona: str | None, 
     if scen.operators and operator not in scen.operators:
         print(f"RESULT: SKIPPED — scenario {scen.name!r} runs only under the {', '.join(scen.operators)} operator "
               f"(HPCB_OPERATOR={scen.operators[0]}), not {operator}")
+        return None
+    if persona and (nobody := sim_refusal()):   # why nobody could play the user
+        print(f"RESULT: SETUP FAILED — {nobody}")
         return None
     run_agent: Callable[..., Awaitable[RunResult]]
     if operator == "script":
@@ -214,6 +218,18 @@ def _choose(scenario: str, model: str, effort: str | None, persona: str | None, 
         run_agent = functools.partial(_script_run, script=scen.script, facility=facility,
                                       ssh_host=ssh_host, world=setup.ssh_run, **setup.signin_cmds(scen))
         model = "script"
+    elif operator == "alcf":
+        # An open model with hpc-bridge's tools and nothing else, driven by the harness itself (alcf_operator)
+        from agentic.harness.operators.alcf_inference import InferenceRefused, endpoint_from_env
+        from agentic.harness.operators.alcf_operator import run_scenario as _alcf_run
+
+        try:
+            endpoint = endpoint_from_env()
+        except InferenceRefused as exc:
+            print(f"RESULT: SETUP FAILED — {exc.reason}")
+            return None
+        run_agent = functools.partial(_alcf_run, endpoint=endpoint)
+        model = endpoint.model
     elif operator in CLI_OPERATORS:
         # Codex / Pi / Hermes at their LATEST releases, headless, on the ALCF open model, configured as the user docs
         # say, or Antigravity (agy) on the Gemini API; graded from hpc-bridge's own tool-call journal (cli_runner).
@@ -223,8 +239,8 @@ def _choose(scenario: str, model: str, effort: str | None, persona: str | None, 
         run_agent = functools.partial(_cli_run, harness=operator)
         model = (os.environ.get("HPCB_GEMINI_MODEL") or "agy-default" if operator == "agy"   # its `init` event names it
                  else os.environ.get("HPCB_ALCF_MODEL", "openai/gpt-oss-120b"))
-    else:
-        run_agent = run_scenario
+    else:   # the one operator that needs the agent SDK
+        from agentic.harness.operators.runner import run_scenario as run_agent
     return _Plan(scen=scen, operator=operator, run_agent=run_agent, model=model, effort=effort, persona=persona,
                  no_skill=no_skill, runid=runid, target=target, ssh_host=ssh_host, facility=facility, phases=phases,
                  prompt=prompt, user_goal=user_goal)
@@ -559,10 +575,11 @@ def main() -> None:
     ap.add_argument("--no-skill", action="store_true",
                     help="ablation: withhold SKILL.md from the system prompt (measure the guidance's value)")
     ap.add_argument("--operator", default=os.environ.get("HPCB_OPERATOR") or "claude",
-                    choices=["claude", *CLI_OPERATORS, "script"],
+                    choices=["claude", *CLI_OPERATORS, "alcf", "script"],
                     help="which agent harness drives hpc-bridge (default: claude; codex / pi / hermes21 = those "
                          "harnesses at their latest release, headless, on the ALCF model, graded from the server's journal; "
                          "agy = Antigravity's CLI likewise, on the Gemini API (billed); "
+                         "alcf = the ALCF model with hpc-bridge's tools only, no shell and no files, and a user to talk to; "
                          "script = no model: the scenario's own SCRIPT makes the tool calls)")
     args = ap.parse_args()
     sys.exit(asyncio.run(_main(args)))

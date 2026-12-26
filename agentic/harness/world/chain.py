@@ -10,15 +10,13 @@ import sys
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from agentic.harness import provenance
 from agentic.harness.checks.invariants import Result, ToolCall, Trace
+from agentic.harness.operators.result import RunResult
 from agentic.harness.spec import ScenarioSpec
 from agentic.harness.world import postchecks, setup
-
-if TYPE_CHECKING:   # runner.py needs the agent SDK, which only the jail has: imported where it is used
-    from agentic.harness.operators.runner import RunResult
 
 
 def _combine(results: list[RunResult], labels: list[str] | None = None,
@@ -65,8 +63,6 @@ def _combine(results: list[RunResult], labels: list[str] | None = None,
     errored = [r for r in results if r.final is None or getattr(r.final, "is_error", False)]
     final = (errored[0] if errored else results[-1]).final
     scripted = [k for k, label in enumerate(labels or []) if str(label).startswith("script")]
-    from agentic.harness.operators.runner import RunResult
-
     return RunResult(trace=Trace(calls, texts, text_at, text_phase=text_phase, scripted_phases=scripted), final=final,
                      messages=messages, dialogue=dialogue, arrivals=arrivals)
 
@@ -198,7 +194,7 @@ def phase_label(spec: dict, operator: str) -> str:
 
 
 async def run_chain(phases: list[dict], scen: ScenarioSpec, *, model: str, effort: str | None, persona: str | None,
-                    user_goal: str, no_skill: bool, run_agent: Callable[..., Awaitable[RunResult]] | None = None,
+                    user_goal: str, no_skill: bool, run_agent: Callable[..., Awaitable[RunResult]],
                     operator: str = "claude", facility: str = "", ssh_host: str = "") -> RunResult:
     """A cross-restart reuse CHAIN: each phase is a SEPARATE agent session (a fresh MCP server —
     the "restart"), sharing this run's facility id + pool user with NO teardown between. So a
@@ -219,9 +215,6 @@ async def run_chain(phases: list[dict], scen: ScenarioSpec, *, model: str, effor
     `chain_failure` says which and why, and run.py reports the cell SETUP FAILED (the phases after it would be graded
     against a world nobody made)."""
     delay = max(0, int(scen.interphase_delay_s))
-    from agentic.harness.operators.runner import run_scenario
-
-    drive: Callable[..., Awaitable[RunResult]] = run_agent or run_scenario
     mixed = any(spec.get("script") is not None or spec.get("when") is not None for spec in phases)
     results: list[RunResult] = []
     labels: list[str] = []
@@ -257,12 +250,12 @@ async def run_chain(phases: list[dict], scen: ScenarioSpec, *, model: str, effor
             # a phase whose user answers between turns (agent_cells.py): the operator must not say there is no human,
             # nor keep a tool that answers for the user (hermes' `clarify`, one-shot)
             between = {"user_between_turns": True} if spec.get("user_between_turns") else {}
-            r = await drive(prompt, repo_root=provenance.REPO_ROOT, model=model, effort=effort,
-                            persona=persona, user_goal=user_goal, ablate_skill=no_skill,
-                            max_turns=scen.max_turns,
-                            extra_env=setup.scenario_server_env(scen),
-                            midrun_hooks=scen.midrun_hooks if not agent_ran else None,
-                            hook_runner=postchecks.run_hook, **between)
+            r = await run_agent(prompt, repo_root=provenance.REPO_ROOT, model=model, effort=effort,
+                                persona=persona, user_goal=user_goal, ablate_skill=no_skill,
+                                max_turns=scen.max_turns,
+                                extra_env=setup.scenario_server_env(scen),
+                                midrun_hooks=scen.midrun_hooks if not agent_ran else None,
+                                hook_runner=postchecks.run_hook, **between)
             agent_ran = True
         results.append(r)
         labels.append(label)

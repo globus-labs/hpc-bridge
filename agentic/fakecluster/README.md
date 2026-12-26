@@ -405,10 +405,11 @@ three verified live — so the sweep ran 34 cells over 10 profiles — see the v
 61 agent cells over 13 profiles: the map's 60 (23 on `default`, 10 on `site`, 11 on `mep`, 3 on `nersc`, the rest one or
 two per profile) plus the no-skill `spend_gate_enforced` run on `default`. That is the paid (Claude) wave;
 `HPCB_OPERATOR=codex|pi|hermes21` makes it the free wave, which leaves out `paid_only()` (a persona, PHASES, a hook that
-needs the SDK interrupt); `agy` leaves out the same cells, but it is billed. The map's scripted cells (no model) run once
-a sweep in either wave. The scenarios it does NOT sweep are listed with their reasons in `EXCLUDED` beside the map, and
-the summary prints them. Its hermetic test fails on any scenario that can run here but is in neither list. ≈ 1 h end to
-end. The agent model is Opus (never Fable unless asked); `mep` and `pbs_mep` need `HPCB_MEP_EMAIL` in `agentic/.env` or they are skipped.
+needs the interrupt). `HPCB_OPERATOR=alcf` is free too and leaves out nothing: it drives all 61. `agy` leaves out the same
+cells as the free wave, but it is billed. The map's scripted cells (no model) run once a sweep in every wave. The scenarios
+it does NOT sweep are listed with their reasons in `EXCLUDED` beside the map, and the summary prints them. Its hermetic test
+fails on any scenario that can run here but is in neither list. ≈ 1 h end to end. The agent model is Opus (never Fable
+unless asked); `mep` and `pbs_mep` need `HPCB_MEP_EMAIL` in `agentic/.env` or they are skipped.
 
 Two flags split the waves without rebooting clusters more than needed:
 - `--operators pi,codex,hermes21` runs the free wave for each listed operator in turn **within** each profile: the
@@ -417,9 +418,9 @@ Two flags split the waves without rebooting clusters more than needed:
   three separate sweeps would boot 33. Every summary row is tagged `[operator]`, and each profile+operator gets its own log
   (`sweep-<stamp>-<profile>-<operator>.log`). Without the flag the sweep runs one operator (`HPCB_OPERATOR`, default
   Claude) as before. An operator listed twice is refused.
-- `--paid-only` runs only the `paid_only()` cells, on the Claude operator: what the free wave cannot drive (18 cells
-  on 6 profiles). A profile with no such cell is not booted; the no-skill `spend_gate_enforced` cell is not paid-only
-  and is left out. It refuses a free operator.
+- `--paid-only` runs only the `paid_only()` cells, on the Claude operator: what codex, pi and hermes21 cannot drive (18 cells
+  on 6 profiles; `--operators alcf` runs them for free). A profile with no such cell is not booted; the no-skill
+  `spend_gate_enforced` cell is not paid-only and is left out. It refuses a free operator.
 
 A free operator's cell first probes the ALCF endpoint (`agentic/harness/operators/alcf_probe.py`) and waits up to
 `HPCB_ALCF_WAIT_S` seconds (default 0, at most 4 h) for it to answer; set it in `agentic/.env` or the environment to

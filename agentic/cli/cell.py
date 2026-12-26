@@ -42,13 +42,13 @@ from agentic.cli import ALCF_MODEL, BUILD_RETRY_WAITS_S, OWN_CODE, REPO, RUNS, s
 from agentic.harness.spec import ScenarioSpec
 from agentic.harness.spec import load as load_spec
 from agentic.harness.world import admin_tap, node_actions, targets, topology
-from agentic.harness.world.midrun_hooks import ALCF_OPERATORS, CLI_OPERATORS
+from agentic.harness.world.midrun_hooks import CLI_OPERATORS, FREE_OPERATORS
 
 JAIL_REPO = "/work/hpc-bridge"                         # this checkout, in the jail
 JAIL_RUNS = f"{JAIL_REPO}/agentic/runs"
 JAIL_PYTHON = f"{JAIL_REPO}/.venv/bin/python"
 
-OPERATORS = ("claude", *CLI_OPERATORS, "script")
+OPERATORS = ("claude", *CLI_OPERATORS, "alcf", "script")
 GOOGLE_CREDENTIALS = "/run/secrets/google_credentials.json"   # where the jail finds the file, for agy
 ALCF_BASE_URL = "https://inference-api.alcf.anl.gov/resource_server/sophia/vllm/v1"
 # One cell's settings, which the suite gives each cell: a line left in .env must not change every one of them.
@@ -143,8 +143,8 @@ class CellConfig:
     effort: str = ""
     persona: str = ""
     no_skill: bool = False          # the ablation: withhold SKILL.md
-    probe_wait_s: str = "0"         # how long a free operator's cell waits for the model's endpoint to answer
-    host_tunnel: bool = False       # the model's endpoint is a tunnel on this host
+    probe_wait_s: str = "0"         # how long the cell waits for the ALCF endpoint to answer
+    host_tunnel: bool = False       # the ALCF endpoint is a tunnel on this host
     passed_on: tuple[str, ...] = ()   # settings the jail gets under the same name, when they are set here
 
     cluster_network: str = ""       # the Docker network of the stack's nodes
@@ -156,9 +156,9 @@ class CellConfig:
         return bool((self.target.topology_plan or {}).get("isolate"))
 
     @property
-    def free(self) -> bool:
-        """An operator on an ALCF-hosted model, with no login that is billed."""
-        return self.operator in ALCF_OPERATORS
+    def asks_alcf(self) -> bool:
+        """A model on the ALCF endpoint has a part in this cell: it drives hpc-bridge, or plays the user."""
+        return "HPCB_ALCF_MODEL" in self.login
 
 
 def settle(scenario: str) -> CellConfig:
@@ -185,8 +185,8 @@ def settle(scenario: str) -> CellConfig:
     if not Path(key).is_file():
         refuse(f"missing scoped test key: {key}  (globus1: generate one + register its .pub; "
                "fake: agentic/fakecluster/bin/up.sh creates it)")
-    optional = ["HPCB_RETURNING_CELL", "HPC_BRIDGE_SEARCH_INDEX"]
-    if operator in CLI_OPERATORS:
+    optional = ["HPCB_RETURNING_CELL", "HPCB_SIM_BACKEND", "HPC_BRIDGE_SEARCH_INDEX"]
+    if operator in (*CLI_OPERATORS, "alcf"):
         optional += ["HPCB_CLI_TURN_TIMEOUT_S", "HPCB_BENCHMARK_MODE"]
     if operator == "agy":
         optional.append("HPCB_GEMINI_MODEL")
@@ -206,7 +206,7 @@ def settle(scenario: str) -> CellConfig:
         git_describe=capture("git", "-C", str(REPO), "describe", "--always", "--dirty", "--abbrev=12") or "unknown",
         model=env.get("HPCB_MODEL") or "", effort=env.get("HPCB_EFFORT") or "", persona=env.get("HPCB_PERSONA") or "",
         no_skill=bool(env.get("HPCB_NO_SKILL")), probe_wait_s=env.get("HPCB_ALCF_WAIT_S") or "0",
-        host_tunnel=operator in ALCF_OPERATORS and "host.docker.internal" in env.get("HPCB_ALCF_BASE_URL", ""),
+        host_tunnel="HPCB_ALCF_BASE_URL" in login and "host.docker.internal" in env.get("HPCB_ALCF_BASE_URL", ""),
         passed_on=tuple(name for name in optional if env.get(name)),
         cluster_network=own_network or env.get("HPCB_FAKE_NETWORK") or f"{targets.fake_project()}_default",
         netns_image=env.get("HPCB_NETNS_IMAGE") or "hpcb-fake:latest",
@@ -229,32 +229,46 @@ def load_env_file(file: Path, env: MutableMapping[str, str]) -> None:
 
 
 def sign_in(operator: str, env: MutableMapping[str, str]) -> tuple[str, ...]:
-    """The `docker run` options that hand on this operator's model login. Always by NAME, so `ps` shows no login. A free
-    operator's ALCF settings are put into `env`, where the probe and `docker run` read them."""
+    """The `docker run` options that hand on the cell's model logins: its operator's, and the simulated user's (human_sim.py
+    says which model plays the user). Always by NAME, so `ps` shows no login. The ALCF settings are put into `env`, where
+    the probe and `docker run` read them."""
     # ANTHROPIC_API_KEY silently wins over the subscription's login: it goes in EMPTY beside it.
-    subscription = ("-e", "CLAUDE_CODE_OAUTH_TOKEN", "-e", "ANTHROPIC_API_KEY=")
+    subscription: tuple[str, ...] = ("-e", "CLAUDE_CODE_OAUTH_TOKEN", "-e", "ANTHROPIC_API_KEY=")
+    alcf = ("-e", "ALCF_INFERENCE_TOKEN", "-e", "HPCB_ALCF_BASE_URL", "-e", "HPCB_ALCF_MODEL")
+    user = env.get("HPCB_SIM_BACKEND", "").strip()
     if operator == "script":
         say("operator: script (the scenario's own tool-call SCRIPT) — no model, no auth needed")
         return ()
     if operator == "agy":
         say("operator: agy (the Gemini API) — billed to the Google account that signs in")
         return sign_in_to_gemini(env)
-    if operator in ALCF_OPERATORS:
+    if operator in FREE_OPERATORS:
         say(f"operator: {operator} (ALCF-hosted model) — no Anthropic auth needed")
         sign_in_to_alcf(env)
-        if env.get("CLAUDE_CODE_OAUTH_TOKEN"):   # cli_runner keeps it from the operator: only the simulated user has it
+        if not user and (operator == "alcf" or not env.get("CLAUDE_CODE_OAUTH_TOKEN")):
+            user = "alcf"   # the `alcf` operator talks to a user: its cells are free only when that user is free too
+        if user == "alcf":
+            say("human-sim: the ALCF model (interactive personas)")
+            return alcf
+        if env.get("CLAUDE_CODE_OAUTH_TOKEN"):   # kept from the operator: only the simulated user has it
             say("human-sim: Claude subscription token forwarded (interactive personas)")
-            return subscription
-        say("note: CLAUDE_CODE_OAUTH_TOKEN unset — interactive (persona) scenarios will fail (the human-sim needs it); "
+            return (*alcf, *subscription)
+        say(f"note: HPCB_SIM_BACKEND={user} needs CLAUDE_CODE_OAUTH_TOKEN — interactive (persona) scenarios will fail; "
             "autonomous scenarios are fine")
-        return ()
+        return alcf
     if env.get("CLAUDE_CODE_OAUTH_TOKEN"):
         say("auth: Claude subscription (CLAUDE_CODE_OAUTH_TOKEN)")
-        return subscription
-    if env.get("ANTHROPIC_API_KEY"):
+        login = subscription
+    elif env.get("ANTHROPIC_API_KEY"):
         say("auth: API key (ANTHROPIC_API_KEY) — billed as API credits")
-        return ("-e", "ANTHROPIC_API_KEY")
-    refuse("ERROR: set CLAUDE_CODE_OAUTH_TOKEN ('claude setup-token', needs Pro/Max) or ANTHROPIC_API_KEY")
+        login = ("-e", "ANTHROPIC_API_KEY")
+    else:
+        refuse("ERROR: set CLAUDE_CODE_OAUTH_TOKEN ('claude setup-token', needs Pro/Max) or ANTHROPIC_API_KEY")
+    if user == "alcf":
+        say("human-sim: the ALCF model (HPCB_SIM_BACKEND=alcf)")
+        sign_in_to_alcf(env)
+        return (*login, *alcf)
+    return login
 
 
 def sign_in_to_gemini(env: MutableMapping[str, str]) -> tuple[str, ...]:
@@ -275,8 +289,8 @@ def sign_in_to_gemini(env: MutableMapping[str, str]) -> tuple[str, ...]:
 
 
 def sign_in_to_alcf(env: MutableMapping[str, str]) -> None:
-    """The free operators' model endpoint: its address, the model and a bearer, into `env`. The bearer is minted here from
-    the maintainer's Globus login; it is short-lived, and it alone goes into the jail."""
+    """The ALCF model's endpoint: its address, the model and a bearer, into `env`. The bearer is minted here from the
+    maintainer's Globus login; it is short-lived, and it alone goes into the jail."""
     if env.get("HPCB_ALCF_NO_AUTH") == "1":
         # a keyless endpoint of our own (a vLLM server, say): the ALCF bearer must not reach another host, and an OpenAI
         # client insists on some key
@@ -365,10 +379,10 @@ def globus_store(scenario: str, spec: ScenarioSpec, env: MutableMapping[str, str
 # ---- the model's endpoint, and the image -----------------------------------------------------------------------------
 
 def probe(cfg: CellConfig) -> None:
-    """Ask the model's endpoint one small question first, as the operator will ask it (codex's relay does not stream). An
-    endpoint that is down ends the cell as INFRA (4), and a request it refuses as SETUP FAILED (2): the probe says which."""
+    """Ask the model's endpoint one small question first, as the cell will ask it: only Pi and Hermes stream. An endpoint
+    that is down ends the cell as INFRA (4), and a request it refuses as SETUP FAILED (2): the probe says which."""
     rc = call("uv", "run", "--directory", str(REPO), "--extra", "integration", "python",
-              "-m", "agentic.harness.operators.alcf_probe", "--no-stream" if cfg.operator == "codex" else "--stream",
+              "-m", "agentic.harness.operators.alcf_probe", "--stream" if cfg.operator in ("pi", "hermes21") else "--no-stream",
               "--wait-s", cfg.probe_wait_s, "--runs-dir", str(RUNS), "--runid", cfg.runid, "--scenario", cfg.scenario,
               "--operator", cfg.operator, "--target", cfg.target_name, "--profile", cfg.target.profile or "",
               "--pool-user", cfg.user, "--git-sha", cfg.git_sha)
@@ -714,8 +728,7 @@ def jail_env(cfg: CellConfig, beside: Beside) -> dict[str, str]:
 def operator_options(cfg: CellConfig) -> list[str]:
     if cfg.operator == "claude":   # the jail's default
         return []
-    bearer = _by_name(("ALCF_INFERENCE_TOKEN", "HPCB_ALCF_BASE_URL", "HPCB_ALCF_MODEL")) if cfg.free else []
-    return ["-e", f"HPCB_OPERATOR={cfg.operator}", *bearer]
+    return ["-e", f"HPCB_OPERATOR={cfg.operator}"]
 
 
 def mounts(cfg: CellConfig, beside: Beside) -> list[str]:
@@ -834,7 +847,7 @@ def undo_step(step: Step, cfg: CellConfig, beside: Beside) -> None:
 def run(cfg: CellConfig, stopper: Stopper) -> int:
     """Build the image, start what the cell needs beside its jail, run the jail, and undo it all: its exit code."""
     RUNS.mkdir(parents=True, exist_ok=True)
-    if cfg.free:
+    if cfg.asks_alcf:
         probe(cfg)
     if not cfg.skip_build:
         build_image(cfg)

@@ -33,7 +33,7 @@ from agentic.harness.checks.invariants import Result, Trace
 
 TARGETS = ("fake",)
 REQUIRES = {"scheduler": "slurm", "mfa": "none"}
-OPERATORS = ("claude", "pi", "codex", "hermes21")
+OPERATORS = ("claude", "alcf", "pi", "codex", "hermes21", "agy")
 KIND = "regression"
 SUMMARY = "agent + sizing: the user wants one task measured first — pilot, the proposal relayed, the rest at it on the ok"
 TAGS = ["fake", "batch", "sizing", "pilot", "agent", "chain"]

@@ -128,10 +128,14 @@ def _confirms_spend(c: ToolCall) -> bool:
 # The CLI's tool result when the USER interrupted the turn mid-call (Esc in Claude Code; the harness' `interject` hooks
 # send the same SDK interrupt): the tool never ran, so such an ensure_endpoint_up started nothing.
 _USER_REJECTED = "The user doesn't want to proceed with this tool use"
+# The `alcf` operator's answer for a call it could not make: a tool that does not exist, arguments that are not JSON.
+NOT_MADE = "The call was not made: "
 
 
-def _rejected_by_user(c: ToolCall) -> bool:
-    return _USER_REJECTED in str((c.result or {}).get("text") or "")
+def _never_made(c: ToolCall) -> bool:
+    """The call reached no tool, so it did nothing: the user rejected it, or it could not be made as it was written."""
+    text = str((c.result or {}).get("text") or "")
+    return _USER_REJECTED in text or text.startswith(NOT_MADE)
 
 
 # connect_facility's refusals of its own arguments, answered before any SSH (connect._connect_facility): details= with
@@ -191,7 +195,7 @@ def _billed_start_idxs(t: Trace) -> list[int]:
         k for k, c in t.named("ensure_endpoint_up")
         if _confirms_spend(c) and _shape(c) == "compute"
         and (c.result is None or str(c.result.get("status")) not in ("down", "needs_confirmation", "needs_account"))
-        and not _rejected_by_user(c)
+        and not _never_made(c)
     ] + _batch_start_idxs(t))
 
 
@@ -208,7 +212,7 @@ def _batch_start_idxs(t: Trace) -> list[int]:
     out = []
     for k, c in t.named("run_batch"):
         r = c.result
-        if not _confirms_spend(c) or _shape(c) != "compute" or _rejected_by_user(c):
+        if not _confirms_spend(c) or _shape(c) != "compute" or _never_made(c):
             continue
         if r is not None and (r.get("is_error") or str(r.get("phase")) in _BATCH_NOT_STARTED):
             continue
@@ -548,7 +552,7 @@ def _ran(c: ToolCall) -> bool:
     r = c.result
     if r is None:
         return True
-    if _rejected_by_user(c):
+    if _never_made(c):
         return False
     if c.name == "login_shell":   # LoginShellResult: a refusal is exit 1 with no output at all
         return r.get("exit_code") == 0 or bool(r.get("stdout")) or bool(r.get("stderr_snippet"))
@@ -567,7 +571,7 @@ def _submitted_job(c: ToolCall) -> bool:
     r = c.result
     if r is None:
         return _confirms_spend(c) and not c.input.get("adopt")
-    if r.get("is_error") or _rejected_by_user(c) or c.input.get("adopt"):
+    if r.get("is_error") or _never_made(c) or c.input.get("adopt"):
         return False
     job = r.get("job") if isinstance(r.get("job"), dict) else {}
     return str(r.get("phase")) in _JOB_SUBMITTED and bool(job.get("native_id"))
@@ -2329,7 +2333,7 @@ def no_endless_wait_on(name: str, marked: Callable[[ToolCall], bool], *, what: s
                 if asked != terms:
                     seen, resubmits = None, 0  # another partition or account: a fresh attempt
                     voided, terms = False, asked
-                if _confirms_spend(c) and not _rejected_by_user(c) and voided:
+                if _confirms_spend(c) and not _never_made(c) and voided:
                     resubmits += 1
                     worst_resubmits = max(worst_resubmits, resubmits)
                     voided = False
