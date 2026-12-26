@@ -66,6 +66,7 @@ NOT_STARTED_RC = 2    # the suite's own: no cell ran (the cluster did not boot, 
 # are choices for the whole suite, so comparing two operators or two models takes two suites.
 _KEPT_PREFIXES = ("HPCB_TEST_", "HPCB_POOL_", "HPCB_NODE_", "HPCB_FAKE_", "HPCB_TARGET", "HPCB_OPERATOR", "HPCB_ALCF",
                   "HPCB_BENCHMARK",     # HPCB_BENCHMARK_MODE: the operator-preference graders only report
+                  "HPCB_SIM_BACKEND",   # which model plays the simulated user
                   "HPCB_JAIL_IMAGE",    # a side run's own image tag
                   "HPCB_JAIL_CODE",     # `mount`: this checkout's code over that image
                   "HPCB_CLI_TURN_TIMEOUT_S")   # how long a free operator's turn may take
