@@ -1186,6 +1186,7 @@ async def _finish(
     terms = _next_block_terms(app)
     rewrite_held = app.directive_notes.pop(facility, None)  # the result below carries it (bar a failed listing)
     if block != "warm":  # login node still coming up — nothing to read yet
+        app.allocations_unread = entry.allocation is not None
         return ConnectFacilityResult(
             phase="provisioning",
             facility=facility,
@@ -1224,6 +1225,7 @@ async def _finish(
             notice=f"allocation discovery ({entry.allocation.command!r}) failed: "
             f"{out.notice or for_agent(out).stderr_snippet or out.phase}",  # its stderr, cut as run_shell's
         )
+    app.allocations_unread = False
     allocations = PARSERS[entry.allocation.parser](out.stdout)
     units = {a.units for a in allocations if a.units}
     if len(units) == 1:  # the facility's own billing unit: the terms' cost says it (resources.charge)

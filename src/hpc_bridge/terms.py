@@ -154,6 +154,7 @@ def block_terms(app: AppCtx, rt: ShapeRuntime, *, named: Collection[str] = ()) -
         memory_default=size.memory_default,
         # a whole node's: the GPUs it holds and bills (all its node's, where known), not only those asked
         gpus_per_node=(resources.gpus_held(size, shape) or size.gpus) if size.whole_node is True else size.gpus,
+        gpus_at_most=resources.gpus_vary(size, shape),
         usable_cpus=size.usable_cpus,
         size_source=size_source,
         cores_asked=size.cores_asked, memory_share_mb=resources.enforced_share_mb(shape),
@@ -487,7 +488,8 @@ def beyond(now: BlockTerms, stated: BlockTerms, asked: Collection[str]) -> list[
              f"{stated.memory_gb or 0:g}", known=whole)
     if stated.gpus_per_node is not None or elsewhere or resources.GPUS in asked:
         more(resources.GPUS, now.gpus_per_node, stated.gpus_per_node or 0,
-             f"{now.gpus_per_node} GPU{'' if now.gpus_per_node == 1 else 's'} per node", stated.gpus_per_node or 0)
+             f"{'up to ' if now.gpus_at_most else ''}{now.gpus_per_node} "
+             f"GPU{'' if now.gpus_per_node == 1 else 's'} per node", stated.gpus_per_node or 0)
     if stated.max_charge is not None:
         was = f"{resources.charge_fig(stated.max_charge)} {stated.charge_unit}"
         same_unit = now.charge_unit == stated.charge_unit

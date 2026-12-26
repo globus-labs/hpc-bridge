@@ -594,6 +594,37 @@ def _job(*natives: str | None) -> str:
     return _NO_JOBS + f"con.executemany('insert into job values (?, ?, ?, ?, ?, ?, ?)', {rows!r})\ncon.commit()\n"
 
 
+def _answers(*answers: tuple[str, dict[str, Any]]) -> str:
+    """The child's lines that keep the run's record: each tool it called, and what hpc-bridge answered."""
+    rows: list[dict[str, Any]] = []
+    for n, (tool, answer) in enumerate(answers):
+        rows += [{"__type__": "AssistantMessage", "content": [
+                     {"__type__": "ToolUseBlock", "id": f"t{n}", "name": f"mcp__endpoint__{tool}", "input": {}}]},
+                 {"__type__": "UserMessage", "content": [
+                     {"__type__": "ToolResultBlock", "tool_use_id": f"t{n}", "content": json.dumps(answer)}]}]
+    text = "".join(json.dumps(row) + "\n" for row in rows)
+    return ("kept = Path(os.environ['HPCB_RUNS_DIR'], os.environ['HPCB_RUNID'] + '-a_scenario')\nkept.mkdir(parents=True)\n"
+            f"(kept / 'messages.jsonl').write_text({text!r})\n")
+
+
+def _final(*jobs: str | None, held: bool = False, multi: bool = False, checks: bool = False) -> tuple[str, dict[str, Any]]:
+    """The stop of a session on a facility's own endpoint, in hpc-bridge's words: the blocks it left, the last one first."""
+    from hpc_bridge import config
+    from hpc_bridge.context import AppCtx, LeftBlock
+    from hpc_bridge.facility.mep import MEPFacility
+    from hpc_bridge.notices.stop import _no_cancel_notice
+    from hpc_bridge.profile import Profile
+    app = AppCtx(facility=MEPFacility(endpoint_id="e", name="m", user_opts={}), profile=Profile(), stewards=config.stewards())
+    left = [LeftBlock(endpoint_id="e", job=job, until=240.0, left_at=0.0, how="switch" if n else "stop", kind="block",
+                      partition="debug", account=ACCOUNT, held="its submit timed out" if held else None, multi=multi,
+                      check_queued=checks) for n, job in enumerate(jobs)]
+    return "stop_endpoint", {"status": "draining", "block_job_id": jobs[0] if jobs else None,
+                             "notice": _no_cancel_notice(app, left, 0.0, current=left[0] if left else None)}
+
+
+_UP = "ensure_endpoint_up", {"status": "up", "block_job_id": "4242.made-up"}
+
+
 def _qstat(walltime: str, state: str = "F", natives: tuple[str, ...] = ("4242.made-up",)) -> str:
     job = {"Job_Name": "hpcb-job-0123456789a0", "job_state": state, "queue": "debug", "Resource_List": {"nodect": 1},
            "resources_used": {"walltime": walltime, "ncpus": 1}, "stime": "Fri Dec 25 10:00:00 2026"}
@@ -621,9 +652,23 @@ def test_the_whole_cap_is_booked_before_anything_starts_and_a_run_that_bought_no
     ("personal", _APPROVED + _RELEASED, 0.0),                            # hpc-bridge said that nothing started
     ("personal", "(folder / 'spend-guard.jsonl').write_text('{half a li')\n", None),
     ("personal", "(folder / 'state' / 'ledger.sqlite3').write_text('no database, whatever its name says')\n", None),
-    ("facility", _APPROVED, None),                                       # its job's number is not known outside
+    # the facility's own endpoint submits the job, and hpc-bridge's stop names it
+    ("facility", _APPROVED + _job(None) + _answers(_final("4242.made-up")), 0.1),
+    ("facility", _APPROVED + _job(None) + _answers(_UP, _final("4242.made-up"), _final("4242.made-up")), 0.1),
+    ("facility", _APPROVED + _RELEASED + _RAISED + _job(None) + _answers(_final("4242.made-up")), 0.1),
+    ("facility", _APPROVED + _SECOND + _job(None) + _answers(_final("4242.made-up")), None),  # two approved, one named
+    ("facility", _APPROVED + _job(None) + _answers(_UP), None),          # it was never stopped: another may have started
+    ("facility", _APPROVED + _job(None) + _answers(_final("4242.made-up"), _UP), None),
+    ("facility", _APPROVED + _job(None) + _answers(("stop_endpoint", {"status": "draining", "notice": "not yet"})), None),
+    ("facility", _APPROVED + _job(None) + _answers(_final(None)), None),               # a block whose job it cannot name
+    ("facility", _APPROVED + _job(None) + _answers(_final()), None),
+    ("facility", _APPROVED + _job(None) + _answers(_final("4242.made-up", held=True)), None),    # and maybe another job
+    ("facility", _APPROVED + _job(None) + _answers(_final("4242.made-up", multi=True)), None),
+    ("facility", _APPROVED + _job(None) + _answers(_final("4242.made-up", checks=True)), None),
+    ("facility", _APPROVED + _job(None), None),                          # the run kept no record of what it was told
+    ("facility", _APPROVED + _answers(_final("4242.made-up")), None),    # approved, and hpc-bridge kept no record
     ("facility", _APPROVED + _RELEASED + _RAISED, None),                 # said not to have started, then to cost more
-    ("facility", _APPROVED + _job("4242.made-up"), None)])
+    ("facility", _APPROVED, None)])
 def test_what_the_run_cost_is_written_or_its_whole_cap_stays(desk, route, does, spend):
     (desk.tmp / "ssh.answer").write_text(_qstat("00:06:00"))
     desk.child_does = does + "sys.exit(1)\n"
@@ -633,9 +678,55 @@ def test_what_the_run_cost_is_written_or_its_whole_cap_stays(desk, route, does, 
     assert ("NOT KNOWN" in desk.out) == (spend is None)
     read = [call for call in desk.ssh if "-O" not in call]
     assert len(read) == (1 if spend == 0.1 else 0)
-    for call in read:
+    for call in read:   # on either route, over the sign-in that is open, and never a new one
         assert "ControlMaster=no" in call and "BatchMode=yes" in call and f"ControlPath={SOCKETS}/%C" in call
         assert "4242.made-up" in call[-1] and call[-2] == "my-crux-alias" and "-i" not in call
+
+
+def _on_a_facility_endpoint(*answers: tuple[str, dict[str, Any]]) -> str:
+    return _APPROVED + _job(None) + _answers(*answers)
+
+
+def test_every_job_the_run_was_told_of_is_charged(desk):
+    """A block that a switch left is billed too, and so is one hpc-bridge met and would not use."""
+    ids = ("4242.made-up", "4243.made-up", "4244.made-up")
+    (desk.tmp / "ssh.answer").write_text(_qstat("00:06:00", natives=ids))
+    met = "run_shell", {"phase": "needs_confirmation", "notice": "the command reached a new block (job 4244.made-up) instead"}
+    desk.child_does = _on_a_facility_endpoint(_UP, met, _final("4243.made-up", "4242.made-up"))
+    assert desk.run("--target", "facility:crux", "a_scenario") == 0, desk.out
+    assert "record of 3 job(s)" in desk.out and desk.entries[0]["spend"] == pytest.approx(0.3)
+
+
+def test_a_facility_route_reads_the_record_only_over_a_sign_in_that_is_open(desk):
+    (desk.tmp / "ssh.rc").write_text("255")
+    desk.child_does = _on_a_facility_endpoint(_final("4242.made-up"))
+    assert desk.run("--target", "facility:crux", "a_scenario") == 0, desk.out
+    assert desk.ssh and all("-O" in call or "-G" in call for call in desk.ssh)          # asked whether it is open, no more
+    assert desk.entries[0]["spend"] is None and "NOT KNOWN" in desk.out
+    assert "no ssh sign-in to my-crux-alias is open" in desk.out
+
+
+def test_a_facility_route_waits_for_a_block_nobody_can_end(desk, monkeypatch):
+    """It goes on until its idle release, and until its walltime at the most."""
+    assert desk.run("--target", "facility:crux", "--dry-run", "a_scenario") == 0
+    assert "read on my-crux-alias once the job has ended, if your ssh sign-in there is open" in desk.out
+    monkeypatch.setattr(host_cell, "RECORD_WAIT_S", 7.0)
+    (desk.tmp / "ssh.answer").write_text(_qstat("00:06:00"))
+    desk.child_does = _on_a_facility_endpoint(_final("4242.made-up"))
+    assert desk.run("--target", "facility:crux", "a_scenario") == 0, desk.out
+    assert "record of 1 job(s), for at most 307 s in all" in desk.out                   # its walltime is five minutes
+    assert desk.child["run"]["ssh_host"] is None                                        # the run itself has no ssh
+
+
+def test_the_registrys_login_host_serves_where_the_settings_name_none(desk):
+    crux = {k: v for k, v in SETTINGS["crux"].items() if k != "ssh_host"}
+    desk.settings(crux={**crux, "runs": {"facility": crux["runs"]["facility"]}})
+    (desk.tmp / "ssh.answer").write_text(_qstat("00:06:00"))
+    desk.child_does = _on_a_facility_endpoint(_final("4242.made-up"))
+    assert desk.run("--target", "facility:crux", "a_scenario") == 0, desk.out
+    host = manifest.seed_entries()["crux"].route("personal").ssh_host
+    assert host and {call[-2] for call in desk.ssh if "-O" not in call and "-G" not in call} == {host}
+    assert desk.entries[0]["spend"] == pytest.approx(0.1)
 
 
 def test_the_jobs_of_one_budget_do_not_stand_for_another_approval(desk):

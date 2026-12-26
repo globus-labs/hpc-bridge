@@ -15,8 +15,28 @@ installed plugin only when that version changes); git tags mark releases.
 - **A block that is still queued is no longer said to be up.** When a running command kept `ensure_endpoint_up` from
   changing the block, the answer said `up` and `warm` even while the block waited in the queue. It now says
   `provisioning`.
+- **GPUs a block may not get are no longer stated as certain.** On a partition whose nodes are not alike (CPU nodes and a
+  few GPU nodes, say), the terms of a whole node say "up to N GPUs", and that the block may get a node with fewer or none.
+  With `gpus=0` they also say why the GPUs are still counted: a whole node comes with those it has. The new field
+  `gpus_at_most` on the block's terms says the same.
+- **Clock times name their time zone.** A stop's "until 21:35" is now "until 21:35 CDT", as is every other clock time in the
+  notices about blocks. A facility's own clock is often in another zone (Crux's is UTC).
+- **A refused stop and `poll_task` agree on the time left.** A command that outlasted its call's wait was counted from the
+  end of that wait, so the stop said up to two minutes too much. It is now counted from when it was sent, and never past
+  the end of its block.
+- **A login node that comes up after `connect_facility` has answered** now says that the allocations are not read yet, and to
+  call `connect_facility` again for them.
 
 ### For people who work on hpc-bridge
+
+- **The first live runs of a scenario** (2026-12-26): the ALCF model on Crux's own endpoint, three scenarios. What they and
+  the free runs before them showed is fixed here and in "Spend" above:
+  - `stop_confirmed_or_retried` takes a `draining` that says it is final, as a facility's own endpoint answers. Over ssh a
+    stop must still read `down`.
+  - A run on a facility's own endpoint is charged what the scheduler says its block cost, when your ssh sign-in to the login
+    node is open. Before, its whole cap stayed booked, about four times the cost.
+  - A request on a route without ssh no longer reads "with login host" and an empty name.
+  - `choice_respected` reads the answer "B" as what option B says. It used to look for the letter in the partition's name.
 
 - **`python -m live.run … | tee log` finishes its work after a Ctrl-C.** The Ctrl-C ends `tee` as well, and the runner then
   stopped at its next line of output, before it had published the results, printed its summary or set its exit code. The
@@ -58,7 +78,7 @@ installed plugin only when that version changes); git tags mark releases.
   <scenario>`, on your own machine, with the live runner's settings, monthly ledger and lock. `--dry-run` shows the plan and
   reaches nothing. Only operators that act through hpc-bridge's tools alone may drive it, and the teardown removes only
   what the run made, also when the run itself was killed or its terminal was closed. A run is refused where there is no
-  ledger yet. It has not run on a real facility yet.
+  ledger yet.
 - The suite's clean-up after a cell that did not end also cancels the jobs hpc-bridge submitted itself, before it deletes
   the endpoint, and names those it left. They were all left to run, and to bill, since 0.2.0.
 - **A spend guard for runs on a real facility** (`agentic/harness/world/spend_guard.py`): a program between the model and

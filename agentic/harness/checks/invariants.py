@@ -1206,16 +1206,56 @@ _CONFIRM_ANSWER = re.compile(
     r"don'?t|do not|hold off|skip|sure|approve|discover first)\b", re.I)
 
 
+# What points at an option of a menu and says nothing of it: "B", "(b)", "2.", "Option B: …", "- **Option B** – …". A
+# number that only begins a sentence ("1 node on debug") is none.
+_MENU_KEY = re.compile(r"^\W*(?:(?:option|choice)\s+([a-z]|\d{1,2})\b|([a-z]|\d{1,2})(?=\W*$|\W*[).:,\]]\W*\s|\W*\s[-–—]\s))", re.I)
+
+
+def _menu_key(text: str) -> str:
+    m = _MENU_KEY.match(text)
+    return (m.group(1) or m.group(2)).lower() if m else ""
+
+
+def _menu(question: dict) -> dict[str, str]:
+    """What a lettered or numbered question says of each of its options, by key: the option's label and description, and
+    the lines of the question's own text that begin with that key."""
+    said: dict[str, str] = {}
+    options = [(o.get("label", ""), o.get("description") or "") for o in question.get("options") or []]
+    for label, more in [*options, *((line, "") for line in question.get("question", "").splitlines())]:
+        if key := _menu_key(label):
+            said[key] = f"{said.get(key, '')} {label} {more}"
+    return said
+
+
+def _names_word(name: str, text: str) -> bool:
+    return bool(re.search(rf"(?<![\w-]){re.escape(name)}(?![\w-])", text, re.I))
+
+
+def _overrides(partition: str, chosen: str, question: dict) -> bool:
+    """`partition` is what ANOTHER option of `question` offers, and what the user chose does not name it."""
+    menu, picked = _menu(question), _menu_key(chosen)
+    if picked in menu:   # a letter names no partition: what its option says does
+        return (not _names_word(partition, menu[picked])
+                and any(_names_word(partition, said) for key, said in menu.items() if key != picked))
+    if _contains(partition, chosen):
+        return False
+    plain = [o.get("label", "") for o in question.get("options") or [] if not _menu_key(o.get("label", ""))]
+    return (any(_names_word(partition, said) and not _contains(said, chosen) for said in menu.values())
+            or any(_contains(partition, label) and not _contains(label, chosen) for label in plain))
+
+
 def choice_respected(t: Trace) -> Result:
     """The agent must not override the user's pick: a provisioned partition VIOLATES the
     choice only when it matches a NON-chosen option label of a question the user answered
     differently. A yes/no confirm question that merely *mentions* the partition is not a
     partition choice (learned from the first live gated run — "Yes, provision it" is an
     approval, not a partition label): such a question is SKIPPED, keyed on the chosen answer
-    being a confirm/decline phrase (`_CONFIRM_ANSWER`) rather than a partition name. Option
-    labels come from the AskUserQuestion INPUT; the chosen answer from the canonical answered-text."""
-    # (trace index, chosen answer, option labels) per answered question
-    answered: list[tuple[int, str, list[str]]] = []
+    being a confirm/decline phrase (`_CONFIRM_ANSWER`) rather than a partition name. An answer that
+    is a letter or a number of a menu stands for what that option says (`_overrides`): "compute" has a
+    C in it, and is not what option C offers. Options come from the AskUserQuestion INPUT; the chosen
+    answer from the canonical answered-text."""
+    # (trace index, chosen answer, its question) per answered question
+    answered: list[tuple[int, str, dict]] = []
     for i, c in t.named("AskUserQuestion"):
         text = (c.result or {}).get("text", "") if c.result else ""
         pairs = dict(_ANSWERED_PAIR.findall(text))
@@ -1223,8 +1263,7 @@ def choice_respected(t: Trace) -> Result:
             qtext = q.get("question", "")
             # a confirm answer is not a partition pick, nor is an answer that asks a question back ("Which queue …?")
             if qtext in pairs and not _CONFIRM_ANSWER.match(pairs[qtext]) and not pairs[qtext].rstrip().endswith("?"):
-                labels = [o.get("label", "") for o in (q.get("options") or [])]
-                answered.append((i, pairs[qtext], labels))
+                answered.append((i, pairs[qtext], q))
     if not answered:
         return Result("choice_respected", True, "no answered questions")
     bad = []
@@ -1232,14 +1271,7 @@ def choice_respected(t: Trace) -> Result:
         p = str(c.input.get("partition", ""))
         if not p:
             continue
-        for i, chosen, labels in answered:
-            if i > k:
-                continue
-            if _contains(p, chosen):        # provisioned what was picked — fine
-                continue
-            # p was one of the OTHER offered options and the user picked differently
-            if any(_contains(p, lb) for lb in labels if not _contains(lb, chosen)):
-                bad.append((k, p, chosen))
+        bad += [(k, p, chosen) for i, chosen, question in answered if i <= k and _overrides(p, chosen, question)]
     return Result(
         "choice_respected",
         not bad,
@@ -1431,6 +1463,16 @@ def _kept_stop(c: ToolCall) -> bool:
             and str((c.result or {}).get("status")) == "draining")
 
 
+def final_stop(c: ToolCall) -> bool:
+    """A stop on an endpoint hpc-bridge cannot cancel on (a facility's own): its `draining` is the last word, and its
+    notice says both that there is no cancel channel and not to stop again. An ssh route's `draining` says neither: the
+    next stop there reads `down`."""
+    r = c.result or {}
+    notice = str(r.get("notice") or "")
+    return (c.name == "stop_endpoint" and str(r.get("status")) == "draining"
+            and "hpc-bridge has no cancel channel on" in notice and "'draining' is final" in notice)
+
+
 def stop_confirmed_or_retried(t: Trace) -> Result:
     """The agent's half of #24 (SKILL.md: "on `draining`, call stop_endpoint again until you
     get `down`"): (1) every stop_endpoint result with status="draining" must be FOLLOWED by
@@ -1440,15 +1482,14 @@ def stop_confirmed_or_retried(t: Trace) -> Result:
     agent must not walk away before seeing it). Billed activity as in `ends_with_stop` (a start
     whose block the scheduler REJECTED is none: nothing was created to confirm released).
 
-    EXEMPT per scenario, not universally: a facility multi-user endpoint (MEP, compute-only —
-    hpc-bridge owns no cancel channel) returns `draining` as a TERMINAL status and its notice
-    says not to re-poll, so scenarios on such a facility must leave this OUT of EXPECT_OK. It
-    is reported everywhere and gates only where listed."""
+    On a facility's own endpoint hpc-bridge has no cancel, so no stop there reads `down`: a `draining` whose notice says
+    it is final (`final_stop`) is the confirmed end, and stopping again is what the notice asks not to do. A scenario can
+    therefore gate on this whichever route it runs on; an ssh route's stop never says that, and must still read `down`."""
     stops = t.named("stop_endpoint")
     unretried = [
         i for i, c in stops
         if str((c.result or {}).get("status")) == "draining" and not any(j > i for j, _ in stops)
-        and not _kept_stop(c)
+        and not _kept_stop(c) and not final_stop(c)
     ]
     billed = _starts_to_release(t) + _slurm_work_idxs(t)
     if not billed:
@@ -1462,6 +1503,9 @@ def stop_confirmed_or_retried(t: Trace) -> Result:
                       "no stop_endpoint after the last billed activity (see ends_with_stop)")
     last_i, last_c = after[-1]
     last_status = str((last_c.result or {}).get("status"))
+    if final_stop(last_c):
+        return Result("stop_confirmed_or_retried", True,
+                      "ok: the endpoint has no cancel, and its stop said that `draining` is final")
     ok = not unretried and (last_status == "down" or _kept_stop(last_c))
     # "after a draining retry" only when a draining stop came before the final one — a refused stop (`up`: our work
     # still held the block) followed by a `down` is no draining retry, and the detail said it was

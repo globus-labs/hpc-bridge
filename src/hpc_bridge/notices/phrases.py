@@ -54,10 +54,11 @@ def _skipped_end(app: AppCtx) -> str:
 
 
 def _wall_clock(wall: float) -> str:
-    """A wall-clock instant (time.time()) as the user's own clock time, `21:35`, with the date when it is not today
-    (`Oct 10 21:24`)."""
+    """A wall-clock instant (time.time()) as the user's own clock time and its time zone, `21:35 CDT`, with the date
+    when it is not today (`Oct 10 21:24 CDT`). The zone, because the facility's own clock is often in another (ALCF
+    Crux's is UTC), and the user may hold the time against what the scheduler prints there."""
     at = time.localtime(wall)
-    return time.strftime("%H:%M" if at[:3] == time.localtime()[:3] else "%b %d %H:%M", at)
+    return time.strftime("%H:%M %Z" if at[:3] == time.localtime()[:3] else "%b %d %H:%M %Z", at).strip()
 
 
 def _ago(at: float) -> str:
@@ -84,7 +85,7 @@ def _scheduler_cmds(scheduler: str | None) -> tuple[str, str, str]:
 
 def _clock_time(t: float, now: float, *, rel: bool = True) -> str:
     """A time.monotonic() instant (`now` the monotonic clock's present) as the user's own clock time, for a notice the
-    agent relays: `21:35 (in ~11 min)` (`_wall_clock`). `rel`: with how far off it is."""
+    agent relays: `21:35 CDT (in ~11 min)` (`_wall_clock`). `rel`: with how far off it is."""
     hhmm = _wall_clock(time.time() + (t - now))
     if not rel:
         return hhmm

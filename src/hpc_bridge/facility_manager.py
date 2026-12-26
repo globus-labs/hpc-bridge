@@ -186,6 +186,9 @@ class FacilityContext:
     # (catalog `Defaults.allocation_units`), which the terms convert to. Forgotten with the binding's shapes
     # (warmth._drop_all_shapes).
     charge_unit: str | None = None
+    # connect_facility answered while the login node was still coming up, on a facility whose entry can list the user's
+    # allocations, and none has listed them since: ensure_endpoint_up(shape="login") says so once the node is up.
+    allocations_unread: bool = False
     # Where the bound facility's DEFAULT partition and account came from (the registry, an env preset, a facility you
     # bring yourself), whether its entry says an account is needed, and its account hint: recorded with the binding
     # (connect_facility, the startup pin), read for every block's terms (terms.block_terms). None: unknown (local

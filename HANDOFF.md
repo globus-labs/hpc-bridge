@@ -17,10 +17,14 @@ The vault (`docs/hpc-bridge-vault/`) holds the why. This file holds the now. His
   `run.py` a list of named steps and a scenario's settings one typed record. Stage 4 put every command under `python -m
   agentic`. Stage 5 added the free operator `alcf` and lets the ALCF model play the simulated user. Stage 6 added
   the Antigravity CLI, `agy`, billed to the Google account that signs in. Stage 7 lets one
-  scenario run against a real facility (`--target facility:<id>`), behind a spend guard; it has not run on one yet.
+  scenario run against a real facility (`--target facility:<id>`), behind a spend guard.
+- **Stage 7 has run live on Crux** (2026-12-26, ALCF's own endpoint, the ALCF model as operator): `spend_refusal`,
+  `happy_path` and `gated_provision`. Nothing was approved in the first; the other two cost about 0.07 node-hours each. All
+  three grade `OK` since the stop grader takes the final `draining` of a facility's own endpoint, which has no cancel.
 - **Unreleased:** a yes to a block bigger than the terms last stated is asked again (vault `Concepts/Resource shapes & the
-  spend floor.md`).
-- **Next:** the first live runs of a scenario on Crux with the ALCF model, each with its own `--dry-run` and cap.
+  spend floor.md`), and the fixes from the first runs with a real model (CHANGELOG, "Unreleased").
+- **Next:** a run on a facility's own endpoint with the ssh sign-in open, which would be the first to book its actual cost
+  (`agentic/README.md`, "The bill"). Every live run needs its own `--dry-run`, cap and approval.
 - **What 0.2.0 changed most:** on a personal route, compute blocks are now batch jobs of hpc-bridge's own. The Parsl pilot
   path, `export_handoff` and the two trial flags are gone.
 

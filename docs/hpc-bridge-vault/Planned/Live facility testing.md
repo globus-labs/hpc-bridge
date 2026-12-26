@@ -651,7 +651,12 @@ when the run was killed (the run leaves a `torn-down` file in its folder when it
 cannot end its server, so its log has the server's pid and the teardown ends that process group, once its command line shows
 that it is still the server. No part of this depends on anybody reading the output: a closed pipe or terminal is written past.
 Its results are bundles in `agentic/runs/`: they never touch the badges. How to use it, and what it refuses, is in
-`agentic/README.md`, "A real facility". It has not run on a real facility yet.
+`agentic/README.md`, "A real facility". It first ran on Crux on 2026-12-26: three scenarios on ALCF's own endpoint.
+
+On a facility's own endpoint the facility submits the block's job, and only hpc-bridge's answers name it. So the cost is read
+from the run's own record: the jobs its answers name, taken only when the run ended with a final stop that speaks of no
+other block. The scheduler is asked over an ssh sign-in that is already open, and otherwise the whole cap stays booked: the
+ledger may say too much, never too little.
 
 ## Open (to settle in the build)
 - ~~Where the runner lives~~: a top-level `live/` (L9, 2026-12-11).

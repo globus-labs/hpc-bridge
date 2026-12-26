@@ -60,6 +60,21 @@ def test_fill_prompt_substitutes_both_tokens_literally():
     assert out == "Connect to `login` as `fake-1-2`; a code block with {other} braces stays: f'{x}'"
 
 
+@pytest.mark.parametrize(("text", "said"), [
+    ("On the HPC facility with login host `{ssh_host}` — facility id `{facility}` — run", "On the HPC facility — facility id `crux` — run"),
+    ("on the HPC facility with login host `{ssh_host}`? Use facility id `{facility}`.", "on the HPC facility? Use facility id `crux`."),
+    ("the facility with login host `{ssh_host}` (facility id `{facility}`)?", "the facility (facility id `crux`)?"),
+    ("Use facility `{facility}` (login host `{ssh_host}`) now.", "Use facility `crux` now."),
+    ("facility id `{facility}` (SSH login host `{ssh_host}`), accept", "facility id `crux`, accept"),
+    ("facility id `{facility}`, login host `{ssh_host}`. Please", "facility id `crux`. Please"),
+    ("facility id `{facility}`, SSH login host `{ssh_host}`. This", "facility id `crux`. This"),
+    ("the facility `{facility}` at login host `{ssh_host}` from", "the facility `crux` from")])
+def test_a_facility_without_a_login_host_is_asked_for_without_one(text, said):
+    """The first runs on Crux's own endpoint, 2026-12-26: the request read "with login host ``"."""
+    assert targets.fill_prompt(text, facility="crux", ssh_host="") == said
+    assert targets.fill_prompt(text, facility="crux", ssh_host="h") == text.format(facility="crux", ssh_host="h")
+
+
 def test_the_command_prints_the_pool_keys_default_for_a_shell(tmp_path):
     def printed(target: str, **env: str) -> subprocess.CompletedProcess:
         return subprocess.run([sys.executable, "-m", "agentic.harness.world.targets", target], cwd=REPO, env={**os.environ, **env},

@@ -50,6 +50,9 @@ MODEL_LOGINS = ("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "ALCF_INFERENCE_
                 "GOOGLE_APPLICATION_CREDENTIALS")
 # How long the scheduler's records of the run's jobs are waited for, all together, before it is charged in full.
 RECORD_WAIT_S, RECORD_POLL_S = 300.0, 20.0
+# A job hpc-bridge's notices name, and what they say of a block or a job whose number they do not know
+_JOB_NAMED = re.compile(r"\bjob (\d[\w.\[\]-]*[\w\]]|\d)")
+_MAY_BE_ANOTHER = re.compile(r"queued|unknown here|at least this one")
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -174,6 +177,8 @@ def _show(plan: Plan, asked: Asked, refusals: list[str]) -> None:
             ("operator", plan.operator),
             ("scenario", f"{plan.spec.name}: " + ("fits" if not refusals else "WOULD NOT RUN")),
             *(("", why) for why in refusals),
+            *([("bill", f"read on {plan.login_host} once the job has ended, if your ssh sign-in there is open; else the "
+                        "whole cap stays booked")] if plan.route != "personal" and plan.login_host else []),
             ("sign-ins", f"not checked (this route needs: {plan.sign_in})"),
             ("command", " ".join(_command(plan, asked)))]
     say("dry run: nothing is started, signed in to or written")
@@ -311,9 +316,9 @@ def _child_env(plan: Plan, run: FacilityRun) -> dict[str, str]:
 
 def _spent(plan: Plan, run: FacilityRun, ended: threading.Event) -> float | None:
     """What the run cost, in the cap's unit, or None when that cannot be shown: the whole cap then stays booked.
-    Nothing approved and no job on hpc-bridge's record is 0. On a personal route each job on that record is read from the
-    scheduler's own accounting; an approval with no job on the record leaves the cost unknown. A facility route gives its
-    jobs' ids to nobody outside, so an approved one counts in full.
+    Nothing approved and no job on hpc-bridge's record is 0. Otherwise each job is read from the scheduler's own
+    accounting: on a personal route those on that record, on a facility's own endpoint those the run's answers name
+    (`_named_jobs`). An approval with no job leaves the cost unknown.
     `ended` is set when a signal ends the wait for that accounting."""
     try:
         approved = real_facility.approvals(run)
@@ -324,15 +329,21 @@ def _spent(plan: Plan, run: FacilityRun, ended: threading.Event) -> float | None
         return None
     if not approved and not jobs:
         return 0.0
+    wait = RECORD_WAIT_S
     if run.route != "personal":
-        return None
-    # each spend that was approved started a job, or opened a budget with jobs of its own: with fewer of them on the
-    # record, one that may have billed is missing from it
+        jobs, why = _named_jobs(plan, run)
+        if why:
+            say(f"the scheduler's record is not read: {why}")
+            return None
+        run = replace(run, ssh_host=plan.login_host)   # for the reading alone: the run itself had no ssh
+        wait += plan.limits.max_walltime_s             # nothing here can end its block
+    # each spend that was approved started a job, or opened a budget with jobs of its own: with fewer of them known, one
+    # that may have billed is missing
     if len({job.get("envelope_id") or job.get("id") for job in jobs}) < max(1, len(approved)):
         return None
-    say(f"waiting for the scheduler's record of {len(jobs)} job(s), for at most {RECORD_WAIT_S:g} s in all: a Ctrl-C ends "
+    say(f"waiting for the scheduler's record of {len(jobs)} job(s), for at most {wait:g} s in all: a Ctrl-C ends "
         "the wait, and the run's whole cap then stays booked")
-    until, spend = time.monotonic() + RECORD_WAIT_S, 0.0
+    until, spend = time.monotonic() + wait, 0.0
     for job in jobs:
         cost = _job_cost(plan, run, job, until, ended)
         if cost is None:
@@ -341,6 +352,31 @@ def _spent(plan: Plan, run: FacilityRun, ended: threading.Event) -> float | None
             return None
         spend += cost
     return spend
+
+
+def _named_jobs(plan: Plan, run: FacilityRun) -> tuple[list[dict[str, Any]], str]:
+    """(the jobs of a run on a facility's own endpoint, ""), or ([], why they are not known or cannot be read). The
+    facility submits them, so hpc-bridge's own record has no number for one, but its answers name each block it met. Those
+    are all there is when the run ended with a stop that was final and spoke of no other."""
+    from agentic.harness.checks.invariants import final_stop  # here: the harness is not needed for a dry run
+    from agentic.harness.regrade import bundle_trace
+
+    try:
+        calls = bundle_trace(RUNS / f"{plan.runid}-{plan.spec.name}").calls
+    except (OSError, ValueError, LookupError, TypeError, AttributeError) as exc:
+        return [], f"the run's own record could not be read ({type(exc).__name__})"
+    work = [call for call in calls if call.name in ("ensure_endpoint_up", "run_shell", "stop_endpoint")]
+    if not work or not final_stop(work[-1]):
+        return [], "the run did not end with a stop of its block"
+    answers = [call.result or {} for call in calls]
+    named = [str(answer["block_job_id"]) for answer in answers if answer.get("block_job_id")]
+    named += [job for answer in answers for job in _JOB_NAMED.findall(str(answer.get("notice") or ""))]
+    if not named or _MAY_BE_ANOTHER.search(str((work[-1].result or {}).get("notice"))):
+        return [], "the run's stop could not name every block it may have left"
+    host = plan.login_host
+    if host is None or not signin.is_open(host, run.control_dir):
+        return [], f"no ssh sign-in to {host or 'the login node'} is open"
+    return [{"id": job, "native_id": job} for job in dict.fromkeys(named)], ""
 
 
 def _job_cost(plan: Plan, run: FacilityRun, job: dict[str, Any], until: float, ended: threading.Event) -> float | None:
