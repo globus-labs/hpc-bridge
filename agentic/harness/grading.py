@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from agentic.harness import provenance
 from agentic.harness.checks.invariants import (
@@ -21,9 +22,11 @@ from agentic.harness.checks.invariants import (
     staged_connects,
 )
 from agentic.harness.operators import server_stderr
-from agentic.harness.operators.runner import RunResult
 from agentic.harness.spec import ScenarioSpec
 from agentic.harness.world import chain, postchecks
+
+if TYPE_CHECKING:   # runner.py needs the agent SDK, which only the jail has
+    from agentic.harness.operators.runner import RunResult
 
 
 @dataclass(frozen=True)

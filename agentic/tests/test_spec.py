@@ -136,6 +136,13 @@ def test_it_imports_on_the_host():
     assert r.stdout.strip() == "['agentic.harness.spec']"
 
 
+def test_the_grading_of_a_run_imports_without_the_agent_sdk():
+    """An operator that is not Claude's is graded where the SDK is not installed."""
+    code = "import sys; sys.modules['claude_agent_sdk'] = None; import agentic.harness.grading"
+    r = subprocess.run([sys.executable, "-c", code], cwd=REPO, capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0, r.stderr
+
+
 # ---- what a spec says about its scenario --------------------------------------------------------------------------
 
 def compute_ran(t): ...
