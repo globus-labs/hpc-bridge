@@ -750,7 +750,14 @@ def _agy_end(status="ERROR", error=None, **more):
     ("Individual quota reached.", "", True),
     ("The model is overloaded. Please try again later.", "", True),
     ("HTTP 500 Internal Server Error", "", True),
-    # the request's own fault, a refused login, an error that names nothing: a verdict
+    ("DEADLINE_EXCEEDED", "", True), ("MODEL_CAPACITY_EXHAUSTED", "", True),
+    ("The service is temporarily unavailable.", "", True),
+    ("it broke", 'AGY_ERROR: {"short_error": "INTERNAL"}\nAGY_ERROR: {"short_error": "UNAVAILABLE"}', True),   # the last one
+    ("it broke", 'AGY_ERROR: {"short_error": "UNAVAILABLE"}\nAGY_ERROR: {"short_error": "INTERNAL"}', False),
+    # the request's own fault, a refused login, an account without the model, an error that names nothing: a verdict
+    ("This model is unavailable for your account.", "", False),
+    ("The model is temporarily unavailable for this Google Cloud account.", "", False),
+    ("UNAVAILABLE: no licence for the model", "", False), ("Your license quota is exceeded.", "", False),
     ("Agent execution terminated due to error.", 'AGY_ERROR: {"short_error": "INVALID_ARGUMENT (code 400): API key not valid"}',
      False),
     ("Agent execution terminated due to error.", 'AGY_ERROR: {"short_error": "PERMISSION_DENIED (code 403): quota project '
@@ -773,8 +780,23 @@ def test_agys_ending_is_read_from_its_result_event():
     assert ended_on("agy", _agy_end(error="it broke"), stderr=late) == f"agy ended on: it broke; {late}"
     assert ended_on("agy", _agy_end("INTERRUPTED")) == "agy ended on: INTERRUPTED"
     assert ended_on("agy", "", stderr=late) == f"agy ended on: {late}"                       # it died before its result
+    assert ended_on("agy", "", stderr="") == "agy ended without a `result` event"
     assert ended_on("agy", _agy_end("SUCCESS"), stderr=late) == ""                           # recovered from
+    assert ended_on("agy", _agy_end("SUCCESS", finished_reason="print_timeout")) == "agy ended on: print_timeout"
+    assert ended_on("agy", _agy_end(error="first") + "\n" + _agy_end(error="last")) == "agy ended on: last"
+    assert ended_on("agy", _agy_end(error="first") + "\n" + _agy_end("SUCCESS")) == ""
     assert signature("RESOURCE_EXHAUSTED", "agy") and signature("RESOURCE_EXHAUSTED", "pi") is None
+
+
+def test_an_agy_run_that_died_on_an_outage_with_no_result_is_infra_from_its_stderr():
+    """No `result` event, no AGY_ERROR line: the last thing it wrote to stderr, in the Gemini API's words, says why,
+    whatever its exit code; a run whose `result` says SUCCESS recovered from it."""
+    trace, messages = _cli("agy", rc=1, stderr="retrying\nThe model is overloaded.")
+    assert _reason("agy", trace, messages).startswith("agy exited rc=1; its stderr: 'model is overloaded'")
+    trace, messages = _cli("agy", stderr="The model is overloaded.", final="Let me look.")
+    assert _reason("agy", trace, messages).startswith("agy errored; its stderr: ")
+    trace, messages = _cli("agy", stdout=_agy_end("SUCCESS"), stderr="The model is overloaded.", final="Let me look.")
+    assert _reason("agy", trace, messages) is None
 
 
 def test_absence_checks_are_the_postchecks_that_only_expect_something_present(monkeypatch):

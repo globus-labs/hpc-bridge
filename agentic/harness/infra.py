@@ -78,6 +78,8 @@ _GEMINI_OUTAGE = (
                r"\b(?:quota|capacity|rate limit)\s+(?:\w+\s+){0,2}(?:reached|exceeded|exhausted)\b", re.I),
     re.compile(r"\bmodel\s+(?:is\s+)?(?:\w+\s+)?(?:overloaded|unavailable)\b|\btemporarily unavailable\b", re.I),
 )
+# …but an account that may not use the model is no outage: the next run would end the same way.
+_NO_ACCESS = re.compile(r"\bfor (?:your|this)(?: \w+){0,2} account\b|\blicen[sc]e\b", re.I)
 # A final answer that is a tool call which never became one (live 2026-10-15, Codex on ALCF's gpt-oss: six cells ended
 # after one model response, with no call of any kind and this as the final message; the relay's log shows vLLM's
 # output as `["reasoning", "message"]`, no function_call item). Two forms, told apart in the reason:
@@ -112,13 +114,14 @@ def _first(patterns: Iterable[re.Pattern[str]], text: str) -> str | None:
 
 def signature(text: str, operator: str = "") -> str | None:
     """The first model-endpoint outage signature in an operator's ERROR text, as it appears there, or None (for `agy`,
-    the Gemini API's own words for one too). An error
-    that LEADS with a 4xx status other than 408 / 429 is the request's fault, whatever it quotes after ("400 Bad
-    Request: … 'returns error code 500'")."""
+    the Gemini API's own words for one too, unless they are about the account or a licence). An error that LEADS with a
+    4xx status other than 408 / 429 is the request's fault, whatever it quotes after ("400 Bad Request: … 'returns error
+    code 500'")."""
     first = re.search(r"\b[45]\d\d\b", text or "")
     if first and first.group(0)[0] == "4" and first.group(0) not in ("408", "429"):
         return None
-    return _first((*_OUTAGE, *_GEMINI_OUTAGE) if operator == "agy" else _OUTAGE, text)
+    gemini = operator == "agy" and not _NO_ACCESS.search(text or "")
+    return _first((*_OUTAGE, *_GEMINI_OUTAGE) if gemini else _OUTAGE, text)
 
 
 def _last_line(text: str) -> str:
@@ -209,14 +212,26 @@ def agy_result(stdout: str) -> dict:
     return results[-1] if results else {}
 
 
-def agy_terminal_error(stdout: str, stderr: str) -> str:
-    """The Antigravity CLI: its `result` event's error when the status is not SUCCESS ("a generic model error", its docs
-    say), and the `AGY_ERROR: {…}` line it writes to stderr then, which names the API's status — else ""."""
+def _agy_completed(stdout: str) -> bool:
+    """Its `result` says SUCCESS, with no `finished_reason` (there only when the run was stopped early, its docs say)."""
     result = agy_result(stdout)
-    if result.get("status") == "SUCCESS":
+    return result.get("status") == "SUCCESS" and not result.get("finished_reason")
+
+
+def failed_to_complete(harness: str, rc: int | None, stdout: str) -> bool:
+    """A CLI operator's turn did not run to its end: a bad exit code, or for agy no `result` event that says it did."""
+    return bool(rc) or (harness == "agy" and not _agy_completed(stdout))
+
+
+def agy_terminal_error(stdout: str, stderr: str) -> str:
+    """The Antigravity CLI: why its `result` event says the run did not complete (its `error` is "a generic model error",
+    its docs say), and the `AGY_ERROR: {…}` line it writes to stderr then, which names the API's status — else ""."""
+    if _agy_completed(stdout):
         return ""
+    result = agy_result(stdout)
     lines = [ln.strip() for ln in (stderr or "").splitlines() if ln.strip().startswith("AGY_ERROR")]
-    return "; ".join(str(x) for x in (result.get("error") or result.get("status"), *lines[-1:]) if x)
+    why = result.get("error") or result.get("finished_reason") or result.get("status")
+    return "; ".join(str(x) for x in (why, *lines[-1:]) if x)
 
 
 def terminal_error(harness: str, stdout: str, stderr: str = "") -> str:
@@ -323,6 +338,9 @@ def ended_on(harness: str, stdout: str, hops: Iterable[Any] = (), stderr: str = 
     parts = [f"the model endpoint refused the relay's request ({relay})"] if relay else []
     if term:
         parts.append(f"{harness} {'turn.failed' if harness == 'codex' else 'ended on'}: {_short(term, 160)}")
+    elif harness == "agy" and not agy_result(stdout):
+        last = _short(_last_line(stderr), 160)
+        parts.append("agy ended without a `result` event" + (f" (its stderr: {last})" if last else ""))
     return "; ".join(parts)
 
 
@@ -403,8 +421,8 @@ def outcome_of(operator: str, trace: Trace, messages: list[Any], final: Any) -> 
         rc = head.get("rc") if isinstance(head.get("rc"), int) else None
         relay = (relay_rejection(m["relay"] for m in messages if isinstance(m, dict) and "relay" in m)
                  if harness == "codex" else "")
-        return Outcome(operator, calls, every, final_text, rc, bool(rc), terminal_error(harness, stdout, stderr), "",
-                       stderr[-2000:], stdout[-4000:], relay)
+        return Outcome(operator, calls, every, final_text, rc, failed_to_complete(harness, rc, stdout),
+                       terminal_error(harness, stdout, stderr), "", stderr[-2000:], stdout[-4000:], relay)
     final_text = trace.texts[-1] if trace.texts else str(_get(final, "result") or "")
     api = claude_api_error(messages, final) if operator == CLAUDE_OPERATOR else ""
     is_error = _get(final, "is_error")

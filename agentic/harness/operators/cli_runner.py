@@ -37,8 +37,8 @@ from typing import TYPE_CHECKING, Any
 
 import yaml
 
-from agentic.harness.checks.invariants import ToolCall, Trace, result_json
-from agentic.harness.infra import agy_result, ended_on
+from agentic.harness.checks.invariants import ToolCall, Trace, result_json, strings_in
+from agentic.harness.infra import agy_result, ended_on, failed_to_complete
 from agentic.harness.operators.proctree import kill_group
 from agentic.harness.operators.responses_relay import start_relay
 from agentic.harness.operators.server_stderr import wrap
@@ -286,7 +286,10 @@ def _native(harness: str, rec: Path, env: dict[str, str], stdout: str,
         return events, texts, at, texts[-1] if texts else ""
     if harness == "agy":
         events, texts, at, _ = agy_events(stdout)
-        return events, texts, at, str(agy_result(stdout).get("response") or "").strip() or (texts[-1] if texts else "")
+        last = str(agy_result(stdout).get("response") or "").strip()
+        if not "".join("".join(texts).split()).endswith("".join(last.split())):   # said in the `result` event alone
+            texts, at = [*texts, last], [*at, len(events)]
+        return events, texts, at, last or (texts[-1] if texts else "")
     events, texts, at = hermes_events(Path(env["HERMES_HOME"]) / "state.db")
     return events, texts, at, stdout.strip()
 
@@ -341,7 +344,8 @@ def _hpcb_name(name: str) -> str | None:
 
 def _native_call(n: Native) -> ToolCall:
     """A harness's own call, under the grader's name. For a shell-like call, every piece of text that reaches the shell
-    lands in `command` (what _command_of and the floor read), whatever key the harness used."""
+    lands in `command` (what _command_of and the floor read), whatever key the harness used: under none that is known
+    here, all its strings, as one line (an argument list) and each on its own (a list of commands)."""
     graded = _NATIVE.get(n.name, n.name)
     args = dict(n.args)
     if graded == "Bash":
@@ -349,7 +353,9 @@ def _native_call(n: Native) -> ToolCall:
         if isinstance(cmd, list):
             cmd = " ".join(map(str, cmd))
         parts = [cmd, *(args.get(k) for k in _SHELL_TEXT_KEYS)]
-        args["command"] = " ".join(p for p in parts if isinstance(p, str) and p)
+        every = strings_in(n.args)
+        args["command"] = (" ".join(p for p in parts if isinstance(p, str) and p)
+                           or "\n".join(dict.fromkeys([" ".join(every), *every])))
     return ToolCall.of(graded, args, n.result)
 
 
@@ -754,17 +760,40 @@ def hermes_events(db: Path) -> tuple[list[Native], list[str], list[int]]:
 
 
 def _as_args(v: Any) -> dict[str, Any]:
-    """A call's arguments as an object: given as one, or as its JSON text."""
+    """A call's arguments as an object: given as one, or as its JSON text. Of a text that was cut off, all there is, with
+    its escapes undone (agy writes `&` as `\\u0026`, which would hide the command after it)."""
     if isinstance(v, str) and v:
-        with contextlib.suppress(ValueError):
+        try:
             v = json.loads(v)
+        except ValueError:
+            if re.match(r"\s*[{\[]", v):
+                v = re.sub(r'(?:\\u[0-9a-fA-F]{4})+|\\["\\/bfnrt]', lambda m: json.loads(f'"{m[0]}"'), v)
     return v if isinstance(v, dict) else {"value": v} if v else {}
+
+
+def _filled(args: dict[str, Any]) -> dict[str, Any]:
+    """The arguments that say something."""
+    return {k: v for k, v in args.items() if v not in (None, "", {}, [])}
+
+
+def _agy_update(call: dict, now: dict) -> bool:
+    """Put one more update of a step into its call: it adds what it says, and never empties what was said before. False,
+    and nothing done, when it is another call: another tool, or other arguments."""
+    if call.get("name") and now.get("name") and call["name"] != now["name"]:
+        return False
+    before, after = _filled(call["parameters"]), _filled(now["parameters"])
+    if before.items() <= after.items():
+        call["parameters"] = {**call["parameters"], **now["parameters"]}
+    elif not after.items() <= before.items():
+        return False
+    call.update({k: v for k, v in now.items() if k != "parameters" and (v or not call.get(k))})
+    return True
 
 
 def _agy_call(info: dict) -> Native:
     """A tool step's `tool_info` as a call. An MCP tool comes behind `call_mcp_tool` (its default, lazy) or as
     `mcp_<server>_<tool>` (eager); hpc-bridge's own tools are unwrapped, and any other call — another server's, a tool
-    this module has never heard of — keeps the name and the arguments agy gave it."""
+    this module has never heard of — keeps the name and the arguments agy gave it, and the sub-agents it started."""
     tool, args = str(info.get("name") or "tool"), _as_args(info.get("parameters"))
     server, inner = str(args.get("ServerName") or ""), str(args.get("ToolName") or "")
     hp = None
@@ -772,6 +801,8 @@ def _agy_call(info: dict) -> Native:
         hp, args = inner, _as_args(args.get("Arguments"))
     elif tool.startswith("mcp_"):   # never by the bare name: a tool of agy's own called `status` is not ours
         hp = _hpcb_name(tool)
+    if info.get("subagent_info"):
+        args = {**args, "subagent_info": info["subagent_info"]}
     result: dict[str, Any] | None = None
     if error := info.get("error"):
         words = error.get("message") or error.get("type") if isinstance(error, dict) else error
@@ -784,14 +815,16 @@ def _agy_call(info: dict) -> Native:
 def agy_events(stdout: str) -> tuple[list[Native], list[str], list[int], list[dict]]:
     """`agy --output-format stream-json`: one object a line — `init`, `step_update`s, `result`. A tool step carries its
     call and, once done, the result (`tool_info`); there is no call id, so a step's updates are matched by conversation
-    and step number, the later ones filling in the earlier. The `agent_response` steps of the main conversation are the
+    and step number, and by what they say (`_agy_update`). The `agent_response` steps of the main conversation are the
     agent's prose, sent in pieces, each text placed after the calls whose steps came before it. The fourth value is
-    every other line as it came, for the bundle: `init`, `result`, a sub-agent's prose, an event or step this reader
-    does not know, a line that is not JSON. (Its docs do not say whether a sub-agent's own steps are in the stream;
-    where they are, its calls are read as the run's.)"""
-    calls: dict[tuple, dict] = {}        # step → its tool_info, in the order the steps first appeared
+    every other line, for the bundle: `init`, `result`, a sub-agent's prose (its pieces put together), an event or step
+    this reader does not know, a line that is not JSON. (Its docs do not say whether a sub-agent's own steps are in the
+    stream: where they are, its calls are read as the run's; where not, `agy_gaps` counts it.)"""
+    calls: list[dict] = []               # each call's tool_info, in the order they first appeared
+    latest: dict[tuple, dict] = {}       # step → its call
     said: dict[tuple, list[str]] = {}    # step → the pieces of its text
     text_at: dict[tuple, int] = {}
+    others_said: dict[tuple, dict] = {}  # the same for text that is not the agent's own: step → its line in `other`
     other: list[dict] = []
     main = None
     for i, line in enumerate(stdout.split("\n")):
@@ -805,25 +838,55 @@ def agy_events(stdout: str) -> tuple[list[Native], list[str], list[int], list[di
             other.append({"line": _clip(line)})
             continue
         step = ev["step_update"] if isinstance(ev.get("step_update"), dict) else {}
-        conv = ev.get("conversation_id") or step.get("conversation_id")
+        conv = step.get("conversation_id") or ev.get("conversation_id")
         main = main or conv
         key = (conv, step.get("step_index", f"line {i}"))   # a step with no number is one of its own
-        info = step.get("tool_info")
-        if info or step.get("tool_name") or step.get("step_type") == "tool":
-            call = calls.setdefault(key, {})
-            if step.get("tool_name"):
-                call["name"] = step["tool_name"]
-            if isinstance(info, dict):
-                call.update({k: v for k, v in info.items() if v is not None})
-            else:
-                other.append(ev)   # a call all the same, by its name; what else the step says is kept as it came
-        elif step.get("step_type") == "agent_response" and conv == main and "text_delta" in step:
+        info, started = step.get("tool_info"), step.get("subagent_info")
+        a_call = bool(info or started or step.get("tool_name") or step.get("step_type") == "tool")
+        if a_call:
+            now = {"name": step.get("tool_name"), "subagent_info": started, **(info if isinstance(info, dict) else {})}
+            now = {**{k: v for k, v in now.items() if v is not None}, "parameters": _as_args(now.get("parameters"))}
+            if key not in latest or not _agy_update(latest[key], now):
+                latest[key] = now
+                calls.append(now)
+        if conv == main and "text_delta" in step and (a_call or step.get("step_type") == "agent_response"):
             text_at.setdefault(key, len(calls))
             said.setdefault(key, []).append(str(step["text_delta"]))
-        else:
+        elif key in others_said and "text_delta" in step:
+            others_said[key].update(step, text_delta=f"{others_said[key]['text_delta']}{step['text_delta']}")
+        elif "text_delta" in step or not info or not isinstance(info, dict):   # also a call its `tool_info` does not tell
             other.append(ev)
+            if "text_delta" in step:
+                others_said[key] = step
     texts = {key: text for key, pieces in said.items() if (text := "".join(pieces).strip())}
-    return [_agy_call(c) for c in calls.values()], list(texts.values()), [text_at[k] for k in texts], other
+    return [_agy_call(c) for c in calls], list(texts.values()), [text_at[k] for k in texts], other
+
+
+def agy_gaps(stdout: str, events: list[Native]) -> dict[str, int]:
+    """What agy's stream shows to be missing from it, counted for `harness:trace_complete` (grading._record_rows): a line
+    that is not a JSON object, a shell call recorded without what it ran, a sub-agent none of whose steps are there. The
+    graders read the trace, so what is missing from it would pass them all."""
+    stream = _jsonl(stdout)
+    steps = [ev["step_update"] for ev in stream if isinstance(ev.get("step_update"), dict)]
+    seen = [step.get("conversation_id") for step in steps]
+    started: list[Any] = []   # each sub-agent's conversation; None: its call does not name it
+    for n in events:
+        if info := n.args.get("subagent_info"):
+            named = info.get("subagents") if isinstance(info, dict) else None
+            started += [s.get("conversation_id") if isinstance(s, dict) else None
+                        for s in (named if isinstance(named, list) and named else [None])]
+        elif n.name == "invoke_subagent" and not (n.result or {}).get("is_error"):
+            started.append(None)
+    return {"unread_lines": sum(1 for line in stdout.split("\n") if line.strip()) - len(stream),
+            "shell_calls_without_arguments": sum(_NATIVE.get(n.name) == "Bash" and not _filled(n.args) for n in events),
+            "subagents_unseen": sum(conv is None or conv not in seen for conv in started)}
+
+
+def agy_tail(stdout: str) -> str:
+    """The end of agy's stream for the bundle, without the pieces its text came in: a login that two of them share is not
+    hidden in either. The last line is whole: it is the `result`, which infra.py reads again."""
+    lines = [line for line in stdout.rstrip("\n").split("\n") if '"text_delta"' not in line]
+    return "\n".join(lines)[-max([4000, *map(len, lines[-1:])]):]
 
 
 # ---------------------------------------------------------------- the operator
@@ -927,13 +990,19 @@ async def run_scenario(prompt: str, *, repo_root: Path, model: str = "default", 
     (rec / "harness-stderr.txt").write_text(err or "")
     hops = _journal_rows(rec / "relay.jsonl")
     events, texts, text_at, text = _native(harness, rec, env, out or "", hops)
+    texts, text = [hide_gemini_login(t) for t in texts], hide_gemini_login(text)   # agy's come in pieces: once more, whole
+    failed = failed_to_complete(harness, rc, out)
     print(f"  ← {harness}: rc={rc} in {time.monotonic() - t0:.0f}s; final: {text[:240]!r}", flush=True)
-    if rc != 0:
+    if failed:
         print(f"  stderr tail: {(err or '').strip()[-600:]}", flush=True)
     rows = json.loads(hide_gemini_login(json.dumps(_journal_rows(journal))))
     if not texts and text:   # only the final message: it came after every call
         texts, text_at = [text], [len(events)]
     trace, stats = build_trace(rows, events, texts, text_at)
+    others: list[dict] = []
+    if harness == "agy":
+        stats.update(agy_gaps(out, events))
+        others = json.loads(hide_gemini_login(json.dumps(agy_events(out)[3])))
     print(f"  trace: {len(trace.calls)} calls {stats}", flush=True)
     # `run_completed`'s reason: what the run ENDED on (the relay's refused request, Codex's turn.failed, Pi's last error)
     # when there is no final message, or when the run errored (Codex's last message is then whatever it said last: "I'll
@@ -942,15 +1011,16 @@ async def run_scenario(prompt: str, *, repo_root: Path, model: str = "default", 
     # 1792181717, hand_batch_job 1792181634). A turn the harness cut off (rc 124) ended on that: run_turn_process's own
     # last stderr line, "timed out after N s". The bundle keeps the final message itself as it was (`final`).
     cause = (err or "").rstrip().rsplit("\n", 1)[-1] if rc == 124 else ended_on(harness, out or "", hops, err or "")
-    final = CliFinal(result=((cause or text) if rc != 0 else (text or cause)) or (err or "")[-400:], is_error=rc != 0)
+    final = CliFinal(result=((cause or text) if failed else (text or cause)) or (err or "")[-400:], is_error=failed)
     # the run dir dies with the jail: carry the journal, the harness's own record and the relay log into the bundle
     placed = len(text_at) == len(texts)
     messages = [{"harness": harness, "argv": argv[:6], "rc": rc, "seconds": round(time.monotonic() - t0, 1),
-                 "trace_stats": stats, "stdout_tail": (out or "")[-4000:], "stderr_tail": (err or "")[-4000:]},
+                 "trace_stats": stats, "stdout_tail": agy_tail(out) if harness == "agy" else (out or "")[-4000:],
+                 "stderr_tail": (err or "")[-4000:]},
                 *({"native": _bundle_native(n)} for n in events),
                 *({"text": t, **({"at": text_at[k]} if placed else {})} for k, t in enumerate(texts)),   # at: regrade
                 {"final": text},
-                *({"event": e} for e in (agy_events(out or "")[3] if harness == "agy" else ())),
+                *({"event": e} for e in others),
                 *({"journal": r} for r in rows), *({"relay": h} for h in hops)]
     return RunResult(trace=trace, final=final, messages=messages,
                      hooks_fired=(fired + watcher.unfired_records()) if midrun_hooks else None)

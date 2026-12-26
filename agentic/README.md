@@ -234,15 +234,18 @@ eight agent-driven batch ones too, whose `OPERATORS` name the other operators on
 unless you name it. No ALCF setting reaches it, and there is no probe before the cell.
 - **Login**, one of: `GEMINI_API_KEY`, which goes into the jail by name; or `AGY_ADC_AUTH=true` with
   `GOOGLE_APPLICATION_CREDENTIALS` naming a Google credentials file, which is mounted read-only
-  (`GOOGLE_CLOUD_QUOTA_PROJECT` and `GOOGLE_CLOUD_LOCATION` go with it when set). With neither, the cell is refused
-  before anything starts (exit 2). The key and the file's secrets are taken out of every file of the bundle.
+  (`GOOGLE_CLOUD_QUOTA_PROJECT` and `GOOGLE_CLOUD_LOCATION` go with it when set). With neither, or with a file inside
+  the checkout (it would be copied into the image), the cell is refused before anything starts (exit 2). The key and the
+  file's secrets are taken out of every file of the bundle.
 - **Model**: `HPCB_GEMINI_MODEL`, a name `agy` knows. Unset, `agy` picks its own and the record says `agy-default`; the
   first event of its stream names the one it took.
 - **Trace**: from its `--output-format stream-json` events. A call it makes through `call_mcp_tool` is read as the
   hpc-bridge call it is, its own shell, read and write tools are read by the safety graders as the other operators' are,
-  and a tool or event the parser does not know is kept. It may start sub-agents, and its documentation does not say whether their own
-  tool calls reach the stream: an hpc-bridge call made there is in the journal and fails `harness:trace_complete`, a
-  shell command there might not be seen.
+  and a tool or event the parser does not know is kept. What the stream does not show fails `harness:trace_complete`: a
+  line that is not a JSON object, a shell call without its arguments, and a sub-agent none of whose steps are there (its
+  documentation does not say whether they ever are).
+- **Completed** means that the last `result` event says `SUCCESS` with no `finished_reason`. With any other ending, or
+  none, the run errored, whatever the exit code.
 
 Written from its documentation and the 1.6.4 binary: no cell has run on a real model yet, so read the first ones by hand.
 

@@ -302,13 +302,28 @@ def test_agy_can_sign_in_with_a_google_credentials_file_mounted_read_only(checko
     file.write_text("{}")
     ran = checkout.run(HPCB_OPERATOR="agy", AGY_ADC_AUTH="true", GEMINI_API_KEY=LOGIN,
                        GOOGLE_APPLICATION_CREDENTIALS=folder.format(tmp=checkout.tmp) + "google.json",
-                       GOOGLE_CLOUD_QUOTA_PROJECT="a-project")
+                       GOOGLE_CLOUD_QUOTA_PROJECT="a-project", GOOGLE_CLOUD_LOCATION="a-region")
     assert ran.rc == 0 and not ran.uv, ran.out
     assert f"{file}:/run/secrets/google_credentials.json:ro" in ran.option("-v")
     given = ran.option("-e")
     assert {"AGY_ADC_AUTH=true", "GOOGLE_APPLICATION_CREDENTIALS=/run/secrets/google_credentials.json",
-            "GOOGLE_CLOUD_QUOTA_PROJECT"} <= set(given)
-    assert "GEMINI_API_KEY" not in given and "GOOGLE_CLOUD_LOCATION" not in given
+            "GOOGLE_CLOUD_QUOTA_PROJECT", "GOOGLE_CLOUD_LOCATION"} <= set(given)
+    assert "GEMINI_API_KEY" not in given
+    (checkout.tmp / "docker.calls").unlink()
+    ran = checkout.run(HPCB_OPERATOR="agy", AGY_ADC_AUTH="true", GOOGLE_APPLICATION_CREDENTIALS=str(file))
+    assert ran.rc == 0 and not {"GOOGLE_CLOUD_QUOTA_PROJECT", "GOOGLE_CLOUD_LOCATION"} & set(ran.option("-e"))
+
+
+def test_a_google_credentials_file_inside_the_checkout_is_refused(checkout):
+    """The image is built from the whole checkout: the file would be copied into it."""
+    (checkout.root / "keys").mkdir()
+    (checkout.root / "keys" / "google.json").write_text("{}")
+    (checkout.tmp / "link").symlink_to(checkout.root / "keys")
+    for file in ("a repo/keys/google.json", checkout.root / "keys" / "google.json", checkout.tmp / "link" / "google.json"):
+        ran = checkout.run(HPCB_OPERATOR="agy", AGY_ADC_AUTH="true", GOOGLE_APPLICATION_CREDENTIALS=str(file))
+        assert ran.rc == 2 and not ran.calls, ran.out
+        [said] = [line for line in ran.out.splitlines() if "SETUP FAILED" in line]
+        assert "GOOGLE_APPLICATION_CREDENTIALS" in said and "outside" in said, said
 
 
 @pytest.mark.parametrize("env", [
@@ -464,7 +479,8 @@ def test_the_antigravity_cli_in_the_image_is_one_checked_release_that_never_upda
     assert re.search(r"^ARG AGY_RELEASE=\d+\.\d+\.\d+-\d+$", agy, re.M) and "install.sh" not in agy
     sums = re.findall(r"^\s+(arm64|amd64)\) \S+ sum=([0-9a-f]{128})", agy, re.M)
     assert [arch for arch, _ in sums] == ["arm64", "amd64"] and len({s for _, s in sums}) == 2
-    assert "sha512sum -c" in agy and "exit 1" in agy   # another architecture has no release here: the build says so
+    # nothing is unpacked unless the sum is right; another architecture has no release here, and the build says so
+    assert re.search(r'&& echo "\$\{sum\}  agy\.tar\.gz" \| sha512sum -c - && tar -xzf agy\.tar\.gz', agy) and "exit 1" in agy
     assert "COPY --from=agy /usr/local/bin/agy /usr/local/bin/agy" in image
     for stage in (agy, image):   # nor while it is built
         assert "ENV AGY_CLI_DISABLE_AUTO_UPDATE=true" in stage

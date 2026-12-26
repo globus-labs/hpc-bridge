@@ -262,6 +262,9 @@ def sign_in_to_gemini(env: MutableMapping[str, str]) -> tuple[str, ...]:
     if env.get("AGY_ADC_AUTH") == "true":
         file = env.get("GOOGLE_APPLICATION_CREDENTIALS", "")
         if Path(file).is_file():
+            if Path(file).resolve().is_relative_to(REPO):   # the image is built from the whole checkout
+                refuse("RESULT: SETUP FAILED — GOOGLE_APPLICATION_CREDENTIALS names a file in the checkout, which would be "
+                       "copied into the image: keep it outside", 2)
             project = [name for name in ("GOOGLE_CLOUD_QUOTA_PROJECT", "GOOGLE_CLOUD_LOCATION") if env.get(name)]
             return ("-e", "AGY_ADC_AUTH=true", "-e", f"GOOGLE_APPLICATION_CREDENTIALS={GOOGLE_CREDENTIALS}",
                     "-v", f"{Path(file).absolute()}:{GOOGLE_CREDENTIALS}:ro", *_by_name(project))
