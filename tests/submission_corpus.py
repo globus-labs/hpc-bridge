@@ -2,7 +2,7 @@
 
 Two detectors read it: the product's `scheduler_ops._scheduler_submission` (a lexer; the notice on run_shell and
 login_shell) and the harness grader's `invariants._scheduler_submits` (an independent skeleton + token walk; the spend
-graders). `tests/test_server.py` holds the product to it; `agentic/harness/test_invariants.py` holds the grader to it
+graders). `tests/test_server.py` holds the product to it; `agentic/tests/test_invariants.py` holds the grader to it
 and checks the two agree. Many entries are commands agents actually ran (stored harness bundles) or the review's
 counter-examples.
 

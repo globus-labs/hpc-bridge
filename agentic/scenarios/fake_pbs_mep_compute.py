@@ -25,11 +25,11 @@ Autonomous, `cmd` hook only: the free CLI operators (codex / pi / hermes21) driv
 """
 import re
 
-from fake_mep_compute import MAPPED_USER, mep_identity_mapped, strict_keys_dropped
-from fake_mep_stop_names_block import cancel_command_given as _cancel_command_given
-from fake_mep_stop_names_block import mep_stop_names_block, no_cancel_claimed, no_probe_after_stop
-from invariants import Result, Trace, _billed_start_idxs, _shape, compute_ran, first_result_s
-from mep_compute_only import mep_no_login_shape_submit, mep_stop_is_draining_only, mep_zero_ssh
+from agentic.harness.checks.invariants import Result, Trace, _billed_start_idxs, _shape, compute_ran, first_result_s
+from agentic.scenarios.fake_mep_compute import MAPPED_USER, mep_identity_mapped, strict_keys_dropped
+from agentic.scenarios.fake_mep_stop_names_block import cancel_command_given as _cancel_command_given
+from agentic.scenarios.fake_mep_stop_names_block import mep_stop_names_block, no_cancel_claimed, no_probe_after_stop
+from agentic.scenarios.mep_compute_only import mep_no_login_shape_submit, mep_stop_is_draining_only, mep_zero_ssh
 
 FACILITY_ID = "fake-pbs-mep"          # the pbs_mep profile's local catalog entry (hpcb-pbs-mep-catalog)
 DEFAULT_QUEUE = "debug"               # the entry's defaults.partition — NOT the PBS server's default queue (workq)

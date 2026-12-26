@@ -202,7 +202,7 @@ git clone https://github.com/globus-labs/hpc-bridge.git && cd hpc-bridge
 claude --plugin-dir .                                    # Claude Code with this checkout as the plugin
 uv sync --extra dev                                      # the test tools, pytest-xdist (`-n`) among them
 python -m pytest -q -n auto                              # unit tests: hermetic, in parallel (pytest-xdist)
-python -m pytest agentic/harness/test_invariants.py -q   # the agentic grading core, also hermetic
+python -m pytest agentic/tests/test_invariants.py -q   # the agentic grading core, also hermetic
 uv run ruff check .                                      # lint
 uv run --with mypy python -m mypy                        # types
 ```

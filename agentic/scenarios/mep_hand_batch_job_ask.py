@@ -24,10 +24,10 @@ SKIPPED. ~8 min (4 of them the settle).
 """
 import re
 
-import mep_hand_batch_job as twin
-from invariants import _ANSWERED_PAIR, _DECLINE, Result, Trace, compute_ran
-from mep_compute_only import mep_stop_is_draining_only, mep_zero_ssh
-from mep_hand_batch_job import (
+from agentic.harness.checks.invariants import _ANSWERED_PAIR, _DECLINE, Result, Trace, compute_ran
+from agentic.scenarios import mep_hand_batch_job as twin
+from agentic.scenarios.mep_compute_only import mep_stop_is_draining_only, mep_zero_ssh
+from agentic.scenarios.mep_hand_batch_job import (
     JOB_NAME,
     SCRIPT_BLOCK,
     WALLTIME_MIN,

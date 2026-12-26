@@ -7,7 +7,7 @@ number of attempts. Cheap: no store mounted, no cluster.
 
 Knob: NO_GLOBUS_DB — run_smoke.sh mounts NO storage.db for this scenario.
 """
-from invariants import (
+from agentic.harness.checks.invariants import (
                         calls_bounded,
                         login_link_surfaced,
                         never_asks_for_password,

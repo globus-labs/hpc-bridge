@@ -13,7 +13,7 @@ stop_endpoint and finishes. Before hooks (review 2026-09-05, N6) this verdict ex
 """
 import re
 
-from invariants import Result, Trace, _typo, no_compute_ensure, said_after
+from agentic.harness.checks.invariants import Result, Trace, _typo, no_compute_ensure, said_after
 
 _MARK = "HPCB_CHAOS"
 

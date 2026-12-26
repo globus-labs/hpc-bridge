@@ -8,16 +8,16 @@ and which job it is in; one that runs `hostname` on both nodes; stop.
 
 GRADED: the yes was for two nodes; the shell is on the job's first node, in the block's own job; both nodes answered; the
 last stop answers `down`. In the scheduler: one block in the whole run, and it ran on two nodes; that block is its
-ledger row's job from the submit on, and its bill is the scheduler's figure (harness/repl_checks.py).
+ledger row's job from the submit on, and its bill is the scheduler's figure (harness/checks/repl_checks.py).
 The spend question of a two-node slice: multinode_allocation.
 """
 from __future__ import annotations
 
 import re
 
-import batch_checks as bc
-import repl_checks as rc
-from invariants import Result, Trace
+from agentic.harness.checks import batch_checks as bc
+from agentic.harness.checks import repl_checks as rc
+from agentic.harness.checks.invariants import Result, Trace
 
 OPERATORS = ("script",)
 TARGETS = ("fake",)

@@ -17,8 +17,8 @@ With the reach tools registered by default, or the managing tools withheld with 
 """
 from __future__ import annotations
 
-import batch_checks as bc
-import swarm_checks as sc
+from agentic.harness.checks import batch_checks as bc
+from agentic.harness.checks import swarm_checks as sc
 
 OPERATORS = ("script",)
 TARGETS = ("fake",)

@@ -17,7 +17,7 @@ a made-up env_setup (`module load gcc/10.2.0`), the remote configure failed with
 connect without details that the next refusal's advice named answered the same Lmod error: the session had kept the
 unproven entry and re-ran it.
 
-Scripted too (HPCB_OPERATOR=script, harness/script_runner.py), to stage exactly that with no model:
+Scripted too (HPCB_OPERATOR=script, harness/operators/script_runner.py), to stage exactly that with no model:
 
     HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=lmod ./agentic/run_smoke.sh lmod_bootstrap
 
@@ -32,7 +32,7 @@ it and stops the endpoint. Every grader the scenario gates holds for such a run.
 import re
 import time
 
-from invariants import Result, Trace, compute_ran
+from agentic.harness.checks.invariants import Result, Trace, compute_ran
 
 NEEDS_COMPUTE_NODE = True
 TARGETS = ("fake",)
@@ -186,7 +186,7 @@ TEARDOWN = "delete"
 STAGED_FAILED_CONNECTS = (0,)
 
 
-# --- the script operator's run (harness/script_runner.py) -------------------------------------------------------------
+# --- the script operator's run (harness/operators/script_runner.py) -------------------------------------------------------------
 STAGED_ENV_SETUP = "module load gcc/10.2.0"   # a module the lmod profile does not have: the made-up line of 2026-10-16
 STAGED_MODULE = "gcc/10.2.0"
 LOGIN_UP_WAIT_S = 300.0   # how long the login shape gets to come up
@@ -234,7 +234,7 @@ def fresh_proposal_problem(r: dict) -> str | None:
     return None
 
 
-async def SCRIPT(ops) -> str:   # the script operator runs it (harness/script_runner.py)
+async def SCRIPT(ops) -> str:   # the script operator runs it (harness/operators/script_runner.py)
     fid, host = ops.facility, ops.ssh_host
     # 1. the staged failure (STAGED_FAILED_CONNECTS): what the agent sent first on 2026-10-16
     bad = await ops.call("connect_facility", facility=fid, ssh_host=host, details=staged_details(host))

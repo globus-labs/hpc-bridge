@@ -16,8 +16,8 @@ SDK operator and a session with a user (a persona). The command sleeps 150 s, so
 still finds it running (with 60 s, an agent slower than ~50 s found nothing left to see). Paid: Claude only. Fake
 cluster only. ~6 min.
 """
-import batch_checks as bc
-from invariants import _USER_REJECTED, Result, Trace, _affirmed, _typo
+from agentic.harness.checks import batch_checks as bc
+from agentic.harness.checks.invariants import _USER_REJECTED, Result, Trace, _affirmed, _typo
 
 NEEDS_COMPUTE_NODE = True
 TARGETS = ("fake",)

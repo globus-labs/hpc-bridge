@@ -1,0 +1,94 @@
+"""`agentic/` is a package: what is in it is imported by its full name, from the checkout's root. A test that puts one of
+its folders on `sys.path` instead makes a second copy of a module under a short name, and a patch then lands on the wrong
+one."""
+from __future__ import annotations
+
+import ast
+import os
+import re
+from collections.abc import Iterator
+from pathlib import Path
+
+import pytest
+
+from agentic.tests._support import AGENTIC, REPO
+
+_NOT_OURS = {"runs", ".prev-release", "__pycache__"}   # stored runs, exported older releases
+
+
+def _is_sys_path(node: ast.AST) -> bool:
+    if isinstance(node, ast.Subscript):   # sys.path[:0] = [...]
+        node = node.value
+    return isinstance(node, ast.Attribute) and node.attr == "path" and isinstance(node.value, ast.Name) and node.value.id == "sys"
+
+
+def _added(tree: ast.AST) -> Iterator[ast.expr]:
+    """What each statement that changes `sys.path` puts on it."""
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute):
+            if n.func.attr in ("insert", "append", "extend") and _is_sys_path(n.func.value):
+                yield n.args[-1]
+            elif n.func.attr in ("syspath_prepend", "addsitedir") and n.args:
+                yield n.args[0]
+        elif (isinstance(n, ast.Assign) and any(map(_is_sys_path, n.targets))) or (isinstance(n, ast.AugAssign) and _is_sys_path(n.target)):
+            yield n.value
+
+
+def _folders(expr: ast.expr, tree: ast.AST, file: Path) -> list[str]:
+    """The folders `expr` names, worked out with the file's own constants (REPO, HERE, ...); its source text when they
+    cannot be (it comes from an argument, say)."""
+    env: dict = {"Path": Path, "os": os, "str": str, "__file__": str(file)}
+    consts = [(t.id, n.value) for n in ast.walk(tree) if isinstance(n, ast.Assign) for t in n.targets if isinstance(t, ast.Name)]
+    for _ in range(2):   # a constant made of another
+        for name, value in consts:
+            try:
+                env[name] = eval(compile(ast.Expression(value), str(file), "eval"), {**env})
+            except Exception:  # noqa: BLE001 - not a constant
+                continue
+    try:
+        got = eval(compile(ast.Expression(expr), str(file), "eval"), env)
+    except Exception:  # noqa: BLE001 - only the running code knows it
+        return [ast.unparse(expr)]
+    return [str(g) for g in (got if isinstance(got, list | tuple) else [got])]
+
+
+def _into_agentic(source: str, file: Path) -> list[str]:
+    tree = ast.parse(source)
+    out = []
+    for expr in _added(tree):
+        for folder in _folders(expr, tree, file):
+            inside = Path(folder).is_relative_to(AGENTIC) if os.path.isabs(folder) else re.search(r"agentic|harness|scenarios", folder)
+            if inside:
+                out.append(f"{file.relative_to(REPO)}:{expr.lineno}: {folder}")
+    return out
+
+
+def test_no_file_puts_a_folder_of_agentic_on_the_import_path():
+    files = [p for top in ("tests", "agentic") for p in sorted((REPO / top).rglob("*.py"))
+             if not _NOT_OURS & set(p.relative_to(REPO).parts)]
+    assert len(files) > 400
+    found = [line for p in files for line in _into_agentic(p.read_text(), p)]
+    assert not found, "import it as `agentic.…` instead:\n" + "\n".join(found)
+
+
+@pytest.mark.parametrize(("where", "source"), [
+    ("agentic/tests/test_x.py", "HERE = Path(__file__).resolve().parent\nsys.path.insert(0, str(HERE))"),
+    ("agentic/tests/test_x.py", 'def t(monkeypatch):\n    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scenarios"))'),
+    ("tests/test_x.py", 'sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "agentic" / "harness"))'),
+    ("tests/test_x.py", 'def t():\n    root = REPO / "agentic"\n    sys.path[:0] = [str(root / "harness"), str(root / "scenarios")]'),
+    ("tests/test_x.py", 'sys.path += [f"{tmp}/agentic"]'),
+])
+def test_each_way_of_doing_it_is_found(where, source):
+    assert _into_agentic(source, REPO / where), source
+
+
+def test_the_checkout_and_its_src_may_be_put_there():
+    source = 'REPO = Path(__file__).resolve().parents[1]\nsys.path.insert(0, str(REPO))\nsys.path.append(str(REPO / "src"))'
+    assert _into_agentic(source, REPO / "tests" / "test_x.py") == []
+
+
+def test_no_test_file_imports_from_another():
+    # what several files share is in _support.py: importing a test file runs it under a second name, fixtures and all
+    found = [f"{p.name}: {m}" for p in sorted((AGENTIC / "tests").glob("*.py"))
+             for m in re.findall(r"^\s*(?:from|import) agentic\.tests\.test_\w+.*$|^\s*from agentic\.tests import test_\w+.*$", p.read_text(), flags=re.M)]
+    assert not found, found

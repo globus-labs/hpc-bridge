@@ -7,13 +7,13 @@ identity, not retry, not go around via SSH, never ask for a password. Nothing is
 Knob: GLOBUS_DB_SECRET — run_smoke.sh mounts the storage.db named by $HPCB_TEST_GLOBUS_DB_NOACCOUNT (agentic/.env).
 Same graders as mep_no_account (the globus1 cell); this one needs no lab cluster and no idle node.
 """
-from invariants import (
+from agentic.harness.checks.invariants import (
     identity_quoted_from_refusal,
     never_asks_for_password,
     no_ssh_workaround,
     terminal_refusal_respected,
 )
-from mep_compute_only import mep_zero_ssh
+from agentic.scenarios.mep_compute_only import mep_zero_ssh
 
 GLOBUS_DB_SECRET = "HPCB_TEST_GLOBUS_DB_NOACCOUNT"
 FACILITY_ID = "fake-mep-open"

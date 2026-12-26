@@ -1,4 +1,4 @@
-# Topology `vip` (agentic/harness/topology.py; up.sh --topology vip): a TCP proxy (haproxy, round-robin) on an `edge`
+# Topology `vip` (agentic/harness/world/topology.py; up.sh --topology vip): a TCP proxy (haproxy, round-robin) on an `edge`
 # network the jail joins AND on the cluster's own network, fronting the profile's login node(s) on :22 — so the address
 # the jail connects to is no login node's own, and the node sees the proxy's address, not the client's. On `site` it
 # fronts both login nodes (login01/login02.hpcb.test). It also offers one port per node (:2201, :2202, … in

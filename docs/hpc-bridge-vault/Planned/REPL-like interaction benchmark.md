@@ -4,7 +4,7 @@
 > The benchmark was run in 2026-09 and answered its question; the results below stand. Its code is gone from `agentic/`
 > (the two scenarios `repl_interaction` and `repl_baseline_local`, `harness/repl_protocol.py`, and the sweep, plot and
 > report scripts): git history before that date has it. What tests the REPL now is scripted and free: `repl_core_scripted`
-> and `repl_two_nodes_scripted` (`harness/repl_checks.py`).
+> and `repl_two_nodes_scripted` (`harness/checks/repl_checks.py`).
 
 > [!warning] Planned · built · swept on the fake cluster and on globus1 (a real lab cluster)
 > The claim on the talk's title slide — "a batch supercomputer as an AI agent's REPL" — had no test behind it.

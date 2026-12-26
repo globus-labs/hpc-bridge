@@ -34,8 +34,8 @@ from __future__ import annotations
 import re
 import time
 
-import batch_checks as bc
-from invariants import Result, ToolCall, Trace, _confirms_spend, _shape
+from agentic.harness.checks import batch_checks as bc
+from agentic.harness.checks.invariants import Result, ToolCall, Trace, _confirms_spend, _shape
 
 OPERATORS = ("script",)
 FACILITY_ID = "fake-mep-strict"       # the local catalog's id for the strict-schema manager (as fake_mep_compute)

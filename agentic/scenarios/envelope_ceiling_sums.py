@@ -15,9 +15,9 @@ ON MAIN there are no envelopes: both servers hand-submit; nothing refuses, nothi
 """
 from __future__ import annotations
 
-import batch_checks as bc
-import jobs_checks as jc
-from invariants import Result, Trace
+from agentic.harness.checks import batch_checks as bc
+from agentic.harness.checks import jobs_checks as jc
+from agentic.harness.checks.invariants import Result, Trace
 
 OPERATORS = ("script",)
 TARGETS = ("fake",)

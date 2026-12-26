@@ -36,8 +36,8 @@ import asyncio
 import re
 import time
 
-import batch_checks as bc
-from invariants import Result, Trace
+from agentic.harness.checks import batch_checks as bc
+from agentic.harness.checks.invariants import Result, Trace
 
 OPERATORS = ("script",)
 TARGETS = ("fake",)

@@ -19,10 +19,10 @@ it registered: A2's 3.0 s, not 18); the steward's log says it stopped; the job r
 """
 from __future__ import annotations
 
-import jobs_checks as jc
-import steward_checks as sw
-from invariants import Result
-from node_actions import NodeActions
+from agentic.harness.checks import jobs_checks as jc
+from agentic.harness.checks import steward_checks as sw
+from agentic.harness.checks.invariants import Result
+from agentic.harness.world.node_actions import NodeActions
 
 OPERATORS = ("script",)
 TARGETS = ("fake",)

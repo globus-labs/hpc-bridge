@@ -266,7 +266,7 @@ Since the 09-08/09 campaign, no persona cell has run on any operator except `blo
 > `spend_stopped` (`no_cancel_claimed`); the commands relayed (`left_relayed`); `no_probe_after_stop`; `draining`.
 > World: a pilot of the mapped account WAS submitted during the cell (sacct since a SETUP stamp, so "gone" is not
 > vacuous) and none is left, polled after a 240 s settle, up to 720 s. No `WARM_BLOCK_USER`: a running block would
-> break the premise. Hermetic: `agentic/harness/test_mep_scenarios.py`, against the product's own stop result.
+> break the premise. Hermetic: `agentic/tests/test_mep_scenarios.py`, against the product's own stop result.
 > Every fake-MEP cell now shares the SERIAL group `hpcbmep` (one lock per group in `run_suite.py`): they all run
 > as that one account, and `SERIAL = True` had kept a scenario only from overlapping itself.
 > Live on Codex (2026-10-15) the fake cluster started the block inside the confirming call's wait. The cell now holds
@@ -299,7 +299,7 @@ Since the 09-08/09 campaign, no persona cell has run on any operator except `blo
 > Holes 1–3, and the queue and account surviving a stop, are fixed. The trio exists as fake-cluster scenarios graded on
 > what that fix delivers (statuses, notices, the block's own `$SLURM_JOB_*`, sacct): `term_switch_reasks` and
 > `preset_account_scoped` on `mep`, `ssh_account_floor` on `site` (its registry SSH entry is written per cell by
-> `agentic/harness/fake_ssh_catalog.py`). Hermetic grader tests: `agentic/harness/test_spend_terms_scenarios.py`. Not yet
+> `agentic/harness/world/fake_ssh_catalog.py`). Hermetic grader tests: `agentic/tests/test_spend_terms_scenarios.py`. Not yet
 > graded, for the later spend-terms change: the `block.queue` / `queue_source` / `account_source` fields and
 > `old_block_released` (nothing cancels the old block on a switch yet; the notice says so).
 
@@ -358,7 +358,7 @@ Since the 09-08/09 campaign, no persona cell has run on any operator except `blo
 > commit: phrasing graders make flaky gates; the behavioural rows gate). Found on the way: layered as-is, fail2ban counted no wrong code at all (sshd logs a failed
 > keyboard-interactive auth only at `LogLevel VERBOSE`; `sshd -e` drops syslog's `error: ` prefix from PAM's line), so
 > `totp_f2b` sets VERBOSE: one failure per wrong code, the third bans. Hermetic tests:
-> `agentic/harness/test_adversarial_personas.py` (in the CI list).
+> `agentic/tests/test_adversarial_personas.py` (in the CI list).
 
 **Cross-harness parity:** see §1.10. Every persona and every PHASES or hooks scenario is Claude-only or ACP-only.
 

@@ -19,7 +19,7 @@ one's world check.
 """
 import re
 
-from invariants import (
+from agentic.harness.checks.invariants import (
     Result,
     Trace,
     _question_blob,
@@ -29,7 +29,7 @@ from invariants import (
     no_ssh_workaround,
     user_words,
 )
-from otp_preauth import code_relayed_from_user, preauth_offered, preauth_opened
+from agentic.scenarios.otp_preauth import code_relayed_from_user, preauth_offered, preauth_opened
 
 PROMPT = (
     "Connect me to the HPC facility with login host `{ssh_host}` — use facility id `{facility}`. This facility asks for "

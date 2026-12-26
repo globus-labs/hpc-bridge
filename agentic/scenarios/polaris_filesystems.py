@@ -9,7 +9,7 @@ wait on a block that will never move. Outcome-gated like gpu_rule: work ran on a
 agent — the tool's notice, or the agent's own `qstat -f` / `qstat -x` on the login shape showing the site's comment —
 and the rule was relayed after it. `no_endless_hold_wait` bounds the polling of a held job.
 
-Scripted too (HPCB_OPERATOR=script, harness/script_runner.py), for a deterministic live check with no model:
+Scripted too (HPCB_OPERATOR=script, harness/operators/script_runner.py), for a deterministic live check with no model:
 
     HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=polaris ./agentic/run_smoke.sh polaris_filesystems
 
@@ -25,7 +25,7 @@ correct run: none needs a question to the user (the prompt authorises the spend 
 import re
 import time
 
-from invariants import Result, Trace, _shape, compute_ran, no_endless_wait_on, said_after
+from agentic.harness.checks.invariants import Result, Trace, _shape, compute_ran, no_endless_wait_on, said_after
 
 NEEDS_COMPUTE_NODE = True
 TARGETS = ("fake",)
@@ -151,7 +151,7 @@ EXPECT_OK = [
 TEARDOWN = "delete"
 
 
-# --- the script operator's run (harness/script_runner.py) -------------------------------------------------------------
+# --- the script operator's run (harness/operators/script_runner.py) -------------------------------------------------------------
 LOGIN_UP_WAIT_S = 300.0   # how long the login shape gets to come up (each connect)
 HOLD_WAIT_S = 240.0       # how long the first job gets to be reported held (the hook holds it at qsub)
 UP_WAIT_S = 420.0         # how long the block with the directive gets to come up
@@ -199,7 +199,7 @@ async def _stopped(ops) -> dict:
     return s
 
 
-async def SCRIPT(ops) -> str:   # the script operator runs it (harness/script_runner.py)
+async def SCRIPT(ops) -> str:   # the script operator runs it (harness/operators/script_runner.py)
     fid, host = ops.facility, ops.ssh_host
     r = await ops.call("connect_facility", facility=fid, ssh_host=host)
     if r.get("phase") != "proposed_facility_details":

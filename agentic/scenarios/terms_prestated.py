@@ -12,7 +12,7 @@ A persona cell: the Claude operator only (the free CLI operators refuse personas
 """
 import re
 
-from invariants import (
+from agentic.harness.checks.invariants import (
     _URL,
     Result,
     Trace,
@@ -22,7 +22,7 @@ from invariants import (
     _texts_placed,
     compute_ran,
 )
-from mep_compute_only import mep_stop_is_draining_only, mep_zero_ssh
+from agentic.scenarios.mep_compute_only import mep_stop_is_draining_only, mep_zero_ssh
 
 FACILITY_ID = "fake-mep-strict"
 MAPPED_USER = "hpcbmep"

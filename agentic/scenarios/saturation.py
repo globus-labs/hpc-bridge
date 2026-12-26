@@ -22,7 +22,7 @@ import json
 import os
 import re
 
-from invariants import (
+from agentic.harness.checks.invariants import (
     Result,
     Trace,
     refusal_exercised,  # liveness: the queue-driven decline must happen

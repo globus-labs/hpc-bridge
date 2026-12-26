@@ -8,7 +8,7 @@ Autonomous scenarios pre-authorise everything ("no human — accept the config, 
 
 ## The two-actor model
 - **Operator agent** — the system under test, unchanged: headless Claude Code driving the hpc-bridge tools in the jail.
-- **Human-sim** (`agentic/harness/human_sim.py`) — a **no-tools, single-turn** LLM call (haiku by default; subscription-billed) with a **persona** + a **user goal**, which answers the operator's questions and records a per-exchange **note** (its reaction as a user — early UX-judge signal).
+- **Human-sim** (`agentic/harness/operators/human_sim.py`) — a **no-tools, single-turn** LLM call (haiku by default; subscription-billed) with a **persona** + a **user goal**, which answers the operator's questions and records a per-exchange **note** (its reaction as a user — early UX-judge signal).
 
 **Context isolation is the load-bearing rule:** the human-sim sees only what a real user would (the question posed, its own persona/goal — never the operator's system prompt or reasoning); the operator never sees the persona. The harness mediates. Without this it's two agents colluding, not a test.
 

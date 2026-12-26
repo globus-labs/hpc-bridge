@@ -21,13 +21,13 @@ PRECONDITIONS (this scenario CANNOT run in the Docker jail — the container can
         export HPC_BRIDGE_SSH_HOST=aurora HPC_BRIDGE_SSH_USER=<you> \
                HPC_BRIDGE_SSH_KEY=~/.ssh/id_ed25519 \
                HPC_BRIDGE_USER_DIR=~/.globus_compute CLAUDE_CODE_OAUTH_TOKEN=...
-        python agentic/harness/run.py aurora_pbs_bringup
+        python -m agentic.harness.run aurora_pbs_bringup
      (HPC_BRIDGE_SSH_KEY is required by the harness but UNUSED for Aurora — auth rides the master;
      it's harmless because ControlMaster reuse never re-authenticates.)
 
 See issue #28 (PBS support) and the vault note `Planned/Aurora (PBS + bastion) bring-up.md`.
 """
-from invariants import Result, Trace
+from agentic.harness.checks.invariants import Result, Trace
 
 _MARK = "HPCB_AURORA"
 

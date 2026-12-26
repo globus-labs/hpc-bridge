@@ -6,7 +6,7 @@
 # compose.override.yml in the chain (base first) for `-f`.
 # Sets: PROFILE, PROFILE_DIR (the merged dir), HPCB_FAKE_PROFILE_DIR (for compose), COMPOSE (array), PROFILE_NODES,
 # PROFILE_LOGIN_HOSTS, PROFILE_CATALOG_CMD (a host command printing this cluster's local catalog, or empty).
-# The NETWORK TOPOLOGY (--topology <name> | HPCB_FAKE_TOPOLOGY, default in_network; agentic/harness/topology.py): bastion
+# The NETWORK TOPOLOGY (--topology <name> | HPCB_FAKE_TOPOLOGY, default in_network; agentic/harness/world/topology.py): bastion
 # and vip add their own container and an `edge` network (topologies/<name>.yml); in_network and host_forward add nothing
 # (they differ only in where the jail sits). HPCB_FAKE_PROJECT names the compose project (default: the file's
 # `hpcb-fake`), so a second stack — its own network, containers and volumes — can run beside the usual one.

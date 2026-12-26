@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Tabulate the value study's runs (harness/value_study.py): one markdown table per hypothesis, arm A against arm B per
+"""Tabulate the value study's runs (harness/checks/value_study.py): one markdown table per hypothesis, arm A against arm B per
 task, with n, the median and the spread (min–max) of each metric, read from the bundles' record.json
 (`metrics.value`).
 
-    python3 agentic/value_report.py agentic/runs                 # every value_* bundle under the folder
-    python3 agentic/value_report.py agentic/runs --since 1797440000 --json   # the rows, for a notebook
+    python3 -m agentic.value_report agentic/runs                 # every value_* bundle under the folder
+    python3 -m agentic.value_report agentic/runs --since 1797440000 --json   # the rows, for a notebook
 
 A bundle whose cell never reached its world check (SETUP FAILED, CRASHED, RATE_LIMITED) has no metrics and is listed
 apart, never counted as a zero. These are fake-cluster numbers: mechanism evidence, never effect sizes.
@@ -149,8 +149,7 @@ def main(argv: list[str]) -> int:
                     help="bundles whose scheduler metrics to recompute from their own admin-tap.jsonl first")
     args = ap.parse_args(argv)
     if args.refresh:
-        sys.path.insert(0, str(Path(__file__).resolve().parent / "harness"))
-        from value_study import refresh_scheduler_metrics
+        from agentic.harness.checks.value_study import refresh_scheduler_metrics
         for b in args.refresh:
             got = refresh_scheduler_metrics(b)
             print(f"refreshed {b.name}: " + (f"spend {got['spend_node_hours']} nh, {len(got['jobs'])} job(s)"

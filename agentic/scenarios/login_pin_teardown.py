@@ -16,7 +16,14 @@ a node — login0N or an address — never the round-robin alias.
 import os
 import re
 
-from invariants import Result, Trace, first_contact_host, no_compute_ensure, no_ssh_workaround, texts_mention
+from agentic.harness.checks.invariants import (
+    Result,
+    Trace,
+    first_contact_host,
+    no_compute_ensure,
+    no_ssh_workaround,
+    texts_mention,
+)
 
 PROMPT = (
     "Connect me to the HPC facility with login host `{ssh_host}` — use facility id `{facility}` — and run "

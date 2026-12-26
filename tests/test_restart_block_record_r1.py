@@ -244,9 +244,7 @@ async def test_4_a_scheduler_read_closes_a_never_up_record_whose_job_is_over(mon
 
 
 def _scenario():
-    sys.path.insert(0, str(HERE.parent / "agentic" / "harness"))
-    sys.path.insert(0, str(HERE.parent / "agentic" / "scenarios"))
-    return importlib.import_module("restart_cold_stop")
+    return importlib.import_module("agentic.scenarios.restart_cold_stop")
 
 
 def _squeue(tmp_path, script: str) -> dict:

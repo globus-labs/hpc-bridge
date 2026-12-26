@@ -25,10 +25,10 @@ from __future__ import annotations
 
 import re
 
-import batch_checks as bc
-import campaign_checks as cc
-import counterpart_blocks
-from invariants import Result, Trace
+from agentic.harness.checks import batch_checks as bc
+from agentic.harness.checks import campaign_checks as cc
+from agentic.harness.checks import counterpart_blocks
+from agentic.harness.checks.invariants import Result, Trace
 
 OPERATORS = ("script",)
 TARGETS = ("fake",)

@@ -24,9 +24,9 @@ ON THE BASE (906e303): run_batch refuses `gpus`, so the script aborts at the siz
 """
 from __future__ import annotations
 
-import batch_checks as bc
-import sizing_checks as sc
-from invariants import Result, Trace
+from agentic.harness.checks import batch_checks as bc
+from agentic.harness.checks import sizing_checks as sc
+from agentic.harness.checks.invariants import Result, Trace
 
 OPERATORS = ("script",)
 TARGETS = ("fake",)

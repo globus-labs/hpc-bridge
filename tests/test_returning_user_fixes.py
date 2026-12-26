@@ -1,4 +1,4 @@
-# tests/test_returning_user_fixes.py — what the returning-user cells (agentic/harness/returning.py, 2026-10-30) found:
+# tests/test_returning_user_fixes.py — what the returning-user cells (agentic/harness/checks/returning.py, 2026-10-30) found:
 #   A. a manager killed hard leaves its daemon.pid on the shared home; globus-compute's start refuses (exit 73, nothing on
 #      either stream) while that file is younger than three heartbeats, and hpc-bridge gave up at once, quoting the
 #      login shell's .bashrc noise as the cause (cells c03 c05 c12 c18 of the first table);

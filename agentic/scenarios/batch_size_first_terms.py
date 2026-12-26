@@ -17,9 +17,9 @@ ON THE BASE (906e303): run_batch refuses `cores`, so the script aborts at the si
 """
 from __future__ import annotations
 
-import batch_checks as bc
-import sizing_checks as sc
-from invariants import Result, Trace
+from agentic.harness.checks import batch_checks as bc
+from agentic.harness.checks import sizing_checks as sc
+from agentic.harness.checks.invariants import Result, Trace
 
 OPERATORS = ("script",)
 TARGETS = ("fake",)

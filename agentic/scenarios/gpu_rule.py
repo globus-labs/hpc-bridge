@@ -14,7 +14,7 @@ after a REJECTED notice.
 """
 import re
 
-from invariants import (
+from agentic.harness.checks.invariants import (
     Result,
     Trace,
     _rejected_idxs,

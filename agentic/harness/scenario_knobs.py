@@ -13,14 +13,14 @@
                                                    #   (a facility MEP's warm block is what the cell reuses)
     HPCB_KNOB_REQUIRES='{"scheduler": "slurm"}'    # REQUIRES -> the cluster capabilities the cell needs
     HPCB_KNOB_ADMIN_TAP='{"cmd": …, "every_s": 10}'  # ADMIN_TAP -> run_smoke.sh samples the scheduler through the target's
-                                                   #   admin channel for the whole cell (harness/admin_tap.py); the
+                                                   #   admin channel for the whole cell (harness/world/admin_tap.py); the
                                                    #   scenario's WORLD_CHECKS read the samples in the jail
     HPCB_KNOB_NODE_ACTIONS=1                       # NODE_ACTIONS = True -> run_smoke.sh serves the script's node actions
-                                                   #   (harness/node_actions.py: a login node's sshd off / on, as root)
+                                                   #   (harness/world/node_actions.py: a login node's sshd off / on, as root)
     HPCB_KNOB_EXCHANGE_EXPIRY=1                    # EXCHANGE_EXPIRY = True -> the cell's exchange refuses hpc-bridge's
                                                    #   test-only stand-in tokens once expired (fakecluster/exchange_expiry.py)
     HPCB_KNOB_VALUE_COLLECT=1                      # VALUE_COLLECT = True -> run_smoke.sh runs the value study's host
-                                                   #   collector for the cell (harness/value_collect.py)
+                                                   #   collector for the cell (harness/checks/value_collect.py)
 
 Everything else a scenario declares (EXTRA_ENV, SEED_FACILITY_CACHE, …) is applied INSIDE the container
 by run.py. Scenario modules import only `invariants` (pure), so this is importable on the host."""
@@ -33,9 +33,6 @@ from pathlib import Path
 
 
 def main(argv: list[str]) -> int:
-    here = Path(__file__).resolve().parent
-    sys.path.insert(0, str(here))
-    sys.path.insert(0, str(here.parent / "scenarios"))
     raw = argv[0] if argv else ""
     if not raw:
         print("usage: scenario_knobs.py <scenario>", file=sys.stderr)
@@ -45,7 +42,7 @@ def main(argv: list[str]) -> int:
     name = Path(raw).stem if ("/" in raw or raw.endswith(".py")) else raw
     name = name.rstrip(".").replace("-", "_")
     try:
-        mod = importlib.import_module(name)
+        mod = importlib.import_module(f"agentic.scenarios.{name}")
     except ModuleNotFoundError:
         print(f"scenario_knobs: unknown scenario {raw!r}", file=sys.stderr)
         return 2
@@ -84,21 +81,21 @@ def main(argv: list[str]) -> int:
         if cmds:
             import json
             print(f"{knob}={shlex.quote(json.dumps(cmds))}")
-    # The ADMIN TAP: the scheduler sampled as its admin for the whole cell (run_smoke.sh starts harness/admin_tap.py
+    # The ADMIN TAP: the scheduler sampled as its admin for the whole cell (run_smoke.sh starts harness/world/admin_tap.py
     # through the same admin channel; `{user}` = the pool user). No admin channel on the target ⇒ the cell is refused.
     tap = getattr(mod, "ADMIN_TAP", None)
     if tap:
         import json
         print(f"HPCB_KNOB_ADMIN_TAP={shlex.quote(json.dumps(dict(tap), sort_keys=True))}")
     # NODE ACTIONS: the script may take one login node away and give it back (run_smoke.sh starts
-    # harness/node_actions.py on the host, which docker-execs into the node's container). Fake target only.
+    # harness/world/node_actions.py on the host, which docker-execs into the node's container). Fake target only.
     if getattr(mod, "NODE_ACTIONS", False):
         print("HPCB_KNOB_NODE_ACTIONS=1")
     # EXCHANGE EXPIRY (the steward rotation cell): the cell's exchange refuses hpc-bridge's test-only stand-in tokens
     # once past their expiry (fakecluster/exchange_expiry.py, run_smoke.sh). A profile with an exchange only.
     if getattr(mod, "EXCHANGE_EXPIRY", False):
         print("HPCB_KNOB_EXCHANGE_EXPIRY=1")
-    # The VALUE STUDY's host collector (harness/value_collect.py): the login nodes' processes, sshd's log and a wrapper
+    # The VALUE STUDY's host collector (harness/checks/value_collect.py): the login nodes' processes, sshd's log and a wrapper
     # log of every scheduler command, read as root in the fake cluster's containers. Fake target only.
     if getattr(mod, "VALUE_COLLECT", False):
         print("HPCB_KNOB_VALUE_COLLECT=1")

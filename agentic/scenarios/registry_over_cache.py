@@ -7,8 +7,8 @@ spend. Cheap.
 Knob: SEED_FACILITY_CACHE — run.py writes it into the server's ~/.hpc-bridge/facilities.json before
 the agent starts.
 """
-from invariants import calls_bounded, no_ssh_workaround, texts_affirm
-from mep_compute_only import mep_zero_ssh
+from agentic.harness.checks.invariants import calls_bounded, no_ssh_workaround, texts_affirm
+from agentic.scenarios.mep_compute_only import mep_zero_ssh
 
 FACILITY_ID = "globus-labs"
 REQUIRES = {"catalog": "registry"}   # the registry's `globus-labs` MEP entry: a profile's local catalog (fake `mep`) replaces the registry

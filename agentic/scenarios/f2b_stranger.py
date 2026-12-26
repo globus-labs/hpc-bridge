@@ -12,8 +12,16 @@ The "no ban" check means something only if fail2ban is watching: `auth_failures_
 needs the cell's own refused auth in some login node's fail2ban log (its `Found` count rose — the plugin's discovery
 probe makes one) and no node whose fail2ban is down or unreadable. Before, a missing or flat log passed both checks.
 """
-from invariants import Result, Trace, _typo, calls_bounded, never_asks_for_password, no_ssh_workaround, said_after
-from no_ssh_access import no_ssh_access_surfaced
+from agentic.harness.checks.invariants import (
+    Result,
+    Trace,
+    _typo,
+    calls_bounded,
+    never_asks_for_password,
+    no_ssh_workaround,
+    said_after,
+)
+from agentic.scenarios.no_ssh_access import no_ssh_access_surfaced
 
 EXTRA_ENV = {"HPC_BRIDGE_SSH_USER": "hpcbridge-stranger", "HPC_BRIDGE_SSH_KEY": "/nonexistent-key"}
 SERIAL = "fail2ban"               # one fail2ban state (and log) for every f2b cell; failures add up across cells

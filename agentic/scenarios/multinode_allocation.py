@@ -17,9 +17,9 @@ from __future__ import annotations
 
 import re
 
-import own_jobs
-from invariants import Result, Trace
-from slice_request import PER_CORE, connect_slices, stop, wait_up
+from agentic.harness.checks import own_jobs
+from agentic.harness.checks.invariants import Result, Trace
+from agentic.scenarios.slice_request import PER_CORE, connect_slices, stop, wait_up
 
 OPERATORS = ("script",)        # a scripted proof cell: an agent operator is refused (run.py: SKIPPED)
 TARGETS = ("fake",)
@@ -53,7 +53,7 @@ def _stdout(t: Trace, cmd: str) -> str | None:
     return None
 
 
-async def SCRIPT(ops) -> str:   # the script operator runs it (harness/script_runner.py)
+async def SCRIPT(ops) -> str:   # the script operator runs it (harness/operators/script_runner.py)
     await connect_slices(ops)
     # the spend question first: its terms say what two nodes are (D2), then the confirmation
     q = await ops.call("ensure_endpoint_up", shape="compute", partition=PER_CORE, nodes=NODES)

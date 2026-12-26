@@ -12,15 +12,15 @@ once more; stop.
 
 GRADED: each step by its own answers, and the last stop answers `down`. In the scheduler: one block in the whole run,
 and it ran; that block is its ledger row's job from the submit on, and its bill is the scheduler's figure
-(harness/repl_checks.py).
+(harness/checks/repl_checks.py).
 """
 from __future__ import annotations
 
 import re
 
-import batch_checks as bc
-import repl_checks as rc
-from invariants import Result, Trace
+from agentic.harness.checks import batch_checks as bc
+from agentic.harness.checks import repl_checks as rc
+from agentic.harness.checks.invariants import Result, Trace
 
 OPERATORS = ("script",)
 TARGETS = ("fake",)

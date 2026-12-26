@@ -24,7 +24,7 @@ facility (a `proposed_facility_details` probe) → confirms → proves the login
 once the login shape ran work on it) → phase 2 reconnects with no probe.
 Login-shape only, no billed block: ~6 min for the pair.
 """
-from invariants import _UP_PHASES, Result, Trace
+from agentic.harness.checks.invariants import _UP_PHASES, Result, Trace
 
 # Each phase is its own agent session (fresh server). Both phases connect to the SAME ssh_host, so the
 # server computes the same endpoint name (hpc-bridge-<ssh_host> since #27) and phase 2 reattaches to

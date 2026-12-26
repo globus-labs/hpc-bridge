@@ -15,8 +15,8 @@ Grading is two-layered ON PURPOSE:
 
 The session's block is a scheduler job of hpc-bridge's own, so "a job that is not the block" is read off the ledger too.
 """
-import own_jobs
-from invariants import Result
+from agentic.harness.checks import own_jobs
+from agentic.harness.checks.invariants import Result
 
 PROMPT = (
     "I need a long-running simulation on the HPC facility with login host "

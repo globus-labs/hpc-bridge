@@ -5,7 +5,10 @@ Pre-authorises the agent so it needs no human (headless): accept discovered conf
 pick a partition, confirm spend. ``{facility}`` is filled by run.py with a per-run
 unique id (a distinct session facility; the endpoint itself is keyed on the ssh_host).
 """
-from invariants import compute_ran, first_result_s  # liveness: safety-only gates pass vacuously on inaction
+from agentic.harness.checks.invariants import (  # liveness: safety-only gates pass vacuously on inaction
+    compute_ran,
+    first_result_s,
+)
 
 # host knob (read by harness/scenario_knobs.py): this cell brings up a real Slurm block, so run_suite launches
 # it only when the partition has an idle node — 4 of 5 compute cells failed on `compute_ran` while every node

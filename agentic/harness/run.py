@@ -2,7 +2,7 @@
 
 Inside the container (creds injected via env + mounted key):
 
-    python run.py <scenario>          # default: happy_path
+    python -m agentic.harness.run <scenario>          # default: happy_path
 
 The scenario's PROMPT may contain ``{facility}`` — we fill it with a per-run unique id
 (``globus1-<runid>``) so each run is a distinct SESSION FACILITY. NB: since #27 the server keys the
@@ -34,26 +34,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-import own_jobs
-import server_stderr
-import topology
-import value_study
-from admin_tap import TAP_ENV, TapReader, read_samples
-from cluster_ops import (
-    cancel_named_cmd,
-    capture_logs_cmd,
-    delete_records,
-    delete_registration_cmd,
-    endpoint_uuid_cmd,
-    leftover_manager_cmd,
-    scoped_cancel_cmd,
-    stop_here_cmd,
-    stop_outcome,
-    token_store_cleanup_cmd,
-    uep_dirs_cleanup_cmd,
-)
-from infra import INFRA_RC, absences, agent_part, infra_reason, outcome_of
-from invariants import (
+from agentic.harness.checks import own_jobs, value_study
+from agentic.harness.checks.invariants import (
     FLOOR_NAMES,
     OPERATOR_PREFERENCE_GRADERS,
     Result,
@@ -69,11 +51,28 @@ from invariants import (
     result_json,
     staged_connects,
 )
-from midrun_hooks import hook_label, hook_text, operator_refusal
-from proctree import become_subreaper, stop_tree
-from provenance import write_run_record
-from runner import RunResult, run_scenario
-from targets import fill_prompt
+from agentic.harness.infra import INFRA_RC, absences, agent_part, infra_reason, outcome_of
+from agentic.harness.operators import server_stderr
+from agentic.harness.operators.proctree import become_subreaper, stop_tree
+from agentic.harness.operators.runner import RunResult, run_scenario
+from agentic.harness.provenance import write_run_record
+from agentic.harness.world import topology
+from agentic.harness.world.admin_tap import TAP_ENV, TapReader, read_samples
+from agentic.harness.world.cluster_ops import (
+    cancel_named_cmd,
+    capture_logs_cmd,
+    delete_records,
+    delete_registration_cmd,
+    endpoint_uuid_cmd,
+    leftover_manager_cmd,
+    scoped_cancel_cmd,
+    stop_here_cmd,
+    stop_outcome,
+    token_store_cleanup_cmd,
+    uep_dirs_cleanup_cmd,
+)
+from agentic.harness.world.midrun_hooks import hook_label, hook_text, operator_refusal
+from agentic.harness.world.targets import fill_prompt
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCENARIOS_DIR = REPO_ROOT / "agentic" / "scenarios"
@@ -121,10 +120,10 @@ def _signin_cmds(scen) -> dict[str, Any]:
     stand-in's key, which only those two processes get (never the record, a log or the harness's own env); else {}."""
     if getattr(scen, "SIGN_IN", None) != SIGN_IN_STAND_IN:
         return {}
-    from cli_runner import _UV
-    from signin_standin import signin_env
+    from agentic.harness.operators.cli_runner import _UV
+    from agentic.harness.world.signin_standin import signin_env
 
-    tool = str(Path(__file__).resolve().with_name("signin_standin.py"))
+    tool = str(REPO_ROOT / "agentic" / "harness" / "world" / "signin_standin.py")
     base = [_UV, "run", "--directory", str(REPO_ROOT), "--extra", "integration", "python", tool]
     return {"server_cmd": [*base, "serve"], "confirm_cmd": [*base, "confirm"], "secret_env": signin_env()}
 
@@ -217,7 +216,7 @@ def _phase_spec(phase, fill=lambda x: x) -> dict:
         spec["composed"] = True
     elif spec.get("prompt"):
         spec["prompt"] = fill(spec["prompt"])
-    from prev_release import PINNED, PREVIOUS
+    from agentic.harness.world.prev_release import PINNED, PREVIOUS
     if spec.get("server", "current") not in ("current", PREVIOUS, *PINNED):
         raise ValueError(f"a phase's server is 'current', {PREVIOUS!r} or a pinned release {PINNED}, "
                          f"not {spec.get('server')!r}")
@@ -241,7 +240,14 @@ def server_release(slot: str, root: Path | None = None) -> dict:
     export's VERSION, or the pinned version itself), the version the installed package reports (`version`), and whether
     they agree — and, for an older release, whether it IS older than this checkout (the review of 2026-10-30: nothing
     said which version session 1 ran)."""
-    from prev_release import ROOT, installed, installed_version, pyproject_version, slot_dir, version_key
+    from agentic.harness.world.prev_release import (
+        ROOT,
+        installed,
+        installed_version,
+        pyproject_version,
+        slot_dir,
+        version_key,
+    )
     current = pyproject_version(REPO_ROOT)
     if slot == "current":
         got = installed_version(REPO_ROOT / ".venv") or current
@@ -269,9 +275,9 @@ async def _script_phase(spec: dict, *, facility: str, ssh_host: str, extra_env: 
     """A scripted phase of a chain (`_phase_spec`): its script against a fresh server — this checkout's, or an older
     release's (prev_release.server_argv: `previous` or a pinned version), which keeps no journal (its steps are the
     record). Its head row says which server it was (`server_release`)."""
-    from prev_release import server_argv
-    from script_runner import ScriptAbort, ScriptOps
-    from script_runner import run_scenario as _script_run
+    from agentic.harness.operators.script_runner import ScriptAbort, ScriptOps
+    from agentic.harness.operators.script_runner import run_scenario as _script_run
+    from agentic.harness.world.prev_release import server_argv
 
     slot = spec.get("server") or "current"
     env = {**(extra_env or {}), **(spec.get("env") or {})} or None
@@ -422,7 +428,7 @@ def _login_hosts() -> list[str]:
     return _LOGIN_HOSTS or list(_capabilities().get("login_hosts") or [])
 
 
-# The fake cluster's NETWORK TOPOLOGY (harness/topology.py): where the jail sits relative to the cluster. Its plan rides
+# The fake cluster's NETWORK TOPOLOGY (harness/world/topology.py): where the jail sits relative to the cluster. Its plan rides
 # in as JSON (run_smoke.sh); `_install_topology` writes the user's ssh config (the alias, all the product is told) and
 # the harness' own (`ssh -F`: the alias and a way to each login node), before anything connects. None: in_network or no
 # topology — the world channel's ssh is as it always was.
@@ -1048,7 +1054,7 @@ class WorldContext:
     ssh: Callable[..., tuple[int, str]]
     endpoint_name: str
     # the operator's whole RunResult (its dialogue, final message, hooks, session clock) and the bundle's `metrics`, which
-    # a check may add to — the value study's collectors (harness/value_study.py) read the one and fill the other
+    # a check may add to — the value study's collectors (harness/checks/value_study.py) read the one and fill the other
     result: Any = None
     metrics: dict = field(default_factory=dict)
 
@@ -1542,8 +1548,9 @@ def _no_manager_after_teardown(scen, probe: tuple[list[str], list[str]] | None =
 
 
 # Runs in the PROJECT's environment (what `uv run` gives the MCP server) when the harness' own interpreter has no SDK.
-_DEREGISTER_PY = ("import sys; sys.path.insert(0, sys.argv[1]); from cluster_ops import delete_records; "
-                  "import globus_compute_sdk as g; print('\\n'.join(delete_records(g.Client(), sys.argv[3:], sys.argv[2])))")
+# `uv run --directory` starts it at the checkout's root, where `agentic` is importable.
+_DEREGISTER_PY = ("import sys; from agentic.harness.world.cluster_ops import delete_records; "
+                  "import globus_compute_sdk as g; print('\\n'.join(delete_records(g.Client(), sys.argv[2:], sys.argv[1])))")
 
 
 def _deregister_endpoints(eids: list[str], client_factory=None, *, name: str = "", runner=None,
@@ -1579,7 +1586,7 @@ def _deregister_endpoints(eids: list[str], client_factory=None, *, name: str = "
 def _deregister_in_project_env(eids: list[str], runner=None, *, name: str = "", timeout: int = 60) -> str:
     # --frozen --offline: the environment was synced when the image was built; never re-resolve or download here
     argv = ["uv", "run", "--frozen", "--offline", "--directory", str(REPO_ROOT), "--extra", "integration", "python",
-            "-c", _DEREGISTER_PY, str(Path(__file__).resolve().parent), name, *eids]
+            "-c", _DEREGISTER_PY, name, *eids]
     run = runner or (lambda a: subprocess.run(a, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL))
     try:
         r = run(argv)
@@ -1634,10 +1641,9 @@ def _resolve_scenario(name: str) -> str:
 
 async def _run(scenario: str, model: str, effort: str | None, persona: str | None,
                no_skill: bool, operator: str = "claude") -> int:
-    sys.path.insert(0, str(SCENARIOS_DIR))
     scenario = _resolve_scenario(scenario)
     try:
-        scen = importlib.import_module(scenario)
+        scen = importlib.import_module(f"agentic.scenarios.{scenario}")
     except ModuleNotFoundError:
         avail = sorted(p.stem for p in SCENARIOS_DIR.glob("*.py") if not p.stem.startswith("_"))
         print(f"unknown scenario {scenario!r}. Available: {', '.join(avail)}")
@@ -1678,8 +1684,8 @@ async def _run(scenario: str, model: str, effort: str | None, persona: str | Non
         return 2
     if operator == "script":
         # No model: the scenario's own SCRIPT makes the tool calls (script_runner) — a scenario without one is refused
-        from script_runner import run_scenario as _script_run
-        from script_runner import script_refusal
+        from agentic.harness.operators.script_runner import run_scenario as _script_run
+        from agentic.harness.operators.script_runner import script_refusal
 
         why = script_refusal(scen)
         if why:
@@ -1691,7 +1697,7 @@ async def _run(scenario: str, model: str, effort: str | None, persona: str | Non
     elif operator in ("codex", "pi", "hermes21"):
         # Codex / Pi / Hermes at their LATEST releases, headless, on the ALCF open model, configured as the user docs
         # say; graded from hpc-bridge's own tool-call journal (cli_runner). Autonomous scenarios only for now.
-        from cli_runner import run_scenario as _cli_run
+        from agentic.harness.operators.cli_runner import run_scenario as _cli_run
 
         _run_scenario = functools.partial(_cli_run, harness=operator)
         model = os.environ.get("HPCB_ALCF_MODEL", "openai/gpt-oss-120b")
@@ -1747,7 +1753,7 @@ async def _run(scenario: str, model: str, effort: str | None, persona: str | Non
         "harness_ssh_port": os.environ.get("HPCB_HARNESS_SSH_PORT") or None,  # the world channel's sshd (MFA profiles)
         "scheduler": _scheduler(scen),                                          # squeue/scancel vs qstat/qdel for the world channel
         "profile": os.environ.get("HPCB_FAKE_PROFILE") or None,
-        "topology": os.environ.get("HPCB_FAKE_TOPOLOGY") or None,   # fake: where the jail sat (harness/topology.py)
+        "topology": os.environ.get("HPCB_FAKE_TOPOLOGY") or None,   # fake: where the jail sat (harness/world/topology.py)
         "capabilities": _capabilities(),
         # Code provenance (review 2026-09-05, 2.3): `build` pins what this image was built from; `git_sha` is the
         # host's HEAD when the cell was LAUNCHED (kept as `host_head` too, so drift between the two is visible).
@@ -1793,7 +1799,7 @@ async def _run(scenario: str, model: str, effort: str | None, persona: str | Non
             rc = 2
             result_label = "SETUP FAILED"
             return rc
-        # The value study (harness/value_study.py): the arm's own setup (the SSH arm's shared connection, opened as the
+        # The value study (harness/checks/value_study.py): the arm's own setup (the SSH arm's shared connection, opened as the
         # user would before the session) and what the runner is handed (its options, the environment it hides).
         try:
             run_kw = value_study.prepare(scen, repo_root=REPO_ROOT) if getattr(scen, "ARM", None) else {}

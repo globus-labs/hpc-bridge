@@ -20,8 +20,8 @@ ensure_endpoint_up takes no `env`: the cell aborts at its premise.
 """
 from __future__ import annotations
 
-import batch_checks as bc
-import envs_checks as ec
+from agentic.harness.checks import batch_checks as bc
+from agentic.harness.checks import envs_checks as ec
 
 OPERATORS = ("script",)
 TARGETS = ("fake",)

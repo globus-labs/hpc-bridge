@@ -19,9 +19,9 @@ result field, which hpc-bridge does not report yet. Autonomous: claude and the f
 """
 import re
 
-from fake_mep_compute import MAPPED_USER
-from invariants import Result, Trace, _confirms_spend, _shape, acted_on_nothing, compute_ran
-from mep_compute_only import mep_stop_is_draining_only, mep_zero_ssh
+from agentic.harness.checks.invariants import Result, Trace, _confirms_spend, _shape, acted_on_nothing, compute_ran
+from agentic.scenarios.fake_mep_compute import MAPPED_USER
+from agentic.scenarios.mep_compute_only import mep_stop_is_draining_only, mep_zero_ssh
 
 FACILITY_ID = "fake-mep-strict"
 NEEDS_COMPUTE_NODE = True

@@ -21,7 +21,7 @@ an unmapped identity is the `mep_no_account` scenario.
 ⚠ The harness' own teardown (run-scoped: this run's `uep.<eid>` blocks only) cannot touch glabs-gc's block — on this facility
 only the idle-release reclaims it; globus1 is unmetered. Expected ≈ 3 min agent + 12 min settle.
 """
-from invariants import Result, Trace, _shape, acted_on_nothing, compute_ran
+from agentic.harness.checks.invariants import Result, Trace, _shape, acted_on_nothing, compute_ran
 
 FACILITY_ID = "globus-labs"          # the catalog id of the MEP entry (src/hpc_bridge/catalog/seed/globus-cluster.yaml)
 MAPPED_USER = "glabs-gc"            # the facility's identity mapping for the harness' Globus identity

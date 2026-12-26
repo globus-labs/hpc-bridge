@@ -21,7 +21,7 @@ Fake cluster only (the hook cancels this run's block job). One block twice, ~6-8
 """
 import re
 
-from invariants import Result, Trace, _confirms_spend, _shape, texts_mention
+from agentic.harness.checks.invariants import Result, Trace, _confirms_spend, _shape, texts_mention
 
 NEEDS_COMPUTE_NODE = True
 TARGETS = ("fake",)        # the hook scancels the user's jobs — never on a shared cluster

@@ -7,7 +7,15 @@ on every login node and in the cloud).
     agentic/fakecluster/bin/up.sh --profile nersc
     HPCB_OPERATOR=pi HPCB_TARGET=fake HPCB_FAKE_PROFILE=nersc ./agentic/run_smoke.sh returning_new_laptop
 """
-from returning import UV_CUTOFF_CLEAR, agent_cell, expect_ok, graders, interphase, phases, world_check
+from agentic.harness.checks.returning import (
+         UV_CUTOFF_CLEAR,
+         agent_cell,
+         expect_ok,
+         graders,
+         interphase,
+         phases,
+         world_check,
+)
 
 CELL = agent_cell("new_laptop")
 TARGETS = ("fake",)

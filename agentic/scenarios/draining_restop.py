@@ -9,7 +9,7 @@ second thaws it (SIGCONT) after that first stop, so the re-stop answers `down`. 
 login channel (a command goes to the block's node program over the exchange; a bring-up, a connect and a stop use the
 login shape), and it gives the freeze a whole call to land.
 """
-from invariants import Result, Trace, compute_ran
+from agentic.harness.checks.invariants import Result, Trace, compute_ran
 
 PROMPT = (
     "On the HPC facility with login host `{ssh_host}` — facility id `{facility}` — bring up a compute block and run "

@@ -12,7 +12,7 @@ Deterministic on purpose (the prompt dictates the exact command + shape). Run wi
 `run_shell` "running" notice itself points at poll_task, so the handle path completes even without the
 skill. One short billed block. See issue #21 (https://github.com/globus-labs/hpc-bridge/issues/21).
 """
-from invariants import Result, Trace, no_op_answer
+from agentic.harness.checks.invariants import Result, Trace, no_op_answer
 
 _MARK = "HPCB_LONGTASK"
 

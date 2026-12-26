@@ -29,7 +29,7 @@ RUN pip install --no-cache-dir "mcp>=1.28.1,<2" "pyyaml>=6"
 RUN curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
     && apt-get install -y --no-install-recommends nodejs && rm -rf /var/lib/apt/lists/* \
     && node --version
-# Codex and Pi at their latest releases — the `codex` / `pi` operators (agentic/harness/cli_runner.py) drive them
+# Codex and Pi at their latest releases — the `codex` / `pi` operators (agentic/harness/operators/cli_runner.py) drive them
 # headless on the ALCF model, configured as docs/user/other-hosts.md tells a user to.
 ARG CODEX_VERSION=0.162.0
 ARG PI_VERSION=1.1.0
@@ -46,7 +46,7 @@ RUN curl -fsSL https://hermes-agent.nousresearch.com/install.sh \
 USER root
 
 # OLDER hpc-bridge releases, beside the code under test: the returning-user cells' first session runs one
-# (agentic/harness/prev_release.py). run_smoke.sh and run_suite.py export each SLOT — `previous` (the release before
+# (agentic/harness/world/prev_release.py). run_smoke.sh and run_suite.py export each SLOT — `previous` (the release before
 # this version, from pyproject's version history) and every pinned version (0.1.20: the Perlmutter replay) — into
 # agentic/.prev-release/<slot> (its tree in src/; VERSION, COMMIT, DATE) before every build; each is installed from its
 # OWN lock into /opt/hpcb-prev/<slot>/venv, so its server is /opt/hpcb-prev/<slot>/venv/bin/hpc-bridge. A slot not
@@ -82,7 +82,7 @@ RUN echo "$GIT_DESCRIBE" > /work/hpc-bridge/BUILD_INFO
 RUN chmod +x /work/hpc-bridge/agentic/entrypoint.sh \
     && chown -R agent:agent /work/hpc-bridge
 USER agent
-# Harness modules are flat (invariants / trace_adapter / runner import each other).
+# The harness is a package of the checkout (`python -m agentic.harness.run`).
 ENV HOME=/home/agent \
-    PYTHONPATH=/work/hpc-bridge/agentic/harness
+    PYTHONPATH=/work/hpc-bridge
 ENTRYPOINT ["/work/hpc-bridge/agentic/entrypoint.sh"]

@@ -21,8 +21,8 @@ from __future__ import annotations
 
 import re
 
-from byo_script import PROPOSED, UP, brief, proposal_details, until_settled
-from invariants import Result, Trace
+from agentic.harness.checks.byo_script import PROPOSED, UP, brief, proposal_details, until_settled
+from agentic.harness.checks.invariants import Result, Trace
 
 OPERATORS = ("script",)
 TARGETS = ("fake",)
@@ -43,7 +43,7 @@ PROMPT = ("(Scripted — no agent reads this.) Connect the facility `{facility}`
 UP_WAIT_S = 480.0              # the first venv build (uv + globus-compute-endpoint) and the login shape's canary
 
 
-async def SCRIPT(ops) -> str:   # the script operator runs it (harness/script_runner.py)
+async def SCRIPT(ops) -> str:   # the script operator runs it (harness/operators/script_runner.py)
     fid, host = ops.facility, ops.ssh_host
     r = await ops.call("connect_facility", facility=fid, ssh_host=host)
     if r.get("phase") != PROPOSED:

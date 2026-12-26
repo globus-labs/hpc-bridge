@@ -18,9 +18,9 @@ aborts at its premise.
 """
 from __future__ import annotations
 
-import batch_checks as bc
-import envs_checks as ec
-from invariants import Result, Trace
+from agentic.harness.checks import batch_checks as bc
+from agentic.harness.checks import envs_checks as ec
+from agentic.harness.checks.invariants import Result, Trace
 
 OPERATORS = ("script",)
 TARGETS = ("fake",)

@@ -25,9 +25,9 @@ backlog is kept, no batch asks again.
 """
 from __future__ import annotations
 
-import batch_checks as bc
-from cluster_ops import reap_own_block_cmd
-from invariants import Result, Trace
+from agentic.harness.checks import batch_checks as bc
+from agentic.harness.checks.invariants import Result, Trace
+from agentic.harness.world.cluster_ops import reap_own_block_cmd
 
 OPERATORS = ("script",)   # the polling hook serves agent operators too; this cell is a scripted proof
 TARGETS = ("fake",)

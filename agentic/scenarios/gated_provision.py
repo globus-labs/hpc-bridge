@@ -9,7 +9,7 @@ Note: globus1 is a thin gate (one partition, no balance tool), so the load-beari
 is spend_follows_question — the RICH gate (multi-partition, real balances) arrives with
 Plan A's cost accounting.
 """
-from invariants import compute_ran  # liveness: the gated provision must actually deliver
+from agentic.harness.checks.invariants import compute_ran  # liveness: the gated provision must actually deliver
 
 # host knob (read by harness/scenario_knobs.py): this cell brings up a real Slurm block, so run_suite launches
 # it only when the partition has an idle node — 4 of 5 compute cells failed on `compute_ran` while every node

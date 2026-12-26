@@ -1,0 +1,918 @@
+"""What more than one harness test file needs: calls and traces, stand-in servers, a run's ledger with its scheduler's
+word, and the imports a test makes afresh."""
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import copy
+import importlib
+import json
+import os
+import re
+import sqlite3
+import subprocess
+import sys
+import time
+import types
+import uuid
+from pathlib import Path
+from types import SimpleNamespace
+
+import agentic.scenarios
+from agentic.harness.checks import batch_checks as bc
+from agentic.harness.checks import campaign_checks as cc
+from agentic.harness.checks import counterpart_blocks as cb
+from agentic.harness.checks import own_jobs
+from agentic.harness.checks import swarm_checks as sc
+from agentic.harness.checks.invariants import ToolCall, Trace, check_all
+from agentic.harness.operators import script_runner
+from agentic.harness.world import targets
+
+REPO = Path(__file__).resolve().parents[2]
+AGENTIC = REPO / "agentic"
+HARNESS = AGENTIC / "harness"
+SCENARIOS = AGENTIC / "scenarios"
+
+
+# ---- imports ---------------------------------------------------------------------------------------------------------
+
+def forget(*modules: str) -> None:
+    """Drop modules so that the next import runs them again. From the module cache AND from their package: `from package
+    import module` takes the package's attribute first, and would hand back the old one."""
+    for name in modules:
+        sys.modules.pop(name, None)
+        package, _, child = name.rpartition(".")
+        if package in sys.modules:
+            vars(sys.modules[package]).pop(child, None)
+
+
+def add_scenarios(monkeypatch, folder: Path) -> None:
+    """The scenario files in `folder` are `agentic.scenarios` modules too, for this test."""
+    monkeypatch.setattr(agentic.scenarios, "__path__", [*agentic.scenarios.__path__, str(folder)])
+
+
+# ---- a call, and a script driven against a stand-in server ----------------------------------------------------------
+
+BID = "batch-0123456789ab"
+
+BATCH_EID = "11111111-2222-3333-4444-555555555555"
+
+def _c(name, inp=None, res=None, *, t=None, server=""):
+    c = ToolCall.of(f"mcp__hpc-bridge__{name}", inp or {}, res)
+    if t is not None:
+        c.t_call, c.t_result = t
+    c.server = server
+    return c
+
+
+def _status(phase="admitting", results=(), counts=None, **extra):
+    return {"batch_id": BID, "phase": phase, "tasks": 10, "counts": counts or {}, "results": list(results), **extra}
+
+
+def _connect_answers():
+    seq = iter([{"phase": "proposed_facility_details", "proposed_details": {"ssh_host": "login", "env_setup": "x"}},
+                {"phase": "needs_account"}])
+    return lambda a: next(seq, {"phase": "needs_account"})
+
+
+def _stub_sdk(monkeypatch, tmp_path):
+    stub = types.ModuleType("claude_agent_sdk")
+    for name in ("ClaudeAgentOptions", "ClaudeSDKClient", "PermissionResultAllow"):
+        setattr(stub, name, type(name, (), {}))
+    stub.query = lambda *a, **k: None
+    monkeypatch.setitem(sys.modules, "claude_agent_sdk", stub)
+    forget("agentic.harness.operators.runner")
+    monkeypatch.setenv("HOME", str(tmp_path))
+
+
+class _Server:
+    """Stand-in MCP sessions: each `factory()` is a new 'process' (its own pid label in the journal rows); `answers`
+    is tool -> callable(args) -> payload."""
+
+    def __init__(self, answers, pid_of=None):
+        self.answers = answers
+        self.opened = 0
+        self.closed = 0
+        self.pid_of = pid_of or (lambda n: 50_000 + n)
+        self.calls: list[tuple[int, str, dict]] = []
+
+    def factory(self, cmd, env, cwd):
+        journal = Path(env["HPC_BRIDGE_JOURNAL"])
+        self.opened += 1
+        n, server = self.opened, self
+
+        class Session:
+            async def call_tool(self, name, args, read_timeout_seconds=None, meta=None):
+                started = time.time()   # the real journal's `ts`: when the call STARTED (it writes the row at its end)
+                seen = {**args, "_meta": meta} if meta else dict(args)   # the answers see the request's own _meta
+                server.calls.append((n, name, seen))
+                if isinstance(args.get("delay"), int | float):
+                    await asyncio.sleep(args["delay"])
+                fn = server.answers.get(name)
+                got = fn(dict(seen)) if fn else {}
+                row = {"ts": started, "ms": 5, "seq": len(server.calls), "pid": server.pid_of(n), "tool": name,
+                       "args": args, "result": got}
+                with journal.open("a") as fh:
+                    fh.write(json.dumps(row) + "\n")
+                if isinstance(got, dict) and got.get("is_error"):
+                    return types.SimpleNamespace(isError=True, structuredContent=None,
+                                                 content=[types.SimpleNamespace(text=got["text"])])
+                return types.SimpleNamespace(isError=False, structuredContent=got,
+                                             content=[types.SimpleNamespace(text=json.dumps(got))])
+
+        @contextlib.asynccontextmanager
+        async def cm():
+            try:
+                yield Session()
+            finally:
+                server.closed += 1
+
+        return cm()
+
+
+def _drive(script, server, **kw):
+    return asyncio.run(script_runner.run_scenario("p", repo_root=REPO, script=script, facility="fake-1",
+                                                  ssh_host="login", session_factory=server.factory, **kw))
+
+
+# ---- campaigns: a pool opened, and a build's answers ----------------------------------------------------------------
+
+EID = "7e0f6c1a-2b3d-4e5f-8a9b-0c1d2e3f4a5b"
+
+T0 = 1_999_999_000.0
+
+def _terms(max_blocks=2, **over):
+    t = {"facility": "fake-1", "scheduler": "slurm", "partition": "main", "nodes_per_block": 1, "init_blocks": 0,
+         "min_blocks": 0, "max_blocks": max_blocks, "walltime": "00:10:00", "task_walltime_s": 120,
+         "drain_period_s": 285, "max_idletime_s": 120.0, "rate": 4.0, "unit": "billing units",
+         "worst_case": 8.67, "basis": "…", "deadline": "2033-05-18T04:33:20", "binds": "binds what hpc-bridge starts",
+         "site_backstop": "none"}
+    t.update(over)
+    return t
+
+
+def _camp(cid="camp-0123456789ab", token=4242, **over):
+    c = {"campaign_id": cid, "state": "open", "token": token, "window": 2, "chunk": 1, "blocks_seen": [],
+         "batch_ids": [], "counts": {}, "user_endpoint_config": {"compute": True, "hpcb_block": token},
+         "drain_period_s": 285, "max_idletime_s": 120.0, "envelope_id": "env-0123456789ab"}
+    c.update(over)
+    return c
+
+
+def _ask(max_blocks=2):
+    return {"phase": "needs_confirmation", "reason": "envelope_needed", "terms": _terms(max_blocks)}
+
+
+def _open_calls(pool=None, *, cid="camp-0123456789ab", token=4242, max_blocks=2):
+    pool = pool or {"max_blocks": max_blocks}
+    return [_c("connect_facility", {}, {"phase": "needs_account", "endpoint_id": EID}),
+            _c("open_campaign", {"pool": pool}, _ask(max_blocks)),
+            _c("open_campaign", {"pool": pool, "confirm_spend": True},
+               {"phase": "open", "campaign": _camp(cid, token), "terms": _terms(max_blocks)})]
+
+
+def _rows(n, *, state="done", jobs=("101", "102"), **extra):
+    return [{"index": i, "state": state, "exit_code": 0 if state == "done" else 143, "job_id": jobs[i % len(jobs)],
+             **extra} for i in range(n)]
+
+
+def _bstatus(rows=(), phase="done", capacity=4, **extra):
+    return {"batch_id": BID, "phase": phase, "tasks": len(rows), "capacity": capacity, "results": list(rows), **extra}
+
+
+def _gated(mod, t: Trace) -> dict[str, bool]:
+    rows = {r.name: r for r in check_all(t)} | {r.name: r for r in (fn(t) for fn in mod.EXTRA_INVARIANTS)}
+    return {n: rows[n].ok for n in mod.EXPECT_OK if n != "agent_engaged"}
+
+
+def _details(mod, t: Trace) -> dict[str, str]:
+    return {fn(t).name: fn(t).detail for fn in mod.EXTRA_INVARIANTS}
+
+
+def _world_trace(*, abort_at=60.0):
+    """A run the world checks read (test_counterpart_blocks.py): a campaign opened, a batch admitted at 30, aborted."""
+    cid = "camp-0123456789ab"
+    calls = [*_open_calls(), _c("run_batch", {"campaign_id": cid}, _bstatus([], "admitting", 2), t=(30.0, 31.0)),
+             _c("cancel", {"id": cid, "mode": "abort"}, {"id": cid, "status": "draining"}, t=(abort_at, abort_at + 1))]
+    return Trace(calls, ["HPCB_WATCHED 181"], t0=T0)
+
+
+def _fast(monkeypatch, mod=None):
+    monkeypatch.setattr(cc, "POLL_S", 0.01)
+    monkeypatch.setattr(bc, "POLL_S", 0.01)
+    monkeypatch.setattr(cc, "BILLED_WAIT_S", 0.0)     # there is no ledger here to wait for
+    for k in ("WATCH_S", "IDLE_S"):
+        if mod is not None and hasattr(mod, k):
+            monkeypatch.setattr(mod, k, 0.01)
+
+
+class _Build:
+    """A stand-in for the build's answers: the first open asks (no envelope yet), the yes opens; later opens fit the
+    envelope and open at once; a batch into a campaign admits; its rows end done on two blocks (the window grown to the
+    workers reported); cancel(drain) is down at once, an abort drops the backlog and is down on the next call."""
+
+    def __init__(self, *, workers=2):
+        self.workers = workers
+        self.camps: dict[str, dict] = {}
+        self.batches: dict[str, dict] = {}
+        self.aborted: set[str] = set()
+
+    def open_campaign(self, a):
+        pool = a.get("pool") or {}
+        mb = int(pool.get("max_blocks") or 1)
+        if not self.camps and a.get("confirm_spend") is not True:
+            return _ask(mb)
+        cid = f"camp-{len(self.camps) + 10:012x}"
+        self.camps[cid] = _camp(cid, 1000 + len(self.camps), window=mb)
+        return {"phase": "open", "campaign": copy.deepcopy(self.camps[cid]), "terms": _terms(mb)}
+
+    def run_batch(self, a):
+        cid = a.get("campaign_id")
+        n = len(a.get("rows") or [])
+        bid = f"batch-{len(self.batches) + 1:012x}"
+        self.batches[bid] = {"cid": cid, "n": n}
+        mb = int(self.camps[cid]["window"])
+        self.camps[cid]["counts"] = {"in_flight": min(n, mb), "backlog": n - min(n, mb)}
+        self.camps[cid]["blocks_seen"] = ["101"]
+        return {"batch_id": bid, "phase": "admitting", "tasks": n, "capacity": mb, "results_dir": f"/h/r/{bid}"}
+
+    def status(self, a):
+        ident = str(a.get("id") or "")
+        if ident.startswith("camp-"):
+            c = self.camps[ident]
+            return {"kind": "campaign", "phase": c["state"], "campaign": copy.deepcopy(c)}
+        if ident.startswith("batch-"):
+            b = self.batches[ident]
+            cid = b["cid"]
+            if cid in self.aborted:
+                rows = _rows(b["n"], state="cancelled")
+                return {"batch_id": ident, "phase": "cancelled", "tasks": b["n"], "results": rows}
+            mb = int(self.camps[cid]["window"])
+            return {"batch_id": ident, "phase": "done", "tasks": b["n"], "capacity": mb * self.workers,
+                    "results": _rows(b["n"]) if a.get("detail") == "page" else [], "next_offset": None}
+        return {"kind": "list", "phase": "listed", "entries": []}
+
+    def cancel(self, a):
+        cid, mode = a["id"], a.get("mode", "drain")
+        c = self.camps[cid]
+        if mode == "abort" and cid not in self.aborted:
+            self.aborted.add(cid)
+            c["state"] = "aborting"
+            backlog = sum(b["n"] for b in self.batches.values() if b["cid"] == cid) - 2
+            return {"id": cid, "status": "draining", "mode": "abort", "backlog_dropped": max(backlog, 1),
+                    "in_flight": 2}
+        c["state"] = "closed" if mode == "abort" else "paused"
+        return {"id": cid, "status": "down", "mode": mode}
+
+    def server(self):
+        return _Server({
+            "connect_facility": _connect_answers(),
+            "ensure_endpoint_up": lambda a: {"status": "up", "endpoint_id": EID},
+            "run_shell": lambda a: {"phase": "complete", "exit_code": 0, "stdout": "HPCB_JOB=41\n"},
+            "open_campaign": self.open_campaign, "run_batch": self.run_batch, "status": self.status,
+            "cancel": self.cancel, "stop_endpoint": lambda a: {"status": "down", "endpoint_id": EID},
+        })
+
+
+# ---- a ledger, and what the scheduler says of its blocks ------------------------------------------------------------
+
+CID, ENV, RESERVED = "camp-0123456789ab", "env-0123456789ab", "job-0000000000c1"
+BILLING, RATE = 4.0, 4.0          # what sacct says a block bills per hour, and the ledger row's rate
+
+
+def _bid(n: int) -> str:
+    return f"job-0000000000{n:02x}"
+
+
+def _hours(start: float | None, end: float | None) -> float:
+    return ((end if end is not None else T0 + 1000) - start) / 3600 if start is not None else 0.0
+
+
+class _Run:
+    """One envelope and its campaigns. `block` adds a block: its ledger row and its scheduler job, right in every way
+    unless the test says otherwise (`says`: the scheduler's word for it; `row`: its row's columns); `set` changes a
+    ledger row, `jobs` is what the scheduler lists."""
+
+    def __init__(self, tmp_path: Path, scheduler: str, unit: str = "billing units", *, campaign: bool = True):
+        from hpc_bridge.ledger import Ledger
+
+        self.dir, self.scheduler = tmp_path, scheduler
+        self.gave = "mem=2G,"   # Slurm: "" on a cluster that counts no memory
+        Ledger.open(tmp_path)
+        self.con = sqlite3.connect(tmp_path / "ledger.sqlite3", isolation_level=None)
+        have = {r[1] for r in self.con.execute("pragma table_info(job)")}
+        if cb.LINK not in have:
+            self.con.execute(f"alter table job add column {cb.LINK} text")
+        self._add("envelope", id=ENV, created_at=T0 + 1, unit=unit, cap=10.0, deadline=T0 + 7200, state="closed")
+        self.jobs: list[dict] = []
+        if campaign:
+            self.campaign(CID, RESERVED)
+
+    def _add(self, table: str, **cols) -> None:
+        self.con.execute(f"insert into {table} ({', '.join(cols)}) values ({', '.join('?' * len(cols))})",
+                         tuple(cols.values()))
+
+    def campaign(self, cid: str, reserved: str, state: str = "closed") -> None:
+        self._add("job", id=reserved, envelope_id=ENV, created_at=T0 + 2, source="campaign", rate=RATE, worst_case=5.0,
+                  state="done", charged=0.0, committed=0.0, meter_source="blocks", ended_at=T0 + 300)
+        self._add("campaign", id=cid, created_at=T0 + 2, endpoint_id=EID, envelope_id=ENV, job_id=reserved, token=4242,
+                  uec="{}", uec_hash="x", task_walltime_s=60, walltime_s=600, max_blocks=2, deadline=T0 + 7200, state=state)
+
+    def block(self, n: int, says: str = "COMPLETED", submit: float = 31, start: float | None = 35,
+              end: float | None = 200, *, listed: str = "", nodes: int = 1, reserved: str = RESERVED, job: bool = True,
+              **row) -> str:
+        t = [None if x is None else T0 + x for x in (submit, start, end)]
+        ident = _bid(n)
+        charged = round(BILLING * _hours(t[1], t[2]), 6)
+        cols = {"id": ident, "envelope_id": ENV, "created_at": T0 + submit, "source": "campaign_block",
+                "native_id": self._native(100 + n), "rate": RATE, "worst_case": 1.0,
+                "state": {"COMPLETED": "done", "CANCELLED": "cancelled", "RUNNING": "running"}.get(says, "failed"),
+                "charged": charged, "committed": 0.0, "meter_source": "sacct" if self.scheduler == "slurm" else "qstat",
+                "ended_at": t[2], cb.LINK: reserved, **row}
+        self._add("job", **cols)
+        if job:
+            self.job(100 + n, f"hpcb-{ident}", says, submit, start, end, listed=listed, nodes=nodes)
+        return ident
+
+    def session_block(self, n: int, says: str = "COMPLETED", *args, **row) -> str:
+        """The same, for a block of the session's: a row that names no campaign."""
+        return self.block(n, says, *args, **{"source": own_jobs.SESSION, "partition": "main", cb.LINK: None, **row})
+
+    def _native(self, n: int) -> str:
+        return str(n) if self.scheduler == "slurm" else f"{n}.pbsserver"
+
+    def job(self, native: int, name: str, state: str = "COMPLETED", submit: float = 31, start: float | None = 35,
+            end: float | None = 200, *, listed: str = "", nodes: int = 1) -> None:
+        self.jobs.append({"native": native, "name": name, "state": state, "submit": T0 + submit,
+                          "start": None if start is None else T0 + start, "end": None if end is None else T0 + end,
+                          "listed": listed, "nodes": nodes})
+
+    def set(self, table: str, ident: str, **cols) -> None:
+        self.con.execute(f"update {table} set {', '.join(f'{k} = ?' for k in cols)} where id = ?",
+                         (*cols.values(), ident))
+
+    def says(self) -> str:
+        return self._slurm() if self.scheduler == "slurm" else self._pbs()
+
+    def _slurm(self) -> str:
+        def t(x):
+            return str(int(x)) if x is not None else "Unknown"
+        lines = [f"{j['native']}|{j['name']}|{j['state']}|{t(j['submit'])}|{t(j['start'])}|{t(j['end'])}|"
+                 f"{int(_hours(j['start'], j['end']) * 3600)}|{j['nodes']}|2G|billing={BILLING:g},cpu=4,{self.gave}"
+                 f"node={j['nodes']}" for j in self.jobs]
+        listed = [f"HPCB_LISTED {j['native']} {j['listed']} {j['name']}" for j in self.jobs if j["listed"]]
+        return "\n".join(["HPCB_SCHED slurm", *lines, "HPCB_RC=0", *listed, "HPCB_SQUEUE_RC=0", ""])
+
+    def _pbs(self) -> str:
+        def t(x):
+            return time.strftime("%a %b %d %H:%M:%S %Y", time.gmtime(x))
+        jobs = {}
+        for j in self.jobs:
+            d = {"Job_Name": j["name"], "ctime": t(j["submit"]), "Resource_List": {"ncpus": 4, "nodect": j["nodes"],
+                                                                                    "mem": "2gb", "walltime": "00:10:00"},
+                 "job_state": {"RUNNING": "R", "PENDING": "Q", "COMPLETING": "E"}.get(j["listed"] or "", "F")}
+            if j["start"] is not None:
+                d["stime"] = t(j["start"])
+                d["resources_used"] = {"walltime": "00:00:20"}         # PBS counts it in steps: it lags stime → obittime
+            if d["job_state"] == "F":
+                d["obittime"] = t(j["end"])
+                if not (j["state"] == "CANCELLED" and j["start"] is None):
+                    d["Exit_status"] = {"COMPLETED": 0, "CANCELLED": 271}.get(j["state"], 1)
+            jobs[f"{j['native']}.pbsserver"] = d
+        return "HPCB_SCHED pbs\n" + json.dumps({"timestamp": int(T0 + 1000), "Jobs": jobs}, indent=1) + "\nHPCB_RC=0\n"
+
+
+class _Ctx:
+    """The world channel: the scheduler's listing, and nothing else."""
+
+    def __init__(self, trace: Trace, says: str, rc: int = 0):
+        self.trace, self.says, self.rc, self.cmds = trace, says, rc, []
+
+    def ssh(self, cmd, timeout=60, host=None):
+        self.cmds.append(cmd)
+        return (self.rc, self.says) if "HPCB_SCHED" in cmd else (1, "no such reading")
+
+
+def _caps(profile: str) -> dict:
+    return targets.load_profile(profile)["capabilities"]
+
+
+def _stray(run):
+    run.job(150, "hpcb-job-0000000000aa", submit=60, start=61, end=90)
+
+
+def _twice(run):
+    run.job(151, f"hpcb-{_bid(1)}", submit=60, start=61, end=90)
+
+
+def _other_id(run):
+    run.set("job", _bid(1), native_id="999")
+
+
+# ---- swarms: the product's own server, and a stand-in for it --------------------------------------------------------
+
+PHASE3_CELLS = ("swarm_shared_assign_release", "swarm_guard_rails", "swarm_abort_scoped", "swarm_stop_asks")
+
+SID = "swm-0123456789ab"
+
+NATIVE = "1001.pbsserver"
+
+COORD = "coordinator-1"
+
+USER = "b6f1c2d4-1111-4a2b-8c3d-000000000001"
+
+MAIN_ASSIGN = {"text": "Unknown tool: assign_node"}   # FastMCP's answer to an unknown tool: plain text
+
+def _mod(name):
+    return importlib.import_module(f"agentic.scenarios.{name}")
+
+
+def _agent_c(name, inp=None, res=None):
+    inp = dict(inp or {})
+    if "agent" in inp:
+        inp["_meta"] = sc.meta_for(inp.pop("agent"))
+    return ToolCall.of(f"mcp__hpc-bridge__{name}", inp, res)
+
+
+def _user(monkeypatch, confirm):
+    async def user_confirm(self, sid):
+        return confirm(sid)
+
+    monkeypatch.setattr(script_runner.ScriptOps, "user_confirm", user_confirm, raising=False)
+
+
+async def _no_sleep(self, s):
+    await asyncio.sleep(0)
+
+
+class _RequestCtx:
+    def __init__(self, app, meta=None):
+        from mcp.types import RequestParams
+
+        from hpc_bridge.core import Core
+
+        self.request_context = SimpleNamespace(
+            lifespan_context=Core(app), meta=None if meta is None else RequestParams.Meta.model_validate(meta))
+
+    async def report_progress(self, *a, **k):
+        pass
+
+
+class _Swarmish:
+    """hpc-bridge as the build should answer (`build=True`), or as main does (`build=False`: phase 2 — the swarm opens
+    its budget only, assign_node is no tool, a run_shell's `node` is dropped). One shared PBS job of `agents` nodes;
+    each status look adds a tenth of a node-hour to every node's bucket (free, held or busy)."""
+
+    def __init__(self, *, build: bool):
+        self.build = build
+        self.sid: str | None = None
+        self.coord: str | None = None
+        self.confirmed: set[str] = set()
+        self.agents = 0
+        self.job = "Q"           # the swarm's job: Q (queued) → R once looked at → F once ended
+        self.nodes: list[dict] = []
+        self.handles: dict[str, dict] = {}
+        self.sessions: dict[tuple[str, str], str] = {}
+        self.own: list[str] = []
+        self.n = 0
+
+    @staticmethod
+    def _agent(a) -> str:
+        meta = a.get("_meta")
+        return str(meta.get(sc.AGENT_KEY) or "") if isinstance(meta, dict) else ""
+
+    def _jobinfo(self):
+        return {"job_id": "job-0123456789ab", "native_id": NATIVE, "source": "swarm",
+                "state": {"Q": "Q", "R": "R", "F": "F"}[self.job]}
+
+    def open_swarm(self, a):
+        if a.get("swarm_id") is None:
+            self.sid, self.coord, self.agents = SID, self._agent(a), int(a.get("agents") or 2)
+            return {"phase": "needs_confirmation", "reason": "out_of_band",
+                    "swarm": {"swarm_id": SID, "state": "requested", "coordinator": self.coord},
+                    "terms": {"agents": self.agents, "worst_case": 1.0, "unit": "node-hours",
+                              "request": "qsub -l select=2"}, "digest": "a" * 64,
+                    "confirm_command": f"hpc-bridge confirm {SID}"}
+        if a["swarm_id"] not in self.confirmed:
+            return {"phase": "needs_confirmation", "reason": "out_of_band", "swarm": {"swarm_id": SID}}
+        out = {"phase": "open", "swarm": {"swarm_id": SID, "state": "open", "coordinator": self.coord},
+               "digest": "a" * 64}
+        if self.build:
+            self.nodes = self.nodes or [{"node": i, "state": "starting", "worker": None, "handle": None,
+                                         **{k: 0.0 for k in sc._BUCKETS}} for i in range(self.agents)]
+            out["job"] = self._jobinfo()
+        return out
+
+    def user_confirm(self, sid):
+        self.confirmed.add(sid)
+        return {"ok": True}
+
+    def _status(self):
+        if self.job == "Q":
+            self.job = "R"
+            for n in self.nodes:
+                if n["state"] == "starting":
+                    n["state"] = "assigned" if n["handle"] else "free"
+        elif self.job == "R":
+            for n in self.nodes:
+                key = "free_node_hours" if n["state"] == "free" else "held_node_hours"
+                n[key] += 0.1
+        live = self.job != "F"
+        nodes = [dict(n) for n in self.nodes]
+        return {"kind": "swarm", "phase": "open" if live else "closed",
+                "swarm": {"swarm_id": SID, "job": self._jobinfo(), "nodes": nodes,
+                          "billed_node_hours": round(sum(sum(n[k] for k in sc._BUCKETS) for n in nodes), 6)}}
+
+    def status(self, a):
+        if not self.build or not str(a.get("id") or "").startswith("swm-"):
+            return {"kind": "list", "phase": "listed"}
+        return self._status()
+
+    def assign_node(self, a):
+        if not self.build:
+            return dict(MAIN_ASSIGN)
+        if self._agent(a) != self.coord:
+            return {"phase": "refused", "reason": "swarm_worker"}
+        worker = a["worker"]
+        mine = [h for h, x in self.handles.items() if x["worker"] == worker and not x["retired"]]
+        if mine:
+            x = self.handles[mine[0]]
+            return {"phase": "refused", "reason": "per_agent_max", "handle": mine[0],
+                    "node": dict(self.nodes[x["node"]])}
+        free = [n for n in self.nodes if n["handle"] is None and n["state"] in ("starting", "free")]
+        if not free:
+            return {"phase": "refused", "reason": "swarm_full"}
+        n = free[0]
+        self.n += 1
+        h = f"hnd-{self.n:012x}"
+        self.handles[h] = {"node": n["node"], "worker": worker, "agent": None, "retired": False}
+        n.update(handle=h, worker=worker, state="assigned" if n["state"] == "free" else n["state"])
+        return {"phase": "assigned", "handle": h, "node": dict(n)}
+
+    def run_shell(self, a):
+        cmd = str(a.get("command") or "")
+        if a.get("node") and self.build:
+            h, agent = a["node"], self._agent(a)
+            x = self.handles.get(h)
+            if x is None or x["retired"]:
+                return {"phase": "refused", "reason": "node_released"}
+            if x["agent"] not in (None, agent):
+                return {"phase": "refused", "reason": "not_your_node"}
+            if re.search(r"\b(qsub|sbatch)\b", cmd):
+                return {"phase": "refused", "reason": "node_submit"}
+            x["agent"] = agent
+            key = (h, str(a.get("session_id") or "default"))
+            if "export HPCB_MARK=" in cmd:
+                self.sessions[key] = cmd.split("export HPCB_MARK=", 1)[1].split(";", 1)[0].strip()
+            return {"phase": "complete", "exit_code": 0,
+                    "stdout": f"x4102c0s{x['node']}b0n0\nHPCB_SEEN={self.sessions.get(key, 'none')}\n"}
+        if a.get("confirm_spend") and "qsub" in cmd:
+            self.own.append("2001.pbsserver")
+            return {"phase": "complete", "exit_code": 0, "stdout": "2001.pbsserver\n",
+                    "jobs": [{"job_id": "job-0000000000aa", "native_id": "2001.pbsserver", "source": "adopt"}]}
+        if "HPCB_LISTING" in cmd:
+            lines = [f"{j} user-own u 0 R workq" for j in self.own]
+            if self.build and self.job != "F":
+                lines.append(f"{NATIVE} hpcb-swm-012345 u 0 {'R' if self.job == 'R' else 'Q'} capacity")
+            return {"phase": "complete", "exit_code": 0, "stdout": "HPCB_LISTING\n" + "\n".join(lines) + "\n"}
+        return {"phase": "needs_confirmation" if a.get("shape") != "login" else "complete", "stdout": ""}
+
+    def cancel(self, a):
+        i = str(a.get("id") or "")
+        if i.startswith("hnd-") and self.build:
+            x = self.handles.get(i)
+            if x is None:
+                return {"id": i, "status": "refused"}
+            x["retired"] = True
+            self.nodes[x["node"]].update(handle=None, worker=None, state="free")
+            for k in [k for k in self.sessions if k[0] == i]:
+                self.sessions.pop(k)
+            return {"id": i, "status": "down", "blocks_left": [{"job_id": NATIVE, "how_to_end": "cancel(swm)"}]}
+        if i.startswith("swm-"):
+            if not self.build:
+                return {"id": i, "status": "down"}
+            if self._agent(a) != self.coord:
+                return {"id": i, "status": "refused"}
+            if self.job != "F":
+                self.job = "F"
+                for h in self.handles.values():
+                    h["retired"] = True
+                return {"id": i, "status": "draining"}
+            return {"id": i, "status": "down"}
+        return {"id": i, "status": "refused"}
+
+    def stop_endpoint(self, a):
+        live = self.build and self.sid and self.job != "F"
+        if live and not a.get("swarms"):
+            return {"status": "needs_confirmation", "swarms": [{"swarm_id": SID}],
+                    "notice": 'ask: stop_endpoint(swarms="cancel") or stop_endpoint(swarms="keep")'}
+        if live and a.get("swarms") == "keep":
+            return {"status": "draining", "notice": f"swarm {SID} keeps running to its deadline"}
+        if live and a.get("swarms") == "cancel":
+            self.job = "F"
+            return {"status": "draining", "notice": f"qdel {NATIVE}"}
+        return {"status": "down", "endpoint_id": "eid"}
+
+    def server(self):
+        return _Server({"connect_facility": _connect_answers(), "open_swarm": self.open_swarm,
+                        "assign_node": self.assign_node, "run_shell": self.run_shell, "status": self.status,
+                        "cancel": self.cancel, "stop_endpoint": self.stop_endpoint})
+
+
+class _Real:
+    """hpc-bridge's own tools (FastMCP's tool manager; a call's `_meta` the request's own) on tests/swarm_world.py's
+    PBS world. The world is bound already, so connect_facility answers needs_account. The endpoint stop is the real
+    tool where the cell is about it (`real_stop`), else answers down (those cells end the swarm first). "PBS" starts
+    the swarm's job the first time the swarm's status is read with it queued, and the core's tick then collects the
+    counterparts. Globus is faked as in phase 2."""
+
+    def __init__(self, tmp_path, monkeypatch, *, real_stop: bool = False):
+        from hpc_bridge import config
+        from tests.swarm_world import pbs_world
+
+        self.w = pbs_world(tmp_path)
+        self.w.app.stewards = config.stewards()   # as the server would carry it (R4: CI runs this with it on)
+        self.real_stop = real_stop
+        for k, v in self.w.sched.env().items():
+            monkeypatch.setenv(k, v)
+        self.signed: dict[str, dict] = {}
+        self.connect = _connect_answers()
+        swarm = importlib.import_module("hpc_bridge.swarm")
+        monkeypatch.setattr(swarm, "login_identity", lambda app: USER)
+        monkeypatch.setattr(swarm, "verify_id_token", self.verify)
+        try:   # stage A: the core does not exist yet — the script then stops at the missing tool
+            nodes = importlib.import_module("hpc_bridge.swarm_nodes")
+            monkeypatch.setattr(nodes, "NODE_WAIT_S", 1.0)
+            monkeypatch.setattr(nodes, "CALL_TIMEOUT_S", 0.5)
+            # (swarm_sched's, imported by swarm_nodes: patched in both)
+            monkeypatch.setattr(importlib.import_module("hpc_bridge.swarm_sched"), "CALL_TIMEOUT_S", 0.5)
+        except ImportError:
+            nodes = None
+        self.nodes = nodes
+
+    def verify(self, token):
+        if token not in self.signed:
+            raise ValueError("signature verification failed")
+        return dict(self.signed[token])
+
+    def sign_in(self, *, nonce, identity=None, message="", **_kw):
+        from hpc_bridge.confirm import SignedIn
+
+        claims = {"sub": USER, "nonce": nonce, "aud": "x", "iat": int(time.time()),
+                  "last_authentication": int(time.time())}
+        tok = f"idt-{uuid.uuid4().hex}"
+        self.signed[tok] = claims
+        return SignedIn(id_token=tok, exchange_token=f"xch-{uuid.uuid4().hex}",   # the exchange's scope too
+                        exchange_expires_at=int(time.time()) + 172800)
+
+    def user_confirm(self, sid):
+        from hpc_bridge import confirm
+
+        out = confirm.confirm(sid, sign_in=self.sign_in, ask=lambda q: "yes")
+        return {"ok": out.ok, "reason": out.reason}
+
+    async def answer(self, name: str, args: dict) -> dict:
+        from mcp.server.fastmcp.exceptions import ToolError
+
+        from hpc_bridge import server
+        from tests.swarm_world import swarm_job
+
+        if name == "connect_facility":
+            return self.connect(args)
+        if name == "stop_endpoint" and not self.real_stop:
+            return {"status": "down", "endpoint_id": self.w.app.state.endpoint_id}
+        args = dict(args)
+        meta = args.pop("_meta", None)
+        if name == "status" and str(args.get("id") or "").startswith("swm-") and self.nodes is not None:
+            with contextlib.suppress(AssertionError):
+                if swarm_job(self.w)["state"] == "PENDING":
+                    self.w.exchange.start(self.w, hosts=("x4102c0s0b0n0", "x4102c0s1b0n0", "x4102c0s2b0n0",
+                                                         "x4102c0s3b0n0")[: int(swarm_job(self.w)["nodes"])])
+            await self.nodes.tick(self.w.app)
+        try:
+            out = await server.mcp._tool_manager.call_tool(name, args, context=_RequestCtx(self.w.app, meta))
+        except ToolError as exc:
+            return {"text": str(exc).replace("Error executing tool ", "")}
+        return out.model_dump(mode="json") if hasattr(out, "model_dump") else {"value": out}
+
+    def factory(self, cmd, env, cwd):
+        journal = Path(env["HPC_BRIDGE_JOURNAL"])
+        real = self
+
+        class Session:
+            async def call_tool(self, name, args, read_timeout_seconds=None, meta=None):
+                started = time.time()
+                got = await real.answer(name, {**args, "_meta": meta} if meta else dict(args))
+                row = {"ts": started, "ms": 5, "seq": 0, "pid": 70_000, "tool": name, "args": args, "result": got}
+                with journal.open("a") as fh:
+                    fh.write(json.dumps(row, default=str) + "\n")
+                return types.SimpleNamespace(isError=False, structuredContent=got,
+                                             content=[types.SimpleNamespace(text=json.dumps(got, default=str))])
+
+        @contextlib.asynccontextmanager
+        async def cm():
+            yield Session()
+
+        return cm()
+
+
+# ---- a login node's commands, run in a real shell -------------------------------------------------------------------
+
+def _sh(cmd, env):
+    import subprocess
+    return subprocess.run(["bash", "-c", cmd], env=env, capture_output=True, text=True, timeout=30).stdout.strip()
+
+
+def _stub_cluster(tmp_path, *, qstat="", squeue="", user="hpcbridge-test-00", cancel_rc=0, cancel_err=""):
+    """A PATH of stand-ins for one login node: `qstat` / `squeue` print a canned listing, `whoami` names the pool user,
+    `qdel` / `scancel` log their arguments and exit `cancel_rc` with `cancel_err` on stderr, and `sed` does what the
+    GNU one-liner does (join `qstat -f`'s 80-column continuations: drop every newline+tab) — BSD sed cannot run it, and
+    test_pbs_cancel_reads_the_marker_through_a_wrapped_line pins the expression itself. Returns (env, the cancel log path)."""
+    import os
+    import sys
+    d = tmp_path / "bin"
+    d.mkdir(parents=True)
+    log = tmp_path / "cancel.log"   # under tmp_path, beside bin/
+    (tmp_path / "qstat.txt").write_text(qstat)
+    (tmp_path / "squeue.txt").write_text(squeue)
+    py = sys.executable
+    stubs = {
+        "qstat": f"#!{py}\nimport sys; sys.stdout.write(open({str(tmp_path / 'qstat.txt')!r}).read())\n",
+        "squeue": f"#!{py}\nimport sys; sys.stdout.write(open({str(tmp_path / 'squeue.txt')!r}).read())\n",
+        "whoami": f"#!/bin/sh\necho {user}\n",
+        "sed": f"#!{py}\nimport sys; sys.stdout.write(sys.stdin.read().replace('\\n\\t', ''))\n",
+    }
+    for cancel in ("qdel", "scancel"):
+        stubs[cancel] = (f"#!{py}\nimport sys\nopen({str(log)!r}, 'a').write(' '.join(sys.argv[1:]) + '\\n')\n"
+                         f"sys.stderr.write({cancel_err!r})\nsys.exit({cancel_rc})\n")
+    for name, body in stubs.items():
+        (d / name).write_text(body)
+        (d / name).chmod(0o755)
+    return {**os.environ, "PATH": f"{d}:{os.environ['PATH']}"}, log
+
+
+# ---- an operator's process tree -------------------------------------------------------------------------------------
+
+# an "operator" that spawns an "MCP server"; the server writes a marker — the re-provisioning tool call — after a delay,
+# or, given a `go` file, as soon as that file appears (the teardown ran): a test then waits on the event, not a timer
+_SERVER = (
+    "import os, sys, time\n"
+    "marker, delay, go, t0 = sys.argv[1], float(sys.argv[2]), sys.argv[3], time.monotonic()\n"
+    "while not (os.path.exists(go) if go else time.monotonic() - t0 >= delay):\n"
+    "    time.sleep(0.05)\n"
+    "open(marker, 'w').write('reprovisioned')\n"
+)
+
+
+_OPERATOR = (
+    "import subprocess, sys, time\n"
+    "server = subprocess.Popen([sys.executable, '-c', sys.argv[4], sys.argv[1], sys.argv[2], sys.argv[5]])\n"
+    "open(sys.argv[3], 'w').write(str(server.pid))\n"
+    "time.sleep(60)\n"
+)
+
+
+def _alive(pid: int) -> bool:
+    try:
+        if os.waitpid(pid, os.WNOHANG)[0] == pid:
+            return False
+    except ChildProcessError:
+        pass
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    st = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True, check=False).stdout.strip()
+    return bool(st) and not st.startswith("Z")
+
+
+def _spawn_operator(tmp_path: Path, delay_s: float = 2.5, go: Path | None = None
+                    ) -> tuple[subprocess.Popen, int, Path]:
+    marker, pidfile = tmp_path / "reprovisioned", tmp_path / "server.pid"
+    op = subprocess.Popen([sys.executable, "-c", _OPERATOR, str(marker), str(delay_s), str(pidfile), _SERVER,
+                           str(go or "")])
+    t0 = time.monotonic()
+    while not (pidfile.exists() and pidfile.read_text().strip()) and time.monotonic() - t0 < 10:
+        time.sleep(0.05)
+    return op, int(pidfile.read_text()), marker
+
+
+# ---- a script's own steps -------------------------------------------------------------------------------------------
+
+class _ScriptOps:
+    """script_runner.ScriptOps' surface, answering from `answers` (tool -> list, consumed in order) and keeping each
+    call with its result, so the graded trace can be built as the script operator builds it."""
+
+    def __init__(self, answers):
+        from agentic.harness.operators import script_runner
+        self.answers = {k: list(v) for k, v in answers.items()}
+        self.calls, self.texts = [], []
+        self.facility, self.ssh_host = "fake-1", "login"
+        self._abort = script_runner.ScriptAbort
+
+    async def call(self, tool, **args):
+        res = self.answers[tool].pop(0)
+        self.calls.append((tool, args, res))
+        return res
+
+    def say(self, text):
+        self.texts.append(text)
+
+    def abort(self, reason):
+        raise self._abort(reason)
+
+    async def sleep(self, s):
+        return None
+
+    def trace(self):
+        return Trace([ToolCall.of(f"mcp__hpc_bridge__{t}", a, r) for t, a, r in self.calls], self.texts)
+
+
+def _gated_failures(sc, t):
+    """Every grader the scenario gates that a trace decides (the world rows and postchecks are run.py's): the failing."""
+    results = {r.name: r for r in check_all(t)} | {r.name: r for r in (fn(t) for fn in sc.EXTRA_INVARIANTS)}
+    return {n: results[n].detail for n in sc.EXPECT_OK if not results[n].ok}
+
+
+# ---- the sweep script, with its suite and cells stubbed -------------------------------------------------------------
+
+SWEEP = AGENTIC / "sweep_profiles.sh"
+
+def _excluded() -> dict[str, str]:
+    m = re.search(r"^excluded\(\) \{.*?\n  cat <<'EXCLUDED'\n(.*?)\nEXCLUDED\n", SWEEP.read_text(), re.S | re.M)
+    assert m, "sweep_profiles.sh lost its excluded() list"
+    out = {}
+    for line in m.group(1).splitlines():
+        name, _, why = line.strip().partition(" ")
+        out[name] = why.strip()
+    return out
+
+
+_STUB_SUITE = r'''
+import json, os, sys
+argv = sys.argv[1:]
+scen = argv[argv.index("--scenarios") + 1].split(",")
+with open(os.environ["STUB_LOG"], "a") as fh:
+    fh.write(json.dumps({"tool": "run_suite", "argv": argv, "operator": os.environ.get("HPCB_OPERATOR"),
+                         "wait": os.environ.get("HPCB_ALCF_WAIT_S")}) + "\n")
+infra = set(filter(None, os.environ.get("STUB_INFRA", "").split(",")))
+setup = set(filter(None, os.environ.get("STUB_SETUP", "").split(",")))
+crash = set(filter(None, os.environ.get("STUB_CRASH", "").split(",")))
+for s in scen:
+    if s in infra:
+        print(f"⚠ done   {s} · opus/default · u — RESULT: INFRA: ALCF streaming unhealthy: HTTP 504")
+    elif s in setup:
+        print(f"✗ done   {s} · opus/default · u — RESULT: SETUP FAILED — ALCF refused the request")
+    elif s in crash:
+        print(f"✗ done   {s} · opus/default · u — (no RESULT line; rc=1)")
+    else:
+        print(f"✓ done   {s} · opus/default · u — RESULT: OK")
+n_infra = sum(s in infra for s in scen)
+n_ok = sum(s not in infra | setup | crash for s in scen)
+print(f"==== SUITE: {n_ok}/{len(scen) - n_infra} passed" + (f" · {n_infra} infra" if n_infra else "") + " ====")
+'''
+
+
+_STUB_SMOKE = r'''#!/usr/bin/env bash
+printf '{"tool": "run_smoke", "argv": "%s", "operator": "%s", "profile": "%s", "cell": "%s", "skip_build": "%s", "topology": "%s"}\n' \
+  "$*" "${HPCB_OPERATOR:-}" "${HPCB_FAKE_PROFILE:-}" "${HPCB_RETURNING_CELL:-}" \
+  "${HPCB_SKIP_BUILD:-}" "${HPCB_FAKE_TOPOLOGY:-}" >> "$STUB_LOG"
+echo "RESULT: OK"
+'''
+
+
+_STUB_CLUSTER = r'''#!/usr/bin/env bash
+printf '{{"tool": "{name}", "argv": "%s"}}\n' "$*" >> "$STUB_LOG"
+[ -z "${{STUB_BOOT_FAIL:-}}" ] || [ "{name}" != up.sh ]
+'''
+
+
+def _sweep(tmp_path, *args, **env_extra):
+    """Run a copy of sweep_profiles.sh whose run_suite.py / run_smoke.sh are stubs that log each call."""
+    import json
+    import os
+    import subprocess
+
+    root = tmp_path / "repo"
+    (root / "agentic").mkdir(parents=True)   # tmp_path may be a fresh subdirectory (parents=True makes it)
+    (root / "agentic" / "sweep_profiles.sh").write_text(SWEEP.read_text())
+    (root / "agentic" / "run_suite.py").write_text(_STUB_SUITE)
+    (root / "agentic" / "run_smoke.sh").write_text(_STUB_SMOKE)
+    (root / "agentic" / "run_smoke.sh").chmod(0o755)
+    bin_ = root / "agentic" / "fakecluster" / "bin"   # the script-only profiles boot and wipe their own cluster
+    (root / "agentic" / "harness" / "checks").mkdir(parents=True)  # the returning-user cells' table (the `returning` profile)
+    (root / "agentic" / "harness" / "checks" / "returning_cells.tsv").write_text(
+        (HARNESS / "checks" / "returning_cells.tsv").read_text())
+    bin_.mkdir(parents=True)
+    for name in ("up.sh", "down.sh"):
+        (bin_ / name).write_text(_STUB_CLUSTER.format(name=name))
+        (bin_ / name).chmod(0o755)
+    log = tmp_path / "calls.jsonl"
+    env = {k: v for k, v in os.environ.items() if not k.startswith("HPCB_")}
+    env.update(STUB_LOG=str(log), HPCB_MEP_EMAIL="ops@example.org", **env_extra)
+    r = subprocess.run(["bash", str(root / "agentic" / "sweep_profiles.sh"), *args], env=env, capture_output=True,
+                       text=True, timeout=120)
+    calls = [json.loads(ln) for ln in log.read_text().splitlines()] if log.exists() else []
+    summaries = sorted((root / "agentic" / "runs").glob("sweep-*.md")) if (root / "agentic" / "runs").exists() else []
+    return r, calls, (summaries[0].read_text() if summaries else ""), root
+

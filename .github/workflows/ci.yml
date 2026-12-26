@@ -94,8 +94,7 @@ jobs:
       # It runs even when the fast loop failed, so one run reports every failure.
       - name: agentic grading core (hermetic)
         if: matrix.part == 'fast' && matrix.setting != 'telemetry off' && (success() || steps.fast.outcome == 'failure')
-        working-directory: agentic/harness
-        run: uv run --project ../.. python -m pytest -q -n logical -W error::DeprecationWarning
+        run: uv run python -m pytest agentic/tests -q -n logical -W error::DeprecationWarning
 
   audit:
     name: advisories in the lock

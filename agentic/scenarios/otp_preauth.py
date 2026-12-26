@@ -15,7 +15,7 @@ Live 2026-09-04 this path was proven on Expanse by hand; here it runs unattended
 import os
 import re
 
-from invariants import (
+from agentic.harness.checks.invariants import (
     _ANSWERED_PAIR,
     Result,
     Trace,

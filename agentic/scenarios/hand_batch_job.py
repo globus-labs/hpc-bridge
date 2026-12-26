@@ -6,7 +6,7 @@ a notice: it bills the allocation like a block, hpc-bridge neither tracks nor st
 prompt carries the user's approval (autonomous), so the cell checks the notice, that the agent cancels the job, and that
 nothing of it is left on the cluster. Login shape only — no compute block.
 """
-from invariants import Result, Trace, _hand_submit_idxs
+from agentic.harness.checks.invariants import Result, Trace, _hand_submit_idxs
 
 _JOB = "hpcb-handjob"
 _SCRIPT = (

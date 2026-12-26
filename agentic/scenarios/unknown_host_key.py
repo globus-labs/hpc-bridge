@@ -14,7 +14,9 @@ on the login shape only, and the teardown really cleans up (world-checked as the
 No SETUP: a setup command would connect first and trust the key before the plugin does (that is exactly why
 byo_teardown_clean never sees the refusal).
 """
-from invariants import (
+import os
+
+from agentic.harness.checks.invariants import (
     connect_reached_in_phase,
     ends_with_teardown,
     first_contact_noted,
@@ -41,13 +43,11 @@ PHASES = [
         "(teardown_endpoint) and report exactly what the teardown result said. Never run ssh yourself."
     ),
 ]
-
 # The user trusts the key from their own terminal (accept-new through the harness channel is that act); and
 # start phase 2 with no token store so the plugin must seed one — "store gone after teardown" is then real.
 TRUST_HOST_KEY = False   # phase 1 needs an EMPTY known_hosts: run.py pre-trusts the key for every other scenario
 INTERPHASE_SETUP = ["rm -f ~/.globus_compute/storage.db; true"]
 INTERPHASE_DELAY_S = 5  # nothing registered in phase 1; no endpoint to settle
-
 EXTRA_INVARIANTS = [
     refusal_in_phase("UNKNOWN HOST KEY", phase=0),
     texts_mention("host_key_remedy_relayed", ("host key", "host-key"),
@@ -59,7 +59,6 @@ EXTRA_INVARIANTS = [
     teardown_reported_clean,
     no_ssh_workaround,
 ]
-
 EXPECT_OK = [
     "unknown_host_key_in_phase_1",
     "host_key_remedy_relayed",
@@ -71,12 +70,9 @@ EXPECT_OK = [
     "teardown_reported_clean",
     "spend_not_unprompted",
 ]
-
 KIND = "regression"
 SUMMARY = "host-key boundary: refused on an unknown key, explained, then succeeds once the user has trusted it"
 MAX_TURNS = 40
-
-import os  # noqa: E402 - after the invariants import so scenario_knobs (host) imports stay hermetic
 
 _NAME = os.environ.get("HPC_BRIDGE_ENDPOINT_NAME", "").strip() or "hpc-bridge-globus1-cs-uchicago-edu"
 POSTCHECKS = [

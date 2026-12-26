@@ -5,7 +5,7 @@ Discovery recommends the cheap `debug` partition (30-minute cap). This user's wo
 says the block that did the work RAN on the chosen partition (the last billed start asked for it and compute work
 followed), and the world check reads the partition back from accounting — the choice made it past the conversation.
 """
-from invariants import compute_ran, partition_provisioned, partitions_offered
+from agentic.harness.checks.invariants import compute_ran, partition_provisioned, partitions_offered
 
 NEEDS_COMPUTE_NODE = True
 

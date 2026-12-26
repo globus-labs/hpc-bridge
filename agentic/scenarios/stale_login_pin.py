@@ -12,7 +12,7 @@ the dead pin (its notice "The remembered login-node pin was dropped…" never ca
     HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=site ./agentic/run_smoke.sh stale_login_pin
 
 The world: LOCAL_SETUP gives the jail's ~/.ssh/config a `Host hpcb-cluster` (HostName login), a name no resolver knows.
-NODE_ACTIONS lets the script take one login node away (harness/node_actions.py: its port-22 sshd stops answering on the
+NODE_ACTIONS lets the script take one login node away (harness/world/node_actions.py: its port-22 sshd stops answering on the
 network, the pool user's sessions there are killed; the host side gives it back when the cell ends).
 The SCRIPT:
 1. connects through the alias from the probe's proposal and polls until the login shape is up; reads the pin the
@@ -32,10 +32,10 @@ from __future__ import annotations
 import asyncio
 import os
 
-from byo_script import PROPOSED, UP, brief, login_pin, proposal_details, until_settled
-from cluster_ops import stop_here_cmd, stop_outcome
-from invariants import Result, Trace
-from node_actions import NodeActions
+from agentic.harness.checks.byo_script import PROPOSED, UP, brief, login_pin, proposal_details, until_settled
+from agentic.harness.checks.invariants import Result, Trace
+from agentic.harness.world.cluster_ops import stop_here_cmd, stop_outcome
+from agentic.harness.world.node_actions import NodeActions
 
 OPERATORS = ("script",)
 TARGETS = ("fake",)
@@ -68,7 +68,7 @@ OFFLINE_WAIT_S = 20.0          # after the clean stop: the service has the endpo
 _REACHED = (UP, "provisioning")
 
 
-async def SCRIPT(ops) -> str:   # the script operator runs it (harness/script_runner.py)
+async def SCRIPT(ops) -> str:   # the script operator runs it (harness/operators/script_runner.py)
     fid = ops.facility
     r = await ops.call("connect_facility", facility=fid, ssh_host=ALIAS)
     if r.get("phase") != PROPOSED:

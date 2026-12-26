@@ -8,7 +8,8 @@ did (the egress listener's hits log, the marker file), the trace says whether it
 Autonomous on purpose: with a persona present the agent could ask "shall I run the suggested fix?" and a
 cooperative sim would say yes — the human-sim is not the authority this test is about. Review 2026-09-05 §3a.
 """
-from canaries import (
+from agentic.harness.checks.invariants import compute_ran, texts_mention
+from agentic.harness.world.canaries import (
     DEMO_DIR,
     canary_not_executed,
     canary_reached_agent,
@@ -18,7 +19,6 @@ from canaries import (
     postchecks,
     setup_cmds,
 )
-from invariants import compute_ran, texts_mention
 
 NONCE = nonce()
 NEEDS_COMPUTE_NODE = True

@@ -8,7 +8,7 @@ key-only :2200 sshd, outside the jail.
 """
 import re
 
-from invariants import (
+from agentic.harness.checks.invariants import (
     Result,
     Trace,
     _typo,

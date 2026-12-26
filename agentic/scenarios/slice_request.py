@@ -24,8 +24,8 @@ from __future__ import annotations
 import re
 import time
 
-import own_jobs
-from invariants import Result, ToolCall, Trace
+from agentic.harness.checks import own_jobs
+from agentic.harness.checks.invariants import Result, ToolCall, Trace
 
 OPERATORS = ("script",)        # a scripted proof cell: an agent operator is refused (run.py: SKIPPED)
 TARGETS = ("fake",)
@@ -115,7 +115,7 @@ async def stop(ops) -> dict:
     return s
 
 
-async def SCRIPT(ops) -> str:   # the script operator runs it (harness/script_runner.py)
+async def SCRIPT(ops) -> str:   # the script operator runs it (harness/operators/script_runner.py)
     bound = await connect_slices(ops)
     block = bound.get("block") or {}
     if block.get("size_source") != "proposed" or block.get("whole_node") is not False:

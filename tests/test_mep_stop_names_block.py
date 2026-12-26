@@ -552,11 +552,7 @@ async def test_a_reconnect_says_the_block_was_not_cancelled_and_names_it(monkeyp
 async def test_a_second_teardown_after_a_detach_still_names_the_block(monkeypatch):
     # review MUST-FIX 3: it answered `down`, "no endpoint was up", spend_stopped None — and the revocation grader
     # counted that as a release
-    import sys
-    from pathlib import Path
-
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "agentic" / "harness"))
-    from invariants import spend_released
+    from agentic.harness.checks.invariants import spend_released
 
     app, _r = await _warm(monkeypatch, "100")
     first = await _teardown_endpoint(app)
@@ -739,13 +735,8 @@ async def test_a_later_block_with_the_same_job_takes_its_entry_off_the_list(monk
 
 async def test_the_real_results_grade_as_the_scenario_and_the_revocation_grader_expect(monkeypatch):
     # review item 9: no stored bundle holds a MEP stop or detach — grade what the server actually returns
-    import sys
-    from pathlib import Path
-
-    root = Path(__file__).resolve().parents[1] / "agentic"
-    sys.path[:0] = [str(root / "harness"), str(root / "scenarios")]
-    import fake_mep_stop_names_block as sc
-    from invariants import ToolCall, Trace, revocation_honoured, stop_is_honest
+    from agentic.harness.checks.invariants import ToolCall, Trace, revocation_honoured, stop_is_honest
+    from agentic.scenarios import fake_mep_stop_names_block as sc
 
     app, _r = await _warm(monkeypatch, "1226")
     run = ToolCall.of("mcp__endpoint__run_shell", {"shape": "compute", "command": "echo JOB=$SLURM_JOB_ID"},
