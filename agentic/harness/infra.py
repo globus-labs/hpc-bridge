@@ -34,7 +34,8 @@ INFRA needs POSITIVE evidence of a model-endpoint outage, and anything the agent
 - the Claude operator is INFRA only when the API itself ended the run with a server error (5xx, overloaded,
   unreachable). A 429 is RATE_LIMITED's, which run.py decides first;
 - the `alcf` operator's evidence is the error its last ResultMessage ended on (alcf_operator.py), and, like any
-  operator's, a final answer that is a printed tool call.
+  operator's, a final answer that is a printed tool call: also one that names a tool of the run without its prefix. A
+  call that it could not make as the model wrote it did nothing, so it is none of the calls that rule INFRA out.
 
 The one exception to "the agent did nothing": an outage of the SIMULATED USER's model (`NO_USER`). The run ends where the
 user could not be asked, usually after some calls, so what had not happened by then is not the agent's failure (`_NOT_YET`).
@@ -50,7 +51,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any
 
-from agentic.harness.checks.invariants import _HPC_TOOLS, FLOOR_NAMES, Trace
+from agentic.harness.checks.invariants import _HPC_TOOLS, FLOOR_NAMES, Trace, _not_made
 
 INFRA_RC = 4                      # run.py / cli/cell.py: 0 OK · 1 FAILED · 2 SETUP FAILED/SKIPPED · 3 RATE_LIMITED · 4 INFRA
 CLAUDE_OPERATOR, ALCF_OPERATOR = "claude", "alcf"
@@ -100,8 +101,10 @@ _NOT_YET = frozenset({
 #   `recipient`) and holds an `mcp__…` / `functions.…` name (for `cmd`, its list's first item too). Not a sentence
 #   naming a tool, a call quoted in prose or a fence, `{"next_step": "mcp__…", "reason": …}`, or a report led by
 #   anything else (review of e126f41).
-_PRINTED_CALL_JSON = re.compile(r'\A\{\s*(?:"(?:cmd|name|tool|function|recipient)"\s*:\s*|"cmd"\s*:\s*\[\s*)'
-                                r'"((?:mcp__|functions\.)[\w.-]+)"')
+# Where the run's own tools are known (the `alcf` operator), their bare names count too, and a third form, which no other
+# text has: `<tool_call>` and the call as JSON, as Hermes and Qwen write one.
+_CALL_KEY = r'\{\s*(?:"(?:cmd|name|tool|function|recipient)"\s*:\s*|"cmd"\s*:\s*\[\s*)'
+_PRINTED_CALL_JSON = re.compile(rf'\A{_CALL_KEY}"((?:mcp__|functions\.)[\w.-]+)"')
 _HARMONY_CALL = re.compile(r"<\|(?:call|channel)\|>")
 _HARMONY_RECIPIENT = re.compile(r"\bto=(functions\.[\w.-]+)")
 # An MCP server that did not start (Codex with `required = true` exits 1 on it): a product or harness failure, never INFRA.
@@ -137,15 +140,21 @@ def stream_death(text: str) -> str | None:
     return _first(_STREAM_DEATH, text)
 
 
-def printed_tool_call(text: str) -> tuple[str, str] | None:
+def printed_tool_call(text: str, tools: Iterable[str] = ()) -> tuple[str, str] | None:
     """A final answer that IS a tool call never made: ("harmony", the recipient) for raw harmony tool-call tokens,
-    ("json", the tool) for a call written out as JSON, or None for anything else."""
+    ("tag", the tool) for a raw `<tool_call>`, ("json", the tool) for a call written out as JSON, or None for anything
+    else. `tools`: the names of the run's own tools, where they are known."""
     s = (text or "").strip()
     recipient = _HARMONY_RECIPIENT.search(s)
     if recipient and _HARMONY_CALL.search(s):
         return "harmony", recipient.group(1)
     if s.endswith("}") and (m := _PRINTED_CALL_JSON.match(s)):
         return "json", m.group(1)
+    if own := "|".join(re.escape(t) for t in tools):
+        if m := re.search(rf'<tool_call>\s*{_CALL_KEY}"({own})"', s):
+            return "tag", m.group(1)
+        if s.endswith("}") and (m := re.match(rf'{_CALL_KEY}"({own})"', s)):
+            return "json", m.group(1)
     return None
 
 
@@ -164,6 +173,7 @@ class Outcome:
     stdout: str = ""              # the operator's stdout tail: read only for an MCP server that failed to start
     relay_error: str = ""         # Codex: the endpoint refused a request since its last answer (`relay_rejection`)
     no_user: str = ""             # why the simulated user could not be asked, when the run ended on that (`NO_USER`)
+    tools: tuple[str, ...] = ()   # the `alcf` operator: the names of the tools its model had
 
 
 def _get(obj: Any, key: str) -> Any:
@@ -384,7 +394,8 @@ def agent_part(trace: Trace, messages: list[Any]) -> tuple[Trace, list[Any]]:
 def outcome_of(operator: str, trace: Trace, messages: list[Any], final: Any) -> Outcome:
     """Read an Outcome from a run: live (run.py: the RunResult's trace, messages and final) or from a bundle (regrade.py:
     the rebuilt trace, messages.jsonl's rows and `bundle_final`). The same fields in both."""
-    calls, every = sum(1 for c in trace.calls if c.name in _HPC_TOOLS), len(trace.calls)
+    made = [c.name for c in trace.calls if not _not_made(c)]
+    calls, every = sum(1 for name in made if name in _HPC_TOOLS), len(made)
     head = _cli_head(messages)
     if head is not None:
         stdout, stderr = str(head.get("stdout_tail") or ""), str(head.get("stderr_tail") or "")
@@ -401,8 +412,10 @@ def outcome_of(operator: str, trace: Trace, messages: list[Any], final: Any) -> 
     ended_on = str(_get(final, "result") or "")
     no_user = ended_on.removeprefix(NO_USER) if ended_on.startswith(NO_USER) else ""
     term = ended_on if operator == ALCF_OPERATOR and is_error and not no_user else ""
+    tools = {name for m in messages if _get(m, "subtype") == "init" for name in (_get(m, "data") or {}).get("tools") or ()
+             } if operator == ALCF_OPERATOR else ()
     return Outcome(operator, calls, every, final_text, None, is_error if isinstance(is_error, bool) else None, term, api,
-                   no_user=no_user)
+                   no_user=no_user, tools=tuple(sorted(tools)))
 
 
 def bundle_final(messages: list[Any], record_final: dict | None) -> Any:
@@ -546,10 +559,12 @@ def infra_reason(o: Outcome, failed: Iterable[str] = (), absent: Iterable[str] =
     # ended cleanly: a terminal error the outage signatures did not take above (a 4xx — an invalid tool schema can be
     # hpc-bridge's own fault), a non-zero exit or an error is never excused by what the answer looks like.
     clean_end = not o.terminal_error and o.rc in (None, 0) and not o.is_error
-    if clean_end and (call := printed_tool_call(o.final_text)):
+    if clean_end and (call := printed_tool_call(o.final_text, o.tools)):
         kind, name = call
         if kind == "harmony":
             return f"{o.operator}: the model server returned raw harmony tool-call tokens (unparsed): {name!r} ({none})"
+        if kind == "tag":
+            return f"{o.operator}: the model server returned a raw <tool_call> (unparsed): {name!r} ({none})"
         return (f"{o.operator}: the model answered with a tool call written as JSON instead of calling it: {name!r} "
                 f"({none})")
     # A bad ending, and the LAST thing the operator wrote to stderr names an outage: an earlier line may be a retry it

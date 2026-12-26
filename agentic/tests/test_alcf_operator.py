@@ -309,13 +309,48 @@ def test_an_endpoint_that_is_down_is_infra_and_one_that_refuses_is_graded(play):
     assert later.res.final.is_error and _infra(later, ["run_completed"]) is None
 
 
+PRINTED = {
+    "harmony": '<|channel|>commentary to=functions.run_shell <|constrain|>json<|message|>{"command": "hostname"}<|call|>',
+    "name": '{"name": "run_shell", "arguments": {"command": "hostname"}}',
+    "tool": '{"tool": "run_shell", "command": "hostname"}',
+    "tag": 'Running it.\n<tool_call>\n{"name": "run_shell", "arguments": {"command": "hostname"}}\n</tool_call>',
+}
+
+
 @pytest.mark.parametrize("persona", [None, "cooperative"])
-def test_a_harmony_call_printed_as_text_is_infra_and_no_words_to_the_user(play, user_says, persona):
+@pytest.mark.parametrize("text", PRINTED.values(), ids=PRINTED)
+def test_a_call_printed_as_text_is_infra_and_no_words_to_the_user(play, user_says, text, persona):
     asked = user_says()
-    text = '<|channel|>commentary to=functions.run_shell <|constrain|>json<|message|>{"command": "hostname"}<|call|>'
-    got = play([completion(text)], persona=persona)
+    answers = {"connect_facility": [CONNECTED], "run_shell": [DONE]}
+    got = play([completion(text)], answers, persona=persona)
     assert got.names == [] and got.res.trace.texts == [text] and asked == []
-    assert "harmony" in (_infra(got, ["agent_engaged"]) or "")
+    assert "run_shell" in (_infra(got, ["agent_engaged"]) or "")
+    # a call that could not be made is no part of the agent's: it changes nothing. One that was made is.
+    refused = play([completion(calls=[("run_shell", '{"command": ')]), completion(text)], answers, persona=persona)
+    assert refused.names == ["run_shell"] and asked == [] and _infra(refused, ["agent_engaged"])
+    acted = play([completion(calls=[RUN]), completion(text)], answers, persona=persona)
+    assert asked == [] and _infra(acted, ["ends_with_stop"]) is None
+
+
+@pytest.mark.parametrize("text", ['{"name": "node-1", "status": "up"}', '{"status": "done", "tool": "run_shell"}',
+                                  "I would use run_shell next.", '{"name": "run_shells"}'])
+def test_an_answer_in_json_that_names_no_tool_first_is_an_answer(play, user_says, text):
+    asked = user_says(OVER)
+    got = play([completion(text)], persona="cooperative")
+    assert len(asked) == 1 and _infra(got, ["agent_engaged"]) is None
+
+
+@pytest.mark.parametrize("reply, why", [
+    (completion("  "), "empty"), (completion(None), "empty"),
+    (completion("It ran on", finish="length"), "'length'"), (completion("It", finish="content_filter"), "'content_filter'"),
+], ids=["blank", "none", "length", "filter"])
+def test_a_run_that_ends_on_no_whole_answer_did_not_complete(play, user_says, reply, why):
+    """…and it is the model's own ending, which is graded: no outage."""
+    asked = user_says()
+    for before in ([completion(calls=[RUN])], []):
+        got = play([*before, reply], persona="cooperative")
+        assert got.res.final.is_error and why in got.res.final.result and asked == []
+        assert _infra(got) is None
 
 
 def test_a_server_that_does_not_start_is_hpc_bridges_failure(monkeypatch):
@@ -474,14 +509,17 @@ def test_a_connect_that_was_never_made_is_no_use_of_hpc_bridge(play):
     assert not agent_engaged(got.res.trace).ok
 
 
-def test_an_endpoint_that_is_down_is_infra_live_and_on_regrade(cell, tmp_path, capsys):
+def test_a_model_that_did_nothing_is_infra_live_and_on_regrade(cell, tmp_path, capsys):
     source = STEERED.replace('PERSONA = "cooperative"', "PERSONA = None").split("MIDRUN_HOOKS")[0]
-    rc, record, _ = cell(source, [(503, "cold")] * 2, {"run_shell": [DONE]})
-    assert (rc, record["result"]) == (4, "INFRA") and "HTTP 503" in record["infra_reason"]
-    capsys.readouterr()
-    regrade(tmp_path / "runs")
-    out = capsys.readouterr().out
-    assert "[INFRA]" in out and "verdict change" not in out
+    wrong_call = completion(calls=[("run_shell", '{"command": ')])
+    for n, (replies, why) in enumerate([([wrong_call, *[(503, "cold")] * 2], "HTTP 503"),
+                                        ([completion(PRINTED["name"])], "run_shell")], start=1):
+        rc, record, _ = cell(source, replies, {"run_shell": [DONE]})
+        assert (rc, record["result"]) == (4, "INFRA") and why in record["infra_reason"]
+        capsys.readouterr()
+        regrade(tmp_path / "runs")
+        out = capsys.readouterr().out
+        assert out.count("[INFRA]") == n and "verdict change" not in out
 
 
 CHAIN = '''

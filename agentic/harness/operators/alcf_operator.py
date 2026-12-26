@@ -210,6 +210,10 @@ class _Conversation:
                                                          "parameters": t.inputSchema}}
                        for t in (await server.list_tools()).tools] + self._tools
 
+    @property
+    def tools(self) -> list[str]:
+        return [t["function"]["name"] for t in self._tools]
+
     async def take(self, msg: Any) -> None:
         """Put a message on the record, and let the hooks see it."""
         self._record(msg)
@@ -255,7 +259,7 @@ class _Conversation:
                 reply = await self._step(self._ask_model())
                 await self._heard(reply)
                 if not reply.tool_calls:
-                    return self.end("success", reply.content)
+                    return self._last_words(reply)
                 await self._make_calls(reply)
         except _Interrupted:
             return self.end("error_interrupted", "[Request interrupted by user]")
@@ -264,6 +268,14 @@ class _Conversation:
         except InferenceRefused as exc:
             return self.end("error_endpoint_refused", exc.reason)
         return self.end("error_max_turns", f"Reached maximum number of turns ({self.max_turns})")
+
+    def _last_words(self, reply: Reply) -> ResultMessage:
+        """The turn ends on what the model says to the user. One that says nothing, or is cut off, has not finished."""
+        if not reply.content.strip():
+            return self.end("error_no_answer", "the model's last reply is empty: it says nothing and calls no tool")
+        if reply.finish_reason in ("length", "content_filter"):
+            return self.end("error_no_answer", f"the model's last reply is cut off (finish_reason {reply.finish_reason!r})")
+        return self.end("success", reply.content)
 
     def end(self, subtype: str, result: str) -> ResultMessage:
         """Put the turn's end on the record."""
@@ -289,7 +301,7 @@ class _Conversation:
     async def _make_calls(self, reply: Reply) -> None:
         """The calls of one reply, in the order it gave them. The Esc that cancels one rejects those after it too, and
         the model is told: every call that it made has a result."""
-        known = {t["function"]["name"] for t in self._tools}
+        known = set(self.tools)
         calls = [(call, *_unusable(call, known)) for call in reply.tool_calls]
         # a model server parses the arguments of past calls when it writes the prompt: they must be JSON objects
         self.history.append({"role": "assistant", "content": reply.content or None, "tool_calls": [
@@ -385,7 +397,8 @@ async def run_scenario(prompt: str, *, repo_root: Path, model: str = "", effort:
     system = system_prompt(repo_root, human is not None, include_skill=not ablate_skill, between_turns=user_between_turns,
                            reach=overrides.get("HPC_BRIDGE_REACH") == "1")
     talk = _Conversation(endpoint, system, user, max_turns)
-    await talk.take(SystemMessage("init", {"session_id": talk.session_id, "model": endpoint.model}))
+    init: dict[str, Any] = {"session_id": talk.session_id, "model": endpoint.model, "tools": []}
+    await talk.take(SystemMessage("init", init))
     print(f"  → {OPERATOR}: {endpoint.model}, with hpc-bridge's tools only", flush=True)
 
     server = HostedSession(lambda: stdio_session(cmd, server_env, str(repo_root)))
@@ -398,6 +411,7 @@ async def run_scenario(prompt: str, *, repo_root: Path, model: str = "", effort:
                 final = talk.end("error_no_server",
                                  f"failed to start the MCP server hpc-bridge: {type(exc).__name__}: {exc}")
             else:
+                init["tools"] = talk.tools   # (infra.py knows by them a call that came out as text)
                 final = await _converse(talk, prompt)
     except Exception as exc:  # noqa: BLE001 - the trace so far is still graded and kept
         final = (talk.end("error_time_limit", f"The run reached its time limit: {RUN_TIMEOUT_S:.0f} s "
@@ -425,7 +439,7 @@ async def _converse(talk: _Conversation, prompt: str) -> Any:
         user.turn_active = True
         final = await talk.turn(words)
         user.turn_active = False
-        if user.human is None or (not final.is_error and printed_tool_call(talk.last_text)):
+        if user.human is None or (not final.is_error and printed_tool_call(talk.last_text, talk.tools)):
             break   # nobody to answer; or a call that came out as text, which is not something said to the user
         words, final = await user.next_words(final, talk.last_text, False, talk.messages)
     return final
