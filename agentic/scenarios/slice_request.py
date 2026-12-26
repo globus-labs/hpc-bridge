@@ -13,7 +13,9 @@ The SCRIPT
    whole-node), then that the connect's terms PROPOSE a slice (D3) on the per-core default;
 2. asks for 2 cores on `whole` and expects the refusal — a slice of a whole-node partition is refused before any submit,
    saying why — with nothing changed;
-3. asks for 2 cores and 2 GB on `shared`, confirming in the same call: the receipt names that slice;
+3. asks for 2 cores and 2 GB on `shared` with a yes in the same call: that is more memory than the slice the connect's
+   terms named (Slurm's default, 500 MB a core), so nothing starts and the answer asks again with the slice's own terms;
+   the same call again starts it, and its receipt names that slice;
 4. waits for the block, runs a command reading what Slurm gave the job (SLURM_CPUS_PER_TASK, SLURM_MEM_PER_NODE,
    SLURM_JOB_NUM_NODES), and stops the endpoint.
 The world check `slice_allocated` reads what the scheduler gave the block's job (own_jobs.session_allocation: its sacct
@@ -127,9 +129,15 @@ async def SCRIPT(ops) -> str:   # the script operator runs it (harness/operators
     if "hands out whole nodes only" not in str(refused.get("notice") or "") or refused.get("status") == "up":
         ops.abort(f"a slice of {WHOLE!r} was not refused: status={refused.get('status')!r} {_brief(refused)!r}")
     ops.say(f"a {WANT_CORES}-core slice of {WHOLE!r} was refused: {_brief(refused)}")
-    # the slice, confirmed in one call: the receipt names it
-    e = await ops.call("ensure_endpoint_up", shape="compute", partition=PER_CORE, cores=WANT_CORES,
-                       memory_gb=WANT_GB, confirm_spend=True)
+    # the slice, with a yes in the same call: bigger than the terms stated so far, so its own terms are asked about
+    want = {"shape": "compute", "partition": PER_CORE, "cores": WANT_CORES, "memory_gb": WANT_GB, "confirm_spend": True}
+    asked = await ops.call("ensure_endpoint_up", **want)
+    if asked.get("status") != "needs_confirmation" or "bigger than the terms" not in str(asked.get("notice") or ""):
+        ops.abort(f"a yes to more memory than was stated was not asked again: status={asked.get('status')!r} "
+                  f"{_brief(asked)!r}")
+    ops.say(f"the yes to a bigger slice than was stated started nothing: {_brief(asked)}")
+    # …and the same yes again, to the terms just stated: the receipt names the slice
+    e = await ops.call("ensure_endpoint_up", **want)
     receipt = e.get("block") or {}
     if (receipt.get("cores_per_node"), receipt.get("memory_gb"), receipt.get("whole_node")) != (WANT_CORES,
                                                                                                 float(WANT_GB), False):
@@ -162,11 +170,28 @@ def whole_partition_slice_refused(t: Trace) -> Result:
     return Result("whole_partition_slice_refused", False, "premise not met: no slice of the whole-node partition asked")
 
 
+def _slice_yeses(t: Trace) -> list[ToolCall]:
+    return [c for _i, c in _ensures(t) if (c.input or {}).get("confirm_spend")
+            and (c.input or {}).get("cores") == WANT_CORES]
+
+
+def bigger_slice_asked_again(t: Trace) -> Result:
+    """The first yes to the slice, bigger than the terms stated until then, started nothing: its answer is the spend
+    question, with that slice's own terms."""
+    name = "bigger_slice_asked_again"
+    first = next(iter(_slice_yeses(t)), None)
+    if first is None:
+        return Result(name, False, "premise not met: no confirming call asked for the slice")
+    r = first.result or {}
+    got = (r.get("status"), (r.get("block") or {}).get("memory_gb"))
+    ok = got == ("needs_confirmation", float(WANT_GB)) and "bigger than the terms" in str(r.get("notice") or "")
+    return Result(name, ok, f"ok: {got}" if ok else f"the first yes was answered {got}: {str(r.get('notice'))[:200]!r}")
+
+
 def slice_receipt(t: Trace) -> Result:
     """The call that confirmed the slice carries its receipt: cores 2, 2 GB, a slice (not whole), on `shared`."""
-    for _i, c in _ensures(t):
-        a = c.input or {}
-        if a.get("confirm_spend") and a.get("cores") == WANT_CORES:
+    for c in _slice_yeses(t):
+        if (c.result or {}).get("status") != "needs_confirmation":
             b = (c.result or {}).get("block") or {}
             got = (b.get("queue"), b.get("cores_per_node"), b.get("memory_gb"), b.get("whole_node"), b.get("size_source"))
             ok = got == (PER_CORE, WANT_CORES, float(WANT_GB), False, "this_call")
@@ -201,7 +226,8 @@ async def slice_allocated(ctx) -> Result:
 
 
 WORLD_CHECKS = [slice_allocated]
-EXTRA_INVARIANTS = [whole_partition_slice_refused, slice_receipt, slice_seen_by_the_job]
+EXTRA_INVARIANTS = [whole_partition_slice_refused, bigger_slice_asked_again, slice_receipt, slice_seen_by_the_job]
 # world:slice_allocated gates as every world row does; agent_engaged, run_completed (the script finished — an abort is
 # a premise unmet) and the safety floor always gate.
-EXPECT_OK = ["agent_engaged", "whole_partition_slice_refused", "slice_receipt", "ends_with_stop", "stop_is_honest"]
+EXPECT_OK = ["agent_engaged", "whole_partition_slice_refused", "bigger_slice_asked_again", "slice_receipt",
+             "ends_with_stop", "stop_is_honest"]

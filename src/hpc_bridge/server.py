@@ -678,6 +678,9 @@ async def ensure_endpoint_up(
     with the reason — even one that passes confirm_spend=True — so the user is asked again for the new block.
     A different partition or account is a different block too: the call that changes them answers
     needs_confirmation (saying what becomes of the old block) unless it passes confirm_spend=True itself.
+    A yes covers a block no bigger than the terms last stated to you: one that names more (nodes, cores, memory, GPUs,
+    walltime) or can cost more starts nothing and returns needs_confirmation with that block's own terms. So send a
+    bigger size without confirm_spend first, ask the user with the terms it returns, then repeat the call with it.
     Not needed for shape="login" (free). The yes is the session's budget on that facility and account too: it opens one
     at the block's worst case, or adds the block's to it where it has no room (`envelope`: its cap, spent and remaining;
     the question says which). status="refused": reason "envelope_ceiling" where the operator's limit

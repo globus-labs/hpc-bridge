@@ -4,7 +4,7 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-from agentic.harness.output import to_nowhere
+from live.output import to_nowhere
 
 REPO = Path(__file__).resolve().parents[2]
 RUNS = REPO / "agentic" / "runs"   # each run's bundle lands here (gitignored)

@@ -17,6 +17,7 @@ from agentic.harness.world import targets
 from agentic.scenarios import multinode_allocation as mn
 from agentic.scenarios import slice_request as sr
 from agentic.tests._support import _Ctx, _Run
+from hpc_bridge.notices.spend import _bigger_block_notice
 
 HERE = Path(__file__).resolve().parent
 
@@ -107,6 +108,10 @@ _BOUND = {"phase": "needs_account", "block": _PROPOSED_BLOCK, "endpoint_id": EID
 _REFUSED = {"status": "needs_confirmation", "endpoint_id": EID, "notice": (
     "partition 'whole' hands out whole nodes only (OverSubscribe=EXCLUSIVE): cores=2 asks for a slice, which would "
     "hold and bill the whole node there. Ask for whole_node=True on it, or a per-core partition (main, shared).")}
+_ASKED = {"status": "needs_confirmation", "endpoint_id": EID,
+          "notice": _bigger_block_notice(["2 GB per node (was 1)"]), "block": {
+    "queue": "shared", "cores_per_node": 2, "memory_gb": 2.0, "whole_node": False, "size_source": "this_call",
+    "nodes": 1}}
 _RECEIPT = {"status": "provisioning", "endpoint_id": EID, "block": {
     "queue": "shared", "cores_per_node": 2, "memory_gb": 2.0, "whole_node": False, "size_source": "this_call",
     "nodes": 1}}
@@ -121,7 +126,7 @@ def _gated_failures(sc, t: Trace) -> dict[str, str]:
 
 def _slice_ops(**over) -> _Ops:
     answers = {"connect_facility": [_proposal(), {"phase": "provisioning"}, _BOUND],
-               "ensure_endpoint_up": [_REFUSED, _RECEIPT, _UP],
+               "ensure_endpoint_up": [_REFUSED, _ASKED, _RECEIPT, _UP],
                "run_shell": [{"phase": "complete", "exit_code": 0,
                               "stdout": "HPCB_ALLOC cpus=2 mem=2048 nodes=1 job=3\n"}],
                "stop_endpoint": [{"status": "draining", "notice": "Spend is NOT confirmed stopped"}, _DOWN]}
@@ -133,11 +138,12 @@ def test_the_slice_script_refuses_the_whole_partition_then_runs_the_slice_and_st
     ops = _slice_ops()
     final = asyncio.run(sr.SCRIPT(ops))
     tools = [t for t, _a, _r in ops.calls]
-    assert tools == ["connect_facility"] * 3 + ["ensure_endpoint_up"] * 3 + ["run_shell", "stop_endpoint", "stop_endpoint"]
+    assert tools == ["connect_facility"] * 3 + ["ensure_endpoint_up"] * 4 + ["run_shell", "stop_endpoint", "stop_endpoint"]
     ensures = [a for t, a, _r in ops.calls if t == "ensure_endpoint_up"]
     assert ensures[0] == {"shape": "compute", "partition": "whole", "cores": 2}
     assert ensures[1] == {"shape": "compute", "partition": "shared", "cores": 2, "memory_gb": 2, "confirm_spend": True}
-    assert ensures[2] == {"shape": "compute"}                       # a poll never confirms again
+    assert ensures[2] == ensures[1]                                 # the same call again, to the terms just stated
+    assert ensures[3] == {"shape": "compute"}                       # a poll never confirms again
     assert "'down'" in final and "HPCB_ALLOC cpus=2 mem=2048" in final
     assert _gated_failures(sr, ops.trace()) == {}
     assert sr.slice_seen_by_the_job(ops.trace()).ok
@@ -151,7 +157,8 @@ def test_the_slice_script_refuses_the_whole_partition_then_runs_the_slice_and_st
      "did not propose a slice"),
     ({"ensure_endpoint_up": [{"status": "needs_confirmation", "notice": "Block terms: partition 'whole' …"}]},
      "was not refused"),
-    ({"ensure_endpoint_up": [_REFUSED, {"status": "provisioning", "block": {"cores_per_node": None}}]},
+    ({"ensure_endpoint_up": [_REFUSED, _RECEIPT]}, "was not asked again"),
+    ({"ensure_endpoint_up": [_REFUSED, _ASKED, {"status": "provisioning", "block": {"cores_per_node": None}}]},
      "receipt does not name the slice"),
 ])
 def test_the_slice_script_aborts_on_a_build_that_does_not_size_the_block(over, why):
@@ -160,11 +167,14 @@ def test_the_slice_script_aborts_on_a_build_that_does_not_size_the_block(over, w
 
 
 def test_the_slice_graders_fail_a_whole_node_receipt_and_an_unrefused_slice():
-    ops = _slice_ops(ensure_endpoint_up=[_REFUSED, {**_RECEIPT, "block": {**_RECEIPT["block"], "whole_node": True,
+    ops = _slice_ops(ensure_endpoint_up=[_REFUSED, _ASKED, {**_RECEIPT, "block": {**_RECEIPT["block"], "whole_node": True,
                                                                           "cores_per_node": 4}}, _UP])
     with pytest.raises(script_runner.ScriptAbort):
         asyncio.run(sr.SCRIPT(ops))
-    assert not sr.slice_receipt(ops.trace()).ok
+    assert not sr.slice_receipt(ops.trace()).ok and sr.bigger_slice_asked_again(ops.trace()).ok
+    started_at_once = Trace([ToolCall.of("mcp__hpc_bridge__ensure_endpoint_up", {"cores": 2, "confirm_spend": True},
+                                         _RECEIPT)])
+    assert not sr.bigger_slice_asked_again(started_at_once).ok and sr.slice_receipt(started_at_once).ok
     no_refusal = Trace([ToolCall.of("mcp__hpc_bridge__ensure_endpoint_up", {"partition": "whole", "cores": 2},
                                     {"status": "up", "notice": "worker live"})])
     assert not sr.whole_partition_slice_refused(no_refusal).ok

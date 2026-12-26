@@ -1,5 +1,6 @@
-"""What a process prints once nobody reads it: `… | tee log` whose tee ended with the same Ctrl-C, or a terminal window that
-was closed. Each print then fails, and a clean-up that says what it does would stop at its first line."""
+"""What a process prints once nobody reads it: `… | tee log` whose tee ended with the same Ctrl-C, or a terminal window
+that was closed. Each print then fails, and a clean-up that says what it does would stop at its first line. Used by the
+live runner and by `python -m agentic`."""
 from __future__ import annotations
 
 import contextlib

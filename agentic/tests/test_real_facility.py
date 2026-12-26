@@ -738,7 +738,7 @@ def test_a_skipped_row_is_marked_so(site):
 
 def _printing(program: str, **options: Any) -> subprocess.CompletedProcess[str]:
     """`program` as a process with the harness's streams, whose errors go to a file: what it could not say ends up there."""
-    program = "import os, sys, traceback\nfrom agentic.harness.output import outlive_the_reader, to_nowhere\n" + program
+    program = "import os, sys, traceback\nfrom live.output import outlive_the_reader, to_nowhere\n" + program
     return subprocess.run([sys.executable, "-c", program], cwd=run_py.provenance.REPO_ROOT, capture_output=True, text=True,
                           timeout=60, **options)
 
@@ -769,7 +769,7 @@ def test_a_character_the_output_cannot_show_is_escaped_and_the_rest_is_still_sai
 
 def test_an_output_is_made_to_outlive_its_reader_once(monkeypatch):
     """run.py and host_cell.py each ask for it, and may be one process."""
-    from agentic.harness import output
+    from live import output
     monkeypatch.setattr(sys, "stdout", io.StringIO())
     monkeypatch.setattr(sys, "stderr", None)
     output.outlive_the_reader()

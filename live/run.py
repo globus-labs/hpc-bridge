@@ -60,6 +60,7 @@ from typing import Any
 from live import branch, connects, manifest, public, runs, scrub, signin, status, steward_checks, verification, workers
 from live.connects import Outcome, Target
 from live.manifest import Facility, Local, LocalFacility, ManifestError, Route
+from live.output import outlive_the_reader
 
 CHECKOUT = Path(__file__).resolve().parents[1]   # the code under test: its version and commit
 REPO = CHECKOUT                                  # the repository whose facility-status the runner writes
@@ -1178,6 +1179,9 @@ def _locked_sweep(a: argparse.Namespace, root: Path, plan: list[Planned], facili
         print(f"{min(a.jobs, len(jobs))} of {len(jobs)} facilities at a time, each in a worker of its own (its lines "
               "prefixed with its id); a facility's routes one after another.")
     work_dir = root / "work" / _safe(sweep_id)
+    # from here on something may bill, and the results are still to be written: a Ctrl-C ends a `| tee` too, and no line
+    # nobody reads may stop them
+    outlive_the_reader()
     gathered = workers.run_all(jobs, at_once=a.jobs, work_dir=work_dir, lock=lock, clock=clock)
     if ledger is not None and not a.stewards:   # a stewards sweep changes no seed: its results stay local
         write_verifications(gathered.done, now.date())

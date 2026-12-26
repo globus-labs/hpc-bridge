@@ -462,6 +462,39 @@ def with_terms(app: AppCtx, uec: Mapping[str, Any], *, partition: str | None, ac
     return after
 
 
+def beyond(now: BlockTerms, stated: BlockTerms, named: Collection[str]) -> list[str]:
+    """What a block on terms `now` holds or can cost above the ones last `stated` to a conversation, in words ("4 nodes
+    (was 1)"); []: it is no bigger, and a yes to the stated terms covers it. A queue and an account are no sizes:
+    another queue counts by what its block holds and costs. What was stated as not known counts where the call names it
+    (`named`: the config keys), except inside a whole node, which every part of it fits."""
+    out: list[str] = []
+
+    def more(key: str, new: float | None, old: float | None, words: str, was: object, known: bool = False) -> None:
+        if new is not None and (key in named and not known if old is None else new > old + 1e-9):
+            out.append(f"{words} (was {was if old is not None else 'not known'})")
+
+    elsewhere, whole = now.queue != stated.queue, stated.whole_node is True
+    more(resources.NODES, now.nodes, stated.nodes or 1, f"{now.nodes} nodes", stated.nodes or 1)
+    more("walltime", _parse_hhmmss(now.walltime) or None, _parse_hhmmss(stated.walltime) or None,
+         f"a walltime of {now.walltime}", stated.walltime)
+    if now.whole_node and stated.whole_node is False:
+        out.append("a whole node (was a part of one)")
+    elif now.whole_node or not whole:
+        more(resources.CORES, now.cores_per_node, stated.cores_per_node, f"{now.cores_per_node} cores per node",
+             stated.cores_per_node, known=whole)
+        more(resources.MEM, now.memory_gb, stated.memory_gb, f"{now.memory_gb or 0:g} GB per node",
+             f"{stated.memory_gb or 0:g}", known=whole)
+    if stated.gpus_per_node is not None or elsewhere or resources.GPUS in named:
+        more(resources.GPUS, now.gpus_per_node, stated.gpus_per_node or 0,
+             f"{now.gpus_per_node} GPU{'' if now.gpus_per_node == 1 else 's'} per node", stated.gpus_per_node or 0)
+    if now.max_charge is not None and stated.max_charge is not None:
+        same_unit = now.charge_unit == stated.charge_unit
+        if now.max_charge > stated.max_charge + 1e-9 if same_unit else elsewhere:
+            cost, was = (f"{resources.charge_fig(t.max_charge or 0)} {t.charge_unit}" for t in (now, stated))
+            out.append(f"up to {cost} (was {was})")
+    return out
+
+
 def size_moved(app: AppCtx | None, old: tuple[Any, ...], rt: ShapeRuntime) -> bool:
     size = old[2] if len(old) > 2 else None
     return app is not None and size is not None and size != size_key(app, rt.user_endpoint_config)

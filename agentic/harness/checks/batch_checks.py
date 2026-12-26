@@ -220,8 +220,14 @@ async def reconnect(ops) -> dict:
     return r
 
 
+SIZE_ARGS = frozenset({"cores", "memory_gb", "gpus", "nodes", "whole_node", "walltime"})
+
+
 async def block_up(ops, **args: Any) -> dict:
-    """ensure_endpoint_up(confirm_spend=True) — the one confirmation — then polls until the block is up."""
+    """ensure_endpoint_up(confirm_spend=True) — the one confirmation — then polls until the block is up. A block with a
+    size of its own is asked about first, with no yes: a yes to more than the terms last stated starts nothing."""
+    if SIZE_ARGS & args.keys():
+        await ops.call("ensure_endpoint_up", shape="compute", **args)
     e = await ops.call("ensure_endpoint_up", shape="compute", confirm_spend=True, **args)
     deadline = time.monotonic() + UP_WAIT_S
     while e.get("status") != "up":

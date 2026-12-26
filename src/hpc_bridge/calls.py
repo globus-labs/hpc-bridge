@@ -97,6 +97,8 @@ def _fills_spend(tool: Callable[_P, Awaitable[_R]]) -> Callable[_P, Awaitable[_R
             for note in _behind_notes(app) if outer else []:
                 if note not in (out.notice or ""):
                     out.notice = f"{out.notice} {note}" if out.notice else note
+            if outer and isinstance(agent := getattr(args[0], "agent", None), Agent):
+                note_stated(app, agent, out.block)
             if outer and (woke := warmth.take_wake_note(app)) is not None:   # said once, at the head of the answer
                 out.notice = f"{woke} {out.notice}" if out.notice else woke
         return out
@@ -127,6 +129,13 @@ def _said_landed(app: AppCtx, out: _Noticed) -> _Noticed:
     if asked := login_gate.take_consent_note(app):
         out.notice = f"{out.notice} {asked}" if out.notice else asked
     return out
+
+
+def note_stated(app: AppCtx, agent: Agent, block: BlockTerms | None) -> None:
+    """The terms of a block that an answer states to `agent`'s conversation, kept for the yes that may follow
+    (`FacilityContext.stated_terms`). Called where the tools' answers leave, so only what an agent read counts."""
+    if block is not None:
+        app.stated_terms[agent.consent] = block
 
 
 def _set_nothing(st: EndpointStatus) -> EndpointStatus:

@@ -36,13 +36,13 @@ from agentic.harness.operators import server_stderr
 from agentic.harness.operators.human_sim import sim_refusal
 from agentic.harness.operators.proctree import become_subreaper
 from agentic.harness.operators.result import RunResult
-from agentic.harness.output import outlive_the_reader
 from agentic.harness.provenance import write_run_record
 from agentic.harness.spec import ScenarioSpec, UnknownScenario, load
 from agentic.harness.world import chain, postchecks, real_facility, setup, teardown
 from agentic.harness.world.admin_tap import TAP_ENV, read_samples
 from agentic.harness.world.midrun_hooks import CLI_OPERATORS, operator_refusal
 from agentic.harness.world.targets import fill_prompt
+from live.output import outlive_the_reader
 
 
 def _short(d: dict, n: int = 72) -> str:

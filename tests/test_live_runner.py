@@ -4407,6 +4407,50 @@ def test_a_dead_terminal_never_stops_the_parent_watching_real_workers(process_wo
 
 
 @SWEEP
+@pytest.mark.parametrize("ctrl_c", [False, True])
+def test_a_sweep_whose_reader_has_gone_still_publishes_what_it_did(process_world, monkeypatch, ctrl_c):
+    """`python -m live.run … | tee log`: the Ctrl-C that stops the sweep ends `tee` too, or it ends on its own. Every
+    route is torn down, and the results, the log and the documents are written as ever, with the exit code they earn."""
+    import io
+    import signal
+
+    w = process_world
+    root = w["tmp"] / "root"
+    read, write = os.pipe()
+    piped = io.TextIOWrapper(os.fdopen(write, "wb", 0), write_through=True)
+    monkeypatch.setattr(sys, "stdout", piped)
+    monkeypatch.setattr(sys, "stderr", sys.stderr)   # the runner's streams are put back after the test
+    if ctrl_c:
+        monkeypatch.setenv("HPCB_FAKE_MODE", "hang")
+    run_all, polls = workers.run_all, workers.time.sleep
+
+    def reader_goes(jobs, **kw):
+        os.close(read)
+        return run_all(jobs, **kw)
+
+    def pressed(seconds):
+        if ctrl_c and sum(c["call"] == "connect" for c in w["calls"]()) == 2 and not sent:
+            sent.append(1)
+            os.kill(os.getpid(), signal.SIGINT)
+        polls(seconds)
+
+    sent: list[int] = []
+    monkeypatch.setattr(workers, "run_all", reader_goes)
+    monkeypatch.setattr(workers.time, "sleep", pressed)
+    rc = _no_escape(lambda: run.main(w["args"] + ["--jobs", "2"], ask=lambda p: "", clock=lambda: NOW))
+    ran = ["anvil", "crux"] if ctrl_c else ["anvil", "crux", "polaris"]
+    assert rc == (130 if ctrl_c else 0) and bool(sent) is ctrl_c
+    assert sorted(c["facility"] for c in w["calls"]() if c["call"] == "teardown") == ran
+    saved = json.loads((root / "results" / "2026-12-11T09-30-00Z.json").read_text())
+    assert sorted(r_["facility"] for r_ in saved["records"]) == ran
+    docs = {p_.stem: json.loads(p_.read_text()) for p_ in (w["tmp"] / "results" / "facilities").glob("*.json")}
+    assert sorted(fid for fid, d in docs.items() if d["routes"]["facility"]) == ran
+    assert (root / "logs" / "2026-12-11T09-30-00Z" / "transcript.txt").exists()
+    assert not any((root / "work").iterdir())   # the hand-over files removed: the runner came to its end
+    assert run.take_lock(root) is not None      # and let go of the lock
+
+
+@SWEEP
 def test_a_ctrl_c_as_a_worker_finishes_never_costs_what_it_finished(process_world, monkeypatch):
     """Review finding: Python's default Ctrl-C handler was live after a worker's sweep, so a Ctrl-C landing there
     replaced a finished result (a FAILED and its may-still-bill warning, say) with an empty one. A worker now counts
