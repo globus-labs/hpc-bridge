@@ -428,16 +428,18 @@ def _ask_beside_a_block(app: AppCtx, agent: Agent, rt: ShapeRuntime, bigger: _Bi
     if held is not None:
         uec = rt.user_endpoint_config
         return calls._set_nothing(EndpointStatus(
-            status="up", block_state=calls._standing_block(app, DEFAULT_SHAPE), endpoint_id=app.state.endpoint_id,
-            partition=uec.get("partition"), account=uec.get("account"), notice=held))
+            status="up", block_state="warm", endpoint_id=app.state.endpoint_id, partition=uec.get("partition"),
+            account=uec.get("account"), notice=held))
     envelope, budget = governance.budget_words(app, bigger.uec, agent.consent)
+    state = calls._standing_block(app, DEFAULT_SHAPE)
+    stays = "" if state == "cold" else "The block that is up now stays as it is until the yes to these terms. "
     return calls._set_nothing(EndpointStatus(
-        status="needs_confirmation", block_state=calls._standing_block(app, DEFAULT_SHAPE),
+        status="needs_confirmation", block_state=state,
         endpoint_id=app.state.endpoint_id, partition=bigger.uec.get("partition"), account=bigger.uec.get("account"),
         block=bigger.terms, envelope=envelope,
-        notice=(f"{_bigger_block_notice(bigger.more, bigger.terms)} {_terms_line(app, bigger.terms)}The block that is "
-                "up now stays as it is until then. Ask the user, naming these terms; on their yes make the same call "
-                f"again, with the same arguments: the new block takes its place. {budget}").strip()))
+        notice=(f"{_bigger_block_notice(bigger.more, bigger.terms)} {_terms_line(app, bigger.terms)}{stays}Ask the "
+                f"user, naming these terms; on their yes make the same call again, with the same arguments. {budget}"
+                ).strip()))
 
 
 class _YesUnreserved(Exception):

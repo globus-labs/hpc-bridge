@@ -500,8 +500,9 @@ def beyond(now: BlockTerms, stated: BlockTerms, asked: Collection[str]) -> list[
 
 
 def same_block(a: BlockTerms, b: BlockTerms) -> bool:
-    """Whether two answers' terms state one block: its queue and account, and neither holds or costs more."""
-    return (a.queue, a.account) == (b.queue, b.account) and not beyond(a, b, ()) and not beyond(b, a, ())
+    """Whether two answers' terms state one block: its queue, its account, and all it holds, known or not."""
+    return all(getattr(a, f) == getattr(b, f) for f in ("queue", "account", "nodes", "whole_node", "cores_per_node",
+                                                        "memory_gb", "gpus_per_node", "walltime"))
 
 
 def size_moved(app: AppCtx | None, old: tuple[Any, ...], rt: ShapeRuntime) -> bool:

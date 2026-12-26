@@ -21,7 +21,7 @@ from hpc_bridge.notices.spend import _connect_terms_note
 from hpc_bridge.profile import Profile
 from hpc_bridge.resources import CORES, GPUS, MEM, WHOLE
 from hpc_bridge.server import AppCtx, _ensure_endpoint_up
-from hpc_bridge.terms import beyond, size_key
+from hpc_bridge.terms import beyond, same_block, size_key
 from tests.fakes import FakeFacility, fake_mep_entry
 from tests.support.node_block import (  # noqa: F401 - the fixture
     asks,
@@ -438,7 +438,7 @@ async def test_a_bigger_yes_leaves_the_block_that_is_up_until_the_user_has_seen_
     rt.inflight = 0
     asked = await call.ensure_endpoint_up(nodes=2, confirm_spend=True)
     assert asked.status == "needs_confirmation" and asked.block.nodes == 2 and "2 nodes (was 1)" in asked.notice
-    assert "The block that is up now stays as it is until then" in asked.notice
+    assert "The block that is up now stays as it is until the yes to these terms" in asked.notice
     assert _compute(w.app) == before and rt.spend_confirmed and rt is w.app.shapes["compute"] and len(submitted(w)) == 1
     assert (await call.ensure_endpoint_up()).block_job_id == first.block_job_id   # a "no" leaves the user their node
     again = await call.ensure_endpoint_up(nodes=2, confirm_spend=True)
@@ -485,20 +485,36 @@ async def test_what_one_conversation_was_told_covers_no_others_yes(tmp_path):
     assert (await other(confirm_spend=True)).status == "provisioning" and len(submitted(w)) == 1
 
 
-async def test_a_bigger_yes_beside_another_conversations_block_leaves_it_and_asks_once(tmp_path):
-    w = on_node(_app(), tmp_path)
+@pytest.mark.parametrize(("size", "said"), [
+    ({"nodes": 2}, "2 nodes (was 1)"),
+    ({"memory_gb": 200}, "200 GB per node (was not known)"),   # nothing the terms of the block that is up could say
+    ({"gpus": 4}, "4 GPUs per node (was 0)"),
+])
+async def test_a_bigger_yes_beside_another_conversations_block_leaves_it_and_asks_once(tmp_path, size, said):
+    w = on_node(_app(partitions=(PartitionShape(name="shared", kind="per_core", cores=128, gpus=4),)), tmp_path)
     one, other = (ToolCall(w.app, Agent(id=f"{root}-agent", root=root)).ensure_endpoint_up for root in ("one", "other"))
     first = await one(confirm_spend=True)
     assert (await other()).status == "needs_confirmation"
     before = dict(_compute(w.app))
-    asked = await other(nodes=2, confirm_spend=True)
-    assert asked.status == "needs_confirmation" and asked.block.nodes == 2 and "2 nodes (was 1)" in asked.notice, asked
-    assert "stays as it is until then" in asked.notice and asked.block_state == "provisioning"
+    asked = await other(**size, confirm_spend=True)
+    assert asked.status == "needs_confirmation" and said in asked.notice, asked
+    assert "stays as it is until the yes to these terms" in asked.notice and asked.block_state == "provisioning"
     assert _compute(w.app) == before and w.app.shapes["compute"].spend_confirmed and len(submitted(w)) == 1
     # a command of theirs meanwhile is answered with the terms of the block that is up, which take nothing back
     assert (await ToolCall(w.app, Agent(id="other-agent", root="other")).run_shell("hostname")).block.nodes == 1
-    again = await other(nodes=2, confirm_spend=True)   # the same call again, on that user's yes: the block they saw
-    assert again.status == "provisioning" and again.block.nodes == 2 and again.block_job_id != first.block_job_id
+    again = await other(**size, confirm_spend=True)   # the same call again, on that user's yes: the block they saw
+    assert again.status == "provisioning" and same_block(again.block, asked.block) and again.block_job_id != first.block_job_id
+
+
+async def test_another_conversations_bigger_block_counts_as_stated_once_a_command_was_answered_with_it(tmp_path):
+    w = on_node(_app(), tmp_path)
+    one, other = (ToolCall(w.app, Agent(id=f"{root}-agent", root=root)) for root in ("one", "other"))
+    await one.ensure_endpoint_up()
+    await other.ensure_endpoint_up(nodes=4)
+    await other.ensure_endpoint_up(confirm_spend=True)
+    assert (await one.run_shell("hostname")).block.nodes == 4
+    started = await one.ensure_endpoint_up(nodes=3, confirm_spend=True)
+    assert started.status == "provisioning" and started.block.nodes == 3, started
 
 
 def _terms(**kw) -> BlockTerms:
