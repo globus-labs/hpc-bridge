@@ -264,7 +264,7 @@ def sign_in_to_gemini(env: MutableMapping[str, str]) -> tuple[str, ...]:
         if Path(file).is_file():
             project = [name for name in ("GOOGLE_CLOUD_QUOTA_PROJECT", "GOOGLE_CLOUD_LOCATION") if env.get(name)]
             return ("-e", "AGY_ADC_AUTH=true", "-e", f"GOOGLE_APPLICATION_CREDENTIALS={GOOGLE_CREDENTIALS}",
-                    "-v", f"{file}:{GOOGLE_CREDENTIALS}:ro", *_by_name(project))
+                    "-v", f"{Path(file).absolute()}:{GOOGLE_CREDENTIALS}:ro", *_by_name(project))
     elif env.get("GEMINI_API_KEY"):
         return ("-e", "GEMINI_API_KEY")
     refuse("RESULT: SETUP FAILED — agy has no Gemini login: set GEMINI_API_KEY, or AGY_ADC_AUTH=true with "

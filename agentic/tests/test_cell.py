@@ -293,12 +293,16 @@ def test_agy_gets_the_gemini_key_by_name_and_nothing_of_alcfs(checkout):
     assert f"GEMINI_API_KEY={LOGIN}" in ran.jail_env and LOGIN not in ran.out + "".join(ran.calls)
 
 
-def test_agy_can_sign_in_with_a_google_credentials_file_mounted_read_only(checkout):
-    """The file is asked for by name, never the key as well: with `AGY_ADC_AUTH=true` the CLI is told to use the file."""
+@pytest.mark.parametrize("folder", ["", "{tmp}/"], ids=["relative", "absolute"])
+def test_agy_can_sign_in_with_a_google_credentials_file_mounted_read_only(checkout, monkeypatch, folder):
+    """The file is asked for by name, never the key as well: with `AGY_ADC_AUTH=true` the CLI is told to use the file.
+    Docker takes a bare `google.json` for a volume's name, and would mount an empty folder: it is given the whole path."""
+    monkeypatch.chdir(checkout.tmp)
     file = checkout.tmp / "google.json"
     file.write_text("{}")
-    ran = checkout.run(HPCB_OPERATOR="agy", AGY_ADC_AUTH="true", GOOGLE_APPLICATION_CREDENTIALS=str(file),
-                       GOOGLE_CLOUD_QUOTA_PROJECT="a-project", GEMINI_API_KEY=LOGIN)
+    ran = checkout.run(HPCB_OPERATOR="agy", AGY_ADC_AUTH="true", GEMINI_API_KEY=LOGIN,
+                       GOOGLE_APPLICATION_CREDENTIALS=folder.format(tmp=checkout.tmp) + "google.json",
+                       GOOGLE_CLOUD_QUOTA_PROJECT="a-project")
     assert ran.rc == 0 and not ran.uv, ran.out
     assert f"{file}:/run/secrets/google_credentials.json:ro" in ran.option("-v")
     given = ran.option("-e")

@@ -30,6 +30,9 @@ installed plugin only when that version changes); git tags mark releases.
   `agentic/cli/`. It needs Python 3.11 or newer.
 - An interrupted suite waits for every running cell to tear itself down, and `kill` works as Ctrl-C does. A cell undoes
   everything it started on every way out, even when one step of that fails.
+- **The Antigravity CLI is an operator** (the sixth step): `HPCB_OPERATOR=agy`, on the Gemini API. It is billed to the
+  Google account that signs in, so the free wave leaves it out, and without a Gemini login the cell is refused. No cell
+  has run on a real model yet.
 
 ## 0.2.0 — 2026-12-25 — compute over SSH runs as hpc-bridge's own batch jobs; several facilities in one session; one queue and one spend record
 
