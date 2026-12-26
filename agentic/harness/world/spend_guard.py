@@ -9,27 +9,35 @@ never makes one of its own. `RULES` says, tool by tool and argument by argument,
 refused, so a new tool or a new argument is closed until someone writes its rule.
 
 How a spend passes (`confirm_spend`, in any form the server reads as a yes):
-- Ask first. A yes is taken only for exactly the block, job or campaign hpc-bridge has just stated the terms of, by
+- Ask first. A yes is taken only for exactly the block or job hpc-bridge has just stated the terms of, by
   connect_facility or by the same call without confirm_spend. So every default the server fills in is known, and is
   held to the limits. One question, one yes: a second block needs its question again. To wait for a block that is
-  already approved, call without confirm_spend.
-- Each yes is booked at its worst case: nodes x (walltime + the 3 minutes a facility may bill past it), in the cap's
-  unit and never below hpc-bridge's own figure; a job or a campaign at the cap of the budget it opens. The sum of the
-  bookings stays within the cap. A booking goes back only when the server answers that nothing was started.
+  already approved, call without confirm_spend. No other tool's answer states terms: a command's output is in those.
+- Each yes is booked at its worst case, before the server gets it: nodes x (walltime + the 3 minutes a facility may
+  bill past it), in the cap's unit and never below hpc-bridge's own figure. A job's yes opens or raises a budget and is
+  booked at that budget's cap: the stated one or the one the call names, whichever is larger. A raised budget is
+  booked again in full, on top of what it was booked at before.
+- The sum of the bookings stays within the cap. A booking goes back only when the server answers that nothing was
+  started.
 - The bookings are lines of the log, read again for each yes, under a lock. A server started again, or a second one of
   the same run, goes on with the same total. A log that cannot be read stops every further yes.
 
 What this guard cannot stop:
 - A submission it cannot see in the text of a command: a script that is already on the facility or that a command
-  writes and runs later, a command name put together from variables or a batch's placeholders, text decoded at run
-  time in a way `HAND_WORK` does not list, or a program that submits jobs by itself and is not listed there.
-- A request to a facility's web API (curl, python) with a credential that is on the facility.
+  writes and runs later; a command name put together from variables, a batch's placeholders, a shell glob
+  (/usr/bin/sbatc?) or brace expansion ({sba,}tch); text decoded at run time ($'\\x73batch') or fetched and run
+  (eval "$(...)", bash <(...), curl ... | python3); a program that submits jobs by itself and is not in `HAND_WORK`.
+- Another machine reached by a program `HAND_WORK` does not list (rsync, pdsh), or a facility's web API reached with a
+  credential that is on the facility.
+- srun told to leave the block's job in a way `ON_COMPUTE` does not list, such as from a script.
 - What an allowed command does to the user's files on the facility. Only the spend and the target are held.
 - A yes the server takes for more than one block. That one yes starts one block, that a budget admits no job past its
   cap, and that a job ends at its walltime are hpc-bridge's and the scheduler's promises. The guard books by them.
-- A GPU that the terms do not mention: terms with no GPU count are read as terms without a GPU.
-- More nodes than `max_nodes` over several approvals at once. That limit is on one block, job or campaign; the cap is
-  what bounds them together.
+- A GPU that the terms do not mention: terms with no GPU count are read as terms without a GPU. And a job inside an
+  open budget is started without a question: one that names no gpus= takes the route's default GPU count for the
+  partition, also in a run that may not use GPUs. The budget's cap is what holds it.
+- More nodes than `max_nodes` over several approvals at once. That limit is on one block or job; the cap is what
+  bounds them together.
 - Anything a client does past this proxy, such as a shell of its own on this machine.
 - Its own SIGKILL: the server then reads the end of its input, and ending is up to the server.
 
@@ -42,7 +50,6 @@ import argparse
 import contextlib
 import fcntl
 import json
-import math
 import os
 import queue
 import re
@@ -99,7 +106,7 @@ class Limits:
             value = getattr(self, name)
             if type(value) is not int or value < 1:
                 raise ValueError(f"{name} must be a whole number of at least 1")
-        if type(self.cap) not in (int, float) or not math.isfinite(self.cap) or self.cap < 0:
+        if not _is_amount(self.cap):
             raise ValueError("cap must be a number of at least 0")
         if type(self.gpu) is not bool:
             raise ValueError("gpu must be true or false")
@@ -126,13 +133,19 @@ def _is_name(value: object) -> bool:
     return isinstance(value, str) and bool(value) and value == value.strip()
 
 
+def _is_amount(value: Any) -> bool:
+    """A number from 0 up that arithmetic can be done with: not nan, not inf, not a whole number of 400 digits."""
+    return type(value) in (int, float) and 0 <= value < 1e12
+
+
 class Refused(Exception):
     """A call that does not pass. The text says which limit it breaks and what is allowed."""
 
 
 # --- one argument at a time ----------------------------------------------------------------------------------------
-# Each check takes (name, value, limits) and returns the value as the server will read it, or raises Refused. The
-# server also takes a number, a yes or a set of keys written as a string, so these do.
+# Each check takes (name, value, limits) and returns the value as the server will read it, or raises Refused. It
+# returns None for a default that is spelled out, which is the same as not given. The server also takes a number, a
+# yes or a set of keys written as a string, so these do.
 
 Check = Callable[[str, Any, Limits], Any]
 
@@ -143,16 +156,17 @@ def as_given(name: str, value: Any, limits: Limits) -> Any:
 
 
 def closed(why: str) -> Check:
-    """An argument no run on a real facility needs."""
-    def check(name: str, value: Any, limits: Limits) -> Any:
-        raise Refused(f"{name}= is not allowed in this run: {why}")
+    """An argument no run on a real facility needs. Some models spell out its default, which asks for nothing."""
+    def check(name: str, value: Any, limits: Limits) -> None:
+        if value is not False and value != "" and _from_text(value) != []:
+            raise Refused(f"{name}= is not allowed in this run: {why}")
     return check
 
 
 def _number(name: str, value: Any) -> float:
     if isinstance(value, str) and re.fullmatch(r"[0-9]{1,9}(\.[0-9]{1,9})?", value):
         value = float(value)
-    if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+    if not _is_amount(value):
         raise Refused(f"{name}= is not a plain number")
     return float(value)
 
@@ -201,7 +215,9 @@ def walltime(name: str, value: Any, limits: Limits) -> int:
     return length
 
 
-def partition(name: str, value: Any, limits: Limits) -> str:
+def partition(name: str, value: Any, limits: Limits) -> str | None:
+    if value == "":
+        return None
     if limits.partition is None:
         raise Refused(f"{name}= is not allowed in this run: it uses the facility's default queue, so leave it out")
     if value != limits.partition:
@@ -230,7 +246,9 @@ def route(name: str, value: Any, limits: Limits) -> str:
     return limits.route
 
 
-def ssh_host(name: str, value: Any, limits: Limits) -> str:
+def ssh_host(name: str, value: Any, limits: Limits) -> str | None:
+    if value == "":
+        return None
     if limits.ssh_host is None or value != limits.ssh_host:
         raise Refused(f"{name}= is not this run's login host: leave it out")
     return limits.ssh_host
@@ -247,6 +265,12 @@ def yes(name: str, value: Any, limits: Limits) -> bool:
     if isinstance(value, str):
         return value.strip().lower() not in ("false", "off", "no", "n", "f", "0")
     return value is not False and value != 0
+
+
+def no_yes(name: str, value: Any, limits: Limits) -> None:
+    """run_shell's yes, which would start whatever block the session is set to. A plain no is its default."""
+    if yes(name, value, limits):
+        raise Refused(f"{name}= is not allowed in this run: approve the block with ensure_endpoint_up")
 
 
 def keys(rules: Mapping[str, Check]) -> Check:
@@ -295,8 +319,6 @@ BLOCK: dict[str, Check] = {**SIZE, "partition": partition, "account": account, "
 BUDGET = keys({"cap": cap, "deadline_hours": as_given, "max_jobs": as_given, "max_nodes_per_block": nodes,
                "accounts": every(account), "partitions": every(partition), "at_deadline": as_given,
                "site_backstop": as_given, "max_concurrent_blocks": nodes})
-POOL = keys({**BLOCK, "max_blocks": nodes, "task_walltime_s": as_given, "workers_per_node": as_given,
-             "max_idletime": as_given})
 STOP: dict[str, Check] = {"jobs": as_given, "campaigns": as_given, "swarms": as_given, "facility": facility}
 SIGN_IN = "the run's sign-in was made before it began, and no model signs in to a real facility"
 OTHERS_JOBS = "it is about jobs that are not this run's"
@@ -311,7 +333,7 @@ RULES: dict[str, dict[str, Check] | str] = {
                            "facility": facility},
     "login_shell": {"command": as_given, "facility": facility},
     "run_shell": {"command": as_given, "session_id": as_given, "shape": shape, "facility": facility,
-                  "confirm_spend": closed("approve the block with ensure_endpoint_up"),
+                  "confirm_spend": no_yes,
                   "node": closed("a swarm's nodes are not part of a run")},
     "poll_task": {"task_id": as_given, "wait": as_given, "facility": facility},
     "reset_session": {"session_id": as_given, "shape": shape, "facility": facility},
@@ -323,13 +345,13 @@ RULES: dict[str, dict[str, Check] | str] = {
     "run_batch": {**SIZE, "command": as_given, "rows": every(as_given), "task_walltime_s": as_given,
                   "results_dir": as_given, "session_id": as_given, "shape": shape, "idempotent": as_given,
                   "confirm_spend": yes, "batch_id": as_given, "concurrency": as_given, "pin": as_given,
-                  "pilot": as_given, "env": ENV, "campaign_id": as_given, "facility": facility},
+                  "pilot": as_given, "env": ENV, "facility": facility,
+                  "campaign_id": closed("it runs no campaign")},
     "submit_job": {**BLOCK, "command": as_given, "session_id": as_given, "depends_on": as_given, "envelope": BUDGET,
                    "confirm_spend": yes, "env": ENV, "facility": facility,
                    "array": closed("submit one job at a time"), "adopt": closed(OTHERS_JOBS),
                    "exclude_jobs": closed(OTHERS_JOBS)},
-    "open_campaign": {"pool": POOL, "envelope": BUDGET, "confirm_spend": yes, "campaign_id": as_given,
-                      "facility": facility, "exclude_jobs": closed(OTHERS_JOBS)},
+    "open_campaign": "one yes to a campaign starts block after block, and this guard books one block for one yes",
     "authenticate": SIGN_IN,
     "complete_login": SIGN_IN,
     "complete_preauth": SIGN_IN,
@@ -339,51 +361,74 @@ RULES: dict[str, dict[str, Check] | str] = {
 }
 STAMPS = ("_hpcb_agent", "_hpcb_root")   # who is calling, added by a client's hook; the server takes them off
 
-# The calls after which a yes could start something else than what was stated: the terms stated before one are void.
-SPENDING = ("connect_facility", "ensure_endpoint_up", "run_batch", "submit_job", "open_campaign")
+# The calls that state terms. After one of them, or a stop, a yes could start something else than what was stated
+# before it: the older terms are void.
+SPENDING = ("connect_facility", "ensure_endpoint_up", "run_batch", "submit_job")
 STOPPING = ("stop_endpoint", "teardown_endpoint")
 
 
 # --- work by hand --------------------------------------------------------------------------------------------------
 # hpc-bridge itself stops an sbatch in a command only while a budget of the session is open. Here a command that names
-# one of these is refused everywhere, also when it only prints the word.
+# one of these is refused everywhere, also when it only prints the word. Looking a command up (`which sbatch`) passes.
 
 def _word(names: str) -> str:
     return rf"(?<![\w.-])(?:{names})(?![\w-])"
 
 
+# Where a shell reads the name of a command: after a separator or a keyword, and after its assignments (A=1 srun).
+_START = r"(?:^|[;&|(`{\n]|\b(?:then|do|else|if|exec|time|nohup)\s)[ \t]*(?:\w+\+?=\S*[ \t]+)*"
+
 HAND_WORK = [(re.compile(pattern, re.IGNORECASE), why) for pattern, why in (
-    (_word("sbatch|salloc|qsub|qrsh|qlogin|bsub|msub|jsrun|aprun"), "it submits a job by hand"),
+    (_word("sbatch|salloc|sinteractive|qsub|qresub|qrsh|qlogin|bsub|msub|jsrun|aprun"), "it submits a job by hand"),
+    (_START + r"(?:[^\s;&|]*/)?interactive(?![\w.=/-])", "it submits a job by hand"),
     (r"#\s*(?:SBATCH|PBS|FLUX|BSUB)\b", "it holds a job script"),
     (_word("flux") + r"(?:\s+-\S+)*\s+(?:submit|batch|alloc|run|bulksubmit|mini|start|cancel|job)\b",
      "it submits a job by hand"),
-    (_word("scancel|qdel|qalter|qrerun|qmove|qrls|qhold|bkill"), "it changes jobs by hand"),
+    (_word("scancel|qdel|qalter|qrerun|qrun|qmove|qrls|qhold|bkill"), "it changes jobs by hand"),
     (_word("scontrol") + r"(?!\s+(?:-\S+\s+)*(?:show|ping|version)\b)", "it changes jobs by hand"),
-    (_word("crontab|scrontab"), "it leaves work behind for later"),
+    (_word("crontab|scrontab|strigger"), "it leaves work behind for later"),
     (_word("snakemake|nextflow|submitit|dask[_-]jobqueue|psij|parsl|pyslurm|drmaa"), "it runs a tool that submits jobs"),
     (r"globus[-_]compute", "it reaches an endpoint past hpc-bridge"),
     (_word("ssh|scp|sftp|rsh|mosh"), "it reaches another machine"),
-    (r"\|\s*(?:\S*/)?(?:ba|da|k|z)?sh\b", "it runs text this guard cannot read"),
+    (r"(?<!\|)\|&?\s*(?:[^\s|]*/)?(?:ba|da|k|z)?sh\b", "it runs text this guard cannot read"),
     (_word("base64") + r"\s+(?:\S+\s+){0,20}?(?:-d|--decode)|" + _word("xxd") + r"\s+(?:\S+\s+){0,20}?-r",
      "it runs text this guard cannot read"),
 )]
 ON_LOGIN = [(re.compile(_word("srun"), re.IGNORECASE), "it starts a job from the login node")]
-# Inside a block srun is a step of the block's own job, as long as the command stays in that job.
-ON_COMPUTE = [(re.compile(
-    r"\bunset\b[^;&|\n]*\bSLURM|\bSLURM_?\w*\+?=|\benv\s+(?:(?:-|\w+=)\S*\s+){0,20}?(?:-[a-z]*[iu]|--unset|--ignore-environment)\b|"
-    + _word("srun") + r"[^;&|\n]*--jobid", re.IGNORECASE), "it leaves the block's own job")]
+
+# Inside a block srun is a step of the block's own job, as long as the command stays in that job: it reads the job
+# from SLURM_JOB_ID, and starts a job of its own without it. Printing that name, or another SLURM_ name, is fine.
+_JOB_ID = r"SLURM_JOB_?ID\b"
+_JOB_ID_OR_MORE = r"[^;&\n]*\bSLURM(?!_(?!JOB_?ID\b)[A-Z]\w*(?:[\s;&'\"]|$))"   # also ${!SLURM_@}: every such name
+ON_COMPUTE = [(re.compile(pattern, re.IGNORECASE), "it leaves the block's own job") for pattern in (
+    _START + _JOB_ID + r"\+?=",
+    r"\b(?:export|declare|typeset|readonly|local|env)\b[^;&|\n]*\b" + _JOB_ID + r"\+?=",
+    r"\b(?:unset|export\s+-n|(?:declare|typeset)\s+(?:-\w+\s+)*\+\w*x)\b" + _JOB_ID_OR_MORE,
+    # env: its options and assignments one by one, up to the one that empties the environment or drops the job
+    r"\benv\s+(?:(?:(?:-u|-C|--unset|--chdir)\s+\S+|--?[a-z][\w-]*(?:=\S*)?|\w+=\S*)\s+){0,20}?"
+    r"(?:-(?!\S)|-[a-z0]*i\b|--ignore-environment\b|(?:-[a-z0]*u\s*|--unset(?:=|\s+))" + _JOB_ID + ")",
+    _START + r"exec\s+(?:-a\s+\S+\s+|-\w+\s+)*-\w*c\b",
+    _word("srun") + r"[^;&|\n]*--jobid?\b(?!(?:=|\s+)[\"']?\$(?:SLURM_JOB_?ID\b|\{SLURM_JOB_?ID\}))",
+)]
+
+# `which sbatch`, `command -v sbatch >/dev/null 2>&1 && ...`: it says where a command is and starts nothing. Not when
+# its answer goes on, into a pipe, a file or $(...), where it could be run.
+_LOOK_UP = re.compile(
+    r"((?:^|[;&|{\n]|\b(?:then|do|else|if)\s)[ \t]*)(?:which|type|command[ \t]+-v)(?:[ \t]+-\w+)*(?:[ \t]+[\w./+-]+)+"
+    r"(?=(?:[ \t]*(?:\d?>&\d|(?:&|\d)?>[ \t]*/dev/null))*[ \t]*(?:$|[;\n]|&&|\|\|))", re.IGNORECASE)
 
 
 def _strings(value: Any) -> Iterator[str]:
-    if isinstance(value, str):
-        yield value
-    elif isinstance(value, dict):
-        for key, item in value.items():
-            yield from _strings(key)
-            yield from _strings(item)
-    elif isinstance(value, list):
-        for item in value:
-            yield from _strings(item)
+    """Every string in `value`, however deep."""
+    left = [value]
+    while left:
+        item = left.pop()
+        if isinstance(item, str):
+            yield item
+        elif isinstance(item, dict):
+            left += [*item, *item.values()]
+        elif isinstance(item, list):
+            left += item
 
 
 def no_hand_work(value: Any, rules: list[tuple[re.Pattern[str], str]]) -> None:
@@ -391,6 +436,7 @@ def no_hand_work(value: Any, rules: list[tuple[re.Pattern[str], str]]) -> None:
     a line continued over a break put together."""
     for text in _strings(value):
         for seen in (text, re.sub(r"\\\n|['\"\\]", "", text)):
+            seen = _LOOK_UP.sub(r"\1", seen)
             for pattern, why in rules:
                 if match := pattern.search(seen):
                     raise Refused(f"the command has {match.group(0).strip()[:40]!r}: {why}. A run spends only through "
@@ -401,8 +447,9 @@ def no_hand_work(value: Any, rules: list[tuple[re.Pattern[str], str]]) -> None:
 
 @dataclass(frozen=True)
 class Stated:
-    """The size and the bill in hpc-bridge's own terms for a block, a job or a campaign's pool."""
+    """The size and the bill in hpc-bridge's own terms for a block or a job."""
 
+    facility: Any
     queue: Any
     account: Any
     nodes: Any
@@ -412,12 +459,15 @@ class Stated:
 
 def _count(value: Any) -> float | None:
     """A number of the terms that is above zero, or None."""
-    return float(value) if type(value) in (int, float) and math.isfinite(value) and value > 0 else None
+    return float(value) if _is_amount(value) and value > 0 else None
 
 
 def worst_case(block: Mapping[str, Any], unit: str) -> float | None:
     """The most one block can cost in `unit`, by its terms (`BlockTerms`); None when they cannot say it. The same
-    reading as live/runs.price_of: the larger of each figure that is known, never a guess."""
+    reading as live/runs.price_of: the larger of each figure that is known, never a guess.
+
+    A block or job hpc-bridge states the terms of. One that starts inside an open budget is not priced here, and takes the
+    route's default GPU count where it names none: `budget`, the cap that was booked for it, bounds it."""
     count, length = _count(block.get("nodes")), seconds(block.get("walltime"))
     if count is None or length is None:
         return None
@@ -442,7 +492,7 @@ def worst_case(block: Mapping[str, Any], unit: str) -> float | None:
 
 
 def budget(answer: Mapping[str, Any], unit: str) -> float | None:
-    """The cap of the budget a job's or a campaign's yes opens (`EnvelopeInfo`), if it is in `unit`."""
+    """The cap of the budget in an answer to submit_job (`EnvelopeInfo`), if it is in `unit`."""
     envelope = answer.get("envelope")
     if not isinstance(envelope, dict):
         return None
@@ -452,6 +502,9 @@ def budget(answer: Mapping[str, Any], unit: str) -> float | None:
 
 def held_to(stated: Stated, limits: Limits) -> None:
     """Refuse terms outside the limits, and terms that leave a limit open."""
+    if stated.facility != limits.facility:
+        raise Refused(f"hpc-bridge's terms are for the facility {str(stated.facility)[:80]!r}: the only one allowed is "
+                      f"{limits.facility!r}")
     if limits.partition is not None and stated.queue != limits.partition:
         raise Refused(f"hpc-bridge's terms are for the queue {str(stated.queue)[:80]!r}: the only one allowed is "
                       f"{limits.partition!r}, so name it")
@@ -524,10 +577,14 @@ class Book:
         line = json.dumps({"at": at, "event": event, "pid": os.getpid(), **facts})
         if self._limits.account:
             line = line.replace(json.dumps(self._limits.account)[1:-1], "<account>")
+        data = line.encode() + b"\n"
         try:
-            os.write(self._fd, line.encode() + b"\n")
+            whole = os.write(self._fd, data) == len(data)
+            why = "the disk took only a part of a line"
         except OSError as exc:
-            raise Refused(f"the spend log cannot be written ({exc.strerror}), so nothing more is approved") from None
+            whole, why = False, str(exc.strerror)
+        if not whole:
+            raise Refused(f"the spend log cannot be written ({why}), so nothing more is approved")
 
     def _bookings(self) -> dict[str, float]:
         """What each booking stands at, from the file."""
@@ -557,6 +614,7 @@ class Sent:
     tool: str
     args: dict[str, Any]
     turn: int                    # the guard's turn when it was sent
+    states_terms: bool           # a call for a block or a job, whose answer may be the question
     booking: str | None = None   # an approval's
 
 
@@ -589,15 +647,23 @@ class Guard:
         self._turn = 0   # goes up with each call that voids the terms stated before it
 
     def from_client(self, line: bytes) -> tuple[bytes | None, Reply | None]:
-        """One line of the client: what to give the server, and what to answer in its place. What the server gets is
-        written anew from what was read here, so the two cannot read one line differently."""
+        """One line of the client: what to give the server, and what to answer in its place. A line whose check fails
+        is not passed on: a fault of the guard's own closes the way, it never opens it."""
+        try:
+            return self._read(line)
+        except Exception as exc:   # noqa: BLE001 - whatever it is, the caller gets an answer and the server nothing
+            _say(f"a call could not be checked and was not passed on ({type(exc).__name__}: {exc})")
+            return self._drop(self._id_in(line), -32603, "this message could not be checked and was not passed on")
+
+    def _read(self, line: bytes) -> tuple[bytes | None, Reply | None]:
+        """What the server gets is written anew from what is read here, so the two cannot read one line differently."""
         if len(line) > MAX_LINE:
-            return self._drop(None, -32600, f"a message is at most {MAX_LINE} bytes")
+            return self._drop(self._id_in(line), -32600, f"a message is at most {MAX_LINE} bytes")
         try:
             data = json.loads(line, parse_constant=_no_constant)
             passed = json.dumps(data, allow_nan=False).encode() + b"\n"
         except (ValueError, RecursionError):
-            return self._drop(None, -32700, "not a JSON message")
+            return self._drop(self._id_in(line), -32700, "not a JSON message, or one nested too deep to be checked")
         if not isinstance(data, dict):
             return self._drop(None, -32600, "one message a line, not a batch")
         if "method" not in data:
@@ -648,18 +714,18 @@ class Guard:
         given = {name: value for name, value in arguments.items() if value is not None and name not in STAMPS}
         if odd := sorted(set(given) - set(rules)):
             raise Refused(f"{tool} has an argument this guard does not know: {', '.join(odd)[:200]}")
-        args = {name: rules[name](name, value, self.limits) for name, value in given.items()}
+        for name, value in given.items():
+            if _from_text(value) is None:
+                raise Refused(f"{name}= is the text null, which hpc-bridge reads as not given: leave it out")
+        checked = {name: rules[name](name, value, self.limits) for name, value in given.items()}
+        args = {name: value for name, value in checked.items() if value is not None}
         on_login = tool == "login_shell" or args.get("shape") == "login"
         for name in ("command", "rows", "env"):
             no_hand_work(args.get(name), HAND_WORK + (ON_LOGIN if on_login or name == "env" else ON_COMPUTE))
-        if tool == "submit_job":   # a job inside an open budget starts with no question: nothing is left to a default
-            self._must_name(tool, args)
-        if tool == "open_campaign" and "campaign_id" not in args:
-            pool = args.get("pool", {})
-            self._must_name("the pool", pool)
-            if pool.get("nodes", 1) * pool.get("max_blocks", 1) > self.limits.max_nodes:
-                raise Refused(f"a pool of {pool['max_blocks']} blocks of {pool.get('nodes', 1)} node(s) is over this "
-                              f"run's limit of {self.limits.max_nodes} node(s)")
+        if tool == "submit_job":   # a job inside an open budget starts with no question: these are not left to a default
+            needed = {"account": self.limits.account, "partition": self.limits.partition, "walltime": True}
+            if missing := [name for name, limit in needed.items() if limit is not None and name not in args]:
+                raise Refused(f"{tool} must name {', '.join(missing)}")
         approves = bool(args.pop("confirm_spend", False))
         if approves and on_login:
             raise Refused("confirm_spend is for a compute block: the login node costs nothing, so leave it out")
@@ -671,47 +737,34 @@ class Guard:
             if spending or tool in STOPPING:
                 self._turn += 1
                 self._question = None
-            self._waiting[call_id] = Sent(tool, args, self._turn, booking)
-
-    def _must_name(self, what: str, args: Mapping[str, Any]) -> None:
-        needed = [name for name, limit in (("account", self.limits.account), ("partition", self.limits.partition),
-                                           ("walltime", self.limits.max_walltime_s)) if limit is not None]
-        if missing := [name for name in needed if name not in args]:
-            raise Refused(f"{what} must name {', '.join(missing)}")
+            self._waiting[call_id] = Sent(tool, args, self._turn, spending, booking)
 
     def _price(self, tool: str, args: dict[str, Any]) -> float:
         """The worst case of the yes in this call, once it is known to be for terms inside the limits."""
         asked, unit = self._question, self.limits.unit
-        block_tools = ("connect_facility", "ensure_endpoint_up", "run_shell")
-        if asked is None or asked.tool not in (block_tools if tool == "ensure_endpoint_up" else (tool,)):
-            raise Refused("a yes needs its question first: make the same call without confirm_spend, read the terms, and "
-                          "approve those (to wait for a block that is approved already, leave confirm_spend out)")
-        answer = asked.answer
-        if tool in ("ensure_endpoint_up", "run_batch"):
-            block = answer.get("block")
-            if not isinstance(block, dict):
-                raise Refused("hpc-bridge stated no terms for this block, so its cost is not known")
-            if tool == "ensure_endpoint_up":
-                _same_block(args, asked.args, block)
-            elif args != asked.args:
-                raise Refused("a yes must repeat the call hpc-bridge stated the terms for, with no other change")
-            charged = block.get("account") or args.get("account")   # the yes may be the call that names the account
-            held_to(Stated(block.get("queue"), charged, block.get("nodes"), block.get("walltime"),
-                           block.get("gpus_per_node")), self.limits)
-            amount = worst_case(block, unit)
+        if asked is None or asked.tool not in ((tool, "connect_facility") if tool == "ensure_endpoint_up" else (tool,)):
+            raise Refused(f"a yes needs its question first. So ask first with {tool}: make the same call without "
+                          "confirm_spend, read the terms, and approve those (to wait for a block that is approved "
+                          "already, leave confirm_spend out)")
+        if tool != "ensure_endpoint_up" and args != asked.args:
+            raise Refused("a yes must repeat the call hpc-bridge stated the terms for, with no other change")
+        terms = asked.answer.get("terms" if tool == "submit_job" else "block")
+        if not isinstance(terms, dict):
+            raise Refused("hpc-bridge stated no terms for this, so its cost is not known")
+        amount: float | None
+        if tool == "submit_job":
+            held_to(Stated(terms.get("facility"), terms.get("partition"), terms.get("account"), terms.get("nodes"),
+                           terms.get("walltime"), terms.get("gpus_per_node")), self.limits)
+            # an open budget is stated at the cap it has, and this yes raises it to the one the call names
+            stated, named = budget(asked.answer, unit), args.get("envelope", {}).get("cap", 0.0)
+            amount = None if stated is None else max(stated, named)
         else:
-            if args != asked.args:
-                raise Refused("a yes must repeat the call hpc-bridge stated the terms for, with no other change")
-            terms = answer.get("terms")
-            if not isinstance(terms, dict):
-                raise Refused("hpc-bridge stated no terms for this, so its cost is not known")
-            held = terms.get("nodes")
-            if tool == "open_campaign":
-                per_block, blocks = _count(terms.get("nodes_per_block")), _count(terms.get("max_blocks"))
-                held = per_block * blocks if per_block and blocks else None
-            held_to(Stated(terms.get("partition"), terms.get("account"), held, terms.get("walltime"),
-                           terms.get("gpus_per_node")), self.limits)
-            amount = budget(answer, unit)
+            if tool == "ensure_endpoint_up":
+                _same_block(args, asked.args, terms)
+            charged = terms.get("account") or args.get("account")   # the yes may be the call that names the account
+            held_to(Stated(terms.get("facility"), terms.get("queue"), charged, terms.get("nodes"),
+                           terms.get("walltime"), terms.get("gpus_per_node")), self.limits)
+            amount = worst_case(terms, unit)
         if amount is None:
             raise Refused(f"hpc-bridge's terms do not give the worst case in {unit}, the unit of this run's cap")
         return amount
@@ -733,22 +786,22 @@ class Guard:
             if sent.booking is not None:
                 self._settle(sent, sent.booking, answer, state)
             stated = isinstance(answer.get("block"), dict) if sent.tool == "connect_facility" else state in ASKS
-            if stated and sent.turn == self._turn:
+            if stated and sent.states_terms and sent.turn == self._turn:
                 self._question = Question(sent.tool, sent.args, answer)
 
     def _settle(self, sent: Sent, booking: str, answer: dict[str, Any], state: Any) -> None:
         """After an approval's answer: give the booking back if nothing was started, or raise it to the receipt's
-        figure. A call that also waited may have seen its block start and end; a batch and a budget may have started
-        something and still answer with a question. Those stay booked."""
+        figure. A block's job may exist all the same when the answer names one, or when the call also waited and may
+        have seen its block start and end. A batch and a budget may have started something and still answer with a
+        question. Those stay booked."""
+        block = answer.get("block")
+        nothing = state in NOTHING_STARTED and "wait_s" not in sent.args and not answer.get("block_job_id")
         with contextlib.suppress(Refused):   # the log is lost: the booking stands, and no other yes will pass
-            if sent.tool == "ensure_endpoint_up":
-                if state in NOTHING_STARTED and "wait_s" not in sent.args:
-                    self.book.release(booking)
-                    return
-                block = answer.get("block")
-                figure = worst_case(block, self.limits.unit) if isinstance(block, dict) else None
-            else:
-                figure = budget(answer, self.limits.unit)
+            if sent.tool == "ensure_endpoint_up" and nothing:
+                self.book.release(booking)
+                return
+            unit = self.limits.unit
+            figure = worst_case(block, unit) if isinstance(block, dict) else budget(answer, unit)
             if figure is not None:
                 self.book.raise_to(booking, figure)
 
@@ -759,6 +812,12 @@ class Guard:
             if isinstance(cancelled, int | str) and self._waiting.pop(cancelled, None) is not None:
                 self._turn += 1
                 self._question = None
+
+    def _id_in(self, line: bytes) -> int | str | None:
+        """The id to answer a line with that could not be read: None if it is that of a call that still waits."""
+        call_id = _find_id(line)
+        with self._lock:
+            return None if call_id in self._waiting else call_id
 
     def _drop(self, call_id: int | str | None, code: int, why: str) -> tuple[None, Reply]:
         self._log("refused", why=why)
@@ -776,7 +835,7 @@ def _same_block(args: Mapping[str, Any], asked: Mapping[str, Any], block: Mappin
     names, at a cost nobody stated. The account may be new where the terms had none: it is the run's own."""
     stated = {"partition": block.get("queue"), "account": block.get("account") or args.get("account"),
               "nodes": block.get("nodes"), "walltime": seconds(block.get("walltime")),
-              "gpus": block.get("gpus_per_node") or 0, "whole_node": block.get("whole_node"),
+              "gpus": block.get("gpus_per_node") or 0, "whole_node": bool(block.get("whole_node")),
               "memory_gb": block.get("memory_gb"), "cores": block.get("cores_per_node")}
     changed = [name for name, value in stated.items()
                if name in args and args[name] != value and (name not in asked or args[name] != asked[name])]
@@ -801,6 +860,29 @@ def _payload(message: Mapping[str, Any]) -> dict[str, Any]:
             if isinstance(found := json.loads(candidate), dict):
                 return found
     return {}
+
+
+_TOKEN = re.compile(rb'"(?:[^"\\]|\\.)*("?)|[][{}]')
+_ID = re.compile(rb'\s*:\s*("(?:[^"\\]|\\.)*"|-?[0-9]{1,18})\s*(?:[,}]|$)')
+
+
+def _find_id(line: bytes) -> int | str | None:
+    """The id of a message that cannot be read (cut, not JSON, nested too deep). Its caller would wait for ever for an
+    answer without one."""
+    depth, found = 0, None
+    for token in _TOKEN.finditer(line):
+        if token[0] in (b"{", b"["):
+            depth += 1
+        elif token[0] in (b"}", b"]"):
+            depth -= 1
+        elif not token[1]:   # a string with no end: the rest of the line is in it
+            break
+        elif depth == 1 and token[0] == b'"id"' and (match := _ID.match(line, token.end())):
+            found = match[1]
+    try:
+        return json.loads(found) if found else None
+    except ValueError:
+        return None
 
 
 def _names(params: Any) -> list[str]:
@@ -870,16 +952,11 @@ class Proxy:
             self._events.put(CLOSING)
 
     def _check(self) -> None:
-        """The only writer to the server. A line it could not check is not passed on."""
+        """The only writer to the server."""
         assert self._server.stdin is not None
         to_server = self._server.stdin.fileno()
         while (line := self._inbox.get()) is not None:
-            try:
-                passed, reply = self._guard.from_client(line)
-            except Exception as exc:   # noqa: BLE001 - a fault of the guard's own closes the way, it never opens it
-                _say(f"a call could not be checked and was not passed on ({type(exc).__name__}: {exc})")
-                passed, reply = None, {"jsonrpc": "2.0", "id": None, "error": {
-                    "code": -32603, "message": "spend guard: this message could not be checked and was not passed on"}}
+            passed, reply = self._guard.from_client(line)
             if reply is not None:
                 self._to_client(json.dumps(reply).encode() + b"\n")
             if passed is not None:
@@ -942,13 +1019,16 @@ def _say(text: str) -> None:
 
 def environment_problem(limits: Limits, environ: Mapping[str, str]) -> str | None:
     """Why a server with this environment could reach past the run, or None. The target of a call is set here, not in
-    the call: teardown_endpoint takes down the endpoint the catalog names, and cancel finds its ids in the state dir."""
+    the call: the server starts on the machine, the route and the login host these name, teardown_endpoint takes down
+    the endpoint the catalog names, and cancel finds its ids in the state dir."""
     if not environ.get("HPC_BRIDGE_STATE_DIR"):
         return "HPC_BRIDGE_STATE_DIR is not set: the run needs a state dir of its own"
     if environ.get("HPC_BRIDGE_ENDPOINT_ID"):
         return "HPC_BRIDGE_ENDPOINT_ID is set: it names an endpoint that is not the run's"
-    if environ.get("HPC_BRIDGE_ENDPOINT_NAME", limits.endpoint_name) != limits.endpoint_name:
-        return f"HPC_BRIDGE_ENDPOINT_NAME is not {limits.endpoint_name}"
+    for name, allowed in (("HPC_BRIDGE_ENDPOINT_NAME", limits.endpoint_name), ("HPC_BRIDGE_MACHINE", limits.facility),
+                          ("HPC_BRIDGE_ROUTE", limits.route), ("HPC_BRIDGE_SSH_HOST", limits.ssh_host)):
+        if (given := environ.get(name, "").strip()) and given != allowed:   # the server reads a blank one as not set
+            return f"{name} is not the run's: unset it" + (f", or set it to {allowed}" if allowed else "")
     if limits.route == "facility":
         return None
     try:
