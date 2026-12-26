@@ -46,7 +46,7 @@ import json, os, sys
 from pathlib import Path
 def _open_files():
     found = []
-    for fd in range(3, 256):
+    for fd in sorted(int(name) for name in os.listdir("/dev/fd") if int(name) > 2):   # the lock's may be a high one
         try:
             os.fstat(fd)
         except OSError:

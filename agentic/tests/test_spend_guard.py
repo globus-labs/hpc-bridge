@@ -83,6 +83,20 @@ class Client:
         return [json.loads(line) for line in self.log.read_text().splitlines()]
 
 
+@pytest.fixture(autouse=True)
+def close_the_logs(monkeypatch):
+    """A guard keeps its log open for as long as its process lives, and the tests make hundreds of them in one."""
+    books, opened = [], Book.__init__
+
+    def init(self, *args):
+        opened(self, *args)
+        books.append(self)
+    monkeypatch.setattr(Book, "__init__", init)
+    yield
+    for book in books:
+        os.close(book._fd)
+
+
 @pytest.fixture
 def client(tmp_path):
     return Client(tmp_path)
