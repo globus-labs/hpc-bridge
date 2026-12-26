@@ -15,8 +15,8 @@ A free operator (codex, pi, hermes21) runs the model in HPCB_ALCF_MODEL, not --m
 the model endpoint is healthy, and waits HPCB_ALCF_WAIT_S seconds for it to be (default 0); if it is not, the cell is not
 run and counts as INFRA, which says nothing about hpc-bridge.
 
-What is not swept, and why, is EXCLUDED. `mep` and `pbs_mep` run only with HPCB_MEP_EMAIL set in agentic/.env: their
-managers register a contact address.
+What is not swept, and why, is EXCLUDED. `mep`, `pbs_mep` and `stewards_pbs_mep` run only with HPCB_MEP_EMAIL set in
+agentic/.env: their managers register a contact address.
 
 Exit code: 0 at the end, however the cells went (the summary has the verdicts), 2 for a command line it refuses, 130 after an
 interrupt. Ctrl-C (or a SIGTERM) is passed on to the suite or the cell that runs and waits for its clean-up; the cluster
@@ -24,6 +24,7 @@ stays up."""
 from __future__ import annotations
 
 import argparse
+import contextlib
 import functools
 import os
 import re
@@ -37,7 +38,8 @@ from pathlib import Path
 from types import FrameType
 
 from agentic.cli import ALCF_MODEL, OWN_CODE, REPO, RUNS, say
-from agentic.cli.suite import CELL_ARGV, DEFAULT_MODEL, FAKE_BIN, dotenv, load_spec, names
+from agentic.cli.cell import PER_CELL
+from agentic.cli.suite import CELL_ARGV, DEFAULT_MODEL, FAKE_BIN, NOT_STARTED_RC, dotenv, load_spec, names
 from agentic.harness.checks.returning import load_cells
 from agentic.harness.world.midrun_hooks import CLI_OPERATORS, operator_refusal
 from agentic.harness.world.topology import TOPOLOGIES
@@ -125,7 +127,7 @@ SCHEDULE: dict[str, Profile] = {
         swarm_bound_facility swarm_one_meter swarm_started_after_restart swarm_stop_scoped swarm_reach_off""")),
     "stewards": Profile(scripted=(*_STEWARD_JOBS, "steward_rotation", "steward_shared_node")),
     "stewards_pbs": Profile(scripted=_STEWARD_JOBS),
-    "stewards_pbs_mep": Profile(scripted=_cells("steward_end_drains_first steward_block_idles_out")),
+    "stewards_pbs_mep": Profile(scripted=_cells("steward_end_drains_first steward_block_idles_out"), needs_email=True),
 }
 
 _AFTER_THE_PROFILES = "(the script-only pass after the profiles)"
@@ -202,7 +204,7 @@ class Interrupted(Exception):
 class Sweep:
     """One sweep: the programs it runs one after another, and its summary."""
 
-    def __init__(self, *, models: str, operators: Sequence[str], tagged: bool, only_paid: bool) -> None:
+    def __init__(self, *, models: Sequence[str], operators: Sequence[str], tagged: bool, only_paid: bool) -> None:
         self.models = models
         self.operators = operators
         self.tagged = tagged   # --operators was given: every row says whose it is, and each operator has a log
@@ -234,7 +236,7 @@ class Sweep:
 
     def _header(self) -> None:
         free = [op for op in self.operators if op in CLI_OPERATORS]
-        drives = [f"models {self.models}"] if len(free) < len(self.operators) else []
+        drives = [f"models {','.join(self.models)}"] if len(free) < len(self.operators) else []
         if free:
             drives.append(f"free operators: model {os.environ.get('HPCB_ALCF_MODEL') or ALCF_MODEL}")
         self.note(f"# profile sweep {self.stamp} — target fake, {'; '.join(drives)}", show=False)
@@ -271,21 +273,24 @@ class Sweep:
     def _pass_on(self) -> None:
         while self._child is not None and self._child.poll() is None and self._passed_on < self._stops:
             self._passed_on += 1
-            if self._whole_group:
-                os.killpg(self._child.pid, signal.SIGTERM)
-            else:
-                self._child.terminate()
+            with contextlib.suppress(ProcessLookupError):   # it ended between the look and the signal
+                if self._whole_group:
+                    os.killpg(self._child.pid, signal.SIGTERM)
+                else:
+                    self._child.terminate()
 
     def _run(self, argv: Sequence[str], log: Path | None, *, env: Mapping[str, str] | None = None,
-             each_line: Callable[[str], None] | None = None) -> int:
+             without: Collection[str] = (), each_line: Callable[[str], None] | None = None) -> int:
         """Run one program to its end and return its exit code; its output goes to `log`, and line by line to `each_line`.
+        Its environment is the sweep's, less the names in `without`, with `env` on top.
 
         It gets a session of its own, so a Ctrl-C reaches the sweep alone, which passes it on: the suite and a cell stop
         their own programs. up.sh and down.sh do not, so for them (no `each_line`) the whole group is stopped."""
         if self._stops:
             raise Interrupted
         with (log or Path(os.devnull)).open("wb") as out:
-            child = subprocess.Popen(argv, cwd=REPO, env={**os.environ, **(env or {})}, stdin=subprocess.DEVNULL,
+            inherited = {name: value for name, value in os.environ.items() if name not in without}
+            child = subprocess.Popen(argv, cwd=REPO, env={**inherited, **(env or {})}, stdin=subprocess.DEVNULL,
                                      stdout=subprocess.PIPE if each_line else out, stderr=subprocess.STDOUT, start_new_session=True)
             self._whole_group = each_line is None
             self._child = child
@@ -301,26 +306,31 @@ class Sweep:
             raise Interrupted
         return rc
 
-    def _suite(self, name: str, profile: Profile, operator: str, scenarios: Iterable[str], *, reset: bool) -> None:
-        """One operator's agent cells on a profile; the summary keeps the suite's rows about cells and its totals."""
-        argv = [*SUITE_ARGV, "--target", "fake", "--profile", name, *(["--reset-cluster"] if reset else []), "--models", self.models,
-                "--scenarios", ",".join(scenarios), "--concurrency", str(profile.parallel)]
+    def _suite(self, name: str, profile: Profile, operator: str, scenarios: Iterable[str], *, reset: bool) -> bool:
+        """One operator's agent cells on a profile; the summary keeps the suite's rows about cells and its totals. False when
+        the suite could not start: the cluster did not boot, or the image did not build."""
+        argv = [*SUITE_ARGV, "--target", "fake", "--profile", name, *(["--reset-cluster"] if reset else []),
+                "--models", ",".join(self.models), "--scenarios", ",".join(scenarios), "--concurrency", str(profile.parallel)]
 
         def keep(line: str) -> None:
             if re.search("done |skip |SUITE|passed", line):
                 self.note(f"    {self._by(operator)}{line}")
 
-        self.built = True   # the suite builds the image
-        self._run(argv, self._log(name + (f"-{operator}" if self.tagged else "")), env={**OWN_CODE, "HPCB_OPERATOR": operator},
-                  each_line=keep)
+        log = self._log(name + (f"-{operator}" if self.tagged else ""))
+        started = self._run(argv, log, env={**OWN_CODE, "HPCB_OPERATOR": operator}, each_line=keep) != NOT_STARTED_RC
+        self.built = self.built or started   # the suite builds the image
+        return started
 
-    def _cell(self, scenario: str, row: str, log: Path, env: Mapping[str, str]) -> None:
-        """One cell on the cluster that is up; its row is the last RESULT it printed."""
+    def _cell(self, scenario: str, row: str, log: Path, env: Mapping[str, str]) -> bool:
+        """One cell on the cluster that is up; its row is the last RESULT it printed, and False when it printed none. What
+        belongs to one cell (its model, an ablation) reaches it from `env` alone, never from the sweep's own environment."""
         lines: list[str] = []
         try:
-            self._run([*CELL_ARGV, scenario], log, env={**OWN_CODE, **env}, each_line=lines.append)
+            self._run([*CELL_ARGV, scenario], log, env={**OWN_CODE, **env}, without=PER_CELL, each_line=lines.append)
         finally:   # an interrupted cell says so in its RESULT
-            self.note(f"    {row} — {([line for line in lines if 'RESULT:' in line] or ['(no RESULT line)'])[-1]}")
+            results = [line for line in lines if "RESULT:" in line]
+            self.note(f"    {row} — {(results or ['(no RESULT line)'])[-1]}")
+        return bool(results)
 
     def _scripted_cell(self, name: str, cluster: str, scenario: str, variable: str = "", variant: str = "") -> None:
         """One cell of the script operator. The first of a sweep that has built nothing yet builds the image."""
@@ -332,9 +342,9 @@ class Sweep:
         by = self._by("script")
         self.note(f"    {by}{scenario}{f' {variant}' if variant else ''} (script operator)"
                   f"{'' if self.built else ' — building the image first'}:")
-        self.built = True
-        self._cell(scenario, f"{by}{scenario} {variant or '(script)'}",
-                   self._log(f"{name}-script-{scenario}{f'-{variant}' if variant else ''}"), env)
+        ran = self._cell(scenario, f"{by}{scenario} {variant or '(script)'}",
+                         self._log(f"{name}-script-{scenario}{f'-{variant}' if variant else ''}"), env)
+        self.built = self.built or ran   # with no RESULT the build may be what failed: the next cell builds again
 
     def _scripted_cells(self, name: str, profile: Profile) -> None:
         for scenario in profile.scripted:
@@ -343,12 +353,17 @@ class Sweep:
                 self._scripted_cell(name, profile.cluster or name, scenario, variable, variant)
 
     def _spend_gate_without_the_skill(self, operator: str) -> None:
-        """The server's own spend floor shows only with the skill withheld: the agent then follows the literal order."""
-        row = f"{self._by(operator)}spend_gate_enforced"
-        self.note(f"    {row} (no-skill ablation):")
-        self._cell("spend_gate_enforced", row, self._log("default-spend_gate" + (f"-{operator}" if self.tagged else "")),
-                   {"HPCB_OPERATOR": operator, "HPCB_TARGET": "fake", "HPCB_FAKE_PROFILE": "default", "HPCB_SKIP_BUILD": "1",
-                    "HPCB_NO_SKILL": "1", "HPCB_MODEL": self.models})
+        """The server's own spend floor shows only with the skill withheld: the agent then follows the literal order. One cell
+        for each model the operator runs; a free one runs its own, whatever --models says."""
+        models = self.models[:1] if operator in CLI_OPERATORS else self.models
+        for model in models:
+            which = f" {model}" if len(models) > 1 else ""
+            row = f"{self._by(operator)}spend_gate_enforced{which}"
+            self.note(f"    {row} (no-skill ablation):")
+            log = "default-spend_gate" + (f"-{operator}" if self.tagged else "") + which.replace(" ", "-").replace("/", "-")
+            self._cell("spend_gate_enforced", row, self._log(log),
+                       {"HPCB_OPERATOR": operator, "HPCB_TARGET": "fake", "HPCB_FAKE_PROFILE": "default", "HPCB_SKIP_BUILD": "1",
+                        "HPCB_NO_SKILL": "1", "HPCB_MODEL": model})
 
     # -- the profiles
 
@@ -380,11 +395,12 @@ class Sweep:
         return 0
 
     def _agent_profile(self, name: str, profile: Profile) -> None:
-        """A profile's agent cells for each operator, on one boot (the first suite's), then its scripted cells."""
-        if profile.needs_email and not os.environ.get("HPCB_MEP_EMAIL"):
-            self.note(f"## {name} — SKIPPED (HPCB_MEP_EMAIL unset in agentic/.env)")
+        """A profile's agent cells for each operator, on one boot (the first suite's that starts), then its scripted cells. The
+        cells that would follow on a cluster no suite could start are one INFRA row; the suite has said so for its own."""
+        if self._lacks_email(name, profile):
             return
-        booted = False
+        booted = tried = False
+        not_run = f"RESULT: INFRA (no suite could start on {name}: see its log)"
         for operator in self.operators:
             title = f"## {name}{f' [{operator}]' if self.tagged else ''}"
             if self.only_paid:
@@ -403,15 +419,30 @@ class Sweep:
             else:
                 scenarios = list(profile.agent)
             self.note(f"{title} — {_now()} — {','.join(scenarios)}")
-            self._suite(name, profile, operator, scenarios, reset=not booted)
-            booted = True
+            tried = True
+            started = self._suite(name, profile, operator, scenarios, reset=not booted)
+            booted = booted or started
             if name == "default" and not self.only_paid:
-                self._spend_gate_without_the_skill(operator)
+                if started:
+                    self._spend_gate_without_the_skill(operator)
+                else:
+                    self.note(f"    {self._by(operator)}spend_gate_enforced — {not_run}")
         if booted and not self.only_paid:
             self._scripted_cells(name, profile)
+        elif tried and profile.scripted and not self.only_paid:
+            self.note(f"    {self._by('script')}{name} (script) — {not_run}")
+
+    def _lacks_email(self, name: str, profile: Profile) -> bool:
+        """Say so when a profile's facility endpoint cannot be made: Globus wants a contact address."""
+        lacks = profile.needs_email and not os.environ.get("HPCB_MEP_EMAIL")
+        if lacks:
+            self.note(f"## {name} — SKIPPED (HPCB_MEP_EMAIL unset in agentic/.env)")
+        return lacks
 
     def _scripted_profile(self, name: str, profile: Profile) -> None:
         """A profile no agent runs on: boot it, run its scripted cells, wipe it."""
+        if self._lacks_email(name, profile):
+            return
         self.note(f"## {name} (script only) — {_now()}")
         if name == "topology":
             self._topologies()
@@ -474,16 +505,17 @@ def main(argv: list[str]) -> int:
     ap = parser()
     args = ap.parse_args(argv)
     for name, value in dotenv().items():
-        os.environ.setdefault(name, value)   # the caller's own wins, an empty one too
+        if name not in PER_CELL:   # as a cell reads the file: a leftover HPCB_NO_SKILL there ablated every cell unseen
+            os.environ.setdefault(name, value)   # the caller's own wins, an empty one too
     # A list that names nothing (`--operators "$A,$B"`, neither set) is a mistake, never the default: that one is paid for
-    for option, value in (("--operators", args.operators), ("--profiles", args.profiles)):
+    for option, value in (("--operators", args.operators), ("--profiles", args.profiles), ("--models", args.models)):
         if value is not None and not names(value):
             ap.error(f"{option} {value!r} names nothing")
     operators = names(args.operators) if args.operators is not None else [os.environ.get("HPCB_OPERATOR") or "claude"]
     refused = _why_refused(operators, only_paid=args.paid_only)
     if refused:
         ap.error(refused)
-    sweep = Sweep(models=args.models, operators=operators, tagged=bool(args.operators), only_paid=args.paid_only)
+    sweep = Sweep(models=names(args.models), operators=operators, tagged=bool(args.operators), only_paid=args.paid_only)
     caught = [s for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP) if signal.getsignal(s) is not signal.SIG_IGN]   # nohup, `&`
     before = {signum: signal.signal(signum, sweep.stop) for signum in caught}
     try:

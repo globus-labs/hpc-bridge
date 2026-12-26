@@ -823,6 +823,10 @@ scen = argv[argv.index("--scenarios") + 1].split(",")
 with open(os.environ["STUB_LOG"], "a") as fh:
     fh.write(json.dumps({"tool": "suite", "argv": argv, "operator": os.environ.get("HPCB_OPERATOR"),
                          "wait": os.environ.get("HPCB_ALCF_WAIT_S"), "code": os.environ.get("PYTHONPATH")}) + "\n")
+if os.environ.get("HPCB_OPERATOR") in os.environ.get("STUB_NOT_STARTED", "").split(","):   # as suite.NOT_STARTED_RC
+    for s in scen:
+        print(f"⚠ done   {s} · opus/default · - — RESULT: INFRA: the jail image did not build — the cell was not run")
+    sys.exit(2)
 infra = set(filter(None, os.environ.get("STUB_INFRA", "").split(",")))
 setup = set(filter(None, os.environ.get("STUB_SETUP", "").split(",")))
 crash = set(filter(None, os.environ.get("STUB_CRASH", "").split(",")))
@@ -842,9 +846,10 @@ print(f"==== SUITE: {n_ok}/{len(scen) - n_infra} passed" + (f" · {n_infra} infr
 
 
 _STUB_CELL = r"""#!/usr/bin/env bash
-printf '{"tool": "cell", "argv": "%s", "operator": "%s", "profile": "%s", "cell": "%s", "skip_build": "%s", "no_skill": "%s", "topology": "%s", "code": "%s"}\n' \
+printf '{"tool": "cell", "argv": "%s", "operator": "%s", "profile": "%s", "cell": "%s", "skip_build": "%s", "no_skill": "%s", "topology": "%s", "code": "%s", "model": "%s", "others": "%s"}\n' \
   "$*" "${HPCB_OPERATOR:-}" "${HPCB_FAKE_PROFILE:-}" "${HPCB_RETURNING_CELL:-}" \
-  "${HPCB_SKIP_BUILD:-}" "${HPCB_NO_SKILL:-}" "${HPCB_FAKE_TOPOLOGY:-}" "${PYTHONPATH:-}" >> "$STUB_LOG"
+  "${HPCB_SKIP_BUILD:-}" "${HPCB_NO_SKILL:-}" "${HPCB_FAKE_TOPOLOGY:-}" "${PYTHONPATH:-}" \
+  "${HPCB_MODEL:-}" "${HPCB_EFFORT:-}${HPCB_PERSONA:-}${HPCB_RUNID:-}" >> "$STUB_LOG"
 echo "RESULT: OK"
 """
 
@@ -870,12 +875,14 @@ sys.exit(sweep.main(sys.argv[2:]))
 """
 
 
-def _stubbed_sweep(tmp_path, *args, suite=_STUB_SUITE, **env_extra):
-    """The command, environment and folder of a sweep whose suite, cells and clusters are stubs that log each call."""
+def _stubbed_sweep(tmp_path, *args, suite=_STUB_SUITE, env_file="", **env_extra):
+    """The command, environment and folder of a sweep whose suite, cells and clusters are stubs that log each call.
+    `env_file` is the text of its agentic/.env."""
     root = tmp_path / "repo"
     (root / "agentic").mkdir(parents=True)   # tmp_path may be a fresh subdirectory
     (root / "bin").mkdir()
     (root / "suite.py").write_text(suite)
+    (root / "agentic" / ".env").write_text(env_file)
     scripts = {root / "cell.sh": _STUB_CELL, **{root / "bin" / n: _STUB_CLUSTER.format(name=n) for n in ("up.sh", "down.sh")}}
     for path, text in scripts.items():
         path.write_text(text)

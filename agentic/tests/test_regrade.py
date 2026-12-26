@@ -60,6 +60,9 @@ def test_the_regrade_command_takes_a_folder_of_runs_and_fails_only_when_strict(t
     for flags, rc in ([], 0), (["--strict"], 1):
         assert main(["regrade", str(tmp_path), *flags]) == rc
         assert "1 bundles re-graded" in capsys.readouterr().out
+    with pytest.raises(SystemExit) as refused:   # a shortened option is refused, as by the other commands
+        main(["regrade", str(tmp_path), "--stri"])
+    assert refused.value.code == 2 and "unrecognized arguments: --stri" in capsys.readouterr().err
 
 
 def test_regrade_honours_recorded_benchmark_mode(tmp_path, capsys, monkeypatch):

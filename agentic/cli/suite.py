@@ -29,6 +29,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from agentic.cli import ALCF_MODEL, BUILD_RETRY_WAITS_S, OWN_CODE, REPO, RUNS, say
+from agentic.cli.cell import build_argv
 from agentic.harness import spec
 from agentic.harness.infra import INFRA_RC
 from agentic.harness.world import targets
@@ -58,13 +59,16 @@ CELL_STOP_GRACE_S = 150.0
 
 RATE_LIMITED_RC = 3   # the cell met the session or rate limit: no further cell starts
 NOT_RUN_RC = 2        # the cell never ran: SKIPPED (its operator cannot drive it), or SETUP FAILED
+NOT_STARTED_RC = 2    # the suite's own: no cell ran (the cluster did not boot, the image did not build, nothing fits here)
 
 # The only HPCB_* variables of the shell that reach a cell. Any other would change every cell unseen: a leftover
 # HPCB_NO_SKILL ablated a baseline, and HPCB_EFFORT relabelled a whole matrix (2026-09-05). HPCB_OPERATOR and HPCB_ALCF_*
 # are choices for the whole suite, so comparing two operators or two models takes two suites.
 _KEPT_PREFIXES = ("HPCB_TEST_", "HPCB_POOL_", "HPCB_NODE_", "HPCB_FAKE_", "HPCB_TARGET", "HPCB_OPERATOR", "HPCB_ALCF",
                   "HPCB_BENCHMARK",     # HPCB_BENCHMARK_MODE: the operator-preference graders only report
-                  "HPCB_JAIL_IMAGE")    # a side run's own image tag
+                  "HPCB_JAIL_IMAGE",    # a side run's own image tag
+                  "HPCB_JAIL_CODE",     # `mount`: this checkout's code over that image
+                  "HPCB_CLI_TURN_TIMEOUT_S")   # how long a free operator's turn may take
 
 
 def dotenv() -> dict[str, str]:
@@ -76,6 +80,11 @@ def dotenv() -> dict[str, str]:
         if is_setting and not line.startswith("#"):
             found.setdefault(name, value)
     return found
+
+
+def setting(name: str) -> str:
+    """A setting as a cell will read it: the shell's, else agentic/.env's; "" when neither has it."""
+    return os.environ.get(name) or dotenv().get(name, "").strip()
 
 
 # ---- the matrix ----------------------------------------------------------------------------------------------------
@@ -143,9 +152,9 @@ def names(text: str) -> list[str]:
 
 def free_model() -> str | None:
     """The model a free operator's cells really run (HPCB_ALCF_MODEL: --models never reaches them); None for the others."""
-    if os.environ.get("HPCB_OPERATOR", "claude") not in CLI_OPERATORS:
+    if setting("HPCB_OPERATOR") not in CLI_OPERATORS:
         return None
-    return os.environ.get("HPCB_ALCF_MODEL") or dotenv().get("HPCB_ALCF_MODEL", "").strip() or ALCF_MODEL
+    return setting("HPCB_ALCF_MODEL") or ALCF_MODEL
 
 
 def short_model(model: str) -> str:
@@ -356,14 +365,13 @@ def export_previous_releases() -> str | None:
 async def build_image(waits: Sequence[float] = BUILD_RETRY_WAITS_S) -> str | None:
     """Build the jail image once for every cell; None when it built, else why not, in one line."""
     say("building the jail image once (parallel jobs reuse it)…")
+    argv = build_argv(setting("HPCB_JAIL_IMAGE") or "hpc-bridge-agentic", _git_describe(), setting("HPCB_CLAUDE_AGENT_SDK"))
     why = ""
     for attempt, wait in enumerate((0, *waits)):
         if wait:
             say(f"build failed ({why}); retrying in {wait}s (attempt {attempt + 1})")
             await asyncio.sleep(wait)
-        rc, _, err = await _output(
-            "docker", "build", "--provenance=false", "-t", os.environ.get("HPCB_JAIL_IMAGE") or "hpc-bridge-agentic",
-            "--build-arg", f"GIT_DESCRIBE={_git_describe()}", "-f", str(REPO / "agentic" / "Dockerfile"), str(REPO))
+        rc, _, err = await _output(*argv)
         if rc == 0:
             return None
         print(f"build FAILED:\n{err[-1500:]}", file=sys.stderr)
@@ -552,7 +560,7 @@ class Suite:
 def emergency_cleanup(inflight: Mapping[str, str], target: Target) -> None:
     """Clean up after the cells that did not end by themselves: stop and delete each one's own endpoint and cancel that
     endpoint's blocks, as its pool user. Never anything else of the user's, and never an exception."""
-    key = os.environ.get("HPCB_TEST_SSH_KEY", target.default_key)
+    key = setting("HPCB_TEST_SSH_KEY") or target.default_key
     for runid, user in inflight.items():
         name = f"{target.endpoint_prefix}-{runid}"
         say(f"🧹 cleanup {user}: endpoint {name} + its blocks (abandoned cell {runid})")
@@ -639,7 +647,7 @@ def report_not_run(jobs: Iterable[Job], why: str) -> None:
 # ---- the command line --------------------------------------------------------------------------------------------------
 
 async def run(args: argparse.Namespace) -> int:
-    """The whole suite; its exit code."""
+    """The whole suite; its exit code: 0 when every cell passed, 1 when not, NOT_STARTED_RC when none could run."""
     _stop_on_signals()
     target = targets.get(args.target)
     specs: dict[str, spec.ScenarioSpec] = {}
@@ -653,20 +661,20 @@ async def run(args: argparse.Namespace) -> int:
     jobs = plan(args, specs)
     if not jobs:   # no scenario that can run here, or a list of models that names none
         say("nothing to run on this target")
-        return 2
+        return NOT_STARTED_RC
     say(f"suite: {len(jobs)} jobs ({len(specs)} scenario × {_shape(args)}) | ≤{min(args.concurrency, len(POOL))} parallel | "
         f"{args.stagger}s stagger | target {_target_words(target)} ({target.ssh_host}, {target.nodes} nodes)")
 
     if target.name == "fake" and not args.no_cluster_up and not await fake_cluster_up(args.profile, reset=args.reset_cluster):
         print("fake cluster did not come up — see agentic/fakecluster/README.md", file=sys.stderr)
         report_not_run(jobs, "the fake cluster did not come up")
-        return 2
+        return NOT_STARTED_RC
     if not args.no_build:
         export_previous_releases()
         why = await build_image()
         if why:
             report_not_run(jobs, f"the jail image did not build ({why})")
-            return 2
+            return NOT_STARTED_RC
 
     suite = Suite(args, target, specs, jobs)
     suite.announce()

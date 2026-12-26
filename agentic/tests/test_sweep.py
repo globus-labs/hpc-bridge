@@ -11,6 +11,7 @@ import time
 import pytest
 
 from agentic.cli import suite, sweep
+from agentic.cli.cell import PER_CELL
 from agentic.cli.sweep import EXCLUDED, SCHEDULE
 from agentic.harness import spec
 from agentic.harness.checks import returning
@@ -185,9 +186,13 @@ def test_paid_only_runs_the_claude_operator_on_paid_cells_and_never_boots_a_prof
 
 
 def test_the_mep_profiles_need_a_contact_address(tmp_path):
-    r, calls, summary, _ = _sweep(tmp_path, "--profiles", "mep,pbs_mep", HPCB_MEP_EMAIL="")
+    needs = "mep,pbs_mep,stewards_pbs_mep"   # the last has scripted cells alone, and once booted without an address
+    assert needs.split(",") == [n for n, p in SCHEDULE.items() if p.needs_email] == [n for n in SCHEDULE if n.endswith("mep")]
+    r, calls, summary, _ = _sweep(tmp_path, "--profiles", needs, HPCB_MEP_EMAIL="")
     assert r.returncode == 0 and not calls
-    assert all(f"## {p} — SKIPPED (HPCB_MEP_EMAIL unset in agentic/.env)" in summary for p in ("mep", "pbs_mep"))
+    assert all(f"## {p} — SKIPPED (HPCB_MEP_EMAIL unset in agentic/.env)" in summary for p in needs.split(","))
+    _, calls, _, _ = _sweep(tmp_path / "with", "--profiles", "stewards_pbs_mep")
+    assert [c["argv"] for c in calls if c["tool"] == "cell"] == ["steward_end_drains_first", "steward_block_idles_out"]
 
 
 @pytest.mark.parametrize("args, why", [
@@ -196,6 +201,7 @@ def test_the_mep_profiles_need_a_contact_address(tmp_path):
     (("--operators", "pi,codex,pi"), "operator pi is listed twice"),
     (("--operators", ""), "--operators '' names nothing"),   # `--operators "$FREE"`, not set: never the paid default
     (("--operators", " , "), "--operators ' , ' names nothing"),
+    (("--models", ","), "--models ',' names nothing"),
     (("--paid",), "unrecognized arguments: --paid"),
 ])
 def test_a_command_line_it_cannot_run_is_refused_before_anything_starts(tmp_path, args, why):
@@ -229,6 +235,77 @@ def test_the_suites_and_cells_run_the_sweeps_own_code_whatever_shell_it_came_fro
     r, calls, _, _ = _sweep(tmp_path, "--profiles", "lmod", PYTHONPATH=f"{REPO}{os.pathsep}/another/checkout")
     assert r.returncode == 0, r.stdout + r.stderr
     assert [(c["tool"], c["code"]) for c in calls if "code" in c] == [("suite", str(REPO)), ("cell", str(REPO))]
+
+
+_ONE_CELLS_OWN = {"HPCB_NO_SKILL": "1", "HPCB_MODEL": "left-over", "HPCB_EFFORT": "low", "HPCB_PERSONA": "novice",
+                  "HPCB_RUNID": "r-old"}
+
+
+@pytest.mark.parametrize("where", ["shell", "env_file"])
+def test_what_belongs_to_one_cell_never_reaches_a_sweeps_cells(tmp_path, where):
+    # a leftover HPCB_NO_SKILL in agentic/.env withheld the skill from every cell the sweep starts itself, unseen
+    left = _ONE_CELLS_OWN if where == "shell" else {"env_file": "".join(f"{k}={v}\n" for k, v in _ONE_CELLS_OWN.items())}
+    r, calls, _, _ = _sweep(tmp_path, "--operators", "claude,pi", "--profiles", "default,slices", "--models", "m1", **left)
+    assert r.returncode == 0 and set(_ONE_CELLS_OWN) == PER_CELL, r.stdout + r.stderr
+    cells = [c for c in calls if c["tool"] == "cell"]
+    gate = [c for c in cells if c["argv"] == "spend_gate_enforced"]
+    assert [(c["operator"], c["no_skill"], c["model"]) for c in gate] == [("claude", "1", "m1"), ("pi", "1", "m1")]   # its own
+    rest = [c for c in cells if c not in gate]
+    assert len(rest) > 5 and not [c for c in rest if c["no_skill"] or c["model"]]
+    assert not [c for c in cells if c["others"]]
+
+
+def test_the_spend_gate_runs_once_for_each_model(tmp_path):
+    # `--models a,b` reached this cell as one model named "a,b"
+    r, calls, summary, root = _sweep(tmp_path, "--operators", "claude,pi", "--profiles", "default", "--models", "m1, org/m2")
+    gate = [(c["operator"], c["model"]) for c in calls if c["argv"] == "spend_gate_enforced"]
+    assert r.returncode == 0 and gate == [("claude", "m1"), ("claude", "org/m2"), ("pi", "m1")]   # pi runs HPCB_ALCF_MODEL
+    assert "    [claude] spend_gate_enforced org/m2 — RESULT: OK" in summary
+    assert len(list((root / "agentic" / "runs").glob("sweep-*-default-spend_gate-*.log"))) == 3
+    assert {_arg(c, "--models") for c in calls if c["tool"] == "suite"} == {"m1,org/m2"}
+
+
+def test_no_cell_runs_on_a_cluster_no_suite_could_start(tmp_path):
+    # the suite's own rows say why; what would have followed on its cluster is INFRA too, never run on what is not there
+    r, calls, summary, _ = _sweep(tmp_path, "--profiles", "default", STUB_NOT_STARTED="claude")
+    assert r.returncode == 0 and [c["tool"] for c in calls] == ["suite"], r.stdout + r.stderr
+    why = "RESULT: INFRA (no suite could start on default: see its log)"
+    assert f"    spend_gate_enforced — {why}" in summary and f"    default (script) — {why}" in summary
+    assert f"## totals — OK 0 · FAILED 0 · INFRA {len(SCHEDULE['default'].agent) + 2} " in summary
+    # another operator's suite boots it instead, from a reset cluster, and the scripted cells run on that one
+    _, calls, summary, _ = _sweep(tmp_path / "b", "--operators", "codex,pi", "--profiles", "default", STUB_NOT_STARTED="codex")
+    assert [(c["operator"], "--reset-cluster" in c["argv"]) for c in calls if c["tool"] == "suite"] == [("codex", True), ("pi", True)]
+    assert [c["operator"] for c in calls if c["argv"] == "spend_gate_enforced"] == ["pi"]
+    assert [c["argv"] for c in calls if c["operator"] == "script"] == list(SCHEDULE["default"].scripted)
+    assert f"    [codex] spend_gate_enforced — {why}" in summary
+
+
+def test_an_image_no_suite_built_is_built_by_the_next_scripted_cell(tmp_path):
+    _, calls, _, _ = _sweep(tmp_path, "--profiles", "default,slices", STUB_NOT_STARTED="claude")
+    assert [c["skip_build"] for c in calls if c["tool"] == "cell"] == ["", "1", "1"]
+
+
+def test_a_stop_that_finds_its_program_just_gone_is_no_error(monkeypatch):
+    # it ended, and was collected, between the look and the signal
+    class Gone:
+        pid = 1 << 30
+
+        def poll(self):
+            return None
+
+        def terminate(self):
+            raise ProcessLookupError
+
+    def gone(_pid, _signum):
+        raise ProcessLookupError
+
+    monkeypatch.setattr(sweep.os, "killpg", gone)
+    stopped = sweep.Sweep(models=["m"], operators=["pi"], tagged=False, only_paid=False)
+    stopped._child = Gone()
+    for whole_group in (True, False):
+        stopped._whole_group = whole_group
+        stopped.stop(signal.SIGTERM, None)
+    assert stopped._passed_on == 2
 
 
 def test_the_totals_count_setup_failed_and_crashed_rows(tmp_path):

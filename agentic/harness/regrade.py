@@ -317,7 +317,7 @@ def regrade(runs_dir: Path, *, strict: bool = False) -> int:
 
 
 def main(argv: list[str]) -> int:
-    parser = argparse.ArgumentParser(prog="python -m agentic regrade", description=__doc__,
+    parser = argparse.ArgumentParser(prog="python -m agentic regrade", allow_abbrev=False, description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("runs_dir", nargs="?", type=Path, default=SCENARIOS_DIR.parent / "runs",
                         help="the folder of stored bundles (default: agentic/runs)")
