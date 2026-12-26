@@ -204,12 +204,13 @@ async def _ensure_endpoint_up(
         rt = app.shapes.get(shape)
         if rt is not None and rt.spend_confirmed and (calls._agent_not_covered(app, shape, agent) is not None
                                                       or calls._standing_block(app, shape) != "cold"):
-            return _ask_beside_a_block(app, agent, rt, exc)   # …which would let go of a block that is up
-        st = await _ensure_endpoint_up(app, shape, partition, False, account, cores, memory_gb, gpus, nodes, whole_node,
-                                       recheck=recheck, workers=workers, env=env, say_env=say_env, agent=agent,
-                                       walltime=walltime)
-        st.notice = f"{_bigger_block_notice(exc.more, st.block)} {st.notice or ''}".strip()
-        return st
+            st = _ask_beside_a_block(app, agent, rt, exc)   # …which would let go of a block that is up
+        else:
+            st = await _ensure_endpoint_up(app, shape, partition, False, account, cores, memory_gb, gpus, nodes,
+                                           whole_node, recheck=recheck, workers=workers, env=env, say_env=say_env,
+                                           agent=agent, walltime=walltime)
+            st.notice = f"{_bigger_block_notice(exc.more, st.block)} {st.notice or ''}".strip()
+            return st
     except warmth.YesSpent as exc:   # the same call with no yes: the block as it is now, or the question about it
         rt = app.shapes.get(shape)
         kept = rt is not None and rt.spend_confirmed
@@ -236,12 +237,13 @@ async def _ensure_endpoint_up(
     if not st._nothing_set and warmth.WATCH.get() is None:   # (never from a wait's look: it sends nothing)
         envs.resume_pending(app)   # a pending env whose build was lost: sent again, as its answer promised (R2-S3)
     rt1 = app.shapes.get(shape)
-    if (confirm_spend and shape == DEFAULT_SHAPE and rt1 is not None and rt1.spend_confirmed
-            and (before is None or before != (rt1, True, rt1.block_epoch))):
-        rt1.confirmed_by = {agent.consent}     # a new yes: it covers the conversation it was given in
-        await envs.recheck(app, since=since)   # a block newly confirmed: the session's built env checked again (quiet)
-    elif confirm_spend and shape == DEFAULT_SHAPE and rt1 is not None and rt1.spend_confirmed:
-        rt1.confirmed_by.add(agent.consent)    # another conversation's own yes to the block already confirmed
+    if (confirm_spend and not st._nothing_set   # (a yes that was refused, or is asked about first, covers no block)
+            and shape == DEFAULT_SHAPE and rt1 is not None and rt1.spend_confirmed):
+        if before is None or before != (rt1, True, rt1.block_epoch):
+            rt1.confirmed_by = {agent.consent}     # a new yes: it covers the conversation it was given in
+            await envs.recheck(app, since=since)   # a block newly confirmed: the session's env checked again (quiet)
+        else:
+            rt1.confirmed_by.add(agent.consent)    # another conversation's own yes to the block already confirmed
     if st.status == "up" and shape == DEFAULT_SHAPE and st.measured is None:
         rt = app.shapes.get(shape)
         c = rt.last_canary if rt is not None else None
@@ -424,14 +426,14 @@ def _check_stated(app: AppCtx, agent: Agent, would: dict[str, Any], named: set[s
 def _ask_beside_a_block(app: AppCtx, agent: Agent, rt: ShapeRuntime, bigger: _BiggerBlock) -> EndpointStatus:
     """The question about a bigger block while a confirmed one stands, this conversation's or another's: that one is
     left as it is, so nothing of this call is set. Work on it holds off any other block: that is the answer then."""
+    state = calls._standing_block(app, DEFAULT_SHAPE)
     held = warmth.switch_refusal(app, DEFAULT_SHAPE, rt, "the block")
     if held is not None:
         uec = rt.user_endpoint_config
         return calls._set_nothing(EndpointStatus(
-            status="up", block_state="warm", endpoint_id=app.state.endpoint_id, partition=uec.get("partition"),
-            account=uec.get("account"), notice=held))
+            status="up" if state == "warm" else "provisioning", block_state=state, endpoint_id=app.state.endpoint_id,
+            partition=uec.get("partition"), account=uec.get("account"), notice=held))
     envelope, budget = governance.budget_words(app, bigger.uec, agent.consent)
-    state = calls._standing_block(app, DEFAULT_SHAPE)
     stays = "" if state == "cold" else "The block that is up now stays as it is until the yes to these terms. "
     return calls._set_nothing(EndpointStatus(
         status="needs_confirmation", block_state=state,

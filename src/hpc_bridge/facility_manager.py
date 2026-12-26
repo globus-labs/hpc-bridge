@@ -238,7 +238,8 @@ class FacilityContext:
     batch_quoted: set[Any] = field(default_factory=set)
     # The terms of a block of this facility that an answer last stated to each conversation (`Agent.consent`), whichever
     # tool's (calls.note_stated): a yes to a bigger block than those starts nothing and is asked again
-    # (bring_up._checked_args). None stated: the yes and the terms it names may come in one call.
+    # (bring_up._checked_args). None stated: the yes and the terms it names may come in one call. Cleared by a re-bind
+    # or a teardown (`warmth._drop_all_shapes`); a stop keeps them, as it keeps `compute_choice`.
     stated_terms: dict[str, BlockTerms] = field(default_factory=dict)
     # Batch phase 1 (work_queue): this process's live part of each batch it admits for on this facility's block,
     # by id. Batch phase 3a (work_queue): the same of each campaign here — its pool's runner and the chunks it has

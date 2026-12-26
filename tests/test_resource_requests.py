@@ -5,6 +5,7 @@ switch handles it); a request the partition cannot give, or a facility endpoint'
 before anything is submitted, saying why; the block's job asks the scheduler for that size. On a facility endpoint only
 its own template's keys size a block."""
 import dataclasses
+import time
 
 import pytest
 
@@ -433,9 +434,12 @@ async def test_a_bigger_yes_leaves_the_block_that_is_up_until_the_user_has_seen_
     before, rt = dict(_compute(w.app)), w.app.shapes["compute"]
     # work on it holds off any other block, and that is said before the user is asked about one
     rt.inflight = 1
-    held = await call.ensure_endpoint_up(nodes=2, confirm_spend=True)
-    assert held.status == "up" and "can't change the block: a command is still running" in held.notice and not held.block
-    rt.inflight = 0
+    for state, status in (("provisioning", "provisioning"), ("warm", "up")):   # the block as it is: queued, then running
+        rt.block.warm_confirmed_at = time.monotonic() if state == "warm" else None
+        held = await call.ensure_endpoint_up(nodes=2, confirm_spend=True)
+        assert (held.status, held.block_state, held.block) == (status, state, None), held
+        assert "can't change the block: a command is still running" in held.notice
+    rt.inflight, rt.block.warm_confirmed_at = 0, None
     asked = await call.ensure_endpoint_up(nodes=2, confirm_spend=True)
     assert asked.status == "needs_confirmation" and asked.block.nodes == 2 and "2 nodes (was 1)" in asked.notice
     assert "The block that is up now stays as it is until the yes to these terms" in asked.notice
@@ -506,6 +510,41 @@ async def test_a_bigger_yes_beside_another_conversations_block_leaves_it_and_ask
     assert again.status == "provisioning" and same_block(again.block, asked.block) and again.block_job_id != first.block_job_id
 
 
+async def test_a_yes_that_set_nothing_covers_no_block_and_says_its_env_was_not_looked_at(tmp_path):
+    w = on_node(_app(), tmp_path)
+    one, other = (ToolCall(w.app, Agent(id=f"{root}-agent", root=root)) for root in ("one", "other"))
+    await one.ensure_endpoint_up(env={"activate": "export HPCB_TAG=one"}, confirm_spend=True)
+    session, rt = w.app.env_spec, w.app.shapes["compute"]
+    await other.ensure_endpoint_up()
+    # asked about a bigger block, held off by a command that runs, and refused outright
+    for inflight, size, status in ((0, {"nodes": 2}, "needs_confirmation"), (1, {"nodes": 3}, "provisioning"),
+                                   (0, {"cores": 999}, "provisioning")):
+        rt.inflight = inflight
+        st = await other.ensure_endpoint_up(**size, env={"activate": "export HPCB_TAG=other"}, confirm_spend=True)
+        assert st.status == status and "The env was not looked at: nothing in this call was set." in st.notice, st
+        assert w.app.env_spec == session is not None and st.env is not None and st.env.kind == "activate", st.env
+        assert st.block is None or st.block.env == st.env
+        assert rt.confirmed_by == {one.agent.consent}, size
+    rt.inflight = 0
+    assert (await other.run_shell("hostname")).phase == "needs_confirmation"
+    await other.ensure_endpoint_up(confirm_spend=True)   # …and their own yes to the block that is up does
+    assert rt.confirmed_by == {one.agent.consent, other.agent.consent} and len(submitted(w)) == 1
+
+
+async def test_a_new_binding_and_a_teardown_forget_the_stated_terms_and_a_stop_keeps_them(monkeypatch):
+    app, _res = await _mep_app(monkeypatch)
+    one, other = (ToolCall(app, Agent(id=f"{root}-agent", root=root)) for root in ("one", "other"))
+    await one.ensure_endpoint_up()
+    await one.ensure_endpoint_up(confirm_spend=True)
+    await one.stop_endpoint()
+    asked = await one.ensure_endpoint_up(walltime="04:00:00", confirm_spend=True)
+    assert asked.status == "needs_confirmation" and "a walltime of 04:00:00 (was 02:00:00)" in asked.notice, asked
+    res = await other.connect_facility("globus1", route="facility")
+    assert app.stated_terms == {other.agent.consent: res.block} and res.block is not None   # the new binding's alone
+    await other.teardown_endpoint()
+    assert app.stated_terms == {}
+
+
 async def test_another_conversations_bigger_block_counts_as_stated_once_a_command_was_answered_with_it(tmp_path):
     w = on_node(_app(), tmp_path)
     one, other = (ToolCall(w.app, Agent(id=f"{root}-agent", root=root)) for root in ("one", "other"))
@@ -552,6 +591,8 @@ def _terms(**kw) -> BlockTerms:
     ({"max_charge": 4.0, "charge_unit": "billing units"}, {"max_charge": 4.0, "charge_unit": "SU"}, set(), []),
     ({"max_charge": 4.0, "charge_unit": "SU"}, {"queue": "gpu", "max_charge": None}, set(),
      ["a cost that is not known (was up to 4 SU)"]),
+    ({}, {"queue": "gpu", "max_charge": 4.0, "charge_unit": "SU"}, set(), ["up to 4 SU (was not known)"]),
+    ({}, {"max_charge": 4.0, "charge_unit": "SU"}, set(), []),   # the same queue's price, read since
     ({"walltime": "1:00:00"}, {}, {"walltime"}, []),   # one length, spelt twice
 ])
 def test_what_makes_a_block_bigger_than_the_stated_one(stated, now, named, said):

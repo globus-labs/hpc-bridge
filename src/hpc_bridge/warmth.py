@@ -934,6 +934,7 @@ def _drop_all_shapes(app: AppCtx, *, bank: bool) -> float:
     app.leaving.clear()   # the ledger's rows still name their jobs, for a stop or the next binding (`earlier`)
     app.compute_choice.clear()  # chosen for this binding: a stop keeps them, a new binding or a teardown does not
     app.batch_quoted.clear()  # so are the derived blocks its answers quoted (review round 3: a yes after a re-bind)
+    app.stated_terms.clear()  # …and the terms they stated (connect_facility's own answer states the new binding's)
     key = facility_key(app)   # and a fresh proposal owed here (bring_up._ensure_endpoint_up): this binding's
     app.session.ask_again_on = {who: owed for who, owed in app.ask_again_on.items() if owed != key}
     # the session's env and what is known of its builds are the binding's too (block environments); a build still out

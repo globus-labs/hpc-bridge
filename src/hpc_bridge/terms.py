@@ -496,6 +496,8 @@ def beyond(now: BlockTerms, stated: BlockTerms, asked: Collection[str]) -> list[
                 out.append(f"a cost that is not known (was up to {was})")
         elif now.max_charge > stated.max_charge + 1e-9 if same_unit else elsewhere:
             out.append(f"up to {resources.charge_fig(now.max_charge)} {now.charge_unit} (was {was})")
+    elif elsewhere and now.max_charge is not None:
+        out.append(f"up to {resources.charge_fig(now.max_charge)} {now.charge_unit} (was not known)")
     return out
 
 
