@@ -144,8 +144,14 @@ def plan(args: argparse.Namespace, scenarios: Iterable[str]) -> list[Job]:
     ablations = [None if a in ("", "none") else a for a in args.ablations.split(",")]
     efforts: list[str | None] = [*names(args.efforts)] or [None]
     personas: list[str | None] = [*names(args.personas)] or [None]
-    return [Job(s, m, e, p, a) for s in scenarios for m in names(args.models) for e in efforts for p in personas
+    return [Job(s, m, e, p, a) for s in scenarios for m in models(args) for e in efforts for p in personas
             for a in ablations for _ in range(args.repeat)]
+
+
+def models(args: argparse.Namespace) -> list[str]:
+    """The models the cells run: those --models names, or the one of an operator that brings its own."""
+    own = own_model()
+    return names(args.models) if own is None else [own]
 
 
 def names(text: str) -> list[str]:
@@ -728,7 +734,7 @@ async def run(args: argparse.Namespace) -> int:
 
 
 def _shape(args: argparse.Namespace) -> str:
-    return (f"{len(names(args.models))} model × {len(names(args.efforts)) or 1} effort × {len(names(args.personas)) or 1} persona × "
+    return (f"{len(models(args))} model × {len(names(args.efforts)) or 1} effort × {len(names(args.personas)) or 1} persona × "
             f"{len(args.ablations.split(','))} ablation × {args.repeat}")
 
 

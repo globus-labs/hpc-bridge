@@ -280,15 +280,16 @@ def sign_in(operator: str, env: MutableMapping[str, str]) -> tuple[str, ...]:
 def sign_in_to_gemini(env: MutableMapping[str, str]) -> tuple[str, ...]:
     """The options for agy: the API key, or with AGY_ADC_AUTH=true (its own switch) a Google credentials file, read-only."""
     if env.get("AGY_ADC_AUTH") == "true":
-        file = env.get("GOOGLE_APPLICATION_CREDENTIALS", "")
-        if Path(file).is_file():
-            if Path(file).resolve().is_relative_to(REPO):   # the image is built from the whole checkout
+        file = Path(env.get("GOOGLE_APPLICATION_CREDENTIALS", "")).resolve()   # what is checked is what is mounted
+        if file.is_file():
+            if file.is_relative_to(REPO):   # the image is built from the whole checkout
                 refuse("RESULT: SETUP FAILED — GOOGLE_APPLICATION_CREDENTIALS names a file in the checkout, which would be "
                        "copied into the image: keep it outside", 2)
             project = [name for name in ("GOOGLE_CLOUD_QUOTA_PROJECT", "GOOGLE_CLOUD_LOCATION") if env.get(name)]
             return ("-e", "AGY_ADC_AUTH=true", "-e", f"GOOGLE_APPLICATION_CREDENTIALS={GOOGLE_CREDENTIALS}",
-                    "-v", f"{Path(file).absolute()}:{GOOGLE_CREDENTIALS}:ro", *_by_name(project))
-    elif env.get("GEMINI_API_KEY"):
+                    "-v", f"{file}:{GOOGLE_CREDENTIALS}:ro", *_by_name(project))
+    elif key := env.get("GEMINI_API_KEY", "").strip():
+        env["GEMINI_API_KEY"] = key   # without the line end it was pasted with
         return ("-e", "GEMINI_API_KEY")
     refuse("RESULT: SETUP FAILED — agy has no Gemini login: set GEMINI_API_KEY, or AGY_ADC_AUTH=true with "
            "GOOGLE_APPLICATION_CREDENTIALS naming a Google credentials file", 2)

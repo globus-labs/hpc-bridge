@@ -184,12 +184,18 @@ def test_an_endpoint_that_stays_down_is_given_up_within_a_bound(ask, reply, reas
 def test_retry_after_is_honoured_inside_the_bound(ask):
     waits = []
     fake = ask([(429, "", {"Retry-After": "40"}), (503, "", {"Retry-After": "1"}),
-                (503, "", {"Retry-After": "Fri, 25 Dec 2026 12:00:00 GMT"}), (429, "", {"Retry-After": "86400"}), (429, "")])
-    with pytest.raises(a.InferenceDown, match="HTTP 429"):
+                (503, "", {"Retry-After": "Fri, 25 Dec 2026 12:00:00 GMT"}), completion("ready")])
+    assert a.chat(ASK, sleep=waits.append).content == "ready"
+    assert waits == [40, 5, 10] and len(fake.requests) == 4
+
+
+def test_a_retry_after_past_the_bound_ends_it_at_once(ask):
+    """Asked again before then, the endpoint would only refuse again."""
+    waits = []
+    fake = ask([COLD, (429, "", {"Retry-After": "86400"}), completion("never asked for")])
+    with pytest.raises(a.InferenceDown, match=r"^HTTP 429, to be asked again in 86400 s \(asked 2 times over \d+ s\)$") as down:
         a.chat(ASK, sleep=waits.append)
-    assert waits[:3] == [40, 5, 10]
-    assert 0 < waits[3] <= a.GIVE_UP_AFTER_S - 55 and sum(waits) <= a.GIVE_UP_AFTER_S   # a day is not waited out
-    assert len(fake.requests) == 5
+    assert waits == [a.RETRY_WAITS_S[0]] and len(fake.requests) == 2 and infra.signature(down.value.reason)
 
 
 def test_tries_that_got_no_answer_count_towards_the_bound(ask, monkeypatch):
@@ -214,6 +220,17 @@ def test_an_endpoint_that_does_not_answer_in_time_or_is_not_there_is_down(ask, m
     with pytest.raises(a.InferenceDown, match=r"unreachable: .*refused") as unreachable:
         a.chat(ASK, endpoint=a.Endpoint(gone.base_url, "org/model", BEARER))
     assert infra.signature(unreachable.value.reason + " (asked 7 times over 417 s)")   # 417 s is no HTTP status
+
+
+def test_why_the_endpoint_is_not_reached_is_told_without_the_bearer(ask, monkeypatch):
+    ask([])
+    monkeypatch.setattr(a, "RETRY_WAITS_S", ())
+
+    def refuse(req, timeout_s):
+        raise a.urllib.error.URLError(f"the proxy turned away {req.get_header('Authorization')}")
+    monkeypatch.setattr(a.alcf_probe, "_open", refuse)
+    with pytest.raises(a.InferenceDown, match=r"^unreachable: the proxy turned away Bearer <redacted>$"):
+        a.chat(ASK, endpoint=a.Endpoint(BASE, "org/model", BEARER))
 
 
 def test_a_question_that_nobody_waits_for_holds_nothing_up_and_is_not_asked_again(ask, monkeypatch):

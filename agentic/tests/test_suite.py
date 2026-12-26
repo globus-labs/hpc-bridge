@@ -49,6 +49,18 @@ def test_the_matrix_is_every_combination_and_an_option_left_out_is_one_unset_val
     assert suite.plan(_args(), ["a"]) == [Job("a", suite.DEFAULT_MODEL)]
 
 
+@pytest.mark.parametrize("operator, own", [("agy", "gemini-x"), ("alcf", "org/open"), ("codex", "org/open")])
+def test_an_operator_with_a_model_of_its_own_has_one_cell_however_many_models_are_named(monkeypatch, operator, own):
+    """--models never reaches it, so each further model would be the same cell again: for agy, billed again."""
+    for name, value in (("HPCB_OPERATOR", operator), ("HPCB_GEMINI_MODEL", "gemini-x"), ("HPCB_ALCF_MODEL", "org/open")):
+        monkeypatch.setenv(name, value)
+    args = _args("--models", "m1,m2", "--efforts", "low,high")
+    assert suite.plan(args, ["a"]) == [Job("a", own, "low"), Job("a", own, "high")]
+    assert suite._shape(args).startswith("1 model × 2 effort × ")
+    monkeypatch.setenv("HPCB_OPERATOR", "claude")
+    assert len(suite.plan(args, ["a"])) == 4 and suite._shape(args).startswith("2 model × 2 effort × ")
+
+
 def test_a_cli_operators_cell_labels_name_its_real_model(monkeypatch, tmp_path):
     # --models never reaches a free operator: its cells run HPCB_ALCF_MODEL, and a free sweep's rows once said `opus`
     monkeypatch.setenv("HPCB_OPERATOR", "codex")

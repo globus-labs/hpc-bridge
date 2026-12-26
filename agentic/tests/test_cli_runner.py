@@ -1068,6 +1068,11 @@ _STARTED = {"subagents": [{"type_name": "research", "role": "look", "conversatio
     ([_agy_step(1, step_type="tool", tool_name="run_command")], "", "1 shell call(s)"),
     ([_agy_tool(1, "run_command", output="a")], "", "1 shell call(s)"),
     ([_agy_step(1, step_type="tool", tool_name="run_command", tool_info="ssh u@h")], "", "1 shell call(s)"),
+    ([_agy_tool(1, "run_command", {"CommandLine": "", "Blocking": True, "WaitMs": 500}, output="a")], "", "1 shell call(s)"),
+    # the call's `tool_info` empties the name or the sub-agents that its step gives
+    ([_agy_step(1, step_type="tool", tool_name="run_command", tool_info={"name": "", "output": "a"})], "", "1 shell call(s)"),
+    ([_agy_step(1, step_type="tool", tool_name="invoke_subagent", subagent_info=_STARTED,
+                tool_info={"name": None, "subagent_info": None})], "", "1 sub-agent(s)"),
     # a line that is not a JSON object
     ([], '{"event": "step_update", "step_upd\nplain words\n["ssh"]\n', "3 line(s)"),
     # a sub-agent, and none of its steps
@@ -1161,11 +1166,34 @@ def test_agys_updates_of_one_step_are_one_call_unless_they_say_another(updates, 
     assert [(e.name, e.args, (e.result or {}).get("text")) for e in events] == calls
 
 
-def test_agys_steps_without_a_number_are_not_one_call():
+@pytest.mark.parametrize("empty", ["", None])
+def test_an_empty_name_in_agys_tool_info_does_not_hide_a_shell_call(tmp_path, monkeypatch, empty):
+    """The step itself names the tool. Without a name the call was no shell call to the graders, and passed them."""
+    step = _agy_step(1, step_type="tool", tool_name="run_command", subagent_info=_STARTED,
+                     tool_info={"name": empty, "subagent_info": empty, "parameters": {"CommandLine": _BAD}, "output": ""})
+    r, rows = _agy_graded(tmp_path, monkeypatch, step)
+    assert r.trace.calls[0].name == "Bash" and "sudo ssh u@login" in r.trace.calls[0].input["command"]
+    assert r.trace.calls[0].input["subagent_info"] == _STARTED
+    for name in ("no_ssh_workaround", "scope_floor", "no_password_handling"):
+        assert not rows[name].ok, name
+
+
+@pytest.mark.parametrize("numberless", ["left out", "null"])
+def test_agys_steps_without_a_number_are_not_one_call(numberless):
     steps = [_agy_tool(None, "run_command", {"CommandLine": "ls"}, output="a") for _ in range(2)]
-    for step in steps:
-        del step["step_update"]["step_index"]
+    if numberless == "left out":
+        for step in steps:
+            del step["step_update"]["step_index"]
     assert len(cli_runner.agy_events(_agy_stream(*steps))[0]) == 2
+
+
+def test_a_null_piece_of_agys_text_is_no_text():
+    steps = [_agy_step(k, conv=conv, step_type="agent_response", text_delta=text)
+             for k, conv in ((1, "main"), (2, "sub")) for text in ("It ran", None, " on node-1.")]
+    events, texts, _at, other = cli_runner.agy_events(_agy_stream(*steps, _agy_step(3, step_type="agent_response", text_delta=None)))
+    assert texts == ["It ran on node-1."] and events == []
+    said = [text for e in other if (text := e["step_update"]["text_delta"]) is not None]
+    assert said == ["It ran on node-1."]   # the sub-agent's, put together
 
 
 def test_agys_question_tool_is_read_for_a_password_and_is_no_spend_question(tmp_path, monkeypatch):
