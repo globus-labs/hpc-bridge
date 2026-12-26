@@ -14,7 +14,10 @@ import re
 import sqlite3
 import subprocess
 import sys
+import time
+from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -550,6 +553,95 @@ def test_a_run_that_is_stopped_cancels_its_jobs_first(site):
     site.endpoint()
     site.teardown(budget_s=teardown.EXIT_TEARDOWN_BUDGET_S)
     assert site.did[0] == "scancel 4242"
+
+
+def test_a_job_that_will_not_go_leaves_the_endpoint_its_turn(site, monkeypatch):
+    """A stopped run waits for its jobs out of one budget, and removes its endpoint out of another."""
+    site.go()
+    site.record((ROW, "4242", "running", "pool_block"))
+    site.queued(f"4242 R hpcb-{ROW}")
+    site.endpoint()
+    (site.home / "stuck").touch()
+    clock = SimpleNamespace(now=0.0)
+    clock.monotonic, clock.sleep = lambda: clock.now, lambda s: setattr(clock, "now", clock.now + s)
+    monkeypatch.setattr(teardown, "time", clock)
+    monkeypatch.setattr(facility_teardown, "time", clock)
+    monkeypatch.setattr(facility_teardown, "ENDING_POLL_S", 5.0)
+    run_ssh = setup.ssh_run
+
+    def slow(command, *, timeout, host=None):         # each command takes its time, and the logs as long as they may
+        clock.now += min(timeout, 90 if "endpoint.log" in command else 1)
+        return run_ssh(command, timeout=timeout, host=host)
+
+    monkeypatch.setattr(setup, "ssh_run", slow)
+    _logs, (left, _unseen) = site.teardown(budget_s=teardown.EXIT_TEARDOWN_BUDGET_S)
+    assert left == ["job 4242 (R)"] and clock.now <= 2 * teardown.EXIT_TEARDOWN_BUDGET_S
+    assert f"gce stop {NAME}" in site.did and f"gce delete {NAME}" in " ".join(site.did) and site.deregistered
+
+
+# ---- the server is gone before the teardown ----------------------------------------------------------------------------
+
+def _until(what: Callable[[], Any]) -> None:
+    end = time.monotonic() + 30
+    while not what():
+        assert time.monotonic() < end
+        time.sleep(0.05)
+
+
+def test_a_server_that_outlived_its_operator_ends_before_the_first_cancel(server, site, monkeypatch, capsys):
+    """On macOS it is nobody's child once the operator's CLI is dead, and it could submit another job."""
+    run = real_facility.RUN
+    site.record((ROW, "4242", "running", "pool_block"))
+    site.queued(f"4242 R hpcb-{ROW}")
+    seen, run_ssh = [], setup.ssh_run
+
+    def watched(command, **options):
+        seen.append('"exit"' in run.guard_log.read_text())
+        return run_ssh(command, **options)
+
+    monkeypatch.setattr(setup, "ssh_run", watched)
+    guard = subprocess.Popen(real_facility.server_argv(run), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             start_new_session=True)
+    try:
+        _until(server.with_name("given.json").exists)
+        _logs, probe = site.teardown()
+        assert seen and all(seen) and "qdel 4242" in site.did and probe == ([], [])
+        assert f"the server ended, with its spend guard (pid {guard.pid})" in capsys.readouterr().err
+    finally:
+        guard.kill()
+        guard.wait()
+
+
+def test_a_guard_whose_end_is_not_on_record_is_never_guessed_at(site, monkeypatch, capsys):
+    """Its server may live on, so the jobs are looked at once more; and its number may be another program's by now."""
+    run = site.go()
+    remove = facility_teardown._remove_endpoint
+    other = subprocess.Popen(["sleep", "60"])
+
+    def meanwhile(*args):
+        site.record((ROW, "4242", "running", "pool_block"))
+        site.queued(f"4242 R hpcb-{ROW}")
+        return remove(*args)
+
+    monkeypatch.setattr(facility_teardown, "_remove_endpoint", meanwhile)
+    try:
+        run.guard_log.write_text(f'{{"event": "start", "pid": 1}}\n{{"event": "exit", "pid": 1}}\n'
+                                 f'{{"event": "start", "pid": {other.pid}}}\n')
+        _logs, probe = site.teardown()
+        assert other.poll() is None
+    finally:
+        other.kill()
+        other.wait()
+    assert "scancel 4242" in site.did
+    row, _counts = teardown.no_manager_after_teardown(ScenarioSpec(name="x"), probe)
+    assert not row.ok and f"spend guard (pid {other.pid}) ended without saying so" in row.detail
+    assert "may still run" in capsys.readouterr().err
+
+
+def test_a_guards_log_that_cannot_be_read_says_nothing_of_the_server(site, capsys):
+    site.go().guard_log.write_text("half a li")
+    _logs, (_left, unseen) = site.teardown()
+    assert "spend-guard.jsonl could not be read" in unseen[0] and "may still run" in capsys.readouterr().err
 
 
 def test_on_a_facility_route_the_teardown_uses_no_ssh_and_says_what_may_bill(site, capsys):

@@ -63,7 +63,8 @@ def stop_operator(where: str, *, budget_s: float = EXIT_STOP_OPERATOR_S) -> list
     """Stop the operator's whole process tree — the agent CLI and the hpc-bridge MCP server under it,
     orphans included (run.py is their subreaper on Linux) — and WAIT for it, before the teardown. Returns the pids
     still running afterwards. Why: an operator that outlived a cancelled run made a tool call after the teardown and
-    re-provisioned the endpoint it had just removed."""
+    re-provisioned the endpoint it had just removed. On macOS there is no subreaper, so a server whose CLI is dead is
+    not found here: on a real facility `facility_teardown` ends it, through its spend guard."""
     try:
         found, left = stop_tree(grace_s=max(1.0, budget_s - 3.0), kill_s=3.0)
     except Exception as exc:  # noqa: BLE001 - never let this block the teardown
@@ -71,7 +72,7 @@ def stop_operator(where: str, *, budget_s: float = EXIT_STOP_OPERATOR_S) -> list
               flush=True)
         return []
     print(f"{where}: " + (f"stopped {len(found)} operator process(es) before the teardown (pids {found})"
-                          if found else "no operator process left before the teardown")
+                          if found else "no operator process found under this one before the teardown")
           + (f"; STILL RUNNING: {left}" if left else ""), file=sys.stderr, flush=True)
     return left
 
@@ -151,7 +152,7 @@ def teardown(scen: ScenarioSpec, res: RunResult | None = None, *,
     On a real facility nothing below runs: `facility_teardown` does what is right there, KEEP or not."""
     if (run := real_facility.RUN) is not None:
         from agentic.harness.world import facility_teardown  # here: it uses this module
-        return facility_teardown.tear_down(run, _Budget(budget_s))
+        return facility_teardown.tear_down(run, budget_s)
     if scen.teardown != "delete":
         print("teardown: KEEP — leaving endpoint(s) + jobs for the chain", file=sys.stderr, flush=True)
         return "", None

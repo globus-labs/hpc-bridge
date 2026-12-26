@@ -76,6 +76,21 @@ def descendants(root: int | None = None) -> list[int]:
     return out
 
 
+def command_line(pid: int) -> str:
+    """The command that `pid` runs now, "" when it runs none or when `ps` cannot say."""
+    if os.path.isdir("/proc/self"):
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as fh:
+                return fh.read().replace(b"\0", b" ").decode(errors="replace").strip()
+        except OSError:
+            return ""
+    try:
+        return subprocess.run(["ps", "-ww", "-o", "command=", "-p", str(pid)], capture_output=True, text=True,
+                              errors="replace", timeout=20, check=False).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
 def _gone(pid: int) -> bool:
     """Reap `pid` if it is our child; True once it no longer runs (exited, or a zombie someone else will reap)."""
     with contextlib.suppress(ChildProcessError, OSError):

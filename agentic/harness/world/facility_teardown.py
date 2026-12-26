@@ -5,18 +5,24 @@ id, or the full name, that hpc-bridge's record of this run has for it; the endpo
 name, which carries the run's id; and no command here acts on all of a user's jobs, processes or files. The Globus login
 on the login node is left alone.
 
+hpc-bridge's server is ended first, on this machine: one that still runs could submit another job.
+
 What cannot be read is never guessed at: without the record nothing is cancelled, and the output says what may be left
 and how to look. On a facility's own endpoint there is no ssh and nothing of the run's to remove.
 """
 from __future__ import annotations
 
+import contextlib
 import json
+import os
+import signal
 import sys
 import time
 from typing import Any
 
 from agentic.harness.checks import own_jobs
 from agentic.harness.checks.invariants import Result, skipped
+from agentic.harness.operators.proctree import command_line
 from agentic.harness.world import postchecks, real_facility, setup, teardown
 from agentic.harness.world.cluster_ops import (
     cancel_named_cmd,
@@ -34,20 +40,29 @@ Probe = tuple[list[str], list[str]]   # what is still there, and what could not 
 
 ENDING_WAIT_S = 60.0   # a cancelled job gets this long to leave the queue
 ENDING_POLL_S = 5.0
+SERVER_END_S = 15.0    # a spend guard ends its server within about 2 s of the signal, and later under load
+LOOK_S = 15            # what a stopped run gives a look at the endpoint, so that its stop and delete have their turn
 
 
 def _say(text: str) -> None:
     print(f"teardown: {text}", file=sys.stderr, flush=True)
 
 
-def tear_down(run: real_facility.FacilityRun, budget: teardown._Budget) -> tuple[str, Probe | None]:
-    """Cancel the run's jobs, then stop and delete its endpoint. Returns (the endpoint's logs, what is left)."""
+def tear_down(run: real_facility.FacilityRun, budget_s: float | None) -> tuple[str, Probe | None]:
+    """End the run's server, cancel its jobs, then stop and delete its endpoint. Returns (the endpoint's logs, what is
+    left). `budget_s` is what a stopped run gives to the jobs, and as much again to the endpoint: here nothing kills it
+    after two minutes, as `docker stop` does, and a job that will not go must not cost the endpoint its turn."""
+    server = _end_server(run)
     if run.ssh_host is None:
         _say(f"nothing to remove: this run used {run.facility}'s own endpoint, over no ssh. A compute block that it still "
              "has ends at its idle release, and bills until then")
         return "", None
-    left, unverifiable = _cancel_jobs(run, budget)   # first: they are what costs money
-    logs, (processes, unseen) = _remove_endpoint(run, budget)
+    left, unverifiable = _cancel_jobs(run, teardown._Budget(budget_s))   # before the endpoint: they are what costs money
+    logs, (processes, unseen) = _remove_endpoint(run, teardown._Budget(budget_s))
+    if server:
+        _say("own jobs: looking once more, for one that the server submitted meanwhile")
+        left, unverifiable = _cancel_jobs(run, teardown._Budget(budget_s))
+        unverifiable = [server, *unverifiable]
     return logs, (left + processes, unverifiable + unseen)
 
 
@@ -62,6 +77,63 @@ def nothing_left(run: real_facility.FacilityRun, probe: Probe | None) -> tuple[R
     said = ([f"LEFT RUNNING: {' | '.join(left)[:300]}"] if left else []) + (
         [f"UNVERIFIABLE: {'; '.join(unverifiable)[:300]}"] if unverifiable else [])
     return Result(row, not said, "; ".join(said) or f"ok: no job of this run and no process of {run.endpoint_name} left"), True
+
+
+# ---------------------------------------------------------------------------------------- the run's server, on this machine
+
+def _end_server(run: real_facility.FacilityRun) -> str:
+    """End hpc-bridge's server through its spend guard, and wait for it. Returns "", or why it may still run.
+
+    A guard writes `exit` once nothing of its server's process group is left, so that entry is the proof, and a guard that
+    was killed leaves none. On macOS neither is run.py's any more once the operator's own process is dead (`proctree`)."""
+    end = time.monotonic() + SERVER_END_S
+    signalled: list[int] = []
+    while True:
+        running = [pid for pid in _guards_without_an_end(run) or [] if _is_guard(pid, run)]
+        for pid in running:
+            if pid not in signalled:
+                signalled.append(pid)
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    os.kill(pid, signal.SIGTERM)
+        if not running or time.monotonic() >= end:
+            break
+        time.sleep(0.1)
+    unended = _guards_without_an_end(run)   # read again: the last entry comes just before a guard's own end
+    if unended is None:
+        why = f"{run.guard_log} could not be read"
+    elif unended:
+        why = "; ".join(f"its spend guard (pid {pid}) " + ("did not end" if pid in running else "ended without saying so")
+                        for pid in unended)
+    else:
+        if signalled:
+            _say(f"the server ended, with its spend guard (pid {', '.join(map(str, signalled))})")
+        return ""
+    why = f"hpc-bridge's server may still run on this machine: {why}"
+    _say(why)
+    return why
+
+
+def _guards_without_an_end(run: real_facility.FacilityRun) -> list[int] | None:
+    """The run's guards whose log has a start and no end, by pid, or None when it cannot be read."""
+    if not run.guard_log.exists():   # no server was started
+        return []
+    pids: list[int] = []
+    try:
+        for line in run.guard_log.read_text(encoding="utf-8").splitlines():
+            entry = json.loads(line)
+            if entry["event"] == "start":
+                pids.append(int(entry["pid"]))
+            elif entry["event"] == "exit":
+                pids.remove(int(entry["pid"]))
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return pids
+
+
+def _is_guard(pid: int, run: real_facility.FacilityRun) -> bool:
+    """Whether `pid` is this run's guard now. The number of one that ended may be another program's."""
+    command = command_line(pid)
+    return "agentic.harness.world.spend_guard" in command and str(run.guard_log) in command
 
 
 # ------------------------------------------------------------------------------------------------------ the run's jobs
@@ -122,7 +194,7 @@ def _listed(run: real_facility.FacilityRun, ids: dict[str, Any], names: list[str
 def _wait_until_gone(run: real_facility.FacilityRun, ids: dict[str, Any], names: list[str],
                      budget: teardown._Budget) -> list[str] | None:
     """The run's jobs that are neither gone nor ending after ENDING_WAIT_S, or None when the queue cannot be read."""
-    end = time.monotonic() + min(ENDING_WAIT_S, budget.left())
+    end = time.monotonic() + min(ENDING_WAIT_S, budget.left() - 2 * ENDING_POLL_S)   # the last look needs its time too
     while True:
         listed = _listed(run, ids, names, budget)
         left = None if listed is None else [f"job {job} ({state})" for job, state in listed
@@ -140,10 +212,11 @@ def _remove_endpoint(run: real_facility.FacilityRun, budget: teardown._Budget) -
     pin = str(record.get("login_host") or "") or None
     nodes = [None, pin] if pin else [None]   # where ssh lands, and the login node hpc-bridge kept for the endpoint
 
-    _rc, out = _ssh(endpoint_uuid_cmd(name), 30, budget)
+    _rc, out = _ssh(endpoint_uuid_cmd(name), LOOK_S if budget.bounded else 30, budget)
     found = [postchecks.UUID_RE.search(out), postchecks.UUID_RE.fullmatch(str(record.get("endpoint_id") or ""))]
     eids = sorted({m.group(0) for m in found if m})   # the run's own endpoint's, never a facility's
-    _rc, logs = _ssh(capture_logs_cmd(name, eids, jobs=teardown._own_block_scripts()), 90, budget)
+    _rc, logs = _ssh(capture_logs_cmd(name, eids, jobs=teardown._own_block_scripts()), LOOK_S if budget.bounded else 90,
+                     budget)
 
     unseen: list[str] = []
     seen: set[str] = set()
