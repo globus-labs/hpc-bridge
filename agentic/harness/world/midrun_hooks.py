@@ -151,8 +151,9 @@ def _module_names(path: Path) -> tuple[dict[str, ast.expr], dict[str, tuple[Path
                     assigned[t.id] = node.value
         elif isinstance(node, ast.ImportFrom):
             src = _package_module(path, node.module, node.level)
-            for alias in node.names if src is not None else ():
-                imported[alias.asname or alias.name] = (src, alias.name)
+            if src is not None:
+                for alias in node.names:
+                    imported[alias.asname or alias.name] = (src, alias.name)
     return assigned, imported
 
 
@@ -495,6 +496,9 @@ def fired_record(hook: dict, outcome: dict | None) -> dict:
            "call_index": hook.get("call_index")}
     rec["on_tool" if is_during(hook) else "after_tool"] = trigger_tool(hook)
     return {**rec, **(outcome or {})}
+
+
+HookRunner = Callable[[dict], Awaitable[dict | None]]   # run.py's `_run_hook`: a hook's action, and its outcome
 
 
 class HookWatcher:

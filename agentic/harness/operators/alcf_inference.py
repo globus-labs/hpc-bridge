@@ -39,7 +39,8 @@ def access_token() -> str:
     the one-time `authenticate` first, so this is non-interactive at run time."""
     from agentic.harness.operators import inference_auth_token  # vendored
 
-    return inference_auth_token.get_access_token()
+    token: str = inference_auth_token.get_access_token()  # type: ignore[no-untyped-call]
+    return token
 
 
 def base_url() -> str:
@@ -104,7 +105,8 @@ def _main(argv: list[str]) -> int:
         return 0
     if action == "expires":
         from agentic.harness.operators import inference_auth_token
-        print(f"{inference_auth_token.get_time_until_token_expiration('seconds')} s until the access token expires")
+        left = inference_auth_token.get_time_until_token_expiration("seconds")  # type: ignore[no-untyped-call]
+        print(f"{left} s until the access token expires")
         return 0
     print(f"usage: alcf_inference.py [probe|expires]  (got {action!r})", file=sys.stderr)
     return 2

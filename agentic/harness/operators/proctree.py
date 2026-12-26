@@ -27,9 +27,10 @@ def become_subreaper() -> bool:
         import ctypes
 
         libc = ctypes.CDLL(None, use_errno=True)
-        return libc.prctl(36, 1, 0, 0, 0) == 0
+        took: bool = libc.prctl(36, 1, 0, 0, 0) == 0
     except Exception:  # noqa: BLE001 - best-effort: the reaper still finds the tree that kept its parents
         return False
+    return took
 
 
 def _ppid_map() -> dict[int, tuple[int, str]]:

@@ -83,11 +83,11 @@ def load_profile(name: str) -> dict:
     import importlib.util
 
     spec = importlib.util.spec_from_file_location("hpcb_profile", PROFILES_DIR.parent / "bin" / "profile.py")
+    assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
-    assert spec.loader is not None
     spec.loader.exec_module(mod)
     try:
-        man = mod.manifest(name)
+        man: dict = mod.manifest(name)
     except SystemExit as exc:
         raise SystemExit(f"targets: {exc}") from None
     # DERIVED capability `catalog`: a profile with a [catalog] cmd mounts its own catalog into the jail

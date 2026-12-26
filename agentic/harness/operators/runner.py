@@ -22,11 +22,12 @@ import json
 import os
 import sys
 import time
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from claude_agent_sdk import (  # type: ignore[import-not-found]
+from claude_agent_sdk import (
     ClaudeAgentOptions,
     ClaudeSDKClient,
     PermissionResultAllow,
@@ -39,7 +40,14 @@ from agentic.harness.operators.server_stderr import wrap
 from agentic.harness.operators.trace_adapter import build_trace, insert_interjections
 
 # HookWatcher lives in midrun_hooks.py (SDK-free, shared with cli_runner); `runner.HookWatcher` still names it
-from agentic.harness.world.midrun_hooks import HookWatcher, fired_record, hook_actions, hook_label, trigger_text
+from agentic.harness.world.midrun_hooks import (
+    HookRunner,
+    HookWatcher,
+    fired_record,
+    hook_actions,
+    hook_label,
+    trigger_text,
+)
 
 # Logical hpc-bridge tool names (see Modules/server.md). Registered under SDK key
 # "endpoint" -> the agent sees them as mcp__endpoint__<tool>.
@@ -85,15 +93,15 @@ class RunResult:
     trace: Trace
     final: Any            # the SDK ResultMessage (cost, is_error, session_id, ...)
     messages: list[Any]   # raw messages, kept for the LLM-judge / debugging
-    dialogue: list[Any] = None  # interactive mode: the human-sim's Q&A Exchanges
+    dialogue: list[Any] | None = None  # interactive mode: the human-sim's Q&A Exchanges
     prose_followups: int = 0          # interactive: prose questions the sim answered (client.query follow-ups)
     followups_capped: bool = False    # the run ended because MAX_PROSE_FOLLOWUPS was hit — the agent kept asking
     nudges: int = 0                   # interactive: mid-task pauses the sim told the operator to carry on from
     nudges_capped: bool = False       # the nudge budget ran out — the operator kept pausing without finishing (diagnostic)
     human_sim_model: str | None = None  # interactive: which model played the user (bundle provenance)
-    hooks_fired: list[dict] = None    # chaos: the MIDRUN_HOOKS that fired (tool, nth, call index, rc, output)
-    interjections: list[dict] = None  # `interject` hooks: what the USER said mid-run, and after which call (stamped into the trace)
-    arrivals: list[float | None] = None  # parallel to `messages`: seconds since the session started (turn latency; bundle `__t__`)
+    hooks_fired: list[dict] | None = None    # chaos: the MIDRUN_HOOKS that fired (tool, nth, call index, rc, output)
+    interjections: list[dict] | None = None  # `interject` hooks: what the USER said mid-run, and after which call (stamped into the trace)
+    arrivals: list[float | None] | None = None  # parallel to `messages`: seconds since the session started (turn latency; bundle `__t__`)
     chain_failure: str | None = None  # a chain stopped on its premise or interphase (run.py `_run_chain`): SETUP FAILED
     started_at: float | None = None   # wall clock (epoch) when the agent session started — `arrivals` count from it
     ended_at: float | None = None     # wall clock when the session ended (the value study's metrics window)
@@ -131,7 +139,7 @@ def _server_env() -> dict[str, str]:
 
 
 @contextlib.contextmanager
-def _scrubbed_agent_env(extra: tuple[str, ...] = ()):
+def _scrubbed_agent_env(extra: tuple[str, ...] = ()) -> Iterator[list[str]]:
     """Temporarily remove harness plumbing from os.environ while the CLI (and so the agent's shell) is alive.
     Restored afterwards: run.py reads HPCB_* for the bundle and teardown after run_scenario returns. `extra`: more
     prefixes to remove (the value study's SSH arm has no MCP server, so no HPC_BRIDGE_* either)."""
@@ -236,7 +244,7 @@ async def run_scenario(
     max_budget_usd: float = 2.0,
     extra_env: dict[str, str] | None = None,
     midrun_hooks: list[dict] | None = None,
-    hook_runner=None,
+    hook_runner: HookRunner | None = None,
     user_between_turns: bool = False,
     options: dict[str, Any] | None = None,
     scrub_extra: tuple[str, ...] = (),
@@ -285,12 +293,12 @@ async def run_scenario(
 
     human: HumanSim | None = None
     injected_answers: dict[str, dict[str, str]] = {}  # tool_use_id -> answers (structural record)
-    if interactive:
+    if persona is not None:   # interactive
         human = HumanSim(persona=persona, goal=user_goal, totp_secret=_SIM_TOTP_SECRET)
         if max_nudges is not None:
             human.max_nudges = max_nudges
 
-        async def _gatekeeper(tool_name: str, tool_input: dict, ctx: Any):
+        async def _gatekeeper(tool_name: str, tool_input: dict, ctx: Any) -> PermissionResultAllow:
             if tool_name == "AskUserQuestion":
                 print(f"  ? gate: {[q.get('question') for q in tool_input.get('questions', [])]}",
                       file=sys.stderr, flush=True)
@@ -437,7 +445,7 @@ async def run_scenario(
             timers.append(asyncio.create_task(_during(armed)))
     try:
         with _scrubbed_agent_env(scrub_extra):
-            if interactive:
+            if human is not None:   # interactive
                 async with ClaudeSDKClient(options=options) as client:
                     live["client"] = client
                     await client.query(prompt)

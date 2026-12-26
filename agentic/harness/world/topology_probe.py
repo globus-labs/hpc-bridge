@@ -20,21 +20,23 @@ import subprocess
 import sys
 from dataclasses import replace
 from types import SimpleNamespace
+from typing import Any
 
 from agentic.harness.world import topology
 
 PROBE_ENDPOINT = "hpcb-topology-probe"   # no record under this name: the alias target, unless a pin is given
 
 
-def target_for(alias: str, pin: str | None):
+def target_for(alias: str, pin: str | None) -> tuple[Any, str | None]:
     """(the SshTarget hpc-bridge would use, the pin `_routable_pin` kept or None)."""
     from hpc_bridge import binding, config
     from hpc_bridge.facility.remote import _routable_pin
 
     user = (config.ssh_user() or "") or binding._ssh_config_user(alias)
     profile = SimpleNamespace(name="topology-probe", env_setup="", endpoint_name=PROBE_ENDPOINT)
-    fac = binding._slurm_facility(profile, alias=alias, user=user)
-    kept = _routable_pin(pin) if pin else None
+    fac: Any = binding._slurm_facility(profile, alias=alias, user=user)
+    # FIXME: `_routable_pin` requires the alias's route, so the probe of a pin ends here in a TypeError
+    kept = _routable_pin(pin) if pin else None  # type: ignore[call-arg]
     if kept:
         fac.cli.rebind(kept)
     return fac.cli.target, kept

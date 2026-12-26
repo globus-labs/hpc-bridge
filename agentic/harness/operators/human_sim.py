@@ -313,7 +313,7 @@ class HumanSim:
         """One no-tools, single-turn query to the human-sim model; returns its text. The ONLY SDK touchpoint — every
         path (answer, move) goes through it, so tests stub this one method and drive the real
         prompts, parses, scripts and guards."""
-        from claude_agent_sdk import ClaudeAgentOptions, query  # type: ignore[import-not-found]
+        from claude_agent_sdk import ClaudeAgentOptions, query
 
         opts = ClaudeAgentOptions(model=self.model, max_turns=1, allowed_tools=[], setting_sources=[],
                                   system_prompt=system)

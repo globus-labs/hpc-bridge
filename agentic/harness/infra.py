@@ -217,9 +217,10 @@ def _json_string_at(text: str, key: str) -> str | None:
         out.append(text[i:i + step])
         i += step
     try:
-        return json.loads('"' + "".join(out) + '"')
+        words: str = json.loads('"' + "".join(out) + '"')
     except ValueError:
         return None
+    return words
 
 
 def _upstream_words(body: str) -> tuple[int | None, str]:
@@ -242,7 +243,7 @@ _REFUSED_STATUSES = frozenset({400, 413, 422})
 def _refusal(hop: dict) -> str:
     """How one failed relay hop refused the request's content ("HTTP 500 wrapping 400: …"), else ""."""
     try:
-        status = int(hop.get("status"))
+        status = int(hop.get("status"))  # type: ignore[arg-type]   # none given: the TypeError below
     except (TypeError, ValueError):
         return ""
     if status < 400:

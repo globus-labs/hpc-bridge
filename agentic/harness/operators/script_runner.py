@@ -58,7 +58,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import TYPE_CHECKING, Any, NoReturn
 
 from agentic.harness.checks.invariants import ToolCall, Trace, result_json
 from agentic.harness.operators.cli_runner import (
@@ -74,7 +74,17 @@ from agentic.harness.operators.cli_runner import (
     label_servers,
 )
 from agentic.harness.operators.server_stderr import wrap
-from agentic.harness.world.midrun_hooks import HookWatcher, fired_record, follow_journal, hook_label, trigger_text
+from agentic.harness.world.midrun_hooks import (
+    HookRunner,
+    HookWatcher,
+    fired_record,
+    follow_journal,
+    hook_label,
+    trigger_text,
+)
+
+if TYPE_CHECKING:
+    from agentic.harness.operators.runner import RunResult
 
 OPERATOR = "script"
 # One tool call: Codex's tool_timeout_sec and Hermes's timeout (cli_runner). hpc-bridge bounds its own waits (the
@@ -455,11 +465,11 @@ def journal_order(steps: list[Step], rows: list[dict]) -> list[Step]:
 async def run_scenario(prompt: str, *, repo_root: Path, model: str = OPERATOR, effort: str | None = None,
                        persona: str | None = None, user_goal: str = "", ablate_skill: bool = False,
                        max_turns: int = 40, extra_env: dict[str, str] | None = None,
-                       midrun_hooks: list[dict] | None = None, hook_runner=None,
+                       midrun_hooks: list[dict] | None = None, hook_runner: HookRunner | None = None,
                        script: Script | None = None, facility: str = "", ssh_host: str = "",
                        session_factory: SessionFactory | None = None, world: World | None = None,
                        server_cmd: list[str] | None = None, journal_kept: bool = True,
-                       confirm_cmd: list[str] | None = None, secret_env: dict[str, str] | None = None):
+                       confirm_cmd: list[str] | None = None, secret_env: dict[str, str] | None = None) -> RunResult:
     """Drive `script` against a fresh hpc-bridge server and return the RunResult run.py grades. `prompt`, `model`,
     `effort`, `user_goal` and `max_turns` mean nothing here (run.py passes every operator the same arguments).
     `world`: the harness' world channel the script's `ops.world` uses (run.py's `_ssh_run`). `server_cmd`: another

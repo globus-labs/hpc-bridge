@@ -65,6 +65,8 @@ import sys
 import time
 from collections.abc import Callable
 from pathlib import Path
+from types import FrameType
+from typing import Any
 
 ENV = "HPCB_NODE_ACTIONS"   # the jail-side path of this cell's request file (run_smoke.sh sets it)
 _DROPIN = "/etc/ssh/sshd_config.d/zz-hpcb-node-down.conf"
@@ -306,7 +308,7 @@ class _Stop(Exception):
     pass
 
 
-def _raise_stop(_signum, _frame) -> None:
+def _raise_stop(_signum: int, _frame: FrameType | None) -> None:
     raise _Stop
 
 
@@ -368,7 +370,7 @@ class NodeActions:
         if self.req is None:
             return 2, f"no node-action channel (${ENV} unset: the scenario must declare NODE_ACTIONS, on the fake target)"
         rid = len(_lines(self.req)) + 1
-        row: dict[str, object] = {"id": rid, "action": action, "host": host}
+        row: dict[str, Any] = {"id": rid, "action": action, "host": host}
         if arg is not None:
             row["arg"] = arg
         with self.req.open("a") as fh:

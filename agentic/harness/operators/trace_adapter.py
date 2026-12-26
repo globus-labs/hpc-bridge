@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterable
+from pathlib import Path
 from typing import Any
 
 from agentic.harness.checks.invariants import ToolCall, Trace, is_mcp_name, result_json
@@ -66,7 +67,8 @@ def build_trace(
     injected_answers = injected_answers or {}
     arrivals = arrivals or []
     calls: list[ToolCall] = []
-    by_id: dict[str, ToolCall] = {}
+    by_id: dict[str | None, ToolCall] = {}
+    tc: ToolCall | None
     texts: list[str] = []
     text_at: list[int] = []   # how many calls came before each text
     for n, msg in enumerate(messages):
@@ -100,7 +102,7 @@ def build_trace(
     return Trace(calls, texts, text_at)
 
 
-def trace_from_bundle(bundle_dir) -> Trace:
+def trace_from_bundle(bundle_dir: Path | str) -> Trace:
     """Rebuild a Trace from a stored provenance bundle's messages.jsonl (dict-form blocks,
     as serialized by provenance._jsonable) — the offline re-grading path.
 
@@ -109,17 +111,16 @@ def trace_from_bundle(bundle_dir) -> Trace:
     session per phase (run.py `_combine`), so the k-th DISTINCT session id marks phase k. Keyed
     on the id, not a bare init count — a single session can re-emit `init` (same id) mid-stream,
     which must not split a one-phase run in two. Mirrors the live stamp in `_combine`."""
-    from pathlib import Path
-
     with (Path(bundle_dir) / "messages.jsonl").open() as fh:
         return trace_from_rows(json.loads(line) for line in fh)
 
 
-def trace_from_rows(rows) -> Trace:
+def trace_from_rows(rows: Iterable[dict]) -> Trace:
     """`trace_from_bundle` over rows already read — one phase of a mixed chain's bundle (regrade.bundle_trace splits it
     on run.py's `chain_phase` markers and reads each phase with its operator's reader)."""
     calls: list[ToolCall] = []
-    by_id: dict[str, ToolCall] = {}
+    by_id: dict[str | None, ToolCall] = {}
+    tc: ToolCall | None
     texts: list[str] = []
     text_at: list[int] = []
     sessions: list[str] = []   # distinct session ids, in order of first appearance

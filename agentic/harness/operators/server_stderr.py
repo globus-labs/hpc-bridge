@@ -30,7 +30,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -234,7 +234,7 @@ class ServerWatch:
         self.poll()
 
     @contextlib.asynccontextmanager
-    async def watching(self):
+    async def watching(self) -> AsyncIterator[ServerWatch]:
         """Watch while the body (the operator's run) runs; `finish` when it returns, raises or is cancelled."""
         stop = asyncio.Event()
 

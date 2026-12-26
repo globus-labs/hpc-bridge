@@ -24,6 +24,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from itertools import combinations
+from typing import Any
 
 Factors = Mapping[str, Sequence[str]]          # name -> levels, in order (the first level is the "nothing changed" one)
 Pair = tuple[tuple[str, str], tuple[str, str]]  # ((factor, level), (factor, level)), factors in declaration order
@@ -118,6 +119,7 @@ def _mend(row: dict[str, str], seed: Pair, factors: Factors, uncovered: set[Pair
         best, best_gain = None, -1
         for fs in combinations(free, width):
             options: list[list[tuple[str, str]]] = [[(f, lv) for lv in factors[f] if lv != row[f]] for f in fs]
+            choice: Any   # one (factor, level), or a pair of them
             for choice in (options[0] if width == 1 else [(a, b) for a in options[0] for b in options[1]]):
                 cand = dict(row)
                 for f, lv in ([choice] if width == 1 else choice):

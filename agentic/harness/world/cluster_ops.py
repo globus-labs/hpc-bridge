@@ -18,6 +18,7 @@ import shlex
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 # A working endpoint CLI on the pool user's node: the first hpc-bridge venv under ~/hpc-bridge whose entry point runs —
 # the keyed ones (`gce-venv-endpoint-<gce>-py<X.Y>`, newest version first, `sort -V`), then the unkeyed `gce-venv` that
@@ -318,7 +319,7 @@ def _endpoint_proc_filter(endpoint_name: str, eids: list[str] | tuple[str, ...] 
             f"{shlex.quote(_PROC_AWK.strip())}")
 
 
-def delete_records(client, eids: list[str], name: str) -> list[str]:
+def delete_records(client: Any, eids: list[str], name: str) -> list[str]:
     """Delete endpoint RECORDS from the Globus Compute service by uuid — but only THIS run's own endpoint: the
     service's record must carry `name` (the run's unique endpoint name, `<prefix>-<runid>`) and must not be a
     multi-user endpoint. Anything else is left alone and reported. A run's tool results also carry the uuid of a

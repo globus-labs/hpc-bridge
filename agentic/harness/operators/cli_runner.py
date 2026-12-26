@@ -31,7 +31,7 @@ import uuid
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import yaml
 
@@ -41,6 +41,7 @@ from agentic.harness.operators.proctree import kill_group
 from agentic.harness.operators.responses_relay import start_relay
 from agentic.harness.operators.server_stderr import wrap
 from agentic.harness.world.midrun_hooks import (
+    HookRunner,
     HookWatcher,
     fired_record,
     follow_journal,
@@ -48,6 +49,9 @@ from agentic.harness.world.midrun_hooks import (
     trigger_text,
     unsupported_hook_needs,
 )
+
+if TYPE_CHECKING:
+    from agentic.harness.operators.runner import RunResult
 
 HARNESSES = ("codex", "pi", "hermes21")
 
@@ -651,6 +655,7 @@ def hermes_events(db: Path) -> tuple[list[Native], list[str], list[int]]:
         con.close()
     events: list[Native] = []
     by_id: dict[str, Native] = {}
+    n: Native | None
     seen_ids: set[str] = set()
     texts: list[str] = []
     text_at: list[int] = []
@@ -718,8 +723,8 @@ def hermes_events(db: Path) -> tuple[list[Native], list[str], list[int]]:
 async def run_scenario(prompt: str, *, repo_root: Path, model: str = "default", effort: str | None = None,
                        persona: str | None = None, user_goal: str = "", ablate_skill: bool = False,
                        max_turns: int = 40, extra_env: dict[str, str] | None = None,
-                       midrun_hooks: list[dict] | None = None, hook_runner=None,
-                       harness: str = "codex", user_between_turns: bool = False):
+                       midrun_hooks: list[dict] | None = None, hook_runner: HookRunner | None = None,
+                       harness: str = "codex", user_between_turns: bool = False) -> RunResult:
     # `user_between_turns`: a chain phase whose user answers in the next turn (agent_cells.py). Pi and Codex get the
     # prompt as it is (it says so itself; neither has a tool that answers for the user); Hermes loses `clarify`, which
     # in `-z` mode answers "no user available — decide yourself" (setup_hermes21).
