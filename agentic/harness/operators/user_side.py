@@ -28,7 +28,6 @@ from agentic.harness.world.midrun_hooks import (
     trigger_text,
 )
 
-
 NOT_AVAILABLE = "The user is not available."   # what the agent is told of a menu that could not be answered
 
 
