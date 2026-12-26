@@ -24,6 +24,7 @@ Only real facilities find some bugs. Two ad-hoc Anvil sessions (2026-11) found e
   (2026-12-09). One allocation per facility, chosen by the maintainer; any other project the maintainer belongs to is
   never charged.
 - **L7. No model in the runner.** It drives hpc-bridge's own functions. The live-agent tier (`agentic/`) stays separate.
+  Since 2026-12-26 it can run one scenario on a facility, with this runner's settings, ledger and lock (below).
 - **L8. Every live finding becomes a hermetic or fake-cluster test,** so the live suite stays small.
 - **L9. The runner lives in a top-level `live/`** (2026-12-11), beside `src/`; the paid live-agent tier `agentic/`
   stays separate (L7). In stage 2 it absorbed `agentic/registry_reprove.py`, removed 2026-12-25.
@@ -632,6 +633,20 @@ and publishes once; the hand-over files are removed.
 **The runner tests what ships** (the maintainer's call, 2026-12-17, #382): hpc-bridge's stewards are on in every sweep, as the product's default (0.1.36) has them — `run.isolate` drops `HPC_BRIDGE_STEWARDS` whatever the shell had, so the product's own default applies, read as the product reads it. `--no-stewards` sets it to 0, as the runner ran before (`PINNED`, gone). Node telemetry rides them as the product has it (on), and the maintainer's own `HPC_BRIDGE_TELEMETRY=0` is kept. With them on, every sweep needs the Academy exchange's consent for the stewards to be heard — optional in hpc-bridge and asked apart from its login since 2026-12-17 ([[Stewards]] §8, B) — beside the login itself (`python -m live.run --globus-login`, run by the maintainer, or `authenticate(stewards=True)` in a session); a sweep without them runs nothing. Each must be CURRENT, not just present: before any sweep `run.globus_state` refreshes both (the maintainer's decision, train C), and `--globus-login` asks again only the one that is not current. Each runs block's dry-run line says what its steward should do and what the stewards do to its bill: nothing but a one-core block's partition block memory (Delta's and Expanse's 2000 MB), asked only where the product's rate rule bills it the same (`steward_checks.bill_words`); the caps and the month's ledger read hpc-bridge's own terms, which include it, and a job's request never changes.
 
 `--level runs --stewards` is the watch: on each route it watches the block's steward, the stop's `end()` and the scheduler's End, and on an SSH route one tiny job's steward (`live/steward_checks.py`). Its results stay local (`<root>/stewards/`): nothing is published. It no longer turns the stewards on (they are on); it stays, as the watch, and with `--no-stewards` it is refused. The plan, the dry run and the rotation check (finished 2026-12-17: PASS) are in [[Stewards - live sweep 2026-12]].
+
+## A scenario of the live-agent tier on a facility (2026-12-26)
+
+`python -m agentic run --target facility:<id>[:personal|:facility] <scenario>` puts a model in front of a real facility, one
+scenario at a time, by hand. It is `agentic/`'s, but the money and the sign-ins are this runner's, by import: the settings
+(`manifest.load_local`), the month (`runs.Ledger`, `MONTHLY_CAP`), the lock (`run.take_lock`: a sweep and a scenario never run
+together), the isolation (`run.isolate`), the login check (`run.globus_state`) and the shared ssh folder (`signin`). An entry in
+the ledger says `agentic-<run id>` as its sweep.
+
+A model is less predictable than the runner's own steps, so three things are stricter. Its server runs behind a guard that
+refuses a spend outside the settings. The model has hpc-bridge's tools and no shell, because there is no container
+round it. And its catalog holds one facility, whose personal endpoint is the run's own, `hpc-bridge-eval-<id>-<run id>`.
+Its results are bundles in `agentic/runs/`: they never touch the badges. How to use it, and what it refuses, is in
+`agentic/README.md`, "A real facility". It has not run on a real facility yet.
 
 ## Open (to settle in the build)
 - ~~Where the runner lives~~: a top-level `live/` (L9, 2026-12-11).

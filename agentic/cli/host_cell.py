@@ -1,7 +1,7 @@
 """One scenario against a real facility, from this machine: `python -m agentic run --target facility:<id> <scenario>`.
 
 There is no container. run.py and hpc-bridge's server are processes of this machine, with the project's interpreter, so
-that they can use the maintainer's Globus login and the ssh sign-ins he opened, which no container of ours may hold.
+that they can use the maintainer's Globus login and the ssh sign-ins they opened, which no container of ours may hold.
 Everything else is the run's own: a folder under the live runner's root holds its state, its catalog and its limits.
 
 The order is what keeps it safe. The plan (facility_plan.py) and every reason against it come first, and reach nothing:

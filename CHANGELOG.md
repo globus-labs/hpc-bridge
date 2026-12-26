@@ -39,6 +39,10 @@ installed plugin only when that version changes); git tags mark releases.
 - **The Antigravity CLI is an operator** (the sixth step): `HPCB_OPERATOR=agy`, on the Gemini API. It is billed to the
   Google account that signs in, so the free wave leaves it out, and without a Gemini login the cell is refused. No cell
   has run on a real model yet.
+- **One scenario can run against a real facility** (the seventh step): `python -m agentic run --target facility:<id>
+  <scenario>`, on your own machine, with the live runner's settings, monthly ledger and lock. `--dry-run` shows the plan and
+  reaches nothing. Only operators that act through hpc-bridge's tools alone may drive it, and the teardown removes only
+  what the run made. It has not run on a real facility yet.
 
 ## 0.2.0 — 2026-12-25 — compute over SSH runs as hpc-bridge's own batch jobs; several facilities in one session; one queue and one spend record
 
