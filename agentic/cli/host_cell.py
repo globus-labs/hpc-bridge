@@ -27,13 +27,13 @@ from typing import TYPE_CHECKING, Any
 
 from agentic.cli import REPO, RUNS, cell, facility_plan, say
 from agentic.cli.facility_plan import Plan, Refused
+from agentic.harness.output import outlive_the_reader
 from agentic.harness.spec import load as load_spec
 from agentic.harness.world import real_facility
 from agentic.harness.world.real_facility import FacilityRun
 from hpc_bridge import resources
 from live import run as live
 from live import runs, signin
-from live.output import outlive_the_reader
 
 if TYPE_CHECKING:
     from agentic.cli.cell import Stopper

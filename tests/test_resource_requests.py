@@ -426,6 +426,36 @@ async def test_the_terms_and_the_yes_may_come_in_one_call_where_none_were_stated
     assert "3 nodes (was 2)" in asked.notice and len(submitted(w)) == 1
 
 
+async def test_a_bigger_yes_leaves_the_block_that_is_up_until_the_user_has_seen_its_terms(tmp_path):
+    w = on_node(_app(), tmp_path)
+    call = ToolCall(w.app, Agent())
+    first = await call.ensure_endpoint_up(confirm_spend=True)
+    before, rt = dict(_compute(w.app)), w.app.shapes["compute"]
+    # work on it holds off any other block, and that is said before the user is asked about one
+    rt.inflight = 1
+    held = await call.ensure_endpoint_up(nodes=2, confirm_spend=True)
+    assert held.status == "up" and "can't change the block: a command is still running" in held.notice and not held.block
+    rt.inflight = 0
+    asked = await call.ensure_endpoint_up(nodes=2, confirm_spend=True)
+    assert asked.status == "needs_confirmation" and asked.block.nodes == 2 and "2 nodes (was 1)" in asked.notice
+    assert "The block that is up now stays as it is until then" in asked.notice
+    assert _compute(w.app) == before and rt.spend_confirmed and rt is w.app.shapes["compute"] and len(submitted(w)) == 1
+    assert (await call.ensure_endpoint_up()).block_job_id == first.block_job_id   # a "no" leaves the user their node
+    again = await call.ensure_endpoint_up(nodes=2, confirm_spend=True)
+    assert again.block.nodes == 2 and again.block_job_id != first.block_job_id and len(submitted(w)) == 2
+
+
+async def test_a_size_another_conversation_chose_counts_where_the_terms_could_not_say_it(tmp_path):
+    bare = PartitionShape(name="shared", kind="per_core", cores=128)   # no memory share, no weights
+    w = on_node(_app(partitions=(bare,)), tmp_path)
+    one, other = (ToolCall(w.app, Agent(id=f"{root}-agent", root=root)).ensure_endpoint_up for root in ("one", "other"))
+    assert (await one()).block.memory_gb is None
+    await other(memory_gb=200)
+    asked = await one(confirm_spend=True)
+    assert asked.status == "needs_confirmation" and "200 GB per node (was not known)" in asked.notice, asked
+    assert submitted(w) == []
+
+
 async def test_a_connects_terms_are_stated_too(monkeypatch):
     app, _res = await _mep_app(monkeypatch)
     call = ToolCall(app, Agent())
@@ -465,6 +495,8 @@ async def test_a_bigger_yes_beside_another_conversations_block_leaves_it_and_ask
     assert asked.status == "needs_confirmation" and asked.block.nodes == 2 and "2 nodes (was 1)" in asked.notice, asked
     assert "stays as it is until then" in asked.notice and asked.block_state == "provisioning"
     assert _compute(w.app) == before and w.app.shapes["compute"].spend_confirmed and len(submitted(w)) == 1
+    # a command of theirs meanwhile is answered with the terms of the block that is up, which take nothing back
+    assert (await ToolCall(w.app, Agent(id="other-agent", root="other")).run_shell("hostname")).block.nodes == 1
     again = await other(nodes=2, confirm_spend=True)   # the same call again, on that user's yes: the block they saw
     assert again.status == "provisioning" and again.block.nodes == 2 and again.block_job_id != first.block_job_id
 
@@ -486,6 +518,14 @@ def _terms(**kw) -> BlockTerms:
     ({"whole_node": True}, {"whole_node": True, "cores_per_node": 128}, {CORES}, []),
     ({"whole_node": True, "cores_per_node": 128}, {"whole_node": True, "cores_per_node": 192}, set(),
      ["192 cores per node (was 128)"]),
+    # …and of its own queue's nodes only: another's may be bigger, or hand out a whole one where a part was stated
+    ({"whole_node": True}, {"queue": "big", "whole_node": False, "cores_per_node": 100, "memory_gb": 1500.0}, {CORES, MEM},
+     ["100 cores per node (was not known)", "1500 GB per node (was not known)"]),
+    ({"whole_node": True, "cores_per_node": 16}, {"queue": "big", "whole_node": False, "cores_per_node": 100}, set(),
+     ["100 cores per node (was 16)"]),
+    ({"whole_node": False, "cores_per_node": 8}, {"queue": "big", "whole_node": None}, set(),
+     ["possibly a whole node (was a part of one)"]),
+    ({"whole_node": True}, {"queue": "small", "whole_node": False, "cores_per_node": 8}, set(), []),   # its default slice
     # GPUs: asked for, or the other queue's own
     ({}, {"gpus_per_node": 1}, {GPUS}, ["1 GPU per node (was 0)"]),
     ({}, {"queue": "gpu", "gpus_per_node": 4}, set(), ["4 GPUs per node (was 0)"]),
@@ -494,6 +534,8 @@ def _terms(**kw) -> BlockTerms:
     ({"max_charge": 4.0, "charge_unit": "SU"}, {"queue": "gpu", "max_charge": 1.0, "charge_unit": "GPU-hours"}, set(),
      ["up to 1 GPU-hours (was 4 SU)"]),
     ({"max_charge": 4.0, "charge_unit": "billing units"}, {"max_charge": 4.0, "charge_unit": "SU"}, set(), []),
+    ({"max_charge": 4.0, "charge_unit": "SU"}, {"queue": "gpu", "max_charge": None}, set(),
+     ["a cost that is not known (was up to 4 SU)"]),
     ({"walltime": "1:00:00"}, {}, {"walltime"}, []),   # one length, spelt twice
 ])
 def test_what_makes_a_block_bigger_than_the_stated_one(stated, now, named, said):

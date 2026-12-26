@@ -57,10 +57,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from agentic.harness.output import outlive_the_reader
 from live import branch, connects, manifest, public, runs, scrub, signin, status, steward_checks, verification, workers
 from live.connects import Outcome, Target
 from live.manifest import Facility, Local, LocalFacility, ManifestError, Route
-from live.output import outlive_the_reader
 
 CHECKOUT = Path(__file__).resolve().parents[1]   # the code under test: its version and commit
 REPO = CHECKOUT                                  # the repository whose facility-status the runner writes

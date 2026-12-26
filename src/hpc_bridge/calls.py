@@ -47,6 +47,7 @@ from .notices.spend import (
 from .spend_view import with_session_spend, write_clocks
 from .terms import (
     block_terms,
+    same_block,
 )
 from .warmth import (
     _live_task_handles,
@@ -133,8 +134,13 @@ def _said_landed(app: AppCtx, out: _Noticed) -> _Noticed:
 
 def note_stated(app: AppCtx, agent: Agent, block: BlockTerms | None) -> None:
     """The terms of a block that an answer states to `agent`'s conversation, kept for the yes that may follow
-    (`FacilityContext.stated_terms`). Called where the tools' answers leave, so only what an agent read counts."""
-    if block is not None:
+    (`FacilityContext.stated_terms`). Called where the tools' answers leave, so only what an agent read counts. While
+    another conversation's block is up, every command of this one is answered with that block's terms: they do not take
+    the place of the block its user is being asked about."""
+    if block is None:
+        return
+    other = _agent_not_covered(app, DEFAULT_SHAPE, agent)
+    if other is None or agent.consent not in app.stated_terms or not same_block(block, block_terms(app, other)):
         app.stated_terms[agent.consent] = block
 
 

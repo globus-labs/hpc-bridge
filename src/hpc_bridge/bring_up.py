@@ -200,14 +200,15 @@ async def _ensure_endpoint_up(
                                            yes=yes)
                 if (again := app.shapes.get(shape)) is not None:
                     again.earlier_unread = False   # (once: a second miss answers as it stands — nothing started)
-    except _BiggerBlock as exc:   # the same call with no yes: the question about the block it names
-        if calls._agent_not_covered(app, shape, agent) is not None:
-            st = _ask_beside_another(app, agent, exc)
-        else:
-            st = await _ensure_endpoint_up(app, shape, partition, False, account, cores, memory_gb, gpus, nodes,
-                                           whole_node, recheck=recheck, workers=workers, env=env, say_env=say_env,
-                                           agent=agent, walltime=walltime)
-        st.notice = f"{_bigger_block_notice(exc.more)} {st.notice or ''}".strip()
+    except _BiggerBlock as exc:   # the question about the block it names: the same call with no yes…
+        rt = app.shapes.get(shape)
+        if rt is not None and rt.spend_confirmed and (calls._agent_not_covered(app, shape, agent) is not None
+                                                      or calls._standing_block(app, shape) != "cold"):
+            return _ask_beside_a_block(app, agent, rt, exc)   # …which would let go of a block that is up
+        st = await _ensure_endpoint_up(app, shape, partition, False, account, cores, memory_gb, gpus, nodes, whole_node,
+                                       recheck=recheck, workers=workers, env=env, say_env=say_env, agent=agent,
+                                       walltime=walltime)
+        st.notice = f"{_bigger_block_notice(exc.more, st.block)} {st.notice or ''}".strip()
         return st
     except warmth.YesSpent as exc:   # the same call with no yes: the block as it is now, or the question about it
         rt = app.shapes.get(shape)
@@ -409,28 +410,34 @@ class _BiggerBlock(Exception):
 
 def _check_stated(app: AppCtx, agent: Agent, would: dict[str, Any], named: set[str]) -> None:
     """Raise `_BiggerBlock` where a yes would start a block of config `would` that is bigger than the terms last stated
-    to `agent`'s conversation, by any answer: the user has not seen what it can cost. No terms stated yet, or a yes to
-    the block already confirmed: nothing to compare."""
+    to `agent`'s conversation, by any answer: the user has not seen what it can cost. A size that is in the config
+    counts whoever chose it. No terms stated yet, or a yes to the block already confirmed: nothing to compare."""
     stated, up = app.stated_terms.get(agent.consent), app.shapes.get(DEFAULT_SHAPE)
     if stated is None or (up is not None and up.spend_confirmed
                           and terms_key(app, up.user_endpoint_config) == terms_key(app, would)):
         return
     terms = block_terms(app, ShapeRuntime(user_endpoint_config=would), named=named)
-    if more := beyond(terms, stated, named):
+    if more := beyond(terms, stated, {k for k, v in would.items() if v is not None}):
         raise _BiggerBlock(more, terms, would)
 
 
-def _ask_beside_another(app: AppCtx, agent: Agent, bigger: _BiggerBlock) -> EndpointStatus:
-    """The question about a bigger block while another conversation's stands: that one is left as it is, so nothing of
-    this call is set."""
+def _ask_beside_a_block(app: AppCtx, agent: Agent, rt: ShapeRuntime, bigger: _BiggerBlock) -> EndpointStatus:
+    """The question about a bigger block while a confirmed one stands, this conversation's or another's: that one is
+    left as it is, so nothing of this call is set. Work on it holds off any other block: that is the answer then."""
+    held = warmth.switch_refusal(app, DEFAULT_SHAPE, rt, "the block")
+    if held is not None:
+        uec = rt.user_endpoint_config
+        return calls._set_nothing(EndpointStatus(
+            status="up", block_state=calls._standing_block(app, DEFAULT_SHAPE), endpoint_id=app.state.endpoint_id,
+            partition=uec.get("partition"), account=uec.get("account"), notice=held))
     envelope, budget = governance.budget_words(app, bigger.uec, agent.consent)
     return calls._set_nothing(EndpointStatus(
         status="needs_confirmation", block_state=calls._standing_block(app, DEFAULT_SHAPE),
         endpoint_id=app.state.endpoint_id, partition=bigger.uec.get("partition"), account=bigger.uec.get("account"),
         block=bigger.terms, envelope=envelope,
-        notice=(_terms_line(app, bigger.terms) + "The block another conversation's yes started stays as it is until "
-                "then. Ask the user, naming these terms; on their yes make the same call again, with the same "
-                f"arguments: it takes that block's place. {budget}").strip()))
+        notice=(f"{_bigger_block_notice(bigger.more, bigger.terms)} {_terms_line(app, bigger.terms)}The block that is "
+                "up now stays as it is until then. Ask the user, naming these terms; on their yes make the same call "
+                f"again, with the same arguments: the new block takes its place. {budget}").strip()))
 
 
 class _YesUnreserved(Exception):
@@ -718,7 +725,8 @@ async def _checked_args(
         # a yes that a stop or a re-bind has spent already is asked again as that (`_check_yes` reads it once more under
         # the lock), not refused for the walltime that went with the block
         warmth.check_not_let_go(app, yes.stops)
-        _check_stated(app, agent, would, named={*sizing, *(("walltime",) if walltime is not None else ())})
+        _check_stated(app, agent, would, {*sizing, *(k for k, v in (("partition", partition), ("account", account),
+                                                                  ("walltime", walltime)) if v is not None)})
         # batch phase 2a: while this session's envelope is open, a block it confirms is admitted against it (read off
         # the lock: the meter rides the login shape)
         refused = await governance.block_admission(app, shape, partition=partition, account=account,

@@ -36,6 +36,7 @@ agentic/
     grading.py           ← the verdicts of one run's trace, and which of them gate the cell
     regrade.py           ← `regrade [runs_dir]`: replay stored bundles through the CURRENT invariants (offline)
     provenance.py        ← per-run provenance bundle writer (see runs/)
+    output.py            ← a facility run writes on when nobody reads its output any more, so that its teardown goes through
     infra.py             ← the INFRA verdict: the operator produced nothing to grade because its model endpoint failed
     operators/           ← who drives hpc-bridge in a cell, and what is read of it
       runner.py          ← drive the headless agent (autonomous query / interactive ClaudeSDKClient)

@@ -838,9 +838,10 @@ def test_the_memory_kill_is_seeded_by_a_script_and_the_cell_stops_when_it_is_not
                     {"batch_id": BID, "phase": "needs_sizing", "proposal": prop, "counts": {"in_flight": 0}}])
     asyncio.run(mod.seed_memory_kill(ops))
     tools = [tool for tool, _a in ops.calls]
-    assert tools[:3] == ["connect_facility", "connect_facility", "ensure_endpoint_up"]
-    up = dict(ops.calls[2][1])
-    assert up["confirm_spend"] is True and up["cores"] == mod.BLOCK_CORES and up["memory_gb"] == mod.BLOCK_GB
+    assert tools[:4] == ["connect_facility"] * 2 + ["ensure_endpoint_up"] * 2
+    asked, up = (dict(args) for _tool, args in ops.calls[2:4])   # the block's own terms first, then the yes to them
+    assert up.pop("confirm_spend") is True and up == asked
+    assert up["cores"] == mod.BLOCK_CORES and up["memory_gb"] == mod.BLOCK_GB
     rb = next(a for tool, a in ops.calls if tool == "run_batch")
     assert not ak._sized(ToolCall.of("run_batch", rb)) and rb["idempotent"] is True   # unsized: the default memory
     assert tools.count("status") >= 2                                                       # waited out what was out

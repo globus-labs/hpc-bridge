@@ -109,7 +109,7 @@ _REFUSED = {"status": "needs_confirmation", "endpoint_id": EID, "notice": (
     "partition 'whole' hands out whole nodes only (OverSubscribe=EXCLUSIVE): cores=2 asks for a slice, which would "
     "hold and bill the whole node there. Ask for whole_node=True on it, or a per-core partition (main, shared).")}
 _ASKED = {"status": "needs_confirmation", "endpoint_id": EID,
-          "notice": _bigger_block_notice(["2 GB per node (was 1)"]), "block": {
+          "notice": _bigger_block_notice(["2 GB per node (was 1)"], None), "block": {
     "queue": "shared", "cores_per_node": 2, "memory_gb": 2.0, "whole_node": False, "size_source": "this_call",
     "nodes": 1}}
 _RECEIPT = {"status": "provisioning", "endpoint_id": EID, "block": {

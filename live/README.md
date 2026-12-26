@@ -85,7 +85,6 @@ way a facility or a route leaves, and the files on the branch are always exactly
 | `signin.py` | the sign-in round, on your shared SSH sign-ins |
 | `public.py` | the allow-list the public files are built from and checked against |
 | `scrub.py` | the scrub of the local log and the terminal |
-| `output.py` | a run writes on when nobody reads its output any more (a Ctrl-C ends a `tee` it is piped into); `python -m agentic` uses it too |
 | `status.py`, `tile.py`, `recolour.py` | the results, the tile and STATUS.md (stdlib only) |
 | `branch.py` | the orphan `facility-status` branch, in its own worktree |
 

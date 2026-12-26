@@ -283,11 +283,12 @@ def _yes_spent_notice(why: str, *, kept: bool = False) -> str:
                   "call confirmed." if kept else "")
 
 
-def _bigger_block_notice(more: list[str]) -> str:
+def _bigger_block_notice(more: list[str], terms: BlockTerms | None) -> str:
     """What an answer opens with when its call's yes started nothing because the block it would start is bigger than the
-    terms last stated here (`more`: terms.beyond)."""
+    terms last stated here (`more`: terms.beyond). `terms`: that block's, where the answer states them."""
     return ("This call's confirm_spend started nothing: the block it asks for is bigger than the terms last stated to "
-            f"the user ({'; '.join(more)}), and a yes covers what it was asked for. These are its terms.")
+            f"the user ({'; '.join(more)}), and a yes covers what it was asked for."
+            + (" These are its terms." if terms is not None else ""))
 
 
 def _budget_clause(app: AppCtx, uec: dict[str, Any], agent_id: str | None = None) -> str:
