@@ -1,18 +1,17 @@
 # hpc-bridge: handoff
 
-_Snapshot: 2026-12-25, `main` at `b5201a49`. The repository is `globus-labs/hpc-bridge`._
+_Snapshot: 2026-12-25, `main` at the 0.2.0 release. The repository is `globus-labs/hpc-bridge`._
 
 The vault (`docs/hpc-bridge-vault/`) holds the why. This file holds the now. History is in git,
 [`CHANGELOG.md`](CHANGELOG.md) and the vault.
 
 ## Where things stand
 
-- **The latest release is 0.1.39** (tag `v0.1.39`). `pyproject.toml` and `.claude-plugin/plugin.json` still say 0.1.39.
-- **`main` holds the unreleased work for 0.2.0.** The CHANGELOG's Unreleased section describes it. Its "Before you
-  upgrade" list is what users must be told.
-- **All 11 consolidation stages are merged.** The last is Stage 11 (#442), after the queue and signal fixes (#441). Small
-  follow-ups to it came next. The plan of record is vault `Planned/Consolidation blueprint 2026-12.md`.
-- **Next:** live checks of a few routes, then the 0.2.0 release, then a review of `agentic/`.
+- **The latest release is 0.2.0** (tag `v0.2.0`, on the release commit). The CHANGELOG's "In short" sums it up, and its
+  "Before you upgrade" list is what users must be told.
+- **It carries all 11 consolidation stages** (#423 to #442) and Stage 11's small follow-ups (#443). The plan of
+  record is vault `Planned/Consolidation blueprint 2026-12.md`.
+- **Next:** a review of `agentic/`.
 - **What changed most:** on a personal route, compute blocks are now batch jobs of hpc-bridge's own. The Parsl pilot
   path, `export_handoff` and the two trial flags are gone.
 
@@ -20,14 +19,17 @@ The vault (`docs/hpc-bridge-vault/`) holds the why. This file holds the now. His
 
 | Facility | Result |
 |---|---|
-| Crux | Passed. Its node reached the exchange through the facility's proxy. |
+| Crux | Passed, over SSH and on ALCF's endpoint. Its nodes reach the exchange through the facility's proxy only. |
+| Anvil | Passed, over SSH and on Purdue's endpoint; a two-row campaign too. Its nodes reach the exchange directly. |
 | Perlmutter | Passed. Its node reached the exchange directly. |
 | DeltaAI | Passed. Its node reached the exchange directly. |
 | Sophia | Login-node steps passed. The block never left the queue, so **whether its nodes reach the exchange is not known.** |
 
-No other route has been checked live since Stage 11. ALCF's Polaris, Crux and Sophia share one home directory, so each
-script says its own facility's way to the exchange (`node_install.proxy_word`): the settings file there holds whichever
-machine's was installed last.
+Polaris, Delta, Expanse, Aurora and the other routes have not been checked live since Stage 11; the `facility-status`
+branch has each one's last date. ALCF's Polaris, Crux and Sophia share one home directory, so each script says its own
+facility's way to the exchange (`node_install.proxy_word`): the settings file there holds whichever machine's was
+installed last. Checked live on Crux: a job queued before Sophia's install took the proxy out of that file still had its
+steward heard.
 
 ## The architecture in one page
 
@@ -81,7 +83,7 @@ scripts/fresh_user_session.sh                  # as a brand-new user (scratch to
 
 | What | Count |
 |---|---|
-| Unit tests | 10,901 passed, 63 skipped (10,964 collected: 10,065 not marked `slow`, 899 marked) |
+| Unit tests | 10,904 passed, 63 skipped (10,967 collected: 10,068 not marked `slow`, 899 marked) |
 | `agentic/harness` | 2,143 passed, 1 skipped |
 | Live-agent tier (`agentic/scenarios/`) | 153 scenarios, of which 75 define a scripted `SCRIPT` (no model) |
 | Fake cluster | 18 profiles (`agentic/fakecluster/profiles/`); 4 network topologies |
@@ -145,6 +147,8 @@ python -m live.run --only crux --level runs --dry-run     # show partition, size
 - The node program's environment is in the facility home (`~/.hpc-bridge/counterpart/`). `venv_dir` does not move it.
   Its first install needs PyPI from the login node.
 - A block or campaign left by an older version is named, never cancelled or reused. It bills until it ends.
+- **Two machines with one `$HOME` need endpoint names of their own.** The default name has the machine in it. With one
+  `HPC_BRIDGE_ENDPOINT_NAME` for both, the second connect finds the first's endpoint there and waits on it.
 - **Shared `$HOME` and the proxy:** a facility endpoint whose entry names no proxy does not say so to its block's
   steward, which would keep its blocks' config as it is. That matters only if such a home is shared with a machine that
   has a proxy; none is today.

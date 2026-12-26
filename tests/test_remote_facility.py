@@ -1177,6 +1177,49 @@ async def test_teardown_judges_a_manager_still_running_only_after_its_bounded_wa
     assert "delete" not in _kinds(cli) and "wipe" not in _kinds(cli)   # nothing removed from under a live manager
 
 
+# gce 4.18's `stop` ends both ways with `sys.exit(-1)`, which a shell reads as 255: ssh's own code for no connection
+GCE_4_18_GONE = "Endpoint <hpc-bridge> could not be terminated\nAttempting Endpoint <hpc-bridge> cleanup"
+GCE_4_18_GAVE_UP = ("Encountered timeout attempting to stop endpoint hpc-bridge, Please try deleting the endpoint again "
+                    "with the --force flag")
+
+
+@pytest.mark.parametrize("said,after,stopped,shutting_down", [
+    (GCE_4_18_GONE, "Stopped", True, False), (GCE_4_18_GAVE_UP, "Stopped", True, False),
+    (GCE_4_18_GAVE_UP, "Running", False, True)], ids=["exited as it was signalled", "exited late", "still exiting"])
+async def test_a_gce_stop_that_exits_minus_one_is_not_read_as_ssh_failing(tmp_path, monkeypatch, said, after, stopped,
+                                                                          shutting_down):
+    """Live on Crux, 2026-12-25: the manager had shut down, and the teardown said that it was STILL RUNNING and had
+    removed nothing. The CLI's real command lines, run by bash with a stand-in `globus-compute-endpoint`."""
+    _test_clock(monkeypatch)
+    ran = tmp_path / "ran"
+    gce = tmp_path / "bin" / "globus-compute-endpoint"
+    gce.parent.mkdir()
+    row = f"| 11111111-1111-1111-1111-111111111111 | {after} | hpc-bridge |"
+    gce.write_text(f"#!/bin/sh\necho \"$1\" >> '{ran}'\ncase $1 in\nstop) echo '{said}' >&2; exit 255;;\n"
+                   f"list) echo '| Endpoint ID | Status | Endpoint Name |'; echo '{row}';;\nesac\n")
+    gce.chmod(0o755)
+
+    async def here(target, script, *, login=False, stdin=None, timeout=120.0):
+        p = await asyncio.create_subprocess_exec(
+            "bash", "-c", script, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE, env={"PATH": f"{gce.parent}:/usr/bin:/bin", "HOME": str(tmp_path)})
+        out, err = await p.communicate()
+        return p.returncode, out.decode(), err.decode()
+
+    monkeypatch.setattr(remote, "ssh_exec", here)
+    cli = RemoteEndpointCLI(SshTarget("h", "u", "k"), "true")
+    monkeypatch.setattr(cli, "use_working_venv", None)
+    report = await SlurmFacility(_profile(), cli=cli).teardown("eid-1")
+    assert (report["ssh_failed"], report["stopped"], report["deleted"]) == (False, stopped, stopped), report
+    assert report.get("shutting_down", False) is shutting_down and ("delete" in ran.read_text().split()) is stopped
+
+    async def refused(target, script, **_kw):   # ssh's own 255 still means that nothing ran there
+        return 255, "", "ssh: connect to host h port 22: Connection refused"
+
+    monkeypatch.setattr(remote, "ssh_exec", refused)
+    assert (await SlurmFacility(_profile(), cli=cli).teardown("eid-1"))["ssh_failed"] is True
+
+
 async def test_a_manager_read_running_then_a_list_that_times_out_is_never_removed_from_under(monkeypatch):
     # review round 1, #1: a "running" read, then a `list` that timed out, made the stop "unconfirmed" (None), and the
     # delete, the uep dirs' rm and the token store's wipe all ran with the manager last measured running

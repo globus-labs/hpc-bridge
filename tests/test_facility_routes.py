@@ -808,7 +808,8 @@ async def test_the_polaris_seed_offers_both_routes_its_personal_one_proven_live_
     # proven per route: the facility endpoint by its re-prove, the personal route by the free check
     assert polaris.personal is not None and str(polaris.personal.verified_on) == "2026-12-09"
     assert {r.route: r.proven for r in polaris.route_summaries()} == {
-        "facility": "proven live on 2026-12-12", "personal": "proven live on 2026-12-09"}   # facility: the runs sweep
+        # (the live runner writes the facility route's date at each pass)
+        "facility": f"proven live on {polaris.verification.verified_on}", "personal": "proven live on 2026-12-09"}
     # the curator's ingest takes the seed as it stands (a fake index client: nothing is published)
     docs: list = []
     client = type("_Client", (), {"ingest": lambda self, index_id, doc: docs.append(doc)})()
@@ -852,7 +853,8 @@ async def test_the_crux_seed_offers_both_routes_proven_live():
     prof = profile_from_catalog_entry(p, user="x-u", account="")
     assert prof.endpoint_name == "hpc-bridge-crux-personal" and prof.scratch_root == "/home/x-u/.hpc-bridge"
     assert {r.route: r.proven for r in crux.route_summaries()} == {
-        "facility": "proven live on 2026-12-12", "personal": "proven live on 2026-12-10"}   # facility: the runs sweep
+        # (the live runner writes the facility route's date at each pass)
+        "facility": f"proven live on {crux.verification.verified_on}", "personal": "proven live on 2026-12-10"}
     docs: list = []
     client = type("_Client", (), {"ingest": lambda self, index_id, doc: docs.append(doc)})()
     assert ingest("idx", SEED_DIR / "alcf-crux.yaml", client) == 1

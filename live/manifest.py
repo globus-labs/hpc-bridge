@@ -37,7 +37,10 @@ LOCAL_KEYS = {"ssh_host", "accounts", "gpu", "runs"}
 # submit_job job a `--stewards` sweep adds on an SSH route (live/steward_checks.py)
 RUNS_KEYS = {"partition", "cores", "gpus", "whole_node", "nodes", "walltime", "cap", "queue_wait_min", "job"}
 JOB_KEYS = {"partition", "cores", "gpus", "memory_gb", "walltime", "cap"}
-JOB_WALLTIME_MAX = "00:03:00"   # the stewards sweep's job: `sleep 60; hostname`, at most 3 minutes (the maintainer)
+# the stewards sweep's job, `sleep 60; hostname`: 3 minutes, and at most 5 (the maintainer, 2026-12-25), the shortest
+# that ALCF's queues take (`resources_min.walltime`)
+JOB_WALLTIME = "00:03:00"
+JOB_WALLTIME_MAX = "00:05:00"
 JOB_CORES_MAX = 4
 JOB_GPUS_MAX = 1
 JOB_MEMORY_MAX_GB = 8.0
@@ -100,16 +103,16 @@ class Cap:
 @dataclass(frozen=True)
 class JobConfig:
     """The `--stewards` sweep's one tiny job on an SSH route (a runs block's `job: {…}`): `sleep 60; hostname` through
-    submit_job, at most JOB_WALLTIME_MAX, its own cap (default: the block's), booked in the month as a block is. The
-    partition defaults to the block's; the size to one core. A size only where the steward rule needs it: a GPU where
-    the partition refuses a job that asks none (Delta), more cores or memory where one core's share is under the
-    1000 MB a job needs to carry its node's steward process (stewards.STEWARD_MIN_MEM_MB)."""
+    submit_job, JOB_WALLTIME by default and at most JOB_WALLTIME_MAX, its own cap (default: the block's), booked in the
+    month as a block is. The partition defaults to the block's; the size to one core. A size only where the steward rule
+    needs it: a GPU where the partition refuses a job that asks none (Delta), more cores or memory where one core's
+    share is under the 1000 MB a job needs to carry its node's steward process (stewards.STEWARD_MIN_MEM_MB)."""
     cap: Cap | None = None
     partition: str | None = None
     cores: int = 1
     gpus: int | None = None
     memory_gb: float | None = None
-    walltime: str = JOB_WALLTIME_MAX
+    walltime: str = JOB_WALLTIME
 
 
 @dataclass(frozen=True)
@@ -420,7 +423,7 @@ def _job_block(raw: Any, gpu: bool, block_unit: str, where: str) -> JobConfig:
     part = raw.get("partition")
     if part is not None and not (isinstance(part, str) and PARTITION.fullmatch(part)):
         raise ManifestError(f"{where}: `partition` is a partition or queue name ({PARTITION.pattern})")
-    wt = raw.get("walltime", JOB_WALLTIME_MAX)
+    wt = raw.get("walltime", JOB_WALLTIME)
     w = _WALLTIME.fullmatch(wt) if isinstance(wt, str) else None
     minutes = int(w["h"]) * 60 + int(w["m"]) if w else 0
     if w is None or not 1 <= minutes <= _JOB_MAX_MIN:

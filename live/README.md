@@ -218,8 +218,8 @@ what turns them on; it is the watch, and it stays.
   - an egress probe from the block to the exchange's address (directly, as the job's environment has it, and through
     the registry's `node_proxy`);
   - on a facility route, the stop's `end()` calls, recorded, and the scheduler's End for the block's job, by its id;
-  - on an SSH route, one tiny job: the runs block's `job: {cores, gpus, memory_gb, walltime ≤ 00:03:00, cap}`,
-    default one core with the block's cap, running `sleep 60; hostname`. Its steward's `started` and `exit` are read,
+  - on an SSH route, one tiny job: the runs block's `job: {cores, gpus, memory_gb, walltime ≤ 00:05:00, cap}`,
+    default one core for 3 minutes with the block's cap, running `sleep 60; hostname`. Its steward's `started` and `exit` are read,
     and it is booked and settled in the month as a block is. Its yes sits behind its own budget check.
 - **No steward** passes when it is honest: a `why_none` the facts bear out, or a steward never heard on a node that
   cannot reach the exchange.
