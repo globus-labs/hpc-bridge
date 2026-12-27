@@ -13,13 +13,16 @@ This module:
   taken as code or as an instruction.
 - the reads: any read of a record's mailbox (stewards.read, whoever calls it) keeps the samples it takes (`keep`), and,
   with telemetry on, this process reads every live record's mailbox once a minute (`ensure_reads`, `read_once`), each
-  read bounded, at most stewards.CALLS_AT_ONCE at a time, READ_BUDGET_S in all.
+  read bounded, at most stewards.CALLS_AT_ONCE at a time, READ_BUDGET_S in all; an agent's look at its nodes (the
+  `node_telemetry` tool, hpc_bridge.telemetry_view) reads those it asks about in between (`refresh`).
 - `view`: the samples joined with the ledger — one `Holding` per steward heard; per node of a swarm's job whose
   counterpart sampled (a swarm's counterparts sample their nodes into the swarm's mailbox, which this process's pass
   reads for the swarms it owns: `_swarms_to_read`, swarm_nodes.read_box); and per node of a compute block or of a
   campaign's block that is a node job, whose node program samples in the same way (`_node_jobs_to_read`,
   node_job.read_box; on the page they are the block's, or the campaign's) — and the rule flags (`flags_of`): GPU idle
   while billed, an OOM kill, memory near its limit, CPU idle while billed, and silence (unknown).
+- `by_holder`: the holdings by the record that holds them, with its bill and why a node of it is not sampled: what both
+  the page (`timeline`) and the tool (telemetry_view) say of a record.
 
 The page is hpc_bridge.dashboard's. Silence is "unknown", never an end: a node that sends nothing may be asleep behind a
 proxy, or our reads may be failing. A SAMPLE never moves a job, block, campaign, envelope or steward row, and never
@@ -38,9 +41,9 @@ import math
 import re
 import time
 import uuid
-from collections.abc import Awaitable, Callable, Iterable, Mapping
+from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, TypeGuard
 
 from . import ledger_session
 from .context import AppCtx, facility_key
@@ -52,6 +55,9 @@ READ_EVERY_S = 60.0      # with telemetry on, every live record's mailbox is rea
 READ_BUDGET_S = 10.0     # one pass of those reads, at most
 READ_BOXES_MAX = 200     # …of at most this many mailboxes (newest first): a stale backlog never grows a pass
 READ_BACKOFF_MAX_S = 900.0   # a mailbox whose reads keep failing is read at most this seldom
+REFRESH_S = 2.5          # an agent's look at its nodes (telemetry_view) waits for newer samples at most this long
+REFRESH_READ_S = 2.3     # …its reads ending a little before, so what they took is in its answer
+FRESH_S = 12.0           # …and reads no mailbox that was read this lately
 KEEP_S = 7 * 86400.0     # no sample older than this is kept
 PRUNE_EVERY_S = 3600.0   # samples past KEEP_S (and past ledger.SAMPLES_MAX rows) dropped this often, whatever is live
 PRUNE_CHUNK = 5000       # …in transactions of at most this many rows each, the event loop free between them
@@ -238,79 +244,104 @@ async def housekeep(app: AppCtx) -> None:
         await prune_async(led)
 
 
-def _to_read(app: AppCtx, led: Ledger) -> list[dict[str, Any]]:
+_Key = tuple[str, str]   # a mailbox's: a record's kind and ref, ("swarm", its id), or ("job", its row) of a node job
+
+
+def _off(app: AppCtx, key: _Key, waiting: set[_Key]) -> bool:
+    """No read of mailbox `key` now: the exchange said that it is gone, or its reads keep failing and its wait is not
+    over (`_after`) — then it is put in `waiting`, for a caller that says so."""
+    from . import stewards
+
+    loc = stewards.local(app)
+    if key in loc.read_gone:
+        return True
+    if (skip := loc.read_backoff.get(key)) is not None and time.monotonic() < skip[1]:
+        waiting.add(key)
+        return True
+    return False
+
+
+def _to_read(app: AppCtx, led: Ledger, waiting: set[_Key]) -> list[dict[str, Any]]:
     """The boxes a pass reads: the live records of THIS process's bound endpoints, on every facility of the session
     (none bound: none) — never another server's, whose exchange may differ —, on this process's exchange (a box on
     another is left alone, with no `read_error` written for it), less those whose mailbox the exchange said is gone and
-    those whose reads keep failing (each waits READ_EVERY_S × 2^(failures-1), at most READ_BACKOFF_MAX_S); at most
-    READ_BOXES_MAX, newest first."""
-    from . import exchange, stewards
+    those whose reads keep failing (each waits READ_EVERY_S × 2^(failures-1), at most READ_BACKOFF_MAX_S: `waiting`);
+    at most READ_BOXES_MAX, newest first."""
+    from . import exchange
 
     eids = dict.fromkeys(on.state.endpoint_id for on in app.views() if on.state.endpoint_id)
     if not eids:
         return []
-    loc = stewards.local(app)
     url = exchange.exchange_of(app).url
-    mono = time.monotonic()
     out = []
     boxes = [box for eid in eids for box in led.live_steward_boxes(endpoint_id=eid)]
     for b in sorted(boxes, key=lambda box: float(box["created_at"] or 0.0), reverse=True):
-        key = (str(b["kind"]), str(b["ref"]))
-        if (b.get("exchange") and b["exchange"] != url) or key in loc.read_gone:
-            continue
-        if (skip := loc.read_backoff.get(key)) is not None and mono < skip[1]:
+        if (b.get("exchange") and b["exchange"] != url) or _off(app, (str(b["kind"]), str(b["ref"])), waiting):
             continue
         out.append(b)
     return out[:READ_BOXES_MAX]
 
 
-def _swarms_to_read(app: AppCtx, led: Ledger) -> list[dict[str, Any]]:
+def _swarms_to_read(app: AppCtx, led: Ledger, waiting: set[_Key]) -> list[dict[str, Any]]:
     """The swarms' mailboxes a pass reads (their counterparts' samples: counterpart.swarm_samples): every swarm whose
     job can bill (open or closing, its job submitted) that THIS process owns — the owner holds the swarm's exchange
     token and renews its leases (hpc_bridge.swarm_nodes), whatever facility is bound — less the gone and the backed
     off, as `_to_read` (keyed ("swarm", its id))."""
-    from . import stewards, swarm_sched
+    from . import swarm_sched
 
-    loc = stewards.local(app)
-    mono = time.monotonic()
-    out = []
-    for r in led.swarms(states=("open", "closing")):
-        key = ("swarm", str(r["id"]))
-        if (not r.get("mailbox") or r.get("job_id") in (None, "", "submitting")
-                or not swarm_sched._owner_is_me(app, r) or key in loc.read_gone):
-            continue
-        if (skip := loc.read_backoff.get(key)) is not None and mono < skip[1]:
-            continue
-        out.append(r)
-    return out
+    return [r for r in led.swarms(states=("open", "closing"))
+            if r.get("mailbox") and r.get("job_id") not in (None, "", "submitting")
+            and swarm_sched._owner_is_me(app, r) and not _off(app, ("swarm", str(r["id"])), waiting)]
 
 
-def _node_jobs_to_read(app: AppCtx, led: Ledger) -> list[dict[str, Any]]:
+def _node_jobs_to_read(app: AppCtx, led: Ledger, waiting: set[_Key]) -> list[dict[str, Any]]:
     """The node jobs (a session's compute block, a campaign's blocks: stewards.runs_node_program) whose mailboxes a pass
     reads: each that is live and whose lead is known — before that its first word is its owner's to read —, of this
     session or at a facility it is bound to (a block outlives the server that started it, and its endpoint), less the
     gone and the backed off, at most READ_BOXES_MAX, newest first, as `_to_read` (keyed ("job", its row))."""
     from . import stewards
 
-    loc = stewards.local(app)
-    mono = time.monotonic()
     here = {facility_key(on) for on in app.views() if on.state.endpoint_id}
     out = []
     for j in led.jobs(states=JOB_LIVE):
-        key = ("job", str(j["id"]))
-        if not (stewards.runs_node_program(j) and j.get("mailbox") and j.get("lead_agent")) or key in loc.read_gone:
-            continue
-        if (skip := loc.read_backoff.get(key)) is not None and mono < skip[1]:
+        if not (stewards.runs_node_program(j) and j.get("mailbox") and j.get("lead_agent")):
             continue
         e = led.envelope(str(j["envelope_id"])) or {}
-        if e.get("approved_by") == app.session_token or e.get("facility") in here:
+        if ((e.get("approved_by") == app.session_token or e.get("facility") in here)
+                and not _off(app, ("job", str(j["id"])), waiting)):
             out.append(j)
     return sorted(out, key=lambda j: float(j["created_at"] or 0.0), reverse=True)[:READ_BOXES_MAX]
 
 
-def _after(app: AppCtx, key: tuple[str, str], how: Any) -> None:
+@dataclass(frozen=True)
+class _Box:
+    """A mailbox to read: `read`, one read of it within `budget_s`, saying how it went in stewards.read_how's words, and
+    `read_at`, our last read of it that succeeded (None: none yet)."""
+
+    read: Callable[..., Awaitable[str]]
+    read_at: float | None = None
+
+
+def _reads(app: AppCtx, led: Ledger, waiting: set[_Key]) -> dict[_Key, _Box]:
+    """Every mailbox this process may read now: its live records' (`_to_read`, through stewards.read_how), the swarms'
+    it owns (`_swarms_to_read`: their counterparts' samples, through swarm_nodes.read_box, keyed ("swarm", its id)) and
+    the node jobs' (`_node_jobs_to_read`, through node_job.read_box); those that wait after failures go in `waiting`."""
+    from . import node_job, stewards, swarm_nodes
+
+    out: dict[_Key, _Box] = {}
+    for b in _to_read(app, led, waiting):
+        key = (str(b["kind"]), str(b["ref"]))
+        out[key] = _Box(functools.partial(stewards.read_how, app, *key), b.get("read_at"))
+    for r in _swarms_to_read(app, led, waiting):
+        out["swarm", str(r["id"])] = _Box(functools.partial(swarm_nodes.read_box, app, r), r.get("read_at"))
+    for j in _node_jobs_to_read(app, led, waiting):
+        out["job", str(j["id"])] = _Box(functools.partial(node_job.read_box, app, j), j.get("box_read_at"))
+    return out
+
+
+def _after(app: AppCtx, key: _Key, how: str) -> None:
     """A box's read outcome into this process's backoff: read — clear; gone — never read again by this loop; failed
-    or no token — wait longer before the next (`_to_read`); cut short, or not tried — nothing."""
+    or no token — wait longer before the next (`_off`); cut short, or not tried — nothing."""
     from . import stewards
 
     loc = stewards.local(app)
@@ -324,52 +355,120 @@ def _after(app: AppCtx, key: tuple[str, str], how: Any) -> None:
         loc.read_backoff[key] = (fails, time.monotonic() + min(READ_BACKOFF_MAX_S, READ_EVERY_S * 2 ** (fails - 1)))
 
 
+def _claim(app: AppCtx, keys: Iterable[_Key]) -> dict[_Key, asyncio.Future[str]]:
+    """Mailboxes `keys` marked as being read (stewards.Local.reading), so that no other pass of this process reads one
+    of them and a call that wants one waits for this read. Each future gives how its read went; whoever claims them
+    must `_release` them, however its pass ends."""
+    from . import stewards
+
+    loop = asyncio.get_running_loop()
+    claims: dict[_Key, asyncio.Future[str]] = {k: loop.create_future() for k in keys}
+    stewards.local(app).reading.update(claims)
+    return claims
+
+
+def _release(app: AppCtx, claims: Mapping[_Key, asyncio.Future[str]], how: str = "not_tried") -> None:
+    """The claims are over: their mailboxes free to read, and those who wait for one told `how` it went."""
+    from . import stewards
+
+    reading = stewards.local(app).reading
+    for key, fut in claims.items():
+        if reading.get(key) is fut:
+            del reading[key]
+        if not fut.done():
+            fut.set_result(how)
+
+
+async def _read_boxes(app: AppCtx, boxes: Mapping[_Key, _Box], claims: Mapping[_Key, asyncio.Future[str]], *,
+                      budget_s: float) -> int:
+    """`boxes` read, each claim released as its read ends: at most stewards.CALLS_AT_ONCE at a time, each bounded by the
+    lesser of stewards.READ_S and what is left of `budget_s`, all over ONE HTTP session (exchange.one_session: one TLS
+    handshake a pass, not one a box; its opening bounded by `budget_s`). How many succeeded. A read that raised counts
+    as not tried; a cancel goes on, with what was read kept (`_release` the rest: the caller's)."""
+    from . import exchange, stewards
+
+    deadline = time.monotonic() + budget_s
+    gate = asyncio.Semaphore(stewards.CALLS_AT_ONCE)
+    read = 0
+
+    async def one(key: _Key, box: _Box) -> None:
+        nonlocal read
+        how = "not_tried"
+        async with gate:
+            if (left := deadline - time.monotonic()) > 0.2:
+                try:
+                    how = await box.read(budget_s=min(stewards.READ_S, left))
+                except Exception:  # noqa: BLE001 - proves nothing of the mailbox: the next pass tries it again
+                    how = "not_tried"
+        _after(app, key, how)
+        read += how == "read"
+        _release(app, {key: claims[key]}, how)
+
+    try:
+        async with exchange.one_session(exchange.exchange_of(app), open_s=budget_s):
+            await asyncio.wait_for(asyncio.gather(*(one(k, b) for k, b in boxes.items())), budget_s + 2.0)
+    except Exception:  # noqa: BLE001 - a pass cut off: what it read is kept; the next pass reads the rest
+        pass
+    return read
+
+
 async def read_once(app: AppCtx, *, budget_s: float = READ_BUDGET_S) -> int:
-    """This process's live records' mailboxes read once (`_to_read`: its bound endpoint's, on its exchange, less the
-    gone and the backed off), through stewards.read_how — its events kept as evidence, its samples kept together
-    after each read — at most stewards.CALLS_AT_ONCE at a time, each bounded by the lesser of stewards.READ_S and what
-    is left of `budget_s`, all over ONE HTTP session (exchange.one_session: one TLS handshake a pass, not one a box;
-    its opening bounded by `budget_s`). A read the pass's limit cuts short writes no `read_error` (stewards: `cut`).
-    The swarms this process owns are read in the same pass (`_swarms_to_read`: their counterparts' samples, through
-    swarm_nodes.read_box), keyed ("swarm", its id) in the backoff, and so are the node jobs (`_node_jobs_to_read`,
-    node_job.read_box). Returns how many reads succeeded. Never under app.lock; never raises."""
-    from . import exchange, node_job, stewards, swarm_nodes
+    """This process's live records' mailboxes read once (`_reads`: its bound endpoint's, on its exchange, less the gone
+    and the backed off), in `budget_s` in all (`_read_boxes`) — their events kept as evidence, each read's samples kept
+    together after it. One that an agent's look is reading now (`refresh`) is left to it. A read the pass's limit cuts
+    short writes no `read_error` (stewards: `cut`). Returns how many reads succeeded. Never under app.lock; never
+    raises."""
+    from . import stewards
 
     if not on(app):
         return 0
-    reads: dict[tuple[str, str], Callable[..., Awaitable[str]]] = {}
     try:
         led = ledger_session.ledger_if_any(app)
-        if led is not None:
-            for b in _to_read(app, led):
-                key = (str(b["kind"]), str(b["ref"]))
-                reads[key] = functools.partial(stewards.read_how, app, *key)
-            for r in _swarms_to_read(app, led):
-                reads["swarm", str(r["id"])] = functools.partial(swarm_nodes.read_box, app, r)
-            for j in _node_jobs_to_read(app, led):
-                reads["job", str(j["id"])] = functools.partial(node_job.read_box, app, j)
+        boxes = {} if led is None else _reads(app, led, set())
     except Exception:  # noqa: BLE001 - a ledger that cannot be read here: nothing to read
         return 0
-    if not reads:
+    reading = stewards.local(app).reading
+    boxes = {k: b for k, b in boxes.items() if k not in reading}
+    if not boxes:
         return 0
-    deadline = time.monotonic() + budget_s
-    gate = asyncio.Semaphore(stewards.CALLS_AT_ONCE)
-
-    async def one(read: Callable[..., Awaitable[str]]) -> str:
-        async with gate:
-            left = deadline - time.monotonic()
-            return "not_tried" if left <= 0.2 else await read(budget_s=min(stewards.READ_S, left))
-
-    got: list[Any] = []
+    claims = _claim(app, boxes)
     try:
-        async with exchange.one_session(exchange.exchange_of(app), open_s=budget_s):
-            got = await asyncio.wait_for(asyncio.gather(*map(one, reads.values()), return_exceptions=True),
-                                         budget_s + 2.0)
-    except Exception:  # noqa: BLE001 - a pass cut off: what it read is kept; the next pass reads the rest
-        got = []
-    for key, how in zip(reads, got, strict=False):
-        _after(app, key, how)
-    return sum(1 for g in got if g == "read")
+        return await _read_boxes(app, boxes, claims, budget_s=budget_s)
+    finally:
+        _release(app, claims)
+
+
+async def refresh(app: AppCtx, led: Ledger, only: Collection[_Key] | None = None) -> int:
+    """Newer samples for an agent's look at its nodes: the mailboxes of `only` (None: every one `read_once` reads) read
+    now, REFRESH_S in all, and how many of them were not (their reads failed or wait after failures, or took longer:
+    0, all are fresh). What it does not do again: a mailbox read within FRESH_S is not read, and one that is being read
+    — by the minute's pass, or for another call — is waited for, never read twice. The reads run as a task of the
+    server's own: a caller cancelled here ends neither them nor another caller's wait, and each mailbox is released
+    when its read ends, however it ends. It reads the exchange and writes the ledger, as every read does; never under
+    app.lock. Raises only where the ledger cannot be read."""
+    from . import sched_channel, stewards
+
+    if not on(app):
+        return 0
+    waiting: set[_Key] = set()
+    now = _now()
+    want = {k: b for k, b in _reads(app, led, waiting).items()
+            if (only is None or k in only) and not (b.read_at is not None and 0 <= now - float(b.read_at) < FRESH_S)}
+    late = sum(1 for k in waiting if only is None or k in only)
+    reading = stewards.local(app).reading
+    asked = [reading[k] for k in want if k in reading]
+    if mine := {k: b for k, b in want.items() if k not in reading}:
+        claims = _claim(app, mine)   # before the task's first step: a call right after this one waits for these
+        asked += claims.values()
+        work = _read_boxes(app, mine, claims, budget_s=REFRESH_READ_S)
+        task = app.reconciler.start_or_none("telemetry refresh", work, context=sched_channel.detached_context())
+        if task is None:   # the server is closing: read nothing, leave nothing claimed
+            _release(app, claims)
+        else:              # (its own `finally` would not run where it is cancelled before its first step)
+            task.add_done_callback(lambda _t: _release(app, claims))
+    if asked:
+        await asyncio.wait(asked, timeout=REFRESH_S)
+    return late + sum(1 for f in asked if not f.done() or f.result() not in ("read", "gone", "none"))
 
 
 def ensure_reads(app: AppCtx) -> None:
@@ -488,21 +587,68 @@ class Holding:
         return min((LEVELS.index(f.level) for f in self.flags), default=len(LEVELS))
 
 
+def _real(v: Any) -> TypeGuard[int | float]:
+    """`v` is a number that can be shown: no bool, NaN or infinity (Python's JSON reads both, and the page's cannot
+    carry them), nor an int past a float's range."""
+    if isinstance(v, bool) or not isinstance(v, int | float):
+        return False
+    try:
+        return math.isfinite(v)
+    except OverflowError:
+        return False
+
+
+def finite(v: Any, depth: int = 4) -> Any:
+    """A sample's raw values with every number that cannot be shown (`_real`) taken out — a dict's entry dropped, a
+    list's made None — and nothing nested deeper than `depth` (a sample nests two)."""
+    if isinstance(v, int | float) and not isinstance(v, bool):
+        return v if _real(v) else None
+    if depth <= 0:
+        return None if isinstance(v, dict | list) else v
+    if isinstance(v, dict):
+        return {str(k): finite(x, depth - 1) for k, x in v.items()
+                if isinstance(x, bool) or not isinstance(x, int | float) or _real(x)}
+    return [finite(x, depth - 1) for x in v] if isinstance(v, list) else v
+
+
 def _pct(a: Any, b: Any) -> float | None:
-    if not isinstance(a, int | float) or not isinstance(b, int | float) or b <= 0:
+    if not _real(a) or not _real(b) or b <= 0:
         return None
     return max(0.0, min(100.0, 100.0 * float(a) / float(b)))
 
 
 def point(at: float, t: float | None, b: Mapping[str, Any]) -> Point:
-    utils = [float(g["util"]) for g in (b.get("gpus") or []) if isinstance(g, dict)
-             and isinstance(g.get("util"), int | float)]
-    return Point(at=at, t=t, cpu_pct=_pct(b.get("job_cpu_used"), b.get("job_cpus")),
+    utils = [float(g["util"]) for g in (b.get("gpus") or []) if isinstance(g, dict) and _real(g.get("util"))]
+    return Point(at=at, t=t if _real(t) else None, cpu_pct=_pct(b.get("job_cpu_used"), b.get("job_cpus")),
                  mem_pct=_pct(b.get("job_mem_mb"), b.get("job_mem_limit_mb")),
-                 node_cpu_pct=b.get("node_cpu_pct") if isinstance(b.get("node_cpu_pct"), int | float) else None,
+                 node_cpu_pct=b.get("node_cpu_pct") if _real(b.get("node_cpu_pct")) else None,
                  node_mem_pct=_pct(b.get("mem_used_mb"), b.get("mem_total_mb")),
                  gpu_mean=sum(utils) / len(utils) if utils else None, gpu_max=max(utils) if utils else None,
                  gpus=len(b.get("gpus") or []), raw=dict(b))
+
+
+def _period(pts: Sequence[Point]) -> float:
+    """How often these samples are taken: what the newest says, else TELEMETRY_S."""
+    said = pts[-1].raw.get("period_s") if pts else None
+    return float(said) if _real(said) and said > 0 else TELEMETRY_S
+
+
+def sources(pts: Iterable[Point]) -> tuple[str, str]:
+    """Whose CPU and whose memory a node's samples speak of, as (cpu, memory): its job's own ("job": the cgroup's, as
+    shares of its CPUs and of its memory limit) — or, its cgroup read with no memory limit set (memory.max "max"), its
+    job's memory as a share of the node's ("use": never called unread; the review of #397: every minute had been a gap,
+    labelled "could not be read") — or the whole node's ("node"), where its cgroup was never read."""
+    ps = list(pts)
+    return ("job" if any(p.cpu_pct is not None for p in ps) else "node",
+            "job" if any(p.mem_pct is not None for p in ps) else
+            "use" if any(_real(p.raw.get("job_mem_mb")) for p in ps) else "node")
+
+
+def used(p: Point, src: tuple[str, str]) -> tuple[float | None, float | None]:
+    """A sample's CPU and memory, in percent, by its node's `sources`: None where this one could not read them."""
+    return (p.cpu_pct if src[0] == "job" else p.node_cpu_pct,
+            p.mem_pct if src[1] == "job" else _pct(p.raw.get("job_mem_mb"), p.raw.get("mem_total_mb"))
+            if src[1] == "use" else p.node_mem_pct)
 
 
 def _when(t: float | None) -> str:
@@ -542,7 +688,7 @@ def flags_of(h: Holding, now: float) -> list[Flag]:
     out: list[Flag] = []
     pts = h.points
     last = pts[-1] if pts else None
-    if last is not None and (kills := last.raw.get("job_oom_kills")):
+    if last is not None and _real(kills := last.raw.get("job_oom_kills")) and kills > 0:
         out.append(Flag("oom_kill", "critical", "OOM kill",
                         f"Its job's memory limit killed a process: {int(kills)} OOM kill(s) by its cgroup's count."))
     if last is not None and last.mem_pct is not None and last.mem_pct >= MEM_NEAR * 100:
@@ -845,19 +991,23 @@ def _record(led: Ledger, kind: str, ref: str, now: float) -> dict[str, Any]:
             "unheard": "" if not m.get("untied") else NODE_UNHEARD if up else NO_BLOCK_RUNS}
 
 
-def view(led: Ledger, now: float, *, hours: float = 6.0) -> list[Holding]:
+def view(led: Ledger, now: float, *, hours: float = 6.0, only: Collection[tuple[str, str]] | None = None,
+         samples: Iterable[dict[str, Any]] | None = None) -> list[Holding]:
     """The node telemetry page's rows: for each record a steward was placed for whose mailbox is open (or closed within
     `hours`), one `Holding` per steward heard of it — the current one (its newest started) and any earlier run with
     samples in the window — or, live with none heard, one saying so. Joined with the ledger (`_record`), its samples of
-    the last `hours`, flagged (`flags_of`). Worst flag first, then live records, then by holder. Reads the ledger
-    only."""
+    the last `hours`, flagged (`flags_of`). Worst flag first, then live records, then by holder. `only`: these records
+    ((kind, ref)) and no other. `samples`: these in place of all the window's (`Ledger.newest_samples`: the flags read
+    no further back). Reads the ledger only."""
     since = now - hours * 3600.0
     by_agent: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
-    for s in led.samples_since(since):
+    for s in led.samples_since(since) if samples is None else samples:
         by_agent.setdefault((str(s["kind"]), str(s["ref"]), str(s["agent"])), []).append(s)
     out: list[Holding] = []
     for box in led.steward_boxes_since(since):
         kind, ref = str(box["kind"]), str(box["ref"])
+        if only is not None and (kind, ref) not in only:
+            continue
         rows = led.stewards_of(kind, ref)
         # the current run's steward of each task (an array's tasks each have one; a requeued run's newest started
         # stands for its task): the newest started per scheduler job (`native`, an array task's own id)
@@ -890,12 +1040,12 @@ def view(led: Ledger, now: float, *, hours: float = 6.0) -> list[Holding]:
             lead = lead_of.get(agent) if agent else None
             st = next((r for r in rows if r["agent"] == agent), {})
             run = st or next((r for r in rows if lead is not None and r["agent"] == lead), {})   # whose run it is
-            samples = by_agent.get((kind, ref, agent), []) if agent else []
-            pts = [point(float(s["at"]), s.get("t"), s.get("body") or {}) for s in samples]
+            taken = by_agent.get((kind, ref, agent), []) if agent else []
+            pts = [point(float(s["at"]), s.get("t"), s.get("body") or {}) for s in taken]
             up = run.get("state", "up") == "up"
             h = Holding(kind=kind, ref=ref, agent=agent, holder=str(rec["holder"]), session=rec["session"],
                         facility=rec["facility"], partition=rec["partition"],
-                        host=st.get("host") or next((s.get("host") for s in reversed(samples) if s.get("host")), None),
+                        host=st.get("host") or next((s.get("host") for s in reversed(taken) if s.get("host")), None),
                         native=run.get("native"), live=bool(rec["live"]) and up,
                         current=agent is None or agent in current or lead in current, state=str(rec["state"]),
                         billing=str(rec["billing"]), bills_gpu=bool(rec["bills_gpu"]),
@@ -906,9 +1056,7 @@ def view(led: Ledger, now: float, *, hours: float = 6.0) -> list[Holding]:
                         began=st.get("t_started") or st.get("started_at"),
                         ended=min([float(x) for x in (run.get("t_ended") or run.get("ended_at"), rec["ended_at"])
                                    if isinstance(x, int | float)], default=None), facts=rec,
-                        gpus_expected=bool(rec.get("node_gpus")))
-            if pts and isinstance(pts[-1].raw.get("period_s"), int | float) and pts[-1].raw["period_s"] > 0:
-                h.period_s = float(pts[-1].raw["period_s"])
+                        gpus_expected=bool(rec.get("node_gpus")), period_s=_period(pts))
             # its steward sampling now is a job that runs, and bills, until the scheduler says it ended (never shown
             # as billing nothing because the ledger has not caught up: a block before its up_at, a job still queued) —
             # and beats the page's guesses: a walltime bound (the meter's, which ended the row, or the page's) and
@@ -923,14 +1071,15 @@ def view(led: Ledger, now: float, *, hours: float = 6.0) -> list[Holding]:
                                                          "billing until the scheduler says otherwise")
             h.flags = flags_of(h, now)
             out.append(h)
-    out += _swarm_holdings(led, now, since, by_agent)
-    out += _node_job_holdings(led, now, since, by_agent)
+    out += _swarm_holdings(led, now, since, by_agent, only)
+    out += _node_job_holdings(led, now, since, by_agent, only)
     out.sort(key=lambda h: (h.worst, not h.live, h.holder, h.agent or ""))
     return out
 
 
 def _swarm_holdings(led: Ledger, now: float, since: float,
-                    by_agent: Mapping[tuple[str, str, str], list[dict[str, Any]]]) -> list[Holding]:
+                    by_agent: Mapping[tuple[str, str, str], list[dict[str, Any]]],
+                    only: Collection[tuple[str, str]] | None = None) -> list[Holding]:
     """A swarm's job on the page, as a swarm: one `Holding` per node of its job whose counterpart sampled in the
     window (counterpart.swarm_samples; kept keyed to the job record and the counterpart's agent id, joined to its node
     by `swarm_node.counterpart` — a sample whose agent is no node's confirmed counterpart is never shown), each
@@ -943,6 +1092,8 @@ def _swarm_holdings(led: Ledger, now: float, since: float,
     for sw in led.swarms():
         jid = str(sw.get("job_id") or "")
         open_ = sw.get("state") in ("open", "closing")
+        if only is not None and ("job", jid) not in only:
+            continue
         if not jid or jid == "submitting" or not (open_ or ("job", jid) in sampled) or led.job(jid) is None:
             continue
         rec = _record(led, "job", jid, now)
@@ -967,9 +1118,7 @@ def _swarm_holdings(led: Ledger, now: float, since: float,
                         rate=rec["rate"], per_task=rec["per_task"], rate_words=str(rec["rate_words"]),
                         nodes=rec["nodes"], began=float(began) if isinstance(began, int | float) else None,
                         ended=float(ended) if isinstance(ended, int | float) else None, facts=rec, node=n,
-                        gpus_expected=bool(rec.get("node_gpus")))
-            if pts and isinstance(pts[-1].raw.get("period_s"), int | float) and pts[-1].raw["period_s"] > 0:
-                h.period_s = float(pts[-1].raw["period_s"])
+                        gpus_expected=bool(rec.get("node_gpus")), period_s=_period(pts))
             if (not h.live and pts and open_ and (not rec["ended"] or rec.get("phase") in NOT_NOW)
                     and now - pts[-1].at <= SILENT_PERIODS * h.period_s):   # sampling now: it runs (as `view`'s)
                 h.live = True
@@ -982,7 +1131,8 @@ def _swarm_holdings(led: Ledger, now: float, since: float,
 
 
 def _node_job_holdings(led: Ledger, now: float, since: float,
-                       by_agent: Mapping[tuple[str, str, str], list[dict[str, Any]]]) -> list[Holding]:
+                       by_agent: Mapping[tuple[str, str, str], list[dict[str, Any]]],
+                       only: Collection[tuple[str, str]] | None = None) -> list[Holding]:
     """The nodes of the blocks that are node jobs: one `Holding` per node whose node program sampled in the window (its
     samples are kept under the name its job carries: node_job.hear), on the record that stands for the block on the
     page — a session's own block record, the newest where a later server went on with the block, or its campaign's. One
@@ -1003,12 +1153,13 @@ def _node_job_holdings(led: Ledger, now: float, since: float,
         if kept != "job" or name not in blocks:
             continue
         kind, ref, j = blocks[name]
+        if only is not None and (kind, ref) not in only:
+            continue
         rec = records.get((kind, ref)) or records.setdefault((kind, ref), _record(led, kind, ref, now))
         pts = [point(float(s["at"]), s.get("t"), s.get("body") or {}) for s in samples]
         node = (samples[-1].get("body") or {}).get("node")
         many = int(j.get("nodes") or 1) > 1
         ended = [float(x) for x in (j.get("ended_at"), rec["ended_at"]) if isinstance(x, int | float)]
-        period = pts[-1].raw.get("period_s")
         h = Holding(kind=kind, ref=ref, agent=agent, holder=str(rec["holder"]), session=rec["session"],
                     facility=rec["facility"], partition=rec["partition"] or j.get("partition"),
                     host=next((s.get("host") for s in reversed(samples) if s.get("host")), None),
@@ -1020,8 +1171,7 @@ def _node_job_holdings(led: Ledger, now: float, since: float,
                     read_at=j.get("box_read_at"), points=pts, unit=str(rec["unit"]), per_node=rec["per_node"],
                     rate=rec["rate"], per_task=rec["per_task"], rate_words=str(rec["rate_words"]), nodes=rec["nodes"],
                     began=j.get("run_started_at") or j.get("lead_started_at"), ended=min(ended, default=None),
-                    facts=rec, gpus_expected=bool(j.get("node_gpus")),
-                    period_s=float(period) if isinstance(period, int | float) and period > 0 else TELEMETRY_S)
+                    facts=rec, gpus_expected=bool(j.get("node_gpus")), period_s=_period(pts))
         h.flags = flags_of(h, now)
         out.append(h)
     return out
@@ -1062,7 +1212,7 @@ NA = 255   # a minute with no reading (no sample, or that part of it unknown): a
 
 
 def _u8(v: Any, hi: float = 254.0) -> int:
-    if not isinstance(v, int | float) or isinstance(v, bool) or not math.isfinite(v):
+    if not _real(v):
         return NA
     return round(min(max(float(v), 0.0), hi))
 
@@ -1073,7 +1223,7 @@ def _b64(vals: Iterable[int]) -> str:
 
 def _minute(t: float | None, start: float, minutes: int) -> int | None:
     """The minute index (0 … minutes-1, the last one now) time `t` falls in; past `now` counts as now; None before."""
-    if t is None:
+    if not _real(t):
         return None
     k = int((float(t) - start) // 60)
     return None if k < 0 else min(k, minutes - 1)
@@ -1083,16 +1233,22 @@ def _short(kind: str, ref: str) -> str:
     return ref.split("/", 1)[-1] if kind == "block" else ref
 
 
+def _over(h: Holding, start: float) -> bool:
+    """Its whole run was over before `start`."""
+    return h.ended is not None and float(h.ended) < start
+
+
 def _node_series(h: Holding, start: float, minutes: int) -> dict[str, Any] | None:
     """One steward's samples as per-minute series over the window (`NA` where it sent nothing — a gap stays a gap):
     the job's CPU and memory (as shares of its CPUs and its limit — or, its cgroup read with no memory limit set, its
     memory as a share of the node's, `memLimit` None; the node's own where its cgroup was never read, said by
-    `cpuSrc` / `memSrc`), the node's CPU, memory and load per CPU, each GPU's utilisation and memory, where the GPU
-    part was unknown, and the minutes its cgroup counted an OOM kill. None when its whole run lies outside the
-    window."""
+    `cpuSrc` / `memSrc`: `sources`), the node's CPU, memory and load per CPU, each GPU's utilisation and memory, where
+    the GPU part was unknown, the minutes its cgroup counted an OOM kill, and its newest sample as it was sent (`last`:
+    the program's own numbers, `custom`, among it). Every number finite (`_real`, `finite`): the page's JSON can carry
+    no other. None when its whole run lies outside the window."""
     T = minutes
     t0 = _minute(h.began, start, T)
-    if h.ended is not None and float(h.ended) < start:
+    if _over(h, start):
         return None
     t1 = T - 1 if h.ended is None else (_minute(h.ended, start, T) or 0)
     pts = [p for p in h.points if _minute(p.t if p.t is not None else p.at, start, T) is not None]
@@ -1100,11 +1256,7 @@ def _node_series(h: Holding, start: float, minutes: int) -> dict[str, Any] | Non
         t0 = 0 if h.began is not None and float(h.began) < start else None
     first = t0 if t0 is not None else min((_minute(p.t if p.t is not None else p.at, start, T) or 0 for p in pts),
                                           default=0)
-    job_cpu = any(p.cpu_pct is not None for p in pts)
-    job_mem = any(p.mem_pct is not None for p in pts)
-    # its cgroup read but no memory limit set (memory.max "max"): the job's own use, as a share of the node's memory —
-    # never called unread (the review of #397: every minute had been a gap, labelled "could not be read")
-    job_use = not job_mem and any(isinstance(p.raw.get("job_mem_mb"), int | float) for p in pts)
+    src = sources(pts)
     g = max((p.gpus for p in pts), default=0)
     cpu, mem, ncp, nmm, lp, gu, gx, gk = ([NA] * T for _ in range(8))
     pg, pm = [NA] * (g * T), [NA] * (g * T)
@@ -1116,12 +1268,11 @@ def _node_series(h: Holding, start: float, minutes: int) -> dict[str, Any] | Non
         if k is None:
             continue
         r = p.raw
-        cpu[k] = _u8(p.cpu_pct if job_cpu else p.node_cpu_pct, 100)
-        mem[k] = _u8(p.mem_pct if job_mem else _pct(r.get("job_mem_mb"), r.get("mem_total_mb")) if job_use
-                     else p.node_mem_pct, 100)
+        cpu[k], mem[k] = (_u8(v, 100) for v in used(p, src))
         ncp[k], nmm[k] = _u8(p.node_cpu_pct, 100), _u8(p.node_mem_pct, 100)
-        if isinstance(r.get("load1"), int | float) and isinstance(r.get("ncpu"), int | float) and r["ncpu"] > 0:
-            lp[k] = _u8(100.0 * float(r["load1"]) / float(r["ncpu"]))
+        load, ncpu = r.get("load1"), r.get("ncpu")
+        if _real(load) and _real(ncpu) and ncpu > 0:
+            lp[k] = _u8(100.0 * float(load) / float(ncpu))
         gpus = [x for x in (r.get("gpus") or []) if isinstance(x, dict)]
         # its GPUs unknown: the sample says so, or it lists none where its partition's entry says its nodes have some
         # (a node program that cannot read them: Aurora's Intel GPUs; the server's backstop to the node's own check)
@@ -1133,24 +1284,27 @@ def _node_series(h: Holding, start: float, minutes: int) -> dict[str, Any] | Non
                 pg[i * T + k] = _u8(x.get("util"), 100)
                 pm[i * T + k] = _u8(_pct(x.get("mem"), x.get("total")), 100)
         kills = r.get("job_oom_kills")
-        if isinstance(kills, int | float):
+        if _real(kills):
             if kills > (prev_kills or 0):
                 oom.append(k)
             prev_kills = float(kills)
         last = r
+    last = finite(last)
+
     def num(key: str) -> float | None:
         v = last.get(key)
-        return float(v) if isinstance(v, int | float) else None
+        return float(v) if _real(v) else None
+
     mem_total = num("mem_total_mb")
     gtot = max((float(x["total"]) for p in pts for x in (p.raw.get("gpus") or []) if isinstance(x, dict)
-                and isinstance(x.get("total"), int | float)), default=None)
+                and _real(x.get("total"))), default=None)
     swarm_node = {} if h.node is None else {"idx": h.node.get("idx"), "worker": h.node.get("worker"),
                                             "nodeState": h.node.get("state")}
     return {**swarm_node, "host": h.host or "?", "agent": h.agent or "", "native": h.native, "t0": int(first),
             "t1": int(t1),
             "ncpu": num("job_cpus") or num("ncpu"), "memTotal": mem_total,
-            "memLimit": num("job_mem_limit_mb") if job_mem or job_use else mem_total, "gpuTotal": gtot, "g": g,
-            "cpuSrc": "job" if job_cpu else "node", "memSrc": "job" if job_mem or job_use else "node",
+            "memLimit": num("job_mem_limit_mb") if src[1] != "node" else mem_total, "gpuTotal": gtot, "g": g,
+            "cpuSrc": src[0], "memSrc": "job" if src[1] != "node" else "node",
             "cpu": _b64(cpu), "mem": _b64(mem), "ncp": _b64(ncp), "nmm": _b64(nmm), "lp": _b64(lp), "gu": _b64(gu),
             "gx": _b64(gx), "gk": _b64(gk), "pg": _b64(pg), "pm": _b64(pm), "oom": oom,
             "kills": int(prev_kills or 0), "last": last, "current": h.current, "steward": h.steward}
@@ -1174,15 +1328,22 @@ def timeline_rules() -> dict[str, float]:
             "silentN": SILENT_PERIODS, "gap": GAP_PERIODS}
 
 
-def timeline(led: Ledger, now: float, *, minutes: int = 180) -> dict[str, Any]:
-    """The node telemetry page's data (hpc_bridge.dashboard): every holder — a job, block or campaign a steward
-    witnesses, as `view` joins it with the ledger (its billing words, unit and rate, its live state) — with one
-    per-minute series per node (`_node_series`) over the last `minutes`, the last minute now; and every other record
-    the ledger says bills now (`Ledger.live_records`: no steward heard, or none at all), with no node row, so what
-    bills now counts it by its own rate. A live array's rate is never below its per-task rate times its tasks heard
-    sampling now. Bounded: `minutes` columns a node (the ledger keeps at most SAMPLES_KEPT samples a steward). Silence
-    is a gap, never a value; the page derives the flags minute by minute with telemetry's rules (`flags_of`'s
-    thresholds, passed here). Reads the ledger only.
+def reports(h: Holding, now: float) -> bool:
+    """Its node reports now: live, its own run's, and a sample read within SILENT_PERIODS periods."""
+    return (h.live and h.current and h.ended is None and bool(h.points)
+            and now - h.points[-1].at <= SILENT_PERIODS * h.period_s)
+
+
+def by_holder(led: Ledger, now: float, *, hours: float, start: float,
+              only: Collection[tuple[str, str]] | None = None,
+              samples: Iterable[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+    """`view`'s rows grouped by what holds them, for the page (`timeline`) and the `node_telemetry` tool
+    (hpc_bridge.telemetry_view), which show the same figures: every job, block or campaign a steward witnesses, joined
+    with the ledger (its billing words, unit and rate, its live state), its nodes heard since `start` in `holdings`; and
+    every other record the ledger says bills now (`Ledger.live_records`: no steward heard, or none at all), with no node
+    row, so what bills now counts it by its own rate. A live array's rate is never below its per-task rate times its
+    tasks heard sampling now. `only`: these records and no other, each of them kept, whatever its state. `samples`: as
+    `view`'s. Reads the ledger only.
 
     Each holder also says (#395, and the maintainer's first look at a real ledger, 2026-12-17): `heard` — its current
     stewards and node samplers heard (k) — and `notSampled`, the nodes it holds by the ledger that none sampled (N − k:
@@ -1191,13 +1352,7 @@ def timeline(led: Ledger, now: float, *, minutes: int = 180) -> dict[str, Any]:
     from a steward heard that went silent; and `phase`, `lastRead`, `ranOut` (`_record`): a job past
     the walltime bound is `unconfirmed`, not live, in no figure of now — unless its steward still samples (it runs).
     A swarm's job carries `swarm` (`_swarm_payload`: its id, queue, nodes asked, and each node's host, worker, state
-    and whether it is sampled), its node series their `idx`, `worker` and `nodeState`, and stays on the page while
-    its job is queued ("queued: N nodes requested", billing nothing)."""
-    T = max(15, int(minutes))
-    # the last column holds the last whole minute and the one now running (a sample in it is clamped there): a minute
-    # not over yet is never shown as one with no sample
-    now_min = math.floor(now / 60.0) * 60.0 - 60.0
-    start = now_min - (T - 1) * 60.0
+    and whether it is sampled), and stays while its job is queued ("queued: N nodes requested", billing nothing)."""
     holders: dict[tuple[str, str], dict[str, Any]] = {}
 
     def holder(h: Holding) -> dict[str, Any]:
@@ -1205,7 +1360,7 @@ def timeline(led: Ledger, now: float, *, minutes: int = 180) -> dict[str, Any]:
         return {"ref": h.ref, "kind": h.kind, "fac": h.facility or "–", "part": h.partition or "–",
                 "unit": h.unit, "perNode": h.per_node, "perTask": h.per_task,
                 "rate": h.rate, "rateWhy": h.rate_words, "nodesHeld": h.nodes, "billsGpu": h.bills_gpu,
-                "live": False, "state": h.state, "billing": h.billing, "nodes": [], "why": "",
+                "live": False, "state": h.state, "billing": h.billing, "holdings": [], "why": "",
                 "phase": f.get("phase") or "", "outcome": f.get("outcome") or "", "lastRead": f.get("last_read"),
                 "ranOut": f.get("ran_out"), "mayRerun": bool(f.get("may_rerun")), "adopted": bool(f.get("adopted")),
                 "walltime": f.get("walltime_s"),
@@ -1221,20 +1376,18 @@ def timeline(led: Ledger, now: float, *, minutes: int = 180) -> dict[str, Any]:
     # what the ledger says bills now decides whether a record bills, whatever its stewards said (the review's round 2:
     # a block still up whose steward sent `ending`, or a job still running after its steward's `exit` — a requeue,
     # end() or a cancel that did not take — had dropped out of "billed now")
-    live_list = led.live_records()
+    live_list = [k for k in led.live_records() if only is None or k in only]
     live_now = set(live_list)
-    for h in view(led, now, hours=T / 60.0):
+    for h in view(led, now, hours=hours, only=only, samples=samples):
         hd = holders.setdefault((h.kind, h.ref), holder(h))
         hd["live"] = hd["live"] or h.live
         if h.agent is None:   # live, with no steward heard yet
             hd["why"] = "no steward heard yet"
             continue
-        if (h.live and h.current and h.ended is None and h.points
-                and now - h.points[-1].at <= SILENT_PERIODS * h.period_s):
+        if reports(h, now):
             sampling.setdefault((h.kind, h.ref), set()).add(h.native or h.agent)
-        node = _node_series(h, start, T)
-        if node is not None:
-            hd["nodes"].append(node)
+        if not _over(h, start):
+            hd["holdings"].append(h)
             if h.current:   # one of its current stewards heard (k): its node is sampled
                 hd["heard"] += 1
                 if h.began is not None and (hd["sinceWhat"] != "started" or h.began < hd["since"]):
@@ -1251,7 +1404,7 @@ def timeline(led: Ledger, now: float, *, minutes: int = 180) -> dict[str, Any]:
 
     bound_ended = [("job", str(j["id"])) for j in led.jobs(states=("ended",))
                    if j.get("meter_source") == governance.RAN_OUT and j.get("source") not in governance.RESERVATIONS
-                   and job_hold(j) > 0]
+                   and job_hold(j) > 0] if only is None else sorted(only)   # (…or the records asked for)
     for kind, ref in [*live_list, *bound_ended]:
         if (kind, ref) in holders:
             continue
@@ -1274,12 +1427,13 @@ def timeline(led: Ledger, now: float, *, minutes: int = 180) -> dict[str, Any]:
             if hd["live"] and hd["phase"] == "queued":   # its counterparts sample before the meter read its start
                 hd["phase"] = "running"
             hd["why"] = "no sample from their counterparts yet" if hd["phase"] != "queued" else ""
-            got = {n.get("idx") for n in hd["nodes"] if n.get("current")}
+            got = {h.node["idx"] for h in hd["holdings"] if h.current and h.node is not None}
             for n in hd["swarm"]["nodes"]:   # which of its nodes have a series on the page
                 n["sampled"] = n["idx"] in got
         # (a swarm's job still queued stays on the page: "queued: N nodes requested", billing nothing yet)
         queued_swarm = hd["swarm"] is not None and hd["phase"] == "queued"
-        if not hd["nodes"] and not hd["live"] and hd["phase"] not in NOT_NOW and not queued_swarm:
+        if (not hd["holdings"] and not hd["live"] and hd["phase"] not in NOT_NOW and not queued_swarm
+                and only is None):
             continue
         if hd["live"] and hd["phase"] in NOT_NOW:   # past the bound, or never read, yet its steward samples: it runs
             hd["sampledPastBound"], hd["sampledNeverRead"] = hd["phase"] == "unconfirmed", hd["phase"] == "unread"
@@ -1297,9 +1451,25 @@ def timeline(led: Ledger, now: float, *, minutes: int = 180) -> dict[str, Any]:
         if hd["live"] and hd["perTask"] is not None:   # an array's tasks heard sampling bill, whatever was counted
             hd["rate"] = max(float(hd["rate"] or 0.0), float(hd["perTask"]) * heard_now)
         out.append(hd)
+    return out
+
+
+def timeline(led: Ledger, now: float, *, minutes: int = 180) -> dict[str, Any]:
+    """The node telemetry page's data (hpc_bridge.dashboard): every holder (`by_holder`), with one per-minute series per
+    node (`_node_series`; a swarm's with their `idx`, `worker` and `nodeState`) over the last `minutes`, the last minute
+    now. Bounded: `minutes` columns a node (the ledger keeps at most SAMPLES_KEPT samples a steward). Silence is a gap,
+    never a value; the page derives the flags minute by minute with telemetry's rules (`flags_of`'s thresholds, passed
+    here). Reads the ledger only."""
+    T = max(15, int(minutes))
+    # the last column holds the last whole minute and the one now running (a sample in it is clamped there): a minute
+    # not over yet is never shown as one with no sample
+    now_min = math.floor(now / 60.0) * 60.0 - 60.0
+    start = now_min - (T - 1) * 60.0
+    out = by_holder(led, now, hours=T / 60.0, start=start)
     seen: dict[str, int] = {}
-    for hd in out:   # a short id for the page, unique
-        sid = _short(hd["kind"], hd["ref"])
+    for hd in out:
+        hd["nodes"] = [nd for nd in (_node_series(h, start, T) for h in hd.pop("holdings")) if nd is not None]
+        sid = _short(hd["kind"], hd["ref"])   # a short id for the page, unique
         seen[sid] = seen.get(sid, 0) + 1
         hd["id"] = sid if seen[sid] == 1 else f"{sid}~{seen[sid]}"
     return {"v": 1, "now": now_min, "at": now, "T": T, "rules": timeline_rules(),

@@ -1866,5 +1866,117 @@ class IssueDraft(ToolAnswer):
     notice: str = ""
 
 
+def _without_empty(out: Any) -> Any:
+    """A serialized answer without its fields that say nothing (None, "", an empty list or dict); a 0 stays, and so
+    does `summary`, which every answer has."""
+    return {k: v for k, v in out.items() if k == "summary" or v not in (None, "", [], {})} \
+        if isinstance(out, dict) else out
+
+
+class _OmitsEmpty(BaseModel):
+    """A part of an answer sent once per node or record, so what it does not know is left out."""
+
+    @model_serializer(mode="wrap")
+    def _omit_empty(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        return cast("dict[str, Any]", _without_empty(handler(self)))
+
+
+class TelemetrySeries(_OmitsEmpty):
+    """A node's samples over the window, oldest first: the columns line up, one entry a point. Where there are more
+    samples than points, a point stands for several: CPU and GPU their mean, memory its highest. A stretch with no
+    sample has no point."""
+
+    age_s: list[int] = Field(default_factory=list, description="how long ago each point's last sample was taken")
+    cpu_pct: list[int | None] = Field(default_factory=list)
+    mem_pct: list[int | None] = Field(default_factory=list)
+    gpu_pct: list[int | None] = Field(default_factory=list, description="the mean over the node's GPUs")
+
+
+class TelemetryNode(_OmitsEmpty):
+    """One node: its newest sample, and its flags. `cpu_pct` and `mem_pct` are the job's own use, of its CPUs and of its
+    memory limit (of the node's memory where it has no limit); `node_cpu_pct` and `node_mem_pct`, in their place, the
+    whole node's, where the job's could not be read."""
+
+    holder: str | None = Field(default=None, description="its holder's id; left out when there is one holder")
+    host: str | None = None
+    node: int | None = Field(default=None, description="a swarm node's index")
+    worker: str | None = None
+    state: str | None = Field(default=None, description="a swarm node's state")
+    flags: list[str] = Field(default_factory=list, description=(
+        "what looks wrong, worst first: `flag_meanings` says what each is"))
+    age_s: int | None = Field(default=None, description="how old its newest sample is")
+    cpu_pct: float | None = None
+    mem_pct: float | None = None
+    mem_mb: float | None = Field(default=None, description="the job's memory use")
+    node_cpu_pct: float | None = None
+    node_mem_pct: float | None = None
+    gpu_pct: list[int | None] = Field(default_factory=list, description="each GPU's utilisation")
+    gpu_mem_pct: list[int | None] = Field(default_factory=list, description="each GPU's memory use")
+    oom_kills: int | None = Field(default=None, description="processes its memory limit killed; left out when none")
+    unread: list[str] = Field(default_factory=list, description=(
+        "the parts of the sample the node could not read; custom: some or all of its metrics file was no use"))
+    ended: bool | None = Field(default=None, description="true: its run is over, and this is its last sample")
+    custom: dict[str, float] = Field(default_factory=dict, description=(
+        "the program's own numbers, from $HPCB_METRICS_FILE"))
+    custom_age_s: float | None = Field(default=None, description="how old that file was when the sample was taken")
+    custom_omitted: int | None = Field(default=None, description="how many more numbers it wrote")
+    series: TelemetrySeries | None = None
+
+
+class TelemetryHolder(_OmitsEmpty):
+    """What holds the nodes: a job, the compute block or a campaign, over all its nodes (the page of `nodes` may show
+    fewer). The CPU, memory and GPU figures are over the nodes reporting now. `billed` is what it has billed so far, in
+    `unit`; a block's or a campaign's bill is in words (`billing`)."""
+
+    id: str = Field(description="its id, as `id` takes it: job-…, camp-…, block; for a swarm's worker, swm-…")
+    kind: Literal["job", "block", "campaign", "swarm"]
+    facility: str | None = None
+    partition: str | None = None
+    phase: str | None = Field(default=None, description=(
+        "running, queued, ended; unconfirmed: past its walltime, its end not confirmed; unread: the scheduler has not "
+        "been asked about it yet"))
+    outcome: str | None = Field(default=None, description="how an ended one ended")
+    scheduler_id: str | None = None
+    swarm: str | None = Field(default=None, description="the swarm whose job this is")
+    nodes_held: int | None = None
+    nodes_reporting: int | None = Field(default=None, description="nodes with a recent sample")
+    not_sampled: int | None = Field(default=None, description="nodes held that no sample came from; left out when none")
+    not_sampled_why: str | None = None
+    flag_counts: dict[str, int] = Field(default_factory=dict, description="nodes with each flag")
+    cpu_pct_mean: float | None = None
+    mem_pct_max: float | None = None
+    gpu_pct_mean: float | None = None
+    gpus: int | None = Field(default=None, description="GPUs its reporting nodes list")
+    billed: float | None = None
+    unit: str | None = None
+    billed_basis: str | None = Field(default=None, description="where `billed` comes from")
+    rate_per_hour: float | None = Field(default=None, description="what it bills an hour now, in `unit`")
+    billing: str | None = None
+    walltime_left_s: int | None = None
+
+
+class TelemetryView(_OmitsNullReason):
+    """node_telemetry's answer. phase: shown | empty (nothing to show: `notice` says why) | refused (`reason`). A field
+    with nothing to say is left out."""
+
+    phase: Literal["shown", "empty", "refused"]
+    reason: str | None = None
+    nodes_shown: int | None = None
+    nodes_omitted: int | None = Field(default=None, description="nodes in the scope that are not in this answer")
+    next_offset: int | None = Field(default=None, description="`offset` for the nodes after these")
+    newest_sample_age_s: int | None = None
+    hours: float | None = Field(default=None, description="how far back it looked")
+    holders: list[TelemetryHolder] = Field(default_factory=list)
+    holders_omitted: int | None = None
+    nodes: list[TelemetryNode] = Field(default_factory=list, description="worst flag first")
+    flag_meanings: dict[str, str] = Field(default_factory=dict, description=(
+        "each flag above: its level, what it means, what to do"))
+    notice: str = ""
+
+    @model_serializer(mode="wrap")
+    def _omit_null_reason(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:   # (and all else that is)
+        return cast("dict[str, Any]", _without_empty(handler(self)))
+
+
 EndpointStatus.model_rebuild()   # its `swarms` are defined above
 BatchStatus.model_rebuild()      # its `swarm` is defined above

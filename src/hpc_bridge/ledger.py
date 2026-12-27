@@ -3249,11 +3249,11 @@ class Ledger:
             f"and not exists (select 1 from job where job.id = block.row and job.state in ({over})) "
             "union all select 'campaign', id from campaign where state != 'closed'", JOB_ENDED)]
 
-    def samples_since(self, since: float) -> list[dict[str, Any]]:
-        """Every sample read at or after `since` (our clock), its body parsed: oldest first, by record, then steward."""
+    @staticmethod
+    def _samples(rows: Iterable[sqlite3.Row]) -> list[dict[str, Any]]:
+        """`node_sample` rows, each body parsed."""
         out = []
-        for r in self._con.execute("select * from node_sample where at >= ? order by kind, ref, agent, seq",
-                                   (since,)):
+        for r in rows:
             d = dict(r)
             try:
                 d["body"] = json.loads(d["body"])
@@ -3261,6 +3261,32 @@ class Ledger:
                 d["body"] = {}
             out.append(d)
         return out
+
+    def samples_since(self, since: float) -> list[dict[str, Any]]:
+        """Every sample read at or after `since` (our clock), its body parsed: oldest first, by record, then steward."""
+        return self._samples(self._con.execute("select * from node_sample where at >= ? order by kind, ref, agent, seq",
+                                               (since,)))
+
+    def newest_samples(self, since: float, each: int) -> list[dict[str, Any]]:
+        """`samples_since`, but only each steward's newest `each`: what says how its node is now. (Each steward is found
+        by a step in the (agent, seq) index, so an hour of a large swarm's samples is not read for its last minutes.)"""
+        return self._samples(self._con.execute(
+            "with recursive a (agent) as (select min(agent) from node_sample union all "
+            "select (select min(agent) from node_sample where agent > a.agent) from a where a.agent is not null) "
+            "select s.* from a join node_sample s on s.agent = a.agent where a.agent is not null and s.at >= ? "
+            "and s.seq > coalesce((select seq from node_sample where agent = a.agent order by seq desc "
+            "limit 1 offset ?), -1) order by s.kind, s.ref, s.agent, s.seq", (since, max(1, int(each)))))
+
+    def samples_of(self, agent: str, since: float) -> list[dict[str, Any]]:
+        """`samples_since` of one steward."""
+        return self._samples(self._con.execute("select * from node_sample where agent = ? and at >= ? order by seq",
+                                               (agent, since)))
+
+    def sample_before(self, agent: str, at: float) -> dict[str, Any] | None:
+        """A steward's newest sample taken before `at`: by its node's clock, and at the latest when we read it."""
+        got = self._samples(self._con.execute("select * from node_sample where agent = ? and "
+                                              "min(at, coalesce(t, at)) < ? order by seq desc limit 1", (agent, at)))
+        return got[0] if got else None
 
     def close_box(self, kind: str, ref: str, now: float | None = None) -> None:
         """The record's mailbox and its stewards' were terminated on the exchange."""

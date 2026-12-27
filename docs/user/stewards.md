@@ -169,7 +169,8 @@ echo '{"loss": 0.42, "step": 1200}' > "$HPCB_METRICS_FILE.tmp" && mv "$HPCB_METR
 ## The node-health page
 
 `hpc-bridge dashboard` writes it (`--serve` serves it on `127.0.0.1`, rebuilt each minute). It reads hpc-bridge's
-state on your machine only: it reaches no facility, and changes nothing.
+state on your machine only: it reaches no facility, and changes nothing. Your agent can ask for the same facts with
+its `node_telemetry` tool, which reads the newest samples from the exchange first.
 
 - **One line** says what runs now, the nodes it holds and how many report, and two numbers:
   - **billed now**: what the jobs that can be running now bill, an hour;

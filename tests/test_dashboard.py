@@ -210,6 +210,56 @@ def test_a_silent_node_reads_no_report_never_failed_and_a_gap_is_a_gap(tmp_path)
     assert got["gapped"] >= 6 and got["gap"] and got["gapMiss"] and got["gapBucket"]   # the 6 nodes' 9 minutes
 
 
+# a document that can hold elements, for a part of the page that builds some: each one its tag, its attributes and its
+# text; anything but textContent, setAttribute and append is an error
+ELEMENTS = """
+    globalThis.Node = class { constructor(tag) { this.tag = tag; this.kids = []; this.attrs = {}; }
+        setAttribute(k, v) { this.attrs[k] = String(v); }
+        append(...xs) { this.kids.push(...xs); }
+        set textContent(v) { this.kids = [String(v)]; }
+        get textContent() { return this.kids.map((k) => typeof k === "string" ? k : k.textContent).join(""); }
+        set innerHTML(v) { throw new Error("innerHTML"); } };
+    document.createElement = (tag) => new Node(tag);
+    document.createTextNode = (v) => String(v);
+    const all = (e) => [e.tag, ...e.kids.flatMap((k) => typeof k === "string" ? [] : all(k))];"""
+
+
+@pytest.mark.skipif(NODE is None, reason="the page's script runs under node")
+def test_a_node_s_drawer_shows_its_program_s_own_numbers_as_text(tmp_path):
+    """`custom` in its last sample (what the program wrote to $HPCB_METRICS_FILE): its names are the program's, so they
+    are text, and its own entries only — a name every object has (`constructor`) is a name like another."""
+    now = time.time()
+    agent = _sampled_job(tmp_path, now, list(range(178)))
+    odd = {"loss": 0.123456789, "step": 12000, "delta": -3.5, "tiny": 0.00012, "constructor": 7.0, "toString": 8.0,
+           "<img src=x onerror=alert(1)>": 1.0, "note": "text", "flag": True, "none": None, "bad": float("nan"),
+           "worse": float("-inf")}
+    led = Ledger.open(tmp_path)
+    led.add_samples("job", "job-aaaaaaaaaaaa", [({"agent": agent, "seq": 999, "t": now - 30, "host": "c0001", "ncpu": 8,
+                                                 "custom": odd, "custom_age_s": 95.0}, now - 30)])
+    led.close()
+    payload = _payload(tmp_path, now)
+    dashboard.script_json(payload)                                                    # nothing in it JSON cannot carry
+    show = ELEMENTS + """
+        const one = (last) => { const e = ownNumbers({last}); return e && {text: e.textContent, tags: all(e)}; };"""
+    got = _run_page_js(payload, show + """
+        const nd = DATA.holders[0].nodes[0];
+        return {its: one(nd.last), proto: one(JSON.parse('{"custom": {"__proto__": 4}}')),
+                none: [{}, null, {custom: {}}, {custom: null}, {custom: "x"}, {custom: [1]}, {custom: 3}].map(one),
+                unusable: one({unknown: ["gpu", "custom"]}), other: one({unknown: ["gpu"]}),
+                part: one({custom: {loss: 0.5}, custom_age_s: 4, unknown: ["custom"]})};""")
+    text = got["its"]["text"]
+    for said in ("loss 0.123457", "step 12000", "delta -3.5", "tiny 0.00012", "constructor 7", "toString 8",
+                 "<img src=x onerror=alert(1)> 1", "written 2 min before its last sample"):
+        assert said in text, (said, text)
+    for left in ("note", "flag", "none", "bad", "worse", "NaN", "Infinity"):
+        assert left not in text, (left, text)
+    assert set(got["its"]["tags"]) <= {"div", "span", "b"}                            # its markup made no element
+    assert "__proto__ 4" in got["proto"]["text"] and got["none"] == [None] * 7 and got["other"] is None
+    assert "$HPCB_METRICS_FILE" in got["unusable"]["text"] and "not be used" in got["unusable"]["text"]
+    assert "loss 0.5" in got["part"]["text"] and "some of what it wrote could not be used" in got["part"]["text"]
+    assert "could not be used" not in text                                            # (nothing says so of a file whole)
+
+
 # ---- scale ----------------------------------------------------------------------------------------------------------
 
 @pytest.mark.slow

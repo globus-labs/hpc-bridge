@@ -73,8 +73,8 @@ in one of two ways. Start with vault [`Home.md`](docs/hpc-bridge-vault/Home.md),
   `facility=`.
 - **Layers.** `server.py` is only the MCP side. `core.py` is the session without a transport, over `connect`,
   `bring_up`, `commands`, `stopping` and `calls`. `reconciler.py` owns the background tasks.
-- **Tools:** 15 by default; 20 with `HPC_BRIDGE_REACH=1`, which adds the ones that start batches, jobs, campaigns and
-  swarms. `status` and `cancel` are always there. Vault `Reference/The MCP tools.md`.
+- **Tools:** 16 by default; 21 with `HPC_BRIDGE_REACH=1`, which adds the ones that start batches, jobs, campaigns and
+  swarms. `status`, `cancel` and `node_telemetry` are always there. Vault `Reference/The MCP tools.md`.
 - **Stewards and node telemetry** are on by default (`HPC_BRIDGE_STEWARDS=0`, `HPC_BRIDGE_TELEMETRY=0` turn them off).
   `hpc-bridge dashboard` shows the nodes. Vault `Modules/stewards.md`, `Modules/telemetry.md`;
   [`docs/user/stewards.md`](docs/user/stewards.md).

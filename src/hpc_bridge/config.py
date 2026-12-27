@@ -156,6 +156,11 @@ TELEMETRY_OFF_WORDS = (
     "next session block that carries a steward), else when their jobs end; what they send meanwhile is never kept by "
     "a server with it off. Samples already kept expire after 7 days.")
 
+# What the node_telemetry tool says where this server has it off.
+TELEMETRY_IS_OFF_WORDS = (
+    "Node telemetry is off in this server (HPC_BRIDGE_TELEMETRY=0 or HPC_BRIDGE_STEWARDS=0 in its environment), so "
+    "nothing new is read: this is what was kept before.")
+
 # What one sample holds, as the page and `hpc-bridge dashboard --help` say it (the exact keys: vault
 # `Planned/Node telemetry.md` §1a; counterpart.NodeSampler.sample, job_gpus).
 TELEMETRY_SAMPLE_WORDS = (
