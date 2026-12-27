@@ -151,7 +151,8 @@ def test_a_node_advertises_eight_services_at_most():
 
 @pytest.mark.parametrize("said", [
     "127.0.0.1", "127.8.8.8", "::1", "0.0.0.0", "::", "::ffff:127.0.0.1", "224.0.0.1", "localhost", "LOCALHOST.",
-    "db.localhost", "127.1", "2130706433", "0x7f000001", "fe80::1%eth0", "a b", "$(id)", "c000\n", "", None, 7, ["x"]])
+    "db.localhost", "127.1", "2130706433", "0x7f000001", "169.254.1.2", "fe80::1", "fe80::1%eth0", "a b",
+    "$(id)", "c000\n", "", None, 7, ["x"]])
 def test_an_address_that_leads_nowhere_or_to_the_client_itself_is_not_kept(said):
     assert services.clean_services(_event(_svc(), fabric_host=said))["fabric_host"] is None
 

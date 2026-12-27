@@ -22,7 +22,7 @@
 | `not_sent` | nothing reached the scheduler (`cause`: the login channel busy or silent, the endpoint changed, a stop came first, the script refused) | `refused`: it holds nothing |
 
 - **Hearing that it started**, two ways:
-  - `hear`: the events waiting in the mailbox. Each `started` of this job goes to `keep`, which must have it in the ledger when it returns: a read takes the event off the exchange. For the same reason it keeps the nodes' samples itself, however the read ended ([[telemetry]] on, else none), as those of the job the event names (`record`).
+  - `hear`: the events waiting in the mailbox. Each `started` of this job goes to `keep`, which must have it in the ledger when it returns: a read takes the event off the exchange. For the same reason it keeps the nodes' samples itself, however the read ended ([[telemetry]] on, else none), as those of the job the event names (`record`); and what a node advertises ([[services]] `take`), whether telemetry is on or not.
   - `read_box`: the same mailbox once the lead is known, once a minute for the telemetry pass ([[telemetry]] `read_once`). It says how the read went, in [[stewards]] `read_how`'s words, and sets the row's `box_read_at`: silence counts only after a read that succeeded. A lead's `started` still waiting there (the caller had it from `look`) goes on the row as `heard_at`, which [[counterpart_pool]] judges the block by.
   - `look`: the job's directory, over the login shape, when the exchange is silent — `counterparts/node0.json` (the same words; with `ended` once the job gave its allocation back for want of work), or a node's `refused.<host>.0.json` ([[node_install]] `refusal`).
 - **The calls** (`run`, `poll`, `status`, `end`): the program's actions with typed answers.

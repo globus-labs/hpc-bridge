@@ -1,0 +1,45 @@
+# services.py
+
+> [!abstract] Role
+> The ports that programs on our nodes advertise to other jobs, hpc-bridge's side (2026-12-26). A program names its port in its job's services file; the node program ([[counterpart]]) checks whether something listens there and sends the node's list; this module keeps that list, says what is advertised now, and answers `status(detail="services")`. It starts, changes and bills nothing, and no byte of a service passes through hpc-bridge.
+
+## Why
+A model served in one job is of use to another job only if that one learns the node and the port. By hand, an agent runs `squeue` for the node's name, guesses which of the node's networks the port is on, and tries the port from the block it is billed for. The node knows all three, and has a way to tell us already ([[stewards]], [[swarm_nodes]], [[node_job]]).
+
+## How it works
+
+### What comes in
+`take(led, kind, ref, ev, at)` is called for every message by each reader of a mailbox: [[stewards]] `_read`, [[swarm_nodes]] `_box_keep` ([[exchange]] `read_started` and `read_events` both), [[node_job]] `hear`. It keeps a `services` event whether [[telemetry]] is on or not, moves no steward's or job's state, and never raises: the evidence beside it matters more.
+
+- **The event is a node's whole list**, sent on a change only. So one row a node program is kept ([[ledger]] `node_service`), replaced by a higher `seq` of the same record; an empty list means none now.
+- **Every field is checked again** (`clean_services`), as a sample's are, for a program on a node wrote them: a name of 48 characters at most, a port, `tcp` / `http` / `grpc`, `ready`, at most 8 numbers or booleans in `meta`, 8 services a node. No free text is taken, since an agent reads this. What is no use is left out and the answer says so (`unread`).
+- **A service is where its node is.** The address is the node's own (`fabric_host`, else its name). An entry that names a host is refused whole, and an address that would lead a client to itself or nowhere (loopback, `0.0.0.0`, link-local) is dropped: no program can send another job's client to a machine of its choosing.
+
+### What is advertised now
+`known(led, now, only=)` joins those rows with what the ledger says of the job, block, campaign or swarm that holds each node, and gives a `Node` for each.
+
+- **`ended`**: the scheduler's word that the job or block is over, a mailbox closed, a node its swarm lost for good, or a program of an earlier run of the same job (a requeue). A goodbye from the node is never needed. A walltime that ran out with no word of the end is a guess, which a later word from the node beats.
+- **`stale`**: not over as far as is known, but its mailbox was not read well for 90 s ([[stewards]] `SILENT_S`), or the node had been sending (heartbeats; samples, with telemetry on) and went quiet. The age of a service is no sign of either: an unchanged one is said once.
+- **A swarm's node** counts only from the program the swarm took for that node (`swarm_node.counterpart`); a node job's from the newest one of each node.
+- **`walltime_left_s`**: from the job's start and walltime, or the end its steward named.
+
+### The answer
+`answer(app, agent, id, …)`, for `status(detail="services")`: what the call may see, the mailboxes that bring it read now ([[telemetry]] `read_now`: 2.5 s at most, one read less than 2 s ago not again, one under way waited for, never under `app.lock`), what it may see decided again, then the rows. With no id: those up now on all that the session's facilities hold. With one: the ended ones too, marked, unless `active_only`. Late or failed reads are a sentence in the notice, and with the stewards off so is what that leaves unseen ([[config]] `STEWARDS_ARE_OFF_WORDS`).
+
+The short lists come from the ledger with no read of their own: `attach` (a job's and a swarm's `status`), `of_record` (`node_telemetry`'s holders, [[dashboard]]'s page). With telemetry off nothing reads the mailboxes each minute, so they can lag behind `detail="services"`. Where there is no service, those answers are byte for byte what they were.
+
+### Who sees what
+The rules are `node_telemetry`'s ([[telemetry_view]] `_Look`), with one difference: **a swarm's worker sees the services on every node of its own swarm**, since a model served on one node for clients on the others is what they are for.
+
+- Which swarm is its own goes by the nodes it holds now, not by its role ([[swarm]] `_role`): while a swarm is open, every agent of the server but the coordinator has a worker's role, those of other conversations too.
+- Any other id, one that does not exist included, gets one `unknown_id` answer, word for word, and no mailbox is read for it. `ToolCall.status` passes no id to `_on` for the same reason ([[core]]).
+- Its `node_telemetry` lists only those of the nodes it holds.
+
+### The way in from the user's machine
+`forward`: on a facility reached over SSH whose connection (ControlMaster) is open now ([[facility-remote]] `open_master`), a line of `ssh -O forward` that opens the service on the user's machine, on `127.0.0.1` only. It is text for a person, every part quoted, and hpc-bridge never runs it; the notice says that the site's rules decide whether forwarding is allowed. None for a service that ended or that only its own node can reach. It reads no SSH config (`-F /dev/null`), so that the user's own `LocalForward` lines are not sent as well.
+
+> [!note] What is left as it is
+> An event taken off the exchange while the ledger cannot be written is lost until the node's next change, as a sample is. A swarm that another hpc-bridge process owns is known as that process last read it, and says `stale` once that is old. The blocks of a facility endpoint give their commands no services file, so nothing there advertises.
+
+## See also
+[[counterpart]] · [[telemetry]] · [[telemetry_view]] · [[ledger]] · [[swarm_nodes]] · [[node_job]] · [[stewards]] · [[models]] · [[The MCP tools]] · [[Node telemetry]]

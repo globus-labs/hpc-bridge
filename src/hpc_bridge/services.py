@@ -104,7 +104,7 @@ def _host(v: Any) -> str | None:
 
 def _address(v: Any) -> str | None:
     """Where other nodes reach the node, as it resolved it: an address or a host name. None for anything else, and for
-    one that would send a client to its own machine or to none (loopback, 0.0.0.0, multicast)."""
+    one that would send a client to its own machine or to none (loopback, 0.0.0.0, link-local, multicast)."""
     if not isinstance(v, str) or "%" in v:
         return None
     try:
@@ -114,7 +114,8 @@ def _address(v: Any) -> str | None:
         # (a last label of digits alone is an address written short: 127.1 is 127.0.0.1)
         return None if _host(v) is None or last == "localhost" or last.isdigit() or last.startswith("0x") else v
     seen = getattr(ip, "ipv4_mapped", None) or ip
-    return None if seen.is_loopback or seen.is_unspecified or seen.is_multicast else str(ip)
+    nowhere = seen.is_loopback or seen.is_unspecified or seen.is_link_local or seen.is_multicast
+    return None if nowhere else str(ip)
 
 
 def _entry(raw: Any) -> tuple[dict[str, Any] | None, bool]:

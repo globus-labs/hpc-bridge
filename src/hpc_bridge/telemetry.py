@@ -462,12 +462,12 @@ async def read_now(app: AppCtx, led: Ledger, only: Collection[_Key] | None = Non
     """The mailboxes of `only` (None: every one `read_once` reads) read now, whatever telemetry says (what a node
     advertises comes with it off too), REFRESH_S in all, and how many of them were not (their reads failed or wait
     after failures, or took longer: 0, all are fresh). What it does not do again: a mailbox read within `fresh_s`
-    (None: FRESH_S) is not read, and one that is being read
-    — by the minute's pass, or for another call — is waited for, never read twice. The reads run as a task of the
-    server's own, with the time a pass gives them: the wait ends at REFRESH_S and they go on. (One cut short loses what
-    the exchange has already sent it, a job's `exit` among it.) So a caller cancelled here ends neither them nor
-    another caller's wait, and each mailbox is released when its read ends, however it ends. It reads the exchange and
-    writes the ledger, as every read does; never under app.lock. Raises only where the ledger cannot be read."""
+    (None: FRESH_S) is not read, and one that is being read — by the minute's pass, or for another call — is waited
+    for, never read twice. The reads run as a task of the server's own, with the time a pass gives them: the wait ends
+    at REFRESH_S and they go on. (One cut short loses what the exchange has already sent it, a job's `exit` among it.)
+    So a caller cancelled here ends neither them nor another caller's wait, and each mailbox is released when its read
+    ends, however it ends. It reads the exchange and writes the ledger, as every read does; never under app.lock.
+    Raises only where the ledger cannot be read."""
     from . import sched_channel, stewards
 
     waiting: set[_Key] = set()
