@@ -35,7 +35,8 @@ agent of its node's ONE shared steward process (`run_attach`, `_host_main`); a b
 The telemetry role (vault `Planned/Node telemetry.md`) rides the steward's own process: where counterpart.json names a
 period (`telemetry_s`), each steward also pushes a bounded `sample` of its node and its job's cgroup (and the GPUs
 nvidia-smi lists) once a period (`NodeSampler`, `JobSteward.take_samples`). The swarm role samples its node the same
-way, into the swarm's mailbox (`swarm_samples`, `Node.sample_event`). Absent, nothing is sampled.
+way, into the swarm's mailbox (`swarm_samples`, `Node.sample_event`). Absent, nothing is sampled. A sample also
+carries the numbers its job wrote to its own HPCB_METRICS_FILE (`read_metrics`, on threads of their own: `DropIns`).
 
 The sampler role (#395): a multi-node job's script starts one on every node, by its scheduler's own launcher, so the
 scheduler ends it with the job; each samples its node as the steward samples its own, into the job's mailbox, naming

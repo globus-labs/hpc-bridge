@@ -91,7 +91,8 @@ the job has ended.
   `exit` (the exit code of your work) and `ending` (why it is ending: `end`, `walltime`, `signal` or `script_exited`,
   with the signal and when it came). Its answers to hpc-bridge's status calls carry the same facts: how long it has run
   and has left, the exit code, the reason it is ending.
-- **With node telemetry, about once a minute,** a `sample` of numbers only (about 0.5 KB, plus about 50 bytes a GPU).
+- **With node telemetry, about once a minute,** a `sample` of numbers (about 0.5 KB, plus about 50 bytes a GPU,
+  plus at most 1.5 KB of the numbers your job writes itself).
   In the words the node-health page and `hpc-bridge dashboard --help` use:
 
 > Each steward, each other node of a multi-node job (its node sampler), and each node of a swarm or of a compute
@@ -112,7 +113,9 @@ the job has ended.
 | `gpus` | for each of your job's own GPUs (at most 16): `util` (utilisation, %), `mem` and `total` (memory used and total, MB). On a node your job holds whole (no other job can run there), every GPU of the node is its own; elsewhere `null`, with `gpu` in `unknown`, where the scheduler does not name the job's GPUs (so another job's are never sent). GPUs are read with `nvidia-smi`; Intel's (Aurora's), on a node whose GPUs are all Intel's, with `xpu-smi`, found on the `PATH` or in Aurora's software tree (never by loading a module): its readings have no `total` (`null`), lag the rest of the sample by about one period (each reading is the one the sample before started), and count only on a node your job holds whole. On a node that has GPUs neither can read, `null` with `gpu` in `unknown` — never "no GPUs". To tell, the steward looks at the GPU makers' device ids under `/sys/class/drm` (numbers only; none is sent) |
 | `ncpu`, `mem_total_mb` | the node's size: how many CPUs and how much memory it has |
 | `node_cpu_pct`, `load1`, `mem_used_mb` | the whole node's CPU use (%), 1-minute load average and memory in use: sent only when your job's own figures cannot be read, and then `unknown` lists `cgroup` (on a shared node they include other users' work) |
-| `unknown` | which parts could not be read: `node`, `cgroup`, `gpu`, `sample` |
+| `custom` | the numbers your job wrote to its `$HPCB_METRICS_FILE`, each under the name it gave: only where it wrote some ([below](#your-jobs-own-numbers)) |
+| `custom_age_s` | how long ago that file was written, in seconds, by the node's clock |
+| `unknown` | which parts could not be read: `node`, `cgroup`, `gpu`, `custom` (your job's own file is there, and some or all of it could not be used), `sample` |
 | `period_s` | how often it samples, in seconds |
 
 **A swarm's nodes** (with `HPC_BRIDGE_REACH=1`, a swarm runs a small program on every node of its job, the node's
@@ -132,7 +135,36 @@ memory and GPUs, linked there to your Globus identity. hpc-bridge reads it into 
 the node-health page.
 
 **What a steward never sends** (a block on your own endpoint carries your commands and output, as said above): no file contents, no command output, no credentials. No file path, user name, command line or
-environment variable is ever sent either.
+environment variable is ever sent either. The one exception is the file made for it: the names and numbers your job
+writes to its `$HPCB_METRICS_FILE`, so put nothing private in a name.
+
+### Your job's own numbers
+
+A job can add numbers of its own to its node's samples: a training loss, a step count, the length of a queue. It
+writes them as one flat JSON object to the file `$HPCB_METRICS_FILE` names, whenever it likes, and each sample carries
+what the file says then:
+
+```bash
+echo '{"loss": 0.42, "step": 1200}' > "$HPCB_METRICS_FILE.tmp" && mv "$HPCB_METRICS_FILE.tmp" "$HPCB_METRICS_FILE"
+```
+
+(Another file first, then the rename: a sample then never finds half of one.)
+
+- **What it may hold:** at most 24 names, each a letter and then up to 47 letters, digits, `_`, `.` or `-`, and a
+  finite number for each, negative ones too; the file at most 4 KB, and what is sent of it 1.5 KB. An entry that is
+  not one is left out, the others are sent, and the sample lists `custom` in `unknown`. The file must be a plain file
+  of your own, not a link.
+- **Where it is set:** in a `submit_job` job, and in the commands hpc-bridge runs on the nodes of a swarm, and of a
+  compute block or campaign on an endpoint hpc-bridge set up. A block on a facility's own endpoint has none.
+- **One file a node.** All that runs on a node shares it: a campaign's rows there write the same one, and the last
+  written is what a sample carries. Each task of a job array has a file of its own.
+- **Several nodes:** `srun` and `mpiexec` hand every rank the first node's file. In a `submit_job` job, a rank on
+  another node writes `$HPCB_METRICS_DIR/$(uname -n).json` (in an array, `$(uname -n).<task index>.json`), and one
+  rank a node does it. On a swarm, a block or a campaign, a node's file is `$HPCB_METRICS_DIR/node<its index>.json`.
+- **An old file still counts:** nothing clears it, so `custom_age_s` is what tells numbers written now from those a
+  job run again under the same id, or a loop that has stopped, left behind.
+- hpc-bridge sets both variables for each job and node. A session keeps neither, and setting them yourself does not
+  move where the node looks.
 
 ## The node-health page
 
