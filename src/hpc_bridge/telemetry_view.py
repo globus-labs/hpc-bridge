@@ -148,8 +148,8 @@ def _asked(ident: str | None, facility: str | None, hours: float, detail: str, o
     clamped = []
     if hours < HOURS_MIN:
         hours = HOURS_MIN
-        clamped.append(f"hours was raised to {HOURS_MIN:g}: a node is sampled once a minute, and its flags read the last "
-                       f"{telemetry.IDLE_N}.")
+        clamped.append(f"hours was raised to {HOURS_MIN:g}: a node is sampled once a minute, and its flags read the "
+                       f"last {telemetry.IDLE_N}.")
     if hours > HOURS_MAX:
         hours = HOURS_MAX
         clamped.append(f"hours was cut to {HOURS_MAX:.0f}: samples are kept that long.")
@@ -440,8 +440,8 @@ def _view(led: Ledger, ask: _Ask, scope: _Scope, unread: str, now: float, *, her
         notes.append(f"Of each node's own numbers (custom) the first {CUSTOM_EACH} by name are here: limit="
                      f"{CUSTOM_WHOLE_NODES} or less shows them all.")
     if hosts := [r.h.host or "a node" for r in page if _killed_around(led, scope, r.h)]:
-        notes.append(f"On {', '.join(hosts)} a process was killed for memory around the time the node was given to you: "
-                     "it may have been the last holder's.")
+        notes.append(f"On {', '.join(hosts)} a process was killed for memory around the time the node was given to "
+                     "you: it may have been the last holder's.")
     if not rows and not any(hd["live"] or hd["phase"] == "queued" for hd in holders):
         notes.append(f"No sample of it in the last {_back(ask.hours)}: hours= looks further back.")
     if len(shown) < len(holders):
