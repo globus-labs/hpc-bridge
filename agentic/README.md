@@ -49,6 +49,7 @@ agentic/
                            stream (order + its shell/read calls) + hpc-bridge's tool-call journal
       alcf_operator.py   ← the ALCF model with hpc-bridge's tools only, over many turns — `HPCB_OPERATOR=alcf`; its
                            messages have the SDK's shapes, so the trace is read as the Claude operator's
+      hidden.py          ← what a scenario's `hide` keeps from that model: a tool, and every word about it
       script_runner.py   ← the SCRIPTED operator — `HPCB_OPERATOR=script`: no model; the scenario's own SCRIPT makes the
                            tool calls over the `mcp` stdio client; trace = its steps + hpc-bridge's journal (as above)
       responses_relay.py ← lets Codex use ALCF: replays an unstreamed Responses answer as SSE, flattens Codex's
@@ -1388,6 +1389,7 @@ start from. Settings that need more than the docstring's line:
 | `world_checks` | `async def my_watch(ctx) -> list[Result]` after the agent, before the postchecks and the teardown (see "World checks that watch") |
 | `admin_tap` | `{"cmd": "…{user}…", "every_s": 10}`: the scheduler sampled as its admin; `world_checks` read `ctx.tap` |
 | `midrun_hooks` | `{"after_tool": "poll_task", "nth": 1, "cmd": "…"}` changes the cluster mid-run; `{"on_tool": "run_shell", "when_input": "MARKER", "after_s": 10, "interject": "…"}` presses Esc during a call. "Mid-run hooks" has the fields, and which operator serves what |
+| `hide` | names the model is told nothing of: a tool, a variable, a value such as `services`. The `alcf` operator only, so `operators` has to be just that one |
 | `needs_compute_node` | idle nodes at launch (`True` is one). Left out, it is 1 when `compute_ran` is among the graders. The suite starts a cell only when the idle nodes, less the launches of the last 300 s, cover it |
 | `warm_block_user` | a facility endpoint's running block, by its user, does instead of an idle node |
 | `serial` | `True`: one cell of this scenario at a time. A name (`"hpcbmep"`): one at a time across every scenario with that name |

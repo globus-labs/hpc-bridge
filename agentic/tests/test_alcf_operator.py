@@ -21,7 +21,7 @@ from agentic.harness.checks.invariants import (
     spend_follows_question,
 )
 from agentic.harness.infra import NO_USER, infra_reason, outcome_of
-from agentic.harness.operators import alcf_inference, alcf_operator, cli_runner
+from agentic.harness.operators import alcf_inference, alcf_operator, cli_runner, hidden
 from agentic.harness.operators.human_sim import HumanSim
 from agentic.harness.operators.result import RunResult
 from agentic.harness.regrade import regrade
@@ -82,8 +82,8 @@ def play(tmp_path, monkeypatch):
     """Drive a run: the model's replies, and the server's answers by tool."""
     monkeypatch.setattr(alcf_inference, "RETRY_WAITS_S", (0.0,))
 
-    def go(replies, answers=None, events=None, **kw) -> Played:
-        server = stub_server(tmp_path / "server", answers or {"connect_facility": [CONNECTED], "run_shell": [DONE]}, events)
+    def go(replies, answers=None, events=None, told=None, **kw) -> Played:
+        server = stub_server(tmp_path / "server", answers or {"connect_facility": [CONNECTED], "run_shell": [DONE]}, events, told)
         with fake_alcf(replies) as alcf:
             for name, value in alcf.settings().items():
                 monkeypatch.setenv(name, value)
@@ -167,6 +167,73 @@ def test_the_model_is_told_what_the_cell_is_about(play):
     # without the skill, the server leaves its own guidance out too
     bare = play([completion("Hello.")], ablate_skill=True)
     assert skill not in bare.system and "HPC_BRIDGE_OMIT_INSTRUCTIONS" in bare.server_env - got.server_env
+
+
+# ---- what a scenario hides from the model ------------------------------------------------------------------------------
+
+@pytest.mark.parametrize(("text", "left", "out"), [
+    # a paragraph, or a list's item, that begins with it is all about it
+    ("Before.\n\n**Busy?** `look_at` shows it. A node with no sample is unknown.\n\nAfter.", "Before.\n\nAfter.",
+     ["**Busy?** `look_at` shows it. A node with no sample is unknown."]),
+    ("- Run it.\n- `look_at` shows it. It is free.\n- Stop it.", "- Run it.\n- Stop it.", ["- `look_at` shows it. It is free."]),
+    ("1. Run it.\n2. Call look_at(id). It is free.", "1. Run it.", ["2. Call look_at(id). It is free."]),
+    # else the sentence goes, or the aside that names it, and the rest stays
+    ("Run it. Then `look_at(id)`, which is free. Then stop.", "Run it. Then stop.", ["Then `look_at(id)`, which is free."]),
+    ("`wait_s` waits for the end\n    (look_at shows the\n    nodes). It bills nothing.", "`wait_s` waits for the end. It bills nothing.",
+     ["(look_at shows the\n    nodes)"]),
+    ("A page (its nodes only). mode=\"ports\" lists the ports, those\n    up now (`ended`). It reads.", "A page (its nodes only). It reads.",
+     ['mode="ports" lists the ports, those\n    up now (`ended`).']),
+    # an abbreviation ends no sentence; a word is hidden only where it is a value, and a name only as a whole
+    ("Run it. Keep it, e.g. with look_at, for the record. Next.", "Run it. Next.", ["Keep it, e.g. with look_at, for the record."]),
+    ("The ports of a job. A look_atter. outlook_at.", "The ports of a job. A look_atter. outlook_at.", []),
+    ("Run it. (Set $X_FILE first.) Then go.", "Run it. Then go.", ["(Set $X_FILE first.)"]),
+])
+def test_what_tells_of_a_hidden_thing_is_left_out_and_nothing_else(text, left, out):
+    assert hidden.without(text, ["look_at", "ports", "X_FILE"]) == (left, out)
+    assert hidden.without(text, []) == (text, [])
+
+
+def test_the_guidance_the_model_is_given_keeps_no_word_of_what_is_hidden():
+    """The real SKILL.md and reach.md, and what they lose is about the hidden thing."""
+    guide = "\n\n".join((REPO / "skills" / "driving-hpc" / name).read_text() for name in ("SKILL.md", "reach.md"))
+    left, out = hidden.without(guide, ["node_telemetry", "HPCB_METRICS_FILE"])
+    assert out and "node_telemetry" not in left and "HPCB_METRICS_FILE" not in left
+    assert all("node_telemetry" in passage or "HPCB_METRICS_FILE" in passage for passage in out)
+    assert len(guide) - len(left) == pytest.approx(sum(map(len, out)), abs=10 * len(out))
+
+
+HIDING = {"hide": ["look_at", "ports"], "answers": {"run_shell": [DONE], "status": [{"kind": "job"}], "look_at": [{"nodes": []}]},
+          "told": {"status": {"description": "How a job stands. detail=\"ports\" lists its ports. It only reads.", "inputSchema": {
+              "type": "object", "properties": {"detail": {"type": "string", "enum": ["summary", "ports"],
+                                                          "description": "How much. look_at has the nodes."}}}}}}
+
+
+def test_a_hidden_tool_is_not_the_model_s_and_nothing_tells_it_of_it(play, tmp_path, capsys):
+    """Neither the list of tools, nor what the other tools and the guidance say. A call to it is one to no tool; the bundle
+    says what was hidden."""
+    got = play([completion("", calls=[("look_at", "{}"), ("status", '{"id": "job-1"}')]), completion("Done.")], **HIDING)
+    tools = {t["function"]["name"]: t["function"] for t in got.sent[0]["tools"]}
+    assert list(tools) == ["run_shell", "status"]
+    assert tools["status"]["description"] == "How a job stands. It only reads."
+    assert tools["status"]["parameters"]["properties"]["detail"] == {
+        "type": "string", "enum": ["summary"], "description": "How much."}
+    assert "look_at" not in json.dumps(got.sent[0])
+    assert [c["tool"] for c in got.served] == ["status"] and got.names == ["look_at", "status"]
+    assert "there is no tool named 'look_at'. The tools are: run_shell, status" in got.results()[0]
+    init = got.res.messages[0].data
+    assert init["tools"] == ["run_shell", "status"]
+    assert init["hidden"] == {"names": ["look_at", "ports"], "tools": ["look_at"],
+                              "left_out": ['detail="ports" lists its ports.', "look_at has the nodes."]}
+    assert "hidden from the model: look_at, ports" in capsys.readouterr().out
+
+
+def test_the_guidance_is_told_without_what_is_hidden(play):
+    got = play([completion("Hello.")], hide=["node_telemetry", "HPCB_METRICS_FILE"])
+    assert "node_telemetry" not in got.system and "HPCB_METRICS_FILE" not in got.system
+    assert got.res.messages[0].data["hidden"]["tools"] == []      # this stub never had it
+    assert got.res.messages[0].data["hidden"]["left_out"]
+    whole = play([completion("Hello.")])
+    assert "node_telemetry" in whole.system and "hidden" not in whole.res.messages[0].data
 
 
 # ---- the server's own event rows ----------------------------------------------------------------------------------------
@@ -691,6 +758,15 @@ def test_a_chain_runs_each_phase_on_a_fresh_session_and_regrades(cell, tmp_path,
     trace = bundle_trace(next((tmp_path / "runs").iterdir()))
     assert [(c.name, c.phase) for c in trace.calls] == [("connect_facility", 0), ("run_shell", 1)]
     assert regrade(tmp_path / "runs", strict=True) == 0 and "FLIP" not in capsys.readouterr().out
+
+
+def test_the_record_of_a_scenario_that_hides_a_tool_says_which(cell, capsys):
+    rc, record, sent = cell(f"prompt='connect', operators=('alcf',), hide=('run_shell',), expect_ok=['agent_engaged'], {_STAYS}",
+                            [completion(calls=[("connect_facility", "{}")]), completion("Connected.")],
+                            {"connect_facility": [CONNECTED], "run_shell": [DONE]})
+    assert rc == 0 and record["result"] == "OK", capsys.readouterr().out
+    assert record["config"]["hide"] == ["run_shell"]
+    assert [t["function"]["name"] for t in sent[0]["tools"]] == ["connect_facility"]
 
 
 def test_without_an_endpoint_nothing_is_started(cell, monkeypatch, capsys):
