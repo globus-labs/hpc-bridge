@@ -23,7 +23,7 @@ from agentic.harness.checks.invariants import (
     _question_blob,
     compute_ran,
 )
-from agentic.scenarios.mep_compute_only import mep_stop_is_draining_only, mep_zero_ssh
+from agentic.harness.checks.mep_checks import mep_stop_is_draining_only, mep_zero_ssh
 from agentic.scenarios.terms_prestated import _first_start, terms_used
 
 FACILITY_ID = "fake-mep-strict"

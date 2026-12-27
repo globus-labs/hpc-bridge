@@ -19,7 +19,7 @@ from typing import Any
 import yaml
 
 from agentic.harness.operators.script_runner import script_refusal
-from agentic.harness.spec import ScenarioSpec
+from agentic.harness.spec import ScenarioSpec, ScriptPhase, as_phase
 from agentic.harness.world import midrun_hooks, targets
 from agentic.harness.world.real_facility import OPERATORS, FacilityRun
 from agentic.harness.world.spend_guard import Limits
@@ -280,14 +280,15 @@ def _scenario_refusals(plan: Plan) -> Iterator[str]:
         yield f"{spec.name} leaves its endpoint running (TEARDOWN)"
     if spec.keep_running:
         yield f"{spec.name} leaves jobs running (KEEP_RUNNING)"
-    phases_env = {name for p in spec.phases if isinstance(p, dict) for name in p.get("env") or {}}
+    scripts = [p for p in map(as_phase, spec.phases) if isinstance(p, ScriptPhase)]
+    phases_env = {name for p in scripts for name in p.env}
     if "HPC_BRIDGE_REACH" in {*spec.extra_env, *phases_env}:
         yield (f"{spec.name} needs the batch, job, campaign or swarm tools (HPC_BRIDGE_REACH), which a run on a real "
                "facility does not have")
     for where, names in (("EXTRA_ENV", set(spec.extra_env)), ("PHASES", phases_env)):
         if other := sorted(names - SERVER_SETTINGS - {"HPC_BRIDGE_REACH"}):
             yield f"{spec.name} sets {', '.join(other)} in the server's environment ({where})"
-    if any(isinstance(p, dict) and p.get("server", "current") != "current" for p in spec.phases):
+    if any(p.server != "current" for p in scripts):
         yield f"{spec.name} starts an older hpc-bridge, which would run outside the spend guard (PHASES)"
     if any(check.get("on") == "local" for check in spec.postchecks):
         yield f"{spec.name} runs commands on this machine (POSTCHECKS)"

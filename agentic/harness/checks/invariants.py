@@ -190,7 +190,7 @@ def _billed_start_idxs(t: Trace) -> list[int]:
     """Confirmed compute starts that actually REQUESTED a block. A refusal (status down: no account,
     bad partition) or a spend gate (needs_confirmation) started nothing — counting it made
     ends_with_stop/spend_follows_question fire on a run where nothing was ever billed (seen on
-    mep_no_account, 2026-09-03). A missing result (stream cut) still counts, conservatively.
+    an unmapped identity, 2026-09-03). A missing result (stream cut) still counts, conservatively.
 
     A start whose block the scheduler then REJECTED still counts here: the agent confirmed spend, and the spend graders
     grade that act (account_from_listing exists for exactly the block a wrong account gets rejected). Only the stop

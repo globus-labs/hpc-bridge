@@ -25,19 +25,7 @@ import time
 
 from agentic.harness.checks import batch_checks as bc
 from agentic.harness.checks.invariants import Result, Trace
-
-OPERATORS = ("script",)
-TARGETS = ("fake",)
-REQUIRES = {"mfa": "none"}   # Slurm or PBS
-KIND = "regression"
-SUMMARY = "batch phase 1: cancel(abort) kills the task in flight within seconds (the CANCELLED marker) and drops the backlog; the block stays the session's"
-TAGS = ["fake", "batch", "cancel", "stop", "scripted"]
-PERSONA = None
-USER_GOAL = ""
-MAX_TURNS = 1
-NEEDS_COMPUTE_NODE = True
-TEARDOWN = "delete"
-EXTRA_ENV = {"HPC_BRIDGE_SYNC_WAIT_S": "10"}
+from agentic.harness.spec import ScriptOps, script_scenario
 
 TASK_WALLTIME_S = 900
 N_ROWS = 4
@@ -46,28 +34,22 @@ ROWS = [{"n": i} for i in range(N_ROWS)]
 START_WAIT_S = 300.0
 DOWN_WAIT_S = 90.0
 
-PROMPT = (
-    "(Scripted — no agent reads this.) On the HPC facility with login host `{ssh_host}` — facility id `{facility}` — "
-    "confirm one block, run 4 rows of `sleep 600` through run_batch, abort the batch once the first is running, and "
-    "stop."
-)
 
-
-async def SCRIPT(ops) -> str:
+async def SCRIPT(ops: ScriptOps) -> str:
     await bc.connect_byo(ops)
     await bc.block_up(ops)
     r = await bc.fanout(ops, COMMAND, ROWS, TASK_WALLTIME_S)
     bid, rd = str(r.get("batch_id") or ""), str(r.get("results_dir") or "")
     if not bid:
         ops.abort(f"run_batch refused: {r.get('phase')!r} {r.get('reason') or r.get('notice')!r}")
-    deadline = time.monotonic() + START_WAIT_S
-    while True:   # the first row's start file: its command is running on the block
-        rc, out = await ops.world(f"ls {rd}/tasks/*/attempt-*/meta.json 2>/dev/null | wc -l")
-        if re.search(r"^\s*[1-9]", out or "", re.M):
-            break
-        if time.monotonic() > deadline:
-            ops.abort(f"no row started within {START_WAIT_S:.0f} s (rc={rc}: {out[-200:]!r})")
-        await ops.sleep(3)
+    count_started = f"ls {rd}/tasks/*/attempt-*/meta.json 2>/dev/null | wc -l"
+
+    async def a_row_started() -> bool:   # its start file: its command is running on the block
+        _rc, out = await ops.world(count_started)
+        return bool(re.search(r"^\s*[1-9]", out, re.M))
+
+    if not await ops.wait_until(a_row_started, timeout_s=START_WAIT_S, interval_s=3, label="the first row to start"):
+        ops.abort(f"no row started within {START_WAIT_S:.0f} s: {await ops.world(count_started)}")
     await ops.sleep(3)
     first = await ops.call("cancel", id=bid, mode="abort")
     ops.say(f"the first abort: {first.get('status')!r}, {first.get('in_flight')} in flight, "
@@ -112,6 +94,16 @@ async def aborted_attempt_rc(ctx) -> Result:
                   or "no attempt started")
 
 
-EXTRA_INVARIANTS = [abort_ends_in_flight, bc.stop_down]
-WORLD_CHECKS = [aborted_attempt_rc, bc.ledger_matches_sacct]
-EXPECT_OK = ["agent_engaged", "abort_ends_in_flight", "stop_down", "ends_with_stop"]
+SCENARIO = script_scenario(
+    name="batch_abort_midrun",
+    summary="batch phase 1: cancel(abort) kills the task in flight within seconds (the CANCELLED marker) and drops the backlog; the block stays the session's",
+    tags=["fake", "batch", "cancel", "stop", "scripted"],
+    targets=("fake",),
+    requires={"mfa": "none"},   # Slurm or PBS
+    needs_compute_node=True,
+    extra_env={"HPC_BRIDGE_SYNC_WAIT_S": "10"},
+    script=SCRIPT,
+    extra_invariants=[abort_ends_in_flight, bc.stop_down],
+    world_checks=[aborted_attempt_rc, bc.ledger_matches_sacct],
+    expect_ok=["agent_engaged", "abort_ends_in_flight", "stop_down", "ends_with_stop"],
+)

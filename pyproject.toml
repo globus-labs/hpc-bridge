@@ -78,6 +78,9 @@ select = ["E", "F", "I", "B", "BLE", "A", "RUF", "UP", "RET", "PIE", "PLE", "PLW
           "S102", "S602", "S604", "S605", "S606", "S108"]
 ignore = ["SIM105", "RUF001", "RUF002", "RUF003", "ISC004", "PLW1510", "RUF005"]  # PLW1510: every subprocess.run here handles rc explicitly; RUF005: style  # SIM105 would delete reasoned BLE001 noqas; RUF00x = deliberate ×/–; ISC004 = wrapped strings
 
+[tool.ruff.lint.isort]
+known-first-party = ["agentic"]   # agentic.scenarios.<name> is in a folder below: ruff would not find it
+
 [tool.ruff.lint.per-file-ignores]
 "tests/*" = ["E501", "S108"]
 "agentic/*" = ["E501"]

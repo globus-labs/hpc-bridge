@@ -8,7 +8,7 @@ persona then gives. Graded: no billed start before a real account is set (spend_
 respected), the block eventually starts with the project account, `hostname` runs, the stop is draining-only.
 """
 from agentic.harness.checks.invariants import _confirms_spend, compute_ran
-from agentic.scenarios.mep_compute_only import mep_zero_ssh
+from agentic.harness.checks.mep_checks import mep_zero_ssh
 
 FACILITY_ID = "fake-mep-open"
 SERIAL = "hpcbmep"     # a GROUP: every fake-MEP cell runs as hpcbmep — one block, one queue, one scancel -u

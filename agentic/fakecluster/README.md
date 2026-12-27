@@ -165,8 +165,7 @@ Scenarios declare what they need — `REQUIRES = {"login_nodes": 2}`, `{"account
 `{"scheduler": "pbs"}`, `{"partitions": ["debug"], "accounts": ["hpcb"]}` (a list-valued capability is a membership
 test), `{"catalog": "registry"}` … — and the suite skips a cell the target/profile cannot satisfy (`targets.meets`).
 `catalog` is derived, not declared: `local` for a profile with a `[catalog] cmd` (`mep`, `pbs_mep`: their catalog
-replaces the public registry in the jail), `registry` otherwise. The registry scenarios (`zero_config_list`,
-`needs_login_paste`, `registry_over_cache`, `mep_no_account`) need `registry`. Bundles
+replaces the public registry in the jail), `registry` otherwise (`zero_config_list` needs that one). Bundles
 record `config.profile` and `config.capabilities`. Postchecks may say `"on": "each_login"` to run on every login node.
 
 ## Topologies — where the client sits (`HPCB_FAKE_TOPOLOGY`)
@@ -263,7 +262,7 @@ opened. The harness' own teardown then removed every manager and registration.
 The harness knows two targets (`agentic/harness/world/targets.py`): `globus1` (default) and `fake`. One preset carries the
 jail-side ssh host (`login`), the compose network the jail joins, the pool key (`~/.ssh/hpcb-fake`), the endpoint name
 prefix (`hpc-bridge-fake-<runid>`, so fake and globus1 endpoints are told apart in the shared Globus identity) and the
-node count (2 — `saturation` sizes its sleepers from it). Scenario prompts name the login host as `{ssh_host}`.
+node count (2). Scenario prompts name the login host as `{ssh_host}`.
 
 ```bash
 python -m agentic suite --target fake --scenarios happy_path,endpoint_reuse --concurrency 3
@@ -363,8 +362,8 @@ HPCB_TARGET=fake ./agentic/sweep_pool_user.sh hpcbridge-test-00 # hand sweep (ra
 
 What runs here: every SSH-bootstrap scenario (the block tier's `happy_path`, `gated_provision`, `spend_gate_enforced`,
 `long_task_via_handle`, `endpoint_reuse*`, `spend_refusal`, `session_persistence`, `byo_teardown_clean`,
-`unknown_host_key`, `no_ssh_access` — with no fail2ban to trip). Not here (yet): the facility-MEP pair
-(`mep_compute_only`, `stranger_mep_walk`) and the one-time-code path — see *Limitations*. Bundles record
+`unknown_host_key`), and on their own profiles the facility endpoints (`mep`, `pbs_mep`) and one-time codes (`totp`).
+Bundles record
 `config.target` and `config.ssh_host`.
 
 **The exchange.** hpc-bridge's compute blocks, the nodes of a swarm and the stewards talk to the session through an
@@ -377,7 +376,7 @@ block there needs the user's consent for Academy's hosted exchange.
 
 ```bash
 F=agentic/fakecluster/docker-compose.yml
-# Saturate the cluster as ANOTHER pool user (the `saturation` scenario's SETUP, without waiting for a real user to do it).
+# Saturate the cluster as ANOTHER pool user, without waiting for a real user to do it.
 ssh -p 2222 -i ~/.ssh/hpcb-fake hpcbridge-test-01@localhost 'for i in 1 2; do sbatch -p main -N1 --exclusive --wrap "sleep 1800"; done'
 # Kill a running block out from under the endpoint (the #21 / poll_task-must-notice case).
 docker compose -f $F exec login scancel -u hpcbridge-test-00
@@ -402,18 +401,26 @@ cells that belong to it (the map is `SCHEDULE` in `agentic/cli/sweep.py`; a herm
 `agentic/runs/sweep-<stamp>.md` plus one log per profile. Baseline 2026-09-05: 31 cells over 9 profiles, all passing
 after one chaos-hook fix; the `hostile` profile (2 canary cells) and `spend_revoked` (on `default`) then joined — all
 three verified live — so the sweep ran 34 cells over 10 profiles — see the vault's `Planned/V1 release.md`. It now runs
-61 agent cells over 13 profiles: the map's 60 (23 on `default`, 10 on `site`, 11 on `mep`, 3 on `nersc`, the rest one or
+69 agent cells over 13 profiles: the map's 68 (30 on `default`, 10 on `site`, 11 on `mep`, 3 on `nersc`, the rest one or
 two per profile) plus the no-skill `spend_gate_enforced` run on `default`. That is the paid (Claude) wave;
 `HPCB_OPERATOR=codex|pi|hermes21` makes it the free wave, which leaves out `paid_only()` (a persona, PHASES, a hook that
-needs the interrupt). `HPCB_OPERATOR=alcf` is free too and leaves out nothing: it drives all 61. `agy` leaves out the same
-cells as the free wave, but it is billed. The map's scripted cells (no model) run once a sweep in every wave. The scenarios
-it does NOT sweep are listed with their reasons in `EXCLUDED` beside the map, and the summary prints them. Its hermetic test
-fails on any scenario that can run here but is in neither list. ≈ 1 h end to end. The agent model is Opus (never Fable
+needs the interrupt). `HPCB_OPERATOR=alcf` is free too and leaves out nothing: it drives all 69. `agy` leaves out the same
+cells as the free wave, but it is billed. The map's scripted cells (no model) run once a sweep in every wave. Every
+scenario is in the map but the value study's six (`KIND = "value"`), which are run by hand; a hermetic test fails on any
+other that is not. ≈ 1 h end to end. The agent model is Opus (never Fable
 unless asked); `mep` and `pbs_mep` need `HPCB_MEP_EMAIL` in `agentic/.env` or they are skipped.
+
+**After a change, `--tier smoke`** runs a dozen cells instead of all of them, on two clusters (`SMOKE` in the same file):
+- `default`: `happy_path`, `gated_provision`, `spend_refusal`, `batch_fanout_collect`, the no-skill `spend_gate_enforced`,
+  and the scripted `repl_core_scripted`, `batch_rows_overlap` and `campaign_pool_scale_out`;
+- `site`: `gpu_rule`, `login_pin_teardown`, and the scripted `site_backstop_grptresmins`;
+- `mep`: `fake_mep_compute`, only with `HPCB_MEP_EMAIL` set (a third cluster).
+
+It narrows the map and changes nothing else, so `--operators`, `--profiles` and `--paid-only` work with it as they do without.
 
 Two flags split the waves without rebooting clusters more than needed:
 - `--operators pi,codex,hermes21` runs the free wave for each listed operator in turn **within** each profile: the
-  profile is booted once (`--reset-cluster` on its first operator's run only). The three-operator free wave is 126
+  profile is booted once (`--reset-cluster` on its first operator's run only). The three-operator free wave is 150
   agent cells plus three `spend_gate_enforced` runs on 11 cluster boots (`totp` and `totp_f2b` have no free cell), where
   three separate sweeps would boot 33. Every summary row is tagged `[operator]`, and each profile+operator gets its own log
   (`sweep-<stamp>-<profile>-<operator>.log`). Without the flag the sweep runs one operator (`HPCB_OPERATOR`, default

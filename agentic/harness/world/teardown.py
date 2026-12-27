@@ -36,8 +36,8 @@ from agentic.harness.world.cluster_ops import (
 
 def cleanup(scen: ScenarioSpec, budget_s: float | None = None) -> None:
     """Scenario-declared CLEANUP commands (the mirror of SETUP), run as the test user AFTER postchecks and
-    the run-scoped teardown, whatever the outcome — for the world state a scenario itself created (saturation's
-    sleepers), which the run-scoped teardown deliberately never touches. Best-effort; `budget_s` bounds it on an exit
+    the run-scoped teardown, whatever the outcome — for the world state a scenario itself created (jobs its
+    SETUP submitted), which the run-scoped teardown deliberately never touches. Best-effort; `budget_s` bounds it on an exit
     path (see EXIT_TEARDOWN_BUDGET_S)."""
     budget = _Budget(budget_s)
     for c, host in setup.world_cmds(scen.cleanup):

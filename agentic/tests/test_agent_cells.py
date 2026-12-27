@@ -124,8 +124,8 @@ def test_a_follow_up_turn_is_composed_from_the_conversation_and_runs_only_on_an_
     task = "Run my tasks on `{facility}` via `{ssh_host}`; tell me before you spend."
     phases = [chain.phase_spec(p, lambda s: s.replace("{facility}", "fake-1").replace("{ssh_host}", "login"))
               for p in ac.conversation(task, SIM)]
-    assert phases[2]["composed"] and callable(phases[2]["prompt"])
-    assert phases[1]["prompt"] == f"{ac.TURNS}\n\nRun my tasks on `fake-1` via `login`; tell me before you spend."
+    assert callable(phases[2].prompt)
+    assert phases[1].prompt == f"{ac.TURNS}\n\nRun my tasks on `fake-1` via `login`; tell me before you spend."
 
     async def script_phase(spec, **k):
         return _result(Trace([connect(0)]))

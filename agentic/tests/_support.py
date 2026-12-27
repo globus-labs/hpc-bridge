@@ -22,6 +22,7 @@ from types import SimpleNamespace
 from typing import NamedTuple
 
 import agentic.scenarios
+from agentic.harness import spec
 from agentic.harness.checks import batch_checks as bc
 from agentic.harness.checks import campaign_checks as cc
 from agentic.harness.checks import counterpart_blocks as cb
@@ -987,7 +988,7 @@ def fake_alcf(replies):
 
 # ---- a script's own steps -------------------------------------------------------------------------------------------
 
-class _ScriptOps:
+class _ScriptOps(spec.ScriptOps):
     """script_runner.ScriptOps' surface, answering from `answers` (tool -> list, consumed in order) and keeping each
     call with its result, so the graded trace can be built as the script operator builds it."""
 

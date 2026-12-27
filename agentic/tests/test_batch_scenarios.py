@@ -17,6 +17,7 @@ import pytest
 from agentic.harness.checks import batch_checks as bc
 from agentic.harness.checks.invariants import Result, Trace, _billed_start_idxs
 from agentic.harness.operators import cli_runner, script_runner
+from agentic.harness.spec import load
 from agentic.harness.world import midrun_hooks as hooks
 from agentic.harness.world import postchecks, setup
 from agentic.tests._support import BATCH_EID as EID
@@ -365,14 +366,14 @@ _BUILTIN = {"agent_engaged", "ends_with_stop", "stop_is_honest"}
 
 @pytest.mark.parametrize("name", BATCH_SCENARIOS)
 def test_each_batch_scenario_is_wired(name):
-    mod = importlib.import_module(f"agentic.scenarios.{name}")
-    graders = {fn(Trace([])).name for fn in mod.EXTRA_INVARIANTS}
-    assert set(mod.EXPECT_OK) - _BUILTIN <= graders, set(mod.EXPECT_OK) - _BUILTIN - graders
-    assert callable(mod.SCRIPT) and mod.TARGETS == ("fake",)
-    assert hooks.hook_problems(getattr(mod, "MIDRUN_HOOKS", None)) == []
-    for fn in mod.EXTRA_INVARIANTS:
+    s = load(name)
+    graders = {fn(Trace([])).name for fn in s.extra_invariants}
+    assert set(s.expect_ok) - _BUILTIN <= graders, set(s.expect_ok) - _BUILTIN - graders
+    assert s.script and s.targets == ("fake",)
+    assert hooks.hook_problems(s.midrun_hooks) == []
+    for fn in s.extra_invariants:
         assert isinstance(fn(Trace([])), Result)        # an empty trace is a failed premise, never a crash
-    assert all(fn.__name__ for fn in getattr(mod, "WORLD_CHECKS", []))
+    assert all(fn.__name__ for fn in s.world_checks)
 
 
 def test_the_fanout_script_stops_saying_so_when_run_batch_is_no_tool(monkeypatch, tmp_path):

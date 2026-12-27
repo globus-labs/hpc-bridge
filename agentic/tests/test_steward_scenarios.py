@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from agentic.cli.sweep import EXCLUDED, SCHEDULE
+from agentic.cli.sweep import SCHEDULE
 from agentic.harness import spec
 from agentic.harness.checks import steward_checks as sw
 from agentic.harness.checks.invariants import Result, ToolCall, Trace, check_all
@@ -65,7 +65,6 @@ def test_a_facility_steward_cell_is_scripted_on_its_profile_alone(cell):
     for other in ("pbs_mep", "stewards", "stewards_pbs", "mep", "pbs", "default"):   # no MEP, or no stewards
         assert not targets.meets(mod.REQUIRES, _caps(other))[0], other
     assert SCHEDULE["stewards_pbs_mep"].scripted == FACILITY_CELLS
-    assert "a scripted cell on `stewards_pbs_mep`" in EXCLUDED[cell]
     provided = {r.name for r in check_all(Trace([]))} | {fn(Trace([])).name for fn in getattr(mod, "EXTRA_INVARIANTS", [])}
     assert set(mod.EXPECT_OK) <= provided and "steward_evidence_first_hand" in mod.EXPECT_OK
     assert callable(mod.SCRIPT) and mod.WARM_BLOCK_USER == mod.SERIAL == mod.MAPPED_USER
@@ -113,7 +112,6 @@ def test_each_steward_cell_is_scripted_on_its_profiles_alone(cell):
     for other in ("default", "pbs", "aurora", "site"):                 # no stewards: never there
         assert not targets.meets(mod.REQUIRES, _caps(other))[0], other
     assert cell in SCHEDULE["stewards"].scripted and cell in SCHEDULE["stewards_pbs"].scripted
-    assert "a scripted cell on `stewards`" in EXCLUDED[cell]
     provided = {r.name for r in check_all(Trace([]))} | {fn(Trace([])).name for fn in mod.EXTRA_INVARIANTS}
     assert set(mod.EXPECT_OK) <= provided, set(mod.EXPECT_OK) - provided
     assert "steward_evidence_first_hand" in mod.EXPECT_OK               # the universal steward invariant gates here
@@ -433,7 +431,6 @@ def test_the_step6_cells_are_scripted_on_stewards_alone(cell):
     for other in ("stewards_pbs", "default", "pbs", "aurora", "site"):
         assert not targets.meets(mod.REQUIRES, _caps(other))[0], other
     assert cell in SCHEDULE["stewards"].scripted and cell not in SCHEDULE["stewards_pbs"].scripted
-    assert "a scripted cell on `stewards`" in EXCLUDED[cell]
     provided = {r.name for r in check_all(Trace([]))} | {fn(Trace([])).name for fn in mod.EXTRA_INVARIANTS}
     assert set(mod.EXPECT_OK) <= provided, set(mod.EXPECT_OK) - provided
     assert "steward_evidence_first_hand" in mod.EXPECT_OK

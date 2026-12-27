@@ -302,6 +302,11 @@ def tap_cmd() -> str:
             "{print \"HPCB_S \" $0}'")
 
 
+def scenario_spec(task: str, arm: str) -> ScenarioSpec:
+    """The `value_<task>_<arm>` scenario."""
+    return ScenarioSpec(name=f"value_{task}_{arm}", **{name.lower(): value for name, value in scenario_attrs(task, arm).items()})
+
+
 def scenario_attrs(task: str, arm: str) -> dict[str, Any]:
     """Everything a `value_<task>_<arm>.py` scenario declares."""
     assert task in TASKS and arm in ARMS, (task, arm)

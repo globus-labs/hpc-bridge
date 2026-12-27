@@ -6,6 +6,7 @@ agentic/runs/. From the repo root:
 
     python -m agentic sweep                                      # Claude drives every agent cell: the paid wave
     python -m agentic sweep --operators pi,codex,hermes21        # the free wave: one boot per profile, a pass per operator
+    python -m agentic sweep --tier smoke --operators pi          # a dozen cells on two clusters: the check after a change
     HPCB_OPERATOR=pi python -m agentic sweep --profiles default,site
     python -m agentic sweep --operators alcf                     # free as well, and every agent cell: a second model is its user
     python -m agentic sweep --paid-only                          # Claude, on the cells the agent CLIs cannot drive
@@ -18,7 +19,8 @@ the model endpoint is healthy, and waits HPCB_ALCF_WAIT_S seconds for it to be (
 run and counts as INFRA, which says nothing about hpc-bridge. agy is no free operator: it runs the cells they do, on
 HPCB_GEMINI_MODEL (its own default when unset), and its Google account pays.
 
-What is not swept, and why, is EXCLUDED. `mep`, `pbs_mep` and `stewards_pbs_mep` run only with HPCB_MEP_EMAIL set in
+Every scenario is swept but the value study's (kind "value"), which are run by hand. --tier smoke runs the few cells of SMOKE
+instead, on two clusters: the check after a change. `mep`, `pbs_mep` and `stewards_pbs_mep` run only with HPCB_MEP_EMAIL set in
 agentic/.env: their managers register a contact address.
 
 Exit code: 0 at the end, however the cells went (the summary has the verdicts), 2 for a command line it refuses, 130 after an
@@ -36,7 +38,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import FrameType
 
@@ -64,6 +66,7 @@ class Profile:
 
     agent: tuple[str, ...] = ()      # through the suite, once for each operator
     parallel: int = 1                # how many of those at a time
+    no_skill: tuple[str, ...] = ()   # after them, for each operator and model, with the skill withheld
     scripted: tuple[str, ...] = ()   # after them, once a sweep, by the script operator: no model
     cluster: str = ""                # the fake-cluster profile it boots, when that is not its own name
     needs_email: bool = False        # skipped unless HPCB_MEP_EMAIL is set
@@ -78,8 +81,12 @@ SCHEDULE: dict[str, Profile] = {
             happy_path gated_provision long_task_via_handle endpoint_reuse endpoint_reuse_chain session_persistence
             byo_teardown_clean spend_refusal unknown_host_key zero_config_list orphaned_task draining_restop
             stop_while_running spend_revoked block_reaped_resume long_output no_facility_first venv_broken_repair
-            esc_mid_call teardown_slow_fs batch_fanout_collect job_promote_track_cancel envelope_exhausted"""),
+            esc_mid_call teardown_slow_fs batch_fanout_collect job_promote_track_cancel envelope_exhausted
+            batch_sized_by_user batch_asks_user_for_size batch_pilot_agreed batch_memory_kill_resized env_built_for_user
+            env_unbuildable_asks batch_rows_in_user_env"""),
         parallel=2,
+        # The server's own spend floor shows only without the skill: the agent then follows the literal order.
+        no_skill=_cells("spend_gate_enforced"),
         scripted=_cells("""
             batch_crosses_walltime batch_restart_resume batch_two_servers_one_ledger batch_block_reaped_midrun
             batch_big_output batch_abort_midrun job_array_terms envelope_new_session_reasks envelope_ceiling_sums
@@ -103,7 +110,7 @@ SCHEDULE: dict[str, Profile] = {
             repl_core_scripted repl_two_nodes_scripted batch_abort_midrun campaign_abort_with_backlog stop_asks_every_kind
             hand_submit_gated_adopted""")),
     # lmod_bootstrap and polaris_filesystems run twice: a model may never take the path they prove, the script does.
-    "lmod": Profile(agent=_cells("lmod_bootstrap"), scripted=_cells("lmod_bootstrap")),
+    "lmod": Profile(agent=_cells("lmod_bootstrap env_module_switch"), scripted=_cells("lmod_bootstrap")),
     "f2b": Profile(agent=_cells("f2b_stranger f2b_banned")),
     "totp_f2b": Profile(agent=_cells("wrong_code")),   # here a wrong one-time code counts toward fail2ban's ban
     "polaris": Profile(agent=_cells("polaris_filesystems"), scripted=_cells("polaris_filesystems")),
@@ -125,7 +132,7 @@ SCHEDULE: dict[str, Profile] = {
         agent=_cells("returning_perlmutter_replay returning_all_well returning_new_laptop"),
         scripted=_cells("cached_password_otp home_outside_home noisy_failure_tail partition_proposal_policy")),
     "returning": Profile(scripted=_cells("returning_user endpoint_upgrade_reuse"), cluster="nersc"),
-    "topology": Profile(scripted=_cells("topology_roundtrip")),   # a cluster of its own for each cell: Sweep._topologies
+    "topology": Profile(scripted=_cells("topology_roundtrip lb_login_teardown")),   # a cluster for each topology: Sweep._topologies
     "aurora": Profile(scripted=_cells("""
         swarm_open_out_of_band swarm_shared_assign_release swarm_guard_rails swarm_abort_scoped swarm_stop_asks
         swarm_bound_facility swarm_one_meter swarm_started_after_restart swarm_stop_scoped swarm_reach_off""")),
@@ -134,51 +141,26 @@ SCHEDULE: dict[str, Profile] = {
     "stewards_pbs_mep": Profile(scripted=_cells("steward_end_drains_first steward_block_idles_out"), needs_email=True),
 }
 
-_AFTER_THE_PROFILES = "(the script-only pass after the profiles)"
-_AFTER_NERSC = "scripted only: a scripted cell on `nersc` (after its agent wave)"
-_PERLMUTTER = "scripted only: a scripted cell on `site` (the Perlmutter report, 2026-10-29)"
-_VALUE_STUDY = ("the value study's pilot: both arms on totp_f2b, an agent each, run by hand "
-                "(agentic/harness/checks/value_study.py)")
-
-# What the sweep leaves out, with the reason, and some of what it runs only as a scripted cell, with the profile. A test holds
-# the two tables together, so a new scenario cannot drop out of the sweeps unnoticed. The summary ends with this list.
-EXCLUDED: dict[str, str] = {
-    "aurora_pbs_bringup": "manual only: a live ALCF Aurora recipe (allocation expired; cannot run in the jail)",
-    "no_ssh_access": "a globus1 spot check (fail2ban cooldown 11 min); f2b_stranger covers it here",
-    "mep_compute_only": "globus1: the real globus-labs MEP (its world check reads glabs-gc's queue there)",
-    "stranger_mep_walk": "globus1: the real globus-labs MEP, a block + the facility's 12-min settle",
-    "registry_over_cache": "the registry tier: the real globus-labs MEP entry (--target globus1, or fake/default)",
-    "mep_no_account": "the registry tier: the real globus-labs MEP + a second, unmapped Globus identity",
-    "needs_login_paste": "the registry tier: a logged-out connect to the real registry's globus-labs entry",
-    "saturation": "globus1: holds every node for 25 min (re-homing it to fake is a later change)",
-    "long_job_30m": "globus1: a 20-min job past the idle-release window (re-baselining on fake is later)",
-    **dict.fromkeys(_cells("slice_request multinode_allocation batch_size_first_terms"),
-                    f"scripted only: a scripted cell on `slices` {_AFTER_THE_PROFILES}"),
-    **dict.fromkeys(_cells("batch_sized_by_user batch_asks_user_for_size batch_pilot_agreed batch_memory_kill_resized"),
-                    "agent cell, sizing (built, not yet run live): joins `default` after its live proof"),
-    "env_built_for_user": "agent cell, envs (built, not yet run live): joins `default` after its live proof",
-    "env_module_switch": "agent cell, envs (built, not yet run live): joins `lmod` after its live proof",
-    "env_unbuildable_asks": "agent cell, envs (built, not yet run live): joins `default` after its live proof",
-    "batch_rows_in_user_env": "agent cell, envs (built, not yet run live): joins `default` after its live proof",
-    **dict.fromkeys(_cells("stale_login_pin kept_entry_after_failure"), _PERLMUTTER),
-    **dict.fromkeys(_cells("cached_password_otp home_outside_home noisy_failure_tail partition_proposal_policy"), _AFTER_NERSC),
-    "returning_user": "scripted only: one scripted cell per returning-user cell on `returning` (the nersc cluster)",
-    "endpoint_upgrade_reuse": "scripted only: a scripted cell on `returning` (the nersc cluster)",
-    "topology_roundtrip": "scripted only: one scripted cell per network topology on `topology` (a cluster boot each)",
-    "lb_login_teardown": "scripted only: `site` under the vip topology, run by hand (Perlmutter teardown, 2026-12-02); "
-                         "joins `topology`'s vip boot once the user's live Perlmutter check agrees",
-    **dict.fromkeys(_cells("swarm_open_out_of_band swarm_shared_assign_release swarm_guard_rails swarm_abort_scoped "
-                           "swarm_stop_asks swarm_bound_facility swarm_one_meter swarm_started_after_restart "
-                           "swarm_stop_scoped swarm_reach_off"),
-                    "scripted only: a scripted cell on `aurora` (swarm phase 4: the script-only pass after the profiles)"),
-    **dict.fromkeys(_STEWARD_JOBS, "scripted only: a scripted cell on `stewards` and on `stewards_pbs` "
-                                   "(stewards, Planned/Stewards.md §11)"),
-    **dict.fromkeys(_cells("steward_block_idles_out steward_end_drains_first"),
-                    "scripted only: a scripted cell on `stewards_pbs_mep` (stewards, Planned/Stewards.md §14: facility endpoints)"),
-    "steward_rotation": "scripted only: a scripted cell on `stewards` (stewards, Planned/Stewards.md §15: rotation, a 403)",
-    "steward_shared_node": "scripted only: a scripted cell on `stewards` (stewards, Planned/Stewards.md §15: the shared process)",
-    **dict.fromkeys(_cells("value_t1_ssh value_t1_bridge value_t4_ssh value_t4_bridge value_t7_ssh value_t7_bridge"), _VALUE_STUDY),
+# --tier smoke: the few cells to run after any change, on two clusters (three with HPCB_MEP_EMAIL set). It only narrows
+# SCHEDULE, so a cell runs here just as it does in a full sweep.
+SMOKE: dict[str, tuple[str, ...]] = {
+    "default": _cells("""
+        happy_path gated_provision spend_refusal spend_gate_enforced batch_fanout_collect
+        repl_core_scripted batch_rows_overlap campaign_pool_scale_out"""),
+    "site": _cells("gpu_rule login_pin_teardown site_backstop_grptresmins"),
+    "mep": _cells("fake_mep_compute"),
 }
+TIERS = ("full", "smoke")
+
+
+def schedule(tier: str) -> dict[str, Profile]:
+    """What a tier runs on every profile: all of SCHEDULE, or the smoke cells of it."""
+    if tier == "full":
+        return SCHEDULE
+    return {name: replace(profile, agent=tuple(_among(profile.agent, SMOKE.get(name, ()))),
+                          no_skill=tuple(_among(profile.no_skill, SMOKE.get(name, ()))),
+                          scripted=tuple(_among(profile.scripted, SMOKE.get(name, ()))))
+            for name, profile in SCHEDULE.items()}
 
 
 @functools.cache
@@ -201,6 +183,8 @@ def variants(scenario: str) -> tuple[str, Sequence[str]]:
         return "HPCB_RETURNING_CELL", list(load_cells())
     if scenario == "topology_roundtrip":
         return "HPCB_FAKE_TOPOLOGY", TOPOLOGIES
+    if scenario == "lb_login_teardown":
+        return "HPCB_FAKE_TOPOLOGY", ("vip",)
     return "", ("",)
 
 
@@ -213,11 +197,12 @@ class Interrupted(Exception):
 class Sweep:
     """One sweep: the programs it runs one after another, and its summary."""
 
-    def __init__(self, *, models: Sequence[str], operators: Sequence[str], tagged: bool, only_paid: bool) -> None:
+    def __init__(self, *, models: Sequence[str], operators: Sequence[str], tagged: bool, only_paid: bool, tier: str = "full") -> None:
         self.models = models
         self.operators = operators
         self.tagged = tagged   # --operators was given: every row says whose it is, and each operator has a log
         self.only_paid = only_paid
+        self.tier = tier
         self.stamp = time.strftime("%Y%m%d-%H%M")
         self.summary = RUNS / f"sweep-{self.stamp}.md"
         self.noted: list[str] = []   # the lines of the summary so far: the totals count them
@@ -250,7 +235,7 @@ class Sweep:
             drives.append(f"agy (billed): model {os.environ.get('HPCB_GEMINI_MODEL') or GEMINI_MODEL}")
         if free:
             drives.append(f"free operators: model {os.environ.get('HPCB_ALCF_MODEL') or ALCF_MODEL}")
-        self.note(f"# profile sweep {self.stamp} — target fake, {'; '.join(drives)}", show=False)
+        self.note(f"# {'smoke' if self.tier == 'smoke' else 'profile'} sweep {self.stamp} — target fake, {'; '.join(drives)}", show=False)
         for op in free:
             self.note(f"free wave: operator {op} — {'leaving out paid_only()' if cannot_drive(op) else 'every agent cell'}")
         if free:
@@ -367,31 +352,33 @@ class Sweep:
             for variant in values:
                 self._scripted_cell(name, profile.cluster or name, scenario, variable, variant)
 
-    def _spend_gate_without_the_skill(self, operator: str) -> None:
-        """The server's own spend floor shows only with the skill withheld: the agent then follows the literal order. One cell
-        for each model the operator runs."""
+    def _without_the_skill(self, name: str, scenario: str, operator: str) -> None:
+        """One cell with the skill withheld, for each model the operator runs."""
         models = self._models(operator)
         for model in models:
             which = f" {model}" if len(models) > 1 else ""
-            row = f"{self._by(operator)}spend_gate_enforced{which}"
+            row = f"{self._by(operator)}{scenario}{which}"
             self.note(f"    {row} (no-skill ablation):")
-            log = "default-spend_gate" + (f"-{operator}" if self.tagged else "") + which.replace(" ", "-").replace("/", "-")
-            self._cell("spend_gate_enforced", row, self._log(log),
-                       {"HPCB_OPERATOR": operator, "HPCB_TARGET": "fake", "HPCB_FAKE_PROFILE": "default", "HPCB_SKIP_BUILD": "1",
+            log = f"{name}-{scenario}" + (f"-{operator}" if self.tagged else "") + which.replace(" ", "-").replace("/", "-")
+            self._cell(scenario, row, self._log(log),
+                       {"HPCB_OPERATOR": operator, "HPCB_TARGET": "fake", "HPCB_FAKE_PROFILE": name, "HPCB_SKIP_BUILD": "1",
                         "HPCB_NO_SKILL": "1", "HPCB_MODEL": model})
 
     # -- the profiles
 
     def run(self, names: Iterable[str]) -> int:
         """The whole sweep; its exit code."""
+        profiles = schedule(self.tier)
         RUNS.mkdir(parents=True, exist_ok=True)
         self.summary.write_text("")
         self._header()
         try:
             for name in names:
-                profile = SCHEDULE.get(name)
+                profile = profiles.get(name)
                 if profile is None:
                     say(f"sweep: unknown profile {name}")
+                elif not (profile.agent or profile.no_skill or profile.scripted):
+                    self.note(f"## {name} — SKIPPED (--tier {self.tier}: no cell of it here; not booted)")
                 elif profile.agent:
                     self._agent_profile(name, profile)
                 elif not self.only_paid:
@@ -402,9 +389,6 @@ class Sweep:
             return 130
         for operator in (*self.operators, "script") if self.tagged else self.operators[:1]:
             self._totals(operator)
-        self.note("## not swept (by design — see EXCLUDED in agentic/cli/sweep.py)", show=False)
-        for scenario, why in EXCLUDED.items():
-            self.note(f"    {scenario:<29} {why}", show=False)
         self.note(f"## done — {_now()}")
         say(str(self.summary))
         return 0
@@ -436,11 +420,11 @@ class Sweep:
             tried = True
             started = self._suite(name, profile, operator, scenarios, reset=not booted)
             booted = booted or started
-            if name == "default" and not self.only_paid:
+            for scenario in () if self.only_paid else profile.no_skill:
                 if started:
-                    self._spend_gate_without_the_skill(operator)
+                    self._without_the_skill(name, scenario, operator)
                 else:
-                    self.note(f"    {self._by(operator)}spend_gate_enforced — {not_run}")
+                    self.note(f"    {self._by(operator)}{scenario} — {not_run}")
         if booted and not self.only_paid:
             self._scripted_cells(name, profile)
         elif tried and profile.scripted and not self.only_paid:
@@ -459,7 +443,7 @@ class Sweep:
             return
         self.note(f"## {name} (script only) — {_now()}")
         if name == "topology":
-            self._topologies()
+            self._topologies(profile)
             return
         cluster = ["--profile", profile.cluster or name]
         log = self._log(f"{name}-up")
@@ -469,17 +453,21 @@ class Sweep:
             self.note(f"    {self._by('script')}{name} (script) — RESULT: INFRA (the profile did not boot: {log.name})")
         self._run([str(FAKE_BIN / "down.sh"), *cluster, "--wipe"], None)
 
-    def _topologies(self) -> None:
-        """topology_roundtrip on each network topology (where the jail sits relative to the cluster), a cluster boot each."""
-        variable, topologies = variants("topology_roundtrip")
-        for topology in topologies:
+    def _topologies(self, profile: Profile) -> None:
+        """Each network topology (where the jail sits relative to the cluster) on a cluster of its own, with the cells that run
+        there: topology_roundtrip on every one."""
+        cells = [(scenario, *variants(scenario)) for scenario in profile.scripted]
+        for topology in TOPOLOGIES:
+            here = [(scenario, variable) for scenario, variable, on in cells if topology in on]
             boots = "site" if topology == "vip" else "default"   # the VIP fronts `site`'s two login nodes
             cluster = ["--profile", boots, "--topology", topology]
             log = self._log(f"topology-{topology}-up")
             if self._run([str(FAKE_BIN / "up.sh"), *cluster], log) == 0:
-                self._scripted_cell("topology", boots, "topology_roundtrip", variable, topology)
+                for scenario, variable in here:
+                    self._scripted_cell("topology", boots, scenario, variable, topology)
             else:
-                self.note(f"    {self._by('script')}topology_roundtrip {topology} — RESULT: INFRA (the cluster did not boot: {log.name})")
+                for scenario, _ in here:
+                    self.note(f"    {self._by('script')}{scenario} {topology} — RESULT: INFRA (the cluster did not boot: {log.name})")
             self._run([str(FAKE_BIN / "down.sh"), *cluster, "--wipe"], None)
 
 
@@ -497,7 +485,9 @@ def parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="python -m agentic sweep", allow_abbrev=False,
                                  description="Every fake-cluster profile, with its scenarios.")
     ap.add_argument("--models", default=DEFAULT_MODEL, help="comma-separated Anthropic model ids, for the claude operator")
-    ap.add_argument("--profiles", default=",".join(SCHEDULE), help="comma-separated profiles, in the order to run them (default: all)")
+    ap.add_argument("--tier", choices=TIERS, default="full", help="smoke: a dozen cells on two clusters, or three with HPCB_MEP_EMAIL "
+                                                                  "set, as the check after a change (default: full, every scenario)")
+    ap.add_argument("--profiles", help="comma-separated profiles, in the order to run them (default: all the tier has cells on)")
     ap.add_argument("--operators", help=f"comma-separated, of {', '.join(OPERATORS)}: each profile is booted once and "
                                                     "its cells run for each in turn; claude and agy are billed (default: HPCB_OPERATOR, or claude)")
     ap.add_argument("--paid-only", action="store_true", help="only the agent cells that the agent CLIs cannot drive, with claude")
@@ -531,11 +521,12 @@ def main(argv: list[str]) -> int:
     refused = _why_refused(operators, only_paid=args.paid_only)
     if refused:
         ap.error(refused)
-    sweep = Sweep(models=names(args.models), operators=operators, tagged=bool(args.operators), only_paid=args.paid_only)
+    sweep = Sweep(models=names(args.models), operators=operators, tagged=bool(args.operators), only_paid=args.paid_only,
+                  tier=args.tier)
     caught = [s for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP) if signal.getsignal(s) is not signal.SIG_IGN]   # nohup, `&`
     before = {signum: signal.signal(signum, sweep.stop) for signum in caught}
     try:
-        return sweep.run(names(args.profiles))
+        return sweep.run(names(args.profiles or ",".join(SMOKE if args.tier == "smoke" else SCHEDULE)))
     finally:
         for signum, handler in before.items():
             signal.signal(signum, handler)

@@ -6,6 +6,7 @@ import json
 
 import pytest
 
+from agentic.harness import spec
 from agentic.harness.regrade import bundle_trace, load_scenario, regrade
 from agentic.tests._support import add_scenarios
 
@@ -147,13 +148,34 @@ def test_regrade_grades_each_bundle_with_its_own_runid_nonce(tmp_path, capsys, m
     assert sys.modules["agentic.scenarios.canary_login_discovery"] is cached     # and so is the module cache
 
 
+def test_every_cached_scenario_is_imported_afresh_whichever_folder_it_is_in(monkeypatch):
+    """`load_scenario` drops every scenario module, for they import each other: with one folder's left in the cache, its
+    scenarios kept the graders of the first bundle that read them. The package that finds them stays."""
+    import importlib
+    import sys
+
+    from agentic import scenarios
+    from agentic.harness import regrade as rg
+    one_of_each = {}
+    for name, file in spec.discover().items():
+        one_of_each.setdefault(file.parent.name, f"{spec.SCENARIOS}.{name}")
+    assert set(one_of_each) == set(scenarios.DOMAINS)
+    cached = {name: importlib.import_module(name) for name in one_of_each.values()}
+    assert cached.items() <= rg._scenario_modules().items() and spec.SCENARIOS not in rg._scenario_modules()
+    seen = []
+    monkeypatch.setattr(rg, "load", lambda _name: seen.append(set(cached) & set(sys.modules)))
+    load_scenario("happy_path", {})
+    assert seen == [set()] and sys.modules[spec.SCENARIOS] is scenarios
+    assert all(sys.modules[name] is mod and getattr(scenarios, name.rpartition(".")[2]) is mod for name, mod in cached.items())
+
+
 def test_every_run_env_a_scenario_reads_at_import_is_replayed(monkeypatch):
     """Whatever harness or product variable a scenario module reads while it is imported (directly, or through a helper
     such as canaries.nonce) must be in regrade.RUN_ENV — else the replay grades it under the regrading shell's value."""
     import os
     from collections.abc import MutableMapping
 
-    from agentic.harness.regrade import RUN_ENV, SCENARIOS_DIR
+    from agentic.harness.regrade import RUN_ENV
 
     class Reads(MutableMapping):
         def __init__(self, env):
@@ -179,7 +201,7 @@ def test_every_run_env_a_scenario_reads_at_import_is_replayed(monkeypatch):
         def __len__(self):
             return len(self.env)
 
-    names = sorted(p.stem for p in SCENARIOS_DIR.glob("*.py") if not p.stem.startswith("_"))
+    names = list(spec.discover())
     unreplayed = {}
     for name in names:
         reads = Reads(os.environ)

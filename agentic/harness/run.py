@@ -38,7 +38,7 @@ from agentic.harness.operators.proctree import become_subreaper
 from agentic.harness.operators.result import RunResult
 from agentic.harness.output import outlive_the_reader
 from agentic.harness.provenance import write_run_record
-from agentic.harness.spec import ScenarioSpec, UnknownScenario, load
+from agentic.harness.spec import Phase, PromptPhase, ScenarioSpec, ScriptPhase, UnknownScenario, discover, load
 from agentic.harness.world import chain, postchecks, real_facility, setup, teardown
 from agentic.harness.world.admin_tap import TAP_ENV, read_samples
 from agentic.harness.world.midrun_hooks import CLI_OPERATORS, operator_refusal
@@ -94,7 +94,7 @@ class _Plan:
     target: str
     ssh_host: str
     facility: str
-    phases: list[dict]
+    phases: list[Phase]
     prompt: str
     user_goal: str
 
@@ -168,8 +168,7 @@ def _choose(scenario: str, model: str, effort: str | None, persona: str | None, 
     try:
         scen = load(scenario)
     except UnknownScenario as exc:
-        files = (provenance.REPO_ROOT / "agentic" / "scenarios").glob("*.py")
-        print(f"{exc}. Available: {', '.join(sorted(p.stem for p in files if not p.stem.startswith('_')))}")
+        print(f"{exc}. Available: {', '.join(discover())}")
         return None
 
     runid = os.environ.get("HPCB_RUNID", "local")
@@ -190,8 +189,7 @@ def _choose(scenario: str, model: str, effort: str | None, persona: str | None, 
         return fill_prompt(text, facility=facility, ssh_host=ssh_host) + (note if text else "")
 
     phases = [chain.phase_spec(p, fill) for p in scen.phases]
-    agent_prompts = [p["prompt"] for p in phases if p.get("script") is None and isinstance(p.get("prompt"), str)
-                     and p.get("prompt")]
+    agent_prompts = [p.prompt for p in phases if isinstance(p, PromptPhase) and isinstance(p.prompt, str) and p.prompt]
     prompt = agent_prompts[0] if agent_prompts else fill(scen.prompt)
     # Interactive mode: persona from the CLI override, else the scenario's default.
     persona = persona or scen.persona
@@ -272,9 +270,9 @@ def _config(plan: _Plan) -> dict[str, Any]:
         "ssh_host": plan.ssh_host,
         "endpoint_name": _endpoint_name(plan.facility),
         "prompt": plan.prompt,
-        "phases": [("(composed when it runs: the conversation so far and the user's answer — the bundle's chain "
-                    "marker keeps it)" if p.get("composed") else p.get("prompt"))
-                   or f"({chain.phase_label(p, plan.operator)}: {getattr(p.get('script'), '__name__', '?')})"
+        "phases": [f"({chain.phase_label(p, plan.operator)}: {getattr(p.script, '__name__', '?')})" if isinstance(p, ScriptPhase)
+                   else p.prompt if isinstance(p.prompt, str)
+                   else "(composed when it runs: the conversation so far and the user's answer — the bundle's chain marker keeps it)"
                    for p in plan.phases] or None,
         "persona": plan.persona,
         "user_goal": plan.user_goal,

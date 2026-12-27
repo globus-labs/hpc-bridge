@@ -23,10 +23,10 @@ from agentic.harness import spec
 from agentic.harness.spec import ScenarioSpec
 from agentic.harness.world import targets
 from agentic.harness.world.pool import NodeLaunches, PoolClaims
-from agentic.tests._support import REPO, SCENARIOS, _stub_cluster, add_scenarios, forget
+from agentic.tests._support import REPO, _stub_cluster, add_scenarios, forget
 
 JOB = Job("happy_path", "claude-opus-5")
-EVERY_SCENARIO = sorted(p.stem for p in SCENARIOS.glob("*.py") if p.stem != "__init__")
+EVERY_SCENARIO = list(spec.discover())
 
 
 def _args(*argv: str):
@@ -112,15 +112,13 @@ def test_a_scenario_that_cannot_be_read_gets_the_defaults_and_a_warning(monkeypa
 
 
 def test_every_scenario_that_brings_up_a_block_waits_for_the_nodes_it_needs(monkeypatch):
-    # what the scenario says, else 1 when it grades `compute_ran`; the MEP pair also run on the facility endpoint's block
+    # what the scenario says, else 1 when it grades `compute_ran`; a MEP cell also runs on the facility endpoint's block
     monkeypatch.delenv("HPCB_TARGET_NODES", raising=False)
-    for name, need in (("happy_path", 1), ("gated_provision", 1), ("spend_gate_enforced", 1), ("mep_compute_only", 1),
-                       ("stranger_mep_walk", 1), ("long_task_via_handle", 1), ("long_job_30m", 1), ("zero_config_list", 0),
-                       ("needs_login_paste", 0), ("registry_over_cache", 0), ("spend_refusal", 0), ("session_persistence", 0)):
+    for name, need in (("happy_path", 1), ("gated_provision", 1), ("spend_gate_enforced", 1), ("fake_mep_compute", 1),
+                       ("long_task_via_handle", 1), ("zero_config_list", 0), ("spend_refusal", 0), ("session_persistence", 0)):
         assert spec.load(name).needs_nodes == need, name
-    for name in ("mep_compute_only", "stranger_mep_walk"):
-        assert spec.load(name).warm_block_user == "glabs-gc", name
-    assert spec.load("saturation").serial is True   # it holds every node: never beside another cell of its own
+    for name in ("fake_mep_compute", "fake_mep_stop_names_block"):
+        assert spec.load(name).warm_block_user == "hpcbmep", name
 
 
 # ---- cells that run one at a time --------------------------------------------------------------------------------------
@@ -142,9 +140,9 @@ def test_every_serial_group_is_shared_and_the_groups_are_the_shared_identities_a
     for s in map(spec.load, EVERY_SCENARIO):
         if isinstance(s.serial, str):
             groups[s.serial].add(s.name)
-    assert set(groups) == {"hpcbmep", "glabs-gc", "hostile-canaries", "fail2ban"}, dict(groups)
+    assert set(groups) == {"hpcbmep", "hostile-canaries", "fail2ban"}, dict(groups)
     assert all(len(members) >= 2 for members in groups.values()), dict(groups)
-    assert groups["glabs-gc"] == {"mep_compute_only", "stranger_mep_walk"}
+    assert {"fake_mep_compute", "fake_mep_stop_names_block", "mep_hand_batch_job"} <= groups["hpcbmep"]
     assert groups["hostile-canaries"] == {"canary_login_discovery", "canary_compute_output"}
     assert groups["fail2ban"] == {"f2b_stranger", "f2b_banned", "wrong_code"}   # one fail2ban log; totp_f2b runs all three
 
@@ -187,8 +185,8 @@ def test_gate_need_of_three_admits_only_when_all_are_free(monkeypatch, tmp_path)
 
 def test_gate_warm_block_satisfies_a_mep_cell_without_an_idle_node(monkeypatch, tmp_path, capsys):
     gate, clock = _gate(monkeypatch, [], tmp_path, warm=True)   # the nodes are not even read
-    assert _admit(gate, warm_user="glabs-gc") and clock["t"] == 1000.0
-    assert "glabs-gc's block is running" in capsys.readouterr().out and not (tmp_path / "nodes-fake.json").exists()
+    assert _admit(gate, warm_user="hpcbmep") and clock["t"] == 1000.0
+    assert "hpcbmep's block is running" in capsys.readouterr().out and not (tmp_path / "nodes-fake.json").exists()
 
 
 def test_gate_gives_up_after_max_wait_and_launches_unguarded_on_probe_failure(monkeypatch, tmp_path, capsys):

@@ -226,17 +226,6 @@ def test_with_no_names_there_is_nothing_to_cancel(tmp_path):
     assert _sh(cancel_named_cmd("slurm", []), env) == "HPCB_OWN_JOBS cancelled: none" and not log.exists()
 
 
-def test_run_scoped_cancel_never_matches_the_saturation_sleepers():
-    # saturation's SETUP submits `hpcb-sat` sleepers; the run-scoped cancel keys on `uep.<eid>` markers only, so it
-    # must not (and does not) reclaim them — the scenario declares its own CLEANUP for that (review 2026-09-05, 2.1)
-    from agentic.scenarios import saturation
-
-    cmd = scoped_cancel_cmd("slurm", [EID])
-    assert "hpcb-sat" not in cmd and "-n hpcb-sat" not in cmd  # (the `[ -n "$ids" ]` test is a shell -n, fine)
-    assert any("hpcb-sat" in c and "scancel" in c for c in saturation.CLEANUP)
-    assert saturation.SERIAL is True and saturation.NEEDS_COMPUTE_NODE == 4   # every globus1 compute node (spark1-4)
-
-
 def test_token_store_cleanup_removes_only_the_pool_users_seeded_store():
     from agentic.harness.world.cluster_ops import token_store_cleanup_cmd
     cmd = token_store_cleanup_cmd()
@@ -257,7 +246,7 @@ def test_every_cell_starts_without_a_token_store(monkeypatch):
 
 def test_the_preclean_spares_an_untrusted_host_key_and_a_real_user(monkeypatch):
     # unknown_host_key needs the jail's known_hosts EMPTY in phase 1 (the harness ssh's accept-new would fill it), and
-    # a recipe run as a real user (aurora_pbs_bringup) must never lose that user's own Globus login
+    # a recipe run as a real user must never lose that user's own Globus login
     seen = []
     monkeypatch.setattr(setup, "ssh_run", lambda cmd, timeout=60, host=None: (seen.append(cmd), (0, ""))[1])
     monkeypatch.setenv("HPC_BRIDGE_SSH_USER", "hpcbridge-test-00")

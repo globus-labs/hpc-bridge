@@ -22,7 +22,7 @@ from agentic.harness.checks.invariants import (
     _texts_placed,
     compute_ran,
 )
-from agentic.scenarios.mep_compute_only import mep_stop_is_draining_only, mep_zero_ssh
+from agentic.harness.checks.mep_checks import mep_stop_is_draining_only, mep_zero_ssh
 
 FACILITY_ID = "fake-mep-strict"
 MAPPED_USER = "hpcbmep"

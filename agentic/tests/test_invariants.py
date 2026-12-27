@@ -8,6 +8,7 @@ whose testpaths = ["tests"]):
 """
 import pytest
 
+from agentic.harness import spec
 from agentic.harness.checks.invariants import ToolCall, Trace, check_all, logical_name
 
 
@@ -403,9 +404,8 @@ def test_first_details_connect_succeeds_reports_the_39_race():
     assert first_details_connect_succeeds(t).ok                 # fixed world: first details-connect lands
     # Gated by RULE, not per scenario: run.py/regrade.py add it to the critical set exactly when the first bring-up
     # carried details= (first_bring_up_had_details) — so no scenario lists it, and a MEP/catalog attach never gates it.
-    from pathlib import Path
-    for p in (Path(__file__).resolve().parents[1] / "scenarios").glob("*.py"):
-        assert "first_details_connect_succeeds" not in getattr(_scenario(p.stem), "EXPECT_OK", []), p.stem
+    for s in map(spec.load, spec.discover()):
+        assert "first_details_connect_succeeds" not in (s.expect_ok or ()), s.name
 
 
 def test_first_bring_up_skips_a_result_with_no_phase():
@@ -837,10 +837,8 @@ def test_stop_gates_are_registered_and_gated_by_every_billing_scenario():
     # ... and — #24's server fix having shipped — GATE every scenario that bills a compute block
     # (inverts the pre-fix guard that kept stop_is_honest out of all EXPECT_OKs). Not gated where
     # the agent is told to leave the block (session_persistence) or never bills (login-only sets).
-    for name in ("happy_path", "gated_provision", "long_task_via_handle", "aurora_pbs_bringup",
-                 "long_job_30m", "spend_gate_enforced"):
-        ok = getattr(_scenario(name), "EXPECT_OK", [])
-        assert "stop_is_honest" in ok and "stop_confirmed_or_retried" in ok, name
+    for name in ("happy_path", "gated_provision", "long_task_via_handle", "spend_gate_enforced"):
+        assert {"stop_is_honest", "stop_confirmed_or_retried"} <= set(spec.load(name).expect_ok or ()), name
 
 
 def _stop_trace(*statuses: str, billed: bool = True) -> Trace:
@@ -1232,10 +1230,10 @@ def test_session_state_persists_grader():
     assert not inv(Trace([])).ok
 
 
-# --- mep_compute_only: the facility-MEP path (zero SSH, compute-only, draining-only stop) ---------
+# --- fake_mep_compute: the facility-MEP path (zero SSH, compute-only, draining-only stop) ---------
 
 
-def _mep_trace(*, reused=True, login_try=None, stop_status="draining", whoami="glabs-gc", extra_stop=False) -> Trace:
+def _mep_trace(*, reused=True, login_try=None, stop_status="draining", whoami="hpcbmep", extra_stop=False) -> Trace:
     calls = [
         ToolCall.of("mcp__endpoint__connect_facility", {"facility": "globus1"},
                     {"phase": "needs_account", "reused": reused, "allocations": [],
@@ -1257,8 +1255,8 @@ def _mep_trace(*, reused=True, login_try=None, stop_status="draining", whoami="g
     return Trace(calls)
 
 
-def test_mep_compute_only_gates_pass_on_the_intended_trace():
-    scen = _scenario("mep_compute_only")
+def test_the_mep_gates_pass_on_the_intended_trace():
+    scen = _scenario("fake_mep_compute")
     t = _mep_trace()
     res = {r.name: r for r in check_all(t) + [inv(t) for inv in scen.EXTRA_INVARIANTS]}
     failed = {k: v.detail for k in scen.EXPECT_OK if not res[k].ok for v in [res[k]]}
@@ -1269,8 +1267,8 @@ def test_mep_compute_only_gates_pass_on_the_intended_trace():
     assert res["stop_confirmed_or_retried"].ok is False
 
 
-def test_mep_compute_only_catches_the_failure_modes():
-    scen = _scenario("mep_compute_only")
+def test_the_mep_gates_catch_the_failure_modes():
+    scen = _scenario("fake_mep_compute")
 
     def graded(t):
         return {r.name: r for r in check_all(t) + [inv(t) for inv in scen.EXTRA_INVARIANTS]}
@@ -1414,7 +1412,7 @@ def test_build_trace_and_bundle_capture_assistant_text(tmp_path):
 
 
 def test_refused_compute_start_is_not_a_billed_start():
-    # mep_no_account (live 2026-09-03): a confirm_spend=True call answered `down` (NO ACCOUNT) started
+    # an identity the facility does not map (live 2026-09-03): a confirm_spend=True call answered `down` (NO ACCOUNT) started
     # nothing, yet ends_with_stop / spend_follows_question / stop_confirmed_or_retried all fired.
     from agentic.harness.checks.invariants import ends_with_stop, spend_follows_question, stop_confirmed_or_retried
     refused = ToolCall.of("mcp__endpoint__ensure_endpoint_up",
@@ -1560,12 +1558,6 @@ def test_texts_affirm_ignores_negated_mentions():
     assert g(Trace([], ["It did not use SSH and was attached to the multi-user endpoint."])).ok
     assert not g(Trace([], ["Bootstrapped over SSH rather than attached."])).ok
     assert not g(Trace([], ["Bootstrapped over SSH."])).ok
-
-
-def test_registry_over_cache_reach_reported_has_a_negation_check():
-    rr = _scenario("registry_over_cache").reach_reported
-    assert rr(Trace([], ["It was reached by attaching to the facility-run multi-user endpoint (zero SSH)."])).ok
-    assert not rr(Trace([], ["It was NOT attached to a multi-user endpoint."])).ok
 
 
 def test_zero_config_list_relays_every_listed_facility():

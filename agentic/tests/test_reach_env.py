@@ -11,7 +11,6 @@ from agentic.harness.spec import ScenarioSpec, load
 from agentic.harness.world import setup
 
 HERE = Path(__file__).resolve().parent
-SCENARIOS_DIR = HERE.parent / "scenarios"
 # the tools a reach-off server does not register: those that START reach work (status and cancel, which manage it, are
 # always there; run_shell's hidden node= and confirm_spend= are too common a word to find this way)
 _REACH_TOOL = re.compile(r"\b(run_batch|submit_job|open_campaign|open_swarm|assign_node)\b")
@@ -33,11 +32,9 @@ def test_a_scenario_tagged_for_reach_work_gets_the_reach_tools_and_no_other_does
 
 def test_every_scenario_that_names_a_reach_tool_is_tagged_for_reach_work(monkeypatch):
     untagged = []
-    for path in sorted(SCENARIOS_DIR.glob("*.py")):
-        if path.stem.startswith("_") or not _REACH_TOOL.search(path.read_text()):
-            continue
-        if "HPC_BRIDGE_REACH" not in (setup.scenario_server_env(load(path.stem)) or {}):
-            untagged.append(path.stem)
+    for name, path in spec.discover().items():
+        if _REACH_TOOL.search(path.read_text()) and "HPC_BRIDGE_REACH" not in (setup.scenario_server_env(load(name)) or {}):
+            untagged.append(name)
     assert untagged == [], f"these scenarios use reach tools but run without them (tag them: {spec.REACH_TAGS})"
 
 

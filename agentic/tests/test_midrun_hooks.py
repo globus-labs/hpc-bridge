@@ -10,12 +10,13 @@ from pathlib import Path
 
 import pytest
 
+from agentic.harness import spec
 from agentic.harness.checks.invariants import ToolCall
 from agentic.harness.world import midrun_hooks as hooks
 
 HERE = Path(__file__).resolve().parent
 
-SCENARIOS = sorted(p.stem for p in (HERE.parent / "scenarios").glob("*.py") if not p.stem.startswith("_"))
+SCENARIOS = list(spec.discover())
 
 
 @dataclass
@@ -270,7 +271,7 @@ def test_a_malformed_hook_is_named(hook, problem):
 
 @pytest.mark.parametrize("name", SCENARIOS)
 def test_every_scenarios_hooks_are_well_formed(name):
-    assert hooks.hook_problems(getattr(importlib.import_module(f"agentic.scenarios.{name}"), "MIDRUN_HOOKS", None)) == []
+    assert hooks.hook_problems(spec.load(name).midrun_hooks) == []
 
 
 def test_which_operator_can_drive_what():
@@ -408,15 +409,15 @@ def _batch_for(hook_list):
     return rows
 
 
-HOOKED = [n for n in SCENARIOS if getattr(importlib.import_module(f"agentic.scenarios.{n}"), "MIDRUN_HOOKS", None)]
+HOOKED = [n for n in SCENARIOS if spec.load(n).midrun_hooks]
 
 
 @pytest.mark.parametrize("name", HOOKED)
 def test_no_scenario_hook_fires_on_a_blind_opening_batch(name):
     # orphaned_task's kill_manager fired on poll_task("PLACEHOLDER"): the audit of every MIDRUN_HOOKS against the batch
-    mod = importlib.import_module(f"agentic.scenarios.{name}")
-    w = hooks.HookWatcher(mod.MIDRUN_HOOKS)
-    fired = [d["name"] for c in _batch_for(mod.MIDRUN_HOOKS) for d in w.observe_call(c)]
+    of_it = spec.load(name).midrun_hooks
+    w = hooks.HookWatcher(of_it)
+    fired = [d["name"] for c in _batch_for(of_it) for d in w.observe_call(c)]
     assert fired == [], f"{name}: {fired} fired on a call that acted on nothing"
     assert w.take_armed() == []
 

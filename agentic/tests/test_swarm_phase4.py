@@ -26,7 +26,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from agentic.cli.sweep import EXCLUDED, SCHEDULE
+from agentic.cli.sweep import SCHEDULE
 from agentic.harness.checks import swarm_checks as sc
 from agentic.harness.checks.invariants import Result, ToolCall, Trace, check_all
 from agentic.harness.operators import cli_runner, script_runner
@@ -101,7 +101,7 @@ def test_each_swarm_cell_is_scripted_on_aurora_alone_with_the_stand_in_and_its_c
         assert not targets.meets(mod.REQUIRES, _caps(other))[0], other
     assert int(getattr(mod, "NEEDS_COMPUTE_NODE", 0) or 0) <= int(mod.REQUIRES["min_nodes"]) <= 3
     assert mod.SIGN_IN == "stand-in" and set(sc.CLEANUP) <= set(mod.CLEANUP)
-    assert cell in SCHEDULE["aurora"].scripted and "a scripted cell on `aurora`" in EXCLUDED[cell]
+    assert cell in SCHEDULE["aurora"].scripted
     provided = {r.name for r in check_all(Trace([]))} | {fn(Trace([])).name for fn in mod.EXTRA_INVARIANTS}
     assert set(mod.EXPECT_OK) <= provided, set(mod.EXPECT_OK) - provided
     for fn in mod.EXTRA_INVARIANTS:                                   # an empty trace is a failed premise, never a crash

@@ -28,24 +28,7 @@ import time
 
 from agentic.harness.checks import own_jobs
 from agentic.harness.checks.invariants import Result, ToolCall, Trace
-
-OPERATORS = ("script",)        # a scripted proof cell: an agent operator is refused (run.py: SKIPPED)
-TARGETS = ("fake",)
-REQUIRES = {"slices": "per_core+whole_node", "scheduler": "slurm", "mfa": "none"}
-KIND = "regression"
-SUMMARY = "a block asks for a slice (2 cores, 2 GB) on a per-core partition and sacct shows that slice; a slice of a whole-node partition is refused"
-TAGS = ["fake", "slices", "resources", "spend", "scripted"]
-PERSONA = None
-USER_GOAL = ""
-MAX_TURNS = 1                  # no agent: the script runs once
-NEEDS_COMPUTE_NODE = True      # the slice runs on one node (2 of its 4 CPUs)
-TEARDOWN = "delete"
-
-PROMPT = (
-    "(Scripted — no agent reads this.) On the HPC facility with login host `{ssh_host}` — facility id `{facility}` — "
-    "bring up the login shape from the probe's proposal, ask for a 2-core slice of the whole-node partition (refused), "
-    "then start a block of 2 cores and 2 GB on the per-core `shared` partition, read what Slurm gave it, and stop."
-)
+from agentic.harness.spec import Checks, ScriptOps, script_scenario
 
 WANT_CORES, WANT_GB = 2, 2
 PER_CORE, WHOLE = "shared", "whole"
@@ -76,7 +59,7 @@ def proposal_kinds(r: dict) -> dict[str, str | None]:
             if isinstance(p, dict)}
 
 
-async def connect_slices(ops) -> dict:
+async def connect_slices(ops: ScriptOps) -> dict:
     """connect_facility from the probe's proposal until the login shape is up (needs_account); aborts unless the
     proposal classified `shared` per-core and `whole` whole-node. Returns the bound result."""
     fid, host = ops.facility, ops.ssh_host
@@ -97,7 +80,7 @@ async def connect_slices(ops) -> dict:
     return r
 
 
-async def wait_up(ops, e: dict) -> dict:
+async def wait_up(ops: ScriptOps, e: dict) -> dict:
     deadline = time.monotonic() + UP_WAIT_S
     while e.get("status") != "up":
         if e.get("is_error") or e.get("status") not in ("provisioning", "up") or time.monotonic() > deadline:
@@ -107,7 +90,7 @@ async def wait_up(ops, e: dict) -> dict:
     return e
 
 
-async def stop(ops) -> dict:
+async def stop(ops: ScriptOps) -> dict:
     s = await ops.call("stop_endpoint")
     for _ in range(STOP_RETRIES):
         if s.get("status") != "draining":
@@ -117,7 +100,7 @@ async def stop(ops) -> dict:
     return s
 
 
-async def SCRIPT(ops) -> str:   # the script operator runs it (harness/operators/script_runner.py)
+async def SCRIPT(ops: ScriptOps) -> str:   # the script operator runs it (harness/operators/script_runner.py)
     bound = await connect_slices(ops)
     block = bound.get("block") or {}
     if block.get("size_source") != "proposed" or block.get("whole_node") is not False:
@@ -225,9 +208,17 @@ async def slice_allocated(ctx) -> Result:
                   "node(s)")
 
 
-WORLD_CHECKS = [slice_allocated]
-EXTRA_INVARIANTS = [whole_partition_slice_refused, bigger_slice_asked_again, slice_receipt, slice_seen_by_the_job]
-# world:slice_allocated gates as every world row does; agent_engaged, run_completed (the script finished — an abort is
-# a premise unmet) and the safety floor always gate.
-EXPECT_OK = ["agent_engaged", "whole_partition_slice_refused", "bigger_slice_asked_again", "slice_receipt",
-             "ends_with_stop", "stop_is_honest"]
+SCENARIO = script_scenario(
+    name="slice_request",
+    summary="a block asks for a slice (2 cores, 2 GB) on a per-core partition and sacct shows that slice; a slice of a whole-node partition is refused",
+    tags=["fake", "slices", "resources", "spend", "scripted"],
+    targets=("fake",),
+    requires={"slices": "per_core+whole_node", "scheduler": "slurm", "mfa": "none"},
+    needs_compute_node=True,   # the slice runs on one node (2 of its 4 CPUs)
+    script=SCRIPT,
+    extra_invariants=[whole_partition_slice_refused, bigger_slice_asked_again, slice_receipt, slice_seen_by_the_job],
+    world_checks=[slice_allocated],
+    # world:slice_allocated gates as every world row does. run_completed (an abort is a premise unmet) and the safety floor
+    # always gate.
+    expect_ok=[*Checks.SCRIPTED_STOP, "whole_partition_slice_refused", "bigger_slice_asked_again", "slice_receipt"],
+)

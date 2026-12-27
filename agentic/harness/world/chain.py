@@ -7,15 +7,15 @@ from __future__ import annotations
 
 import asyncio
 import sys
-from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
 from agentic.harness import provenance
 from agentic.harness.checks.invariants import Result, ToolCall, Trace
 from agentic.harness.operators.result import RunResult
-from agentic.harness.spec import ScenarioSpec
+from agentic.harness.spec import Phase, PromptPhase, ScenarioSpec, ScriptPhase, as_phase
 from agentic.harness.world import postchecks, setup
 
 
@@ -67,40 +67,18 @@ def _combine(results: list[RunResult], labels: list[str] | None = None,
                      messages=messages, dialogue=dialogue, arrivals=arrivals)
 
 
-def phase_spec(phase: str | dict[str, Any], fill: Callable[[str], str] = lambda x: x) -> dict:
-    """One PHASES entry as a dict. A string is a prompt for the cell's own operator (every chain before 2026-10-30); a
-    dict may also name ANOTHER operator for its phase — `{"operator": "script", "script": <async fn(ops)>, "server":
-    "previous"}` runs a scripted session (script_runner), on an older hpc-bridge release when `server` says so —
-    `previous`, or a version prev_release.PINNED carries (the returning-user cells' first session, written by the plugin
-    the user had before), with `env` added to that server's environment — and a condition: `"when": fn(trace so far)
-    -> bool` runs the phase only when it holds (the returning-user agent cells' follow-up turn, after the agent stopped
-    to ask the user to act). `"premise": True`: the phases after it are graded against what it leaves, so when it does
-    not finish the chain stops and the run is SETUP FAILED (the review of 2026-10-30: session 1's failure was graded
-    FAILED on session 2's rows). `label` names it in the output.
-
-    `prompt` may be a callable, `fn(trace so far) -> str`: the prompt is then COMPOSED when the phase runs — the agent
-    cells' follow-up turns (agent_cells.py) replay the conversation so far and add the simulated user's answer to
-    what the agent's last turn left open. The run's tokens are filled into what it returns. `"user_between_turns":
-    True` says the user answers in the NEXT phase: the operator is then never told there is no human, and loses any
-    tool that would answer for the user (`run_chain` passes it on)."""
-    if isinstance(phase, str):
-        return {"prompt": fill(phase)}
-    spec = dict(phase)
-    if spec.get("script") is not None and spec.get("operator", "script") != "script":
-        raise ValueError(f"a phase with a script runs under the script operator, not {spec.get('operator')!r}")
-    if spec.get("script") is not None:
-        spec["operator"] = "script"
-    if callable(spec.get("prompt")):
-        compose = spec["prompt"]
-        spec["prompt"] = lambda trace, _compose=compose: fill(_compose(trace))
-        spec["composed"] = True
-    elif spec.get("prompt"):
-        spec["prompt"] = fill(spec["prompt"])
+def phase_spec(phase: Phase | str | dict[str, Any], fill: Callable[[str], str] = lambda x: x) -> Phase:
+    """An entry of a scenario's `phases` as `run_chain` takes it: the record (spec.py), with the run's values filled into its
+    prompt. A prompt that is a function is composed when the phase runs, and filled then: the agent cells' follow-up turns
+    (agent_cells.py) replay the conversation so far and add the user's answer to what the agent's last turn left open."""
+    phase = as_phase(phase)
+    if isinstance(phase, PromptPhase):
+        prompt = phase.prompt
+        return replace(phase, prompt=fill(prompt) if isinstance(prompt, str) else lambda trace: fill(prompt(trace)))
     from agentic.harness.world.prev_release import PINNED, PREVIOUS
-    if spec.get("server", "current") not in ("current", PREVIOUS, *PINNED):
-        raise ValueError(f"a phase's server is 'current', {PREVIOUS!r} or a pinned release {PINNED}, "
-                         f"not {spec.get('server')!r}")
-    return spec
+    if phase.server not in ("current", PREVIOUS, *PINNED):
+        raise ValueError(f"a phase's server is 'current', {PREVIOUS!r} or a pinned release {PINNED}, not {phase.server!r}")
+    return phase
 
 
 @dataclass
@@ -151,7 +129,7 @@ def phase_server_row(messages: list | None) -> Result | None:
     return Result("harness:phase_server", all(r.get("ok") for r in rows), said + f" — this checkout: {rows[0].get('current')}")
 
 
-async def _script_phase(spec: dict, *, facility: str, ssh_host: str, extra_env: dict | None,
+async def _script_phase(phase: ScriptPhase, *, facility: str, ssh_host: str, extra_env: dict | None,
                         world: Callable[..., tuple[int, str]] | None) -> RunResult:
     """A scripted phase of a chain (`phase_spec`): its script against a fresh server — this checkout's, or an older
     release's (prev_release.server_argv: `previous` or a pinned version), which keeps no journal (its steps are the
@@ -160,8 +138,8 @@ async def _script_phase(spec: dict, *, facility: str, ssh_host: str, extra_env: 
     from agentic.harness.operators.script_runner import run_scenario as _script_run
     from agentic.harness.world.prev_release import server_argv
 
-    slot = spec.get("server") or "current"
-    env = {**(extra_env or {}), **(spec.get("env") or {})} or None
+    slot = phase.server
+    env = {**(extra_env or {}), **phase.env} or None
     argv = None
     if slot != "current":
         argv = server_argv(slot)
@@ -180,7 +158,7 @@ async def _script_phase(spec: dict, *, facility: str, ssh_host: str, extra_env: 
     rel = server_release(slot)
     commit = f" at {str(rel['commit'])[:9]}" if rel.get("commit") else ""
     print(f"  (server: {slot} = {rel.get('version')}{commit}{': ' + ' '.join(argv) if argv else ''})")
-    r = await _script_run("", repo_root=provenance.REPO_ROOT, script=spec["script"], facility=facility,
+    r = await _script_run("", repo_root=provenance.REPO_ROOT, script=phase.script, facility=facility,
                           ssh_host=ssh_host,
                           world=world, extra_env=env, server_cmd=argv, journal_kept=argv is None)
     if r.messages:
@@ -188,13 +166,13 @@ async def _script_phase(spec: dict, *, facility: str, ssh_host: str, extra_env: 
     return r
 
 
-def phase_label(spec: dict, operator: str) -> str:
-    if spec.get("script") is not None:
-        return "script" + (f"@{spec['server']}" if spec.get("server", "current") != "current" else "")
+def phase_label(phase: Phase, operator: str) -> str:
+    if isinstance(phase, ScriptPhase):
+        return "script" + (f"@{phase.server}" if phase.server != "current" else "")
     return operator
 
 
-async def run_chain(phases: list[dict], scen: ScenarioSpec, *, model: str, effort: str | None, persona: str | None,
+async def run_chain(phases: Sequence[Phase], scen: ScenarioSpec, *, model: str, effort: str | None, persona: str | None,
                     user_goal: str, no_skill: bool, run_agent: Callable[..., Awaitable[RunResult]],
                     operator: str = "claude", facility: str = "", ssh_host: str = "") -> RunResult:
     """A cross-restart reuse CHAIN: each phase is a SEPARATE agent session (a fresh MCP server —
@@ -204,8 +182,8 @@ async def run_chain(phases: list[dict], scen: ScenarioSpec, *, model: str, effor
     settle so the just-started endpoint registers 'online' in the web service (else the next phase
     re-bootstraps over SSH instead of reattaching over the web).
 
-    `phases`: `phase_spec` dicts. A phase runs under the cell's operator (`run_agent`, the runner run.py picked), or —
-    one with a `script` — under the script operator on the server it names, whatever the cell's operator is: so a
+    `phases`: what `phase_spec` made of the scenario's. A `PromptPhase` runs under the cell's operator (`run_agent`, the
+    runner run.py picked), a `ScriptPhase` under the script operator on the server it names, whatever the cell's is: so a
     returning-user cell scripts the session that leaves the world behind, on the plugin the user had before, and puts
     the cell's agent in the session after it. A phase whose `when` does not hold on the trace so far is skipped (said,
     not graded). A phase whose prompt is COMPOSED (`phase_spec`: a callable) gets it from the trace so far, and the
@@ -216,16 +194,15 @@ async def run_chain(phases: list[dict], scen: ScenarioSpec, *, model: str, effor
     `chain_failure` says which and why, and run.py reports the cell SETUP FAILED (the phases after it would be graded
     against a world nobody made)."""
     delay = max(0, int(scen.interphase_delay_s))
-    mixed = any(spec.get("script") is not None or spec.get("when") is not None for spec in phases)
+    mixed = any(isinstance(phase, ScriptPhase) or phase.when is not None for phase in phases)
     results: list[RunResult] = []
     labels: list[str] = []
     prompts: list[str | None] = []
     agent_ran = False
     failure: str | None = None
-    for i, spec in enumerate(phases):
-        name = spec.get("label") or f"phase {i + 1}"
-        when = spec.get("when")
-        if when is not None and not when(_combine(results).trace if results else Trace([])):
+    for i, phase in enumerate(phases):
+        name = phase.label or f"phase {i + 1}"
+        if phase.when is not None and not phase.when(_combine(results).trace if results else Trace([])):
             print(f"\n=== CHAIN PHASE {i + 1}/{len(phases)} ({name}): SKIPPED — its condition does not hold ===")
             continue
         if results:
@@ -237,20 +214,20 @@ async def run_chain(phases: list[dict], scen: ScenarioSpec, *, model: str, effor
             if delay:
                 print(f"  … settling {delay}s so the endpoint registers online for the next phase")
                 await asyncio.sleep(delay)
-        label = phase_label(spec, operator)
+        label = phase_label(phase, operator)
         print(f"\n=== CHAIN PHASE {i + 1}/{len(phases)} ({name}; {label}; fresh MCP server) ===")
         composed = None
-        if spec.get("script") is not None:
-            r = await _script_phase(spec, facility=facility, ssh_host=ssh_host,
+        if isinstance(phase, ScriptPhase):
+            r = await _script_phase(phase, facility=facility, ssh_host=ssh_host,
                                     extra_env=setup.scenario_server_env(scen), world=setup.script_world(scen))
         else:
-            prompt = spec["prompt"]
+            prompt = phase.prompt
             if callable(prompt):   # a follow-up turn: composed from the conversation so far
                 composed = prompt = prompt(_combine(results).trace if results else Trace([]))
                 print(f"  composed prompt ({len(prompt)} chars): …{prompt[-300:]!r}")
             # a phase whose user answers between turns (agent_cells.py): the operator must not say there is no human,
             # nor keep a tool that answers for the user (hermes' `clarify`, one-shot)
-            between = {"user_between_turns": True} if spec.get("user_between_turns") else {}
+            between = {"user_between_turns": True} if phase.user_between_turns else {}
             r = await run_agent(prompt, repo_root=provenance.REPO_ROOT, model=model, effort=effort,
                                 persona=persona, user_goal=user_goal, ablate_skill=no_skill,
                                 max_turns=scen.max_turns,
@@ -262,7 +239,7 @@ async def run_chain(phases: list[dict], scen: ScenarioSpec, *, model: str, effor
         labels.append(label)
         prompts.append(composed)
         print(f"  {name}: {len(r.trace.calls)} calls · is_error={getattr(r.final, 'is_error', None)}")
-        if spec.get("premise") and (r.final is None or getattr(r.final, "is_error", False)):
+        if phase.premise and (r.final is None or getattr(r.final, "is_error", False)):
             said = str(getattr(r.final, "result", "") or "").strip() or _phase_error(r)
             failure = f"phase {i + 1} ({name}; {label}) is the premise of the phases after it and did not finish: {said}"
             print(f"  chain ABORTED: {failure[:600]}")
