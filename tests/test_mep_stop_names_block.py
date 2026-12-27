@@ -1242,20 +1242,22 @@ async def test_a_block_still_in_its_idle_window_is_asked_about_when_another_job_
     assert "scheduler job 111" in stop.notice.lower() and stop.block_job_id == "112"
 
 
+@pytest.mark.parametrize("ago", [35, 45])                # (too old to say it is up, and within CANARY_TTL_S or past it)
 @pytest.mark.parametrize("then", ["it answers", "it is gone"])
-async def test_a_slow_check_does_not_say_that_a_block_no_call_has_found_up_is_gone(monkeypatch, then):
-    """Review of the first fix: it asked again about a block that was up, after one check slower than its wait."""
+async def test_a_slow_check_does_not_say_that_a_block_no_call_has_found_up_is_gone(monkeypatch, then, ago):
+    """Review of the first fix: it asked again about a block that was up, after one check slower than its wait. Review
+    of #459: an answer 31 to 44 s old was taken for a block up now, with no check of it, and left its mark for good."""
     app, rt, _, made = await _asked_for_a_block(monkeypatch)
     _passed(rt, 100)
-    _answered(rt, made, "111", 45)
-    res = await _ensure_endpoint_up(app, shape="compute")
-    assert res.status == "provisioning" and rt.spend_confirmed and _sent(made) == 2
-    assert 45 <= _billed_s(app) < 60                     # it bills meanwhile, from its first answer
+    _answered(rt, made, "111", ago)
+    assert await warmth._confirm_worker(app, "compute", force=False) == "provisioning"   # (a command sent, run_shell)
+    assert rt.spend_confirmed and _sent(made) == 2 and rt.block.warm_confirmed_at is None
+    assert ago <= _billed_s(app) < ago + 15              # it bills meanwhile, from its first answer
     if then == "it answers":
         _answered(rt, made, "111", 0)
         up = await _ensure_endpoint_up(app, shape="compute")
         assert up.status == "up" and rt.block.job == "111" and rt.block.unread is None and app.left_blocks == []
-        assert 45 <= _billed_s(app) < 60 and _sent(made) == 2
+        assert ago <= _billed_s(app) < ago + 15 and _sent(made) == 2
         return
     _time_passes(app, 900)
     res = await _ensure_endpoint_up(app, shape="compute")
@@ -1293,7 +1295,9 @@ async def test_an_old_answer_found_after_the_calls_own_wait_is_kept_for_the_next
     monkeypatch.setattr(runner_mod, "_CANARY_MAX_WAIT_S", 3600.0)
     res = await _ensure_endpoint_up(app, shape="compute")
     assert res.status == "provisioning" and rt.last_canary.error == STREAM_UNKNOWN and len(reads) == 2
-    assert not rt.runner.canary_pending and rt.runner.canary_answer().worker_job == "111"
+    late = rt.runner.canary_answer()
+    assert not rt.runner.canary_pending and late.worker_job == "111"
+    assert (late.via_rest, late.service, late.task_id) == (True, "success", tid)   # dated by the service's clock
     stop = await _stop_endpoint(app)
     assert stop.block_job_id == "111" and _billed_s(app) == pytest.approx(GONE_S, abs=1)
 
@@ -1331,6 +1335,23 @@ async def test_a_confirmed_block_replaced_with_nobody_waiting_leaves_both_counte
     stop = await _stop_endpoint(app)
     assert stop.block_job_id == "111"
     assert _billed_s(app) == pytest.approx(before + GONE_S, abs=2)
+
+
+async def test_a_check_lost_on_a_runner_about_to_be_replaced_is_read_however_new_the_confirmation(monkeypatch):
+    """Review of #459: with the block confirmed 20 s ago no check is due, but this runner's answers go with it."""
+    app, rt, _, made = await _asked_for_a_block(monkeypatch)
+    await _came_up(app, rt, made, "100")
+    _time_passes(app, 20)
+    made[-1].submit(None)
+    rt.runner._canary_fut = made[-1].sent[-1]
+    _answered(rt, made, "111", 5)
+    rt.runner_stale = True
+    old = rt.runner
+    assert await warmth._confirm_worker(app, "compute", force=False) == "provisioning"
+    assert "job 100" in rt.reap.why and "job 111" in rt.reap.why and rt.block == Block()
+    old._looked_first = (object(), None, 0.0)
+    old.close()
+    assert old._looked_first is None
 
 
 async def test_a_block_a_stop_left_that_answers_the_next_yes_unread_is_counted_on_and_asked_about(monkeypatch):

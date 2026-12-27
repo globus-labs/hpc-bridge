@@ -937,7 +937,7 @@ async def _settle_unread(app: AppCtx, shape: str, rt: ShapeRuntime, *, force: bo
     read = getattr(runner, "stale_answer", None)
     if (not callable(read) or not _billable(rt) or not rt.spend_confirmed or rt.block.driver is not None
             or runner.endpoint_id != app.state.endpoint_id or _ours_on_block(app, shape, rt)
-            or (not force and rt.block.warm_confirmed_at is not None
+            or (not force and not rt.runner_stale and rt.block.warm_confirmed_at is not None
                 and time.monotonic() - rt.block.warm_confirmed_at < CANARY_TTL_S)):
         return False   # nothing of a billed block to read, or no check would be sent now
     answer = await read(any_age=rt.runner_stale and not _on_runner(app, shape, rt))   # (that one is about to be closed)
@@ -1050,8 +1050,9 @@ def _name_unread(app: AppCtx, rt: ShapeRuntime, job: str | None, at: float) -> N
         partition=uec.get("partition"), account=uec.get("account"), multi=not _single_block(rt), steward=_key_box(uec)))
 
 def _adopt(app: AppCtx, rt: ShapeRuntime, answer: CanaryResult) -> None:
-    """The block that gave `answer` is this shape's confirmed one: up at that answer, billing since (`_date_block`)."""
-    rt.block.answer, rt.block.warm_confirmed_at = answer, answer.answered_at
+    """The block that gave `answer` is this shape's confirmed one: up at that answer, billing since (`_date_block`). A
+    proof that it was up then (`last_proof_at`), never that it is now (`warm_confirmed_at`): its check is still due."""
+    rt.block.answer, rt.block.last_proof_at = answer, answer.answered_at
     clock_was_off = rt.warm_since is None
     _settle_billing(rt, app, "warm")
     _date_block(app, rt, clock_was_off=clock_was_off)
