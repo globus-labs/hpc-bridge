@@ -15,6 +15,7 @@ command out polled each in turn. The rules a wait keeps, each with its test here
 - a row or an array task that ends cleanly does not end it, nor an array that waits between two tasks, nor an error
   taken back; one more error, a change of state, a swarm's node ready and the end of the whole do;
 - a swarm's worker learns nothing of an id outside its swarm, nor the session's spend;
+- wait_for takes over nothing whose hpc-bridge server is gone: it says so at once, and that its status does;
 - the answer's `session_spend` is that of after the wait;
 - a read that fails or hangs on one facility neither ends nor holds up the wait on the others.
 """
@@ -24,6 +25,8 @@ import asyncio
 import itertools
 import json
 import math
+import os
+import sqlite3
 import time
 import uuid
 from types import SimpleNamespace
@@ -47,14 +50,15 @@ from hpc_bridge.agents import Agent
 from hpc_bridge.commands import LoginWorker
 from hpc_bridge.context import AppCtx
 from hpc_bridge.core import Core
+from hpc_bridge.ledger import Ledger, Owner
 from hpc_bridge.models import WaitResult
 from hpc_bridge.warmth import _shape_runtime
 from tests.support.facility_pool import POOL, _opened, _pool_runners, _rows, world
 from tests.support.node_block import node_jobs
 from tests.support.runners import _FakeRunner, _Res
-from tests.support.sessions import _facilities, _warm_app
+from tests.support.sessions import _facilities, _unbound_app, _warm_app
 from tests.swarm_world import BASH, HOSTS, pbs_world
-from tests.test_batch_phase1 import _batch_app, _ok_report, _start
+from tests.test_batch_phase1 import _batch_app, _ok_report, _restart, _start
 from tests.test_batch_phase2a import _confirmed
 from tests.test_loaded_login_node import slurm
 from tests.test_rebind_guard import connects
@@ -97,6 +101,7 @@ def rests(monkeypatch):
     monkeypatch.setattr(waits, "POLL_S", 0.01)
     monkeypatch.setattr(waits, "NODE_S", 0.02)
     monkeypatch.setattr(waits, "NODE_REST_S", 0.02)
+    monkeypatch.setattr(waits, "SERVER_S", 0.02, raising=False)
     monkeypatch.setattr(work_queue, "TICK_S", 0.02)
     return rests
 
@@ -293,6 +298,20 @@ async def test_a_wait_just_after_a_read_of_other_envelopes_has_one_of_its_own_an
         assert out.timed_out and "not read" not in out.items[0].note, out
     assert ticks.calls == [("alpha", (env,)) for env, _ in mine], ticks.calls
     assert all(later - before >= 0.3 for before, later in itertools.pairwise(at)), at
+
+
+async def test_a_read_of_the_endpoint_before_is_not_this_ones(rests, ticks, monkeypatch):
+    """The facility bound to another endpoint within the 8 s in which a read is shared."""
+    session, bound = _facilities("alpha")
+    monkeypatch.setattr(waits, "JOIN_S", 0.01)
+    env, [job] = _jobs(session, "alpha")
+    await _done(_waiting(session.call().wait_for([job], 0)))
+    await _done(_waiting(session.call().wait_for([job], 0)))
+    assert ticks.calls == [("alpha", (env,))]             # shared
+    bound["alpha"].state.endpoint_id = "ep-other"
+    session.app.ledger.update_envelope(env, endpoint_id="ep-other")
+    await _done(_waiting(session.call().wait_for([job], 0)))
+    assert ticks.calls == [("alpha", (env,))] * 2
 
 
 @pytest.mark.parametrize("how", ["stopped", "over"])
@@ -836,6 +855,27 @@ async def test_a_command_on_a_swarms_node_wakes_its_holder_and_keeps_its_output(
 
 
 @needs_bash
+async def test_a_command_on_a_swarms_node_is_waited_for_in_a_process_with_nothing_connected(tmp_path, monkeypatch, rests):
+    """A worker in a process of its own reaches its node over the exchange, and never connects the facility."""
+    w, sid = await _a_swarm(tmp_path, monkeypatch, agents=2)
+    monkeypatch.setattr(swarm_nodes, "NODE_WAIT_S", 0.1)
+    handle = (await _assign(w, sid, "alice")).handle
+    go = tmp_path / "go"
+    task = (await _on(w, W1, handle, f"until [ -e {go} ]; do sleep 0.05; done")).task_id
+    app = _unbound_app()
+    app.exchange = w.exchange.view()
+    out = await _done(_waiting(_as(app, W1, "wait_for", ids=[task], wait_s=0)))
+    [item] = out.items
+    assert (out.phase, item.kind, item.state, item.note) == ("timed_out", "command", "running", None), out
+    wait = _waiting(_as(app, W1, "wait_for", ids=[task], wait_s=90))
+    await _still_waits(rests, wait)
+    go.write_text("")
+    out = await _done(wait)
+    [item] = out.items
+    assert (out.woke, item.state, item.done) == ([task], "complete", True) and "exit code 0" in item.note, out
+
+
+@needs_bash
 @pytest.mark.slow
 async def test_a_swarms_worker_learns_nothing_of_an_id_that_is_not_its_own(tmp_path, monkeypatch, rests, ticks):
     """One answer for an id that exists and one that does not, for every kind, and no spend — of a session whose
@@ -861,6 +901,11 @@ async def test_a_swarms_worker_learns_nothing_of_an_id_that_is_not_its_own(tmp_p
     assert [i.error for i in out.items] == [None, None] and "1 of 1 of your nodes ready" in out.items[0].note, out
     assert out.session_spend is None, out
 
+    n = rests.n
+    for ident in (job, env):                              # …nor does its status wait on one, nor its wait read for it
+        await _done(_waiting(_as(w.app, W1, "status", id=ident, wait_s=90)))
+    assert (rests.n, ticks.calls) == (n, [])
+
     out = await _as(w.app, COORD, "wait_for", ids=[sid, job, env], wait_s=0)
     assert [i.error for i in out.items] == [None] * 3 and out.session_spend is not None, out
 
@@ -876,6 +921,124 @@ async def test_an_agent_of_another_conversation_is_not_told_that_a_swarm_is_ther
         assert out.items[0].error == "unknown_id", out
         said.add(out.items[0].model_dump_json().replace(ident, "X"))
     assert len(said) == 1, said
+    n = rests.n
+    await _done(_waiting(_call(w.app, "status", agent=W3_OTHER, root=OTHER_ROOT, id=sid, wait_s=90)))
+    assert rests.n == n                                   # its status does not wait on it either
+
+
+# ---- what no server runs any more ------------------------------------------------------------------------------------
+
+def _record(led) -> list[str]:
+    return list(led._con.iterdump())
+
+
+def _next_server(world) -> AppCtx:
+    """A new server on the state dir of `world`, whose own is gone."""
+    world.app.ledger.close()
+    app = world.again().app
+    app.ledger, app.batch_owner = Ledger.open(), Owner(host=Owner.here().host, pid=os.getpid() + 100_000)
+    app.ledger.pid_alive = lambda pid: pid != os.getpid()
+    return app
+
+
+async def test_a_wait_takes_over_no_batch_whose_server_is_gone(rests):
+    """It only reads: the lease, the state and the rows stay as they are, and no loop of this server runs it. While its
+    server lives it is waited for; once that is gone nothing runs it, which ends the wait: its status takes it over."""
+    app, _rt, _runner = await _batch_app(workers=3)
+    batch = (await _start(app, n=6)).batch_id
+    app, _rt, _runner = await _restart(app)
+    led, gone = app.ledger, app.ledger.pid_alive
+    led.pid_alive = lambda pid: True
+    record = _record(led)
+    assert led.batch(batch)["state"] == "admitting" and led.counts(batch)["in_flight"] == 2
+    wait = _waiting(Core(app).call().wait_for([batch], 90))
+    await _still_waits(rests, wait)
+    led.pid_alive = gone
+    out = await _done(wait)
+    [item] = out.items
+    assert (out.phase, out.woke, item.done, item.changed) == ("changed", [batch], False, False), out
+    assert "no hpc-bridge server runs it now" in item.note and f"status('{batch}')" in item.note, item
+    assert _record(led) == record and batch not in app.batches
+    _env, [job] = _jobs(Core(app), app.here.key)
+    out = await _done(_waiting(Core(app).call().wait_for([batch, job], 90)))
+    assert out.woke == [batch] and out.notice is None, out   # (not "nothing more happens to it": its status sees to it)
+
+
+async def test_a_wait_takes_over_no_batch_with_nothing_connected_either(rests):
+    app, _rt, _runner = await _batch_app(workers=3)
+    batch = (await _start(app, n=6)).batch_id
+    led = (await _restart(app))[0].ledger
+    app = _unbound_app()
+    app.ledger, record = led, _record(led)
+    [item] = (await _done(_waiting(Core(app).call().wait_for([batch], 90)))).items
+    assert f"status('{batch}')" in item.note and not item.done, item
+    assert _record(led) == record and batch not in app.batches
+
+
+@needs_bash
+async def test_a_wait_takes_over_no_campaign_whose_server_is_gone(world, rests):
+    app = world.app
+    c = (await _opened(app, {**POOL, "max_blocks": 1})).campaign
+    batch = (await _rows(app, c.campaign_id, 2)).batch_id
+    app = _next_server(world)
+    led, record = app.ledger, _record(app.ledger)
+    out = await _done(_waiting(Core(app).call().wait_for([c.campaign_id, batch], 90)))
+    for item in out.items:
+        assert f"status('{item.id}') takes it over" in item.note and not item.done, item
+    assert out.woke == [c.campaign_id, batch], out
+    assert _record(led) == record and not app.campaigns
+    st = await Core(app).call().status(c.campaign_id)
+    assert (st.phase, led.campaign(c.campaign_id)["pause_reason"]) == ("needs_confirmation", "restart"), st
+    wait = _waiting(Core(app).call().wait_for([c.campaign_id], 90))
+    await _still_waits(rests, wait)                       # taken over: its rows still out are waited for
+    wait.cancel()
+    # …until another server resumes it, and is gone in its turn
+    led.update_campaign(c.campaign_id, state="open", pause_reason=None)
+    record = _record(led)
+    [item] = (await _done(_waiting(Core(app).call().wait_for([c.campaign_id], 90)))).items
+    assert "takes it over" in item.note and _record(led) == record, item
+
+
+@needs_bash
+async def test_a_campaign_with_no_row_left_whose_server_is_gone_asks_for_none(world, rests):
+    """It would take none: its yes went with its server."""
+    c = (await _opened(world.app, {**POOL, "max_blocks": 1})).campaign
+    app = _next_server(world)
+    [item] = (await _done(_waiting(Core(app).call().wait_for([c.campaign_id], 90)))).items
+    assert "run_batch" not in item.note and f"status('{c.campaign_id}') takes it over" in item.note, item
+
+
+@needs_bash
+@pytest.mark.parametrize("tool", ["wait_for", "status"])
+async def test_a_campaign_that_pauses_ends_the_wait_on_its_batch(tool, world, rests):
+    """The batch's own record says `admitting` all the while; its rows go out by its campaign's."""
+    app = world.app
+    c = (await _opened(app, {**POOL, "max_blocks": 1})).campaign
+    batch = (await _rows(app, c.campaign_id, 2)).batch_id
+    if tool == "status":                                  # the pause of a take-over
+        app = _next_server(world)
+        out = await _done(_waiting(Core(app).call().status(batch, wait_s=90)))
+        assert out.phase == "needs_confirmation", out
+        return
+    wait = _waiting(Core(app).call().wait_for([batch], 90))
+    await _still_waits(rests, wait)
+    app.ledger.update_campaign(c.campaign_id, state="paused", pause_reason="drain")
+    out = await _done(wait)
+    [item] = out.items
+    assert (out.woke, item.state, item.changed) == ([batch], "needs_confirmation", True), out
+
+
+@pytest.mark.parametrize("state", ["admitting", "needs_sizing"])
+async def test_a_status_that_takes_a_batch_over_says_so_at_once(state, rests):
+    """Taking it over paused it, or it now owes the user's yes beside its size: that is the news, however long its
+    rows out still run."""
+    app, _rt, _runner = await _batch_app(workers=3)
+    batch = (await _start(app, n=6)).batch_id
+    app.ledger.update_batch(batch, state=state)
+    app, _rt, _runner = await _restart(app)
+    out = await _done(_waiting(Core(app).call().status(batch, wait_s=90)))
+    assert rests.n == 0 and "stopped" in out.reason, out
+    assert app.ledger.counts(batch)["in_flight"] == 2
 
 
 # ---- the spend of after the wait -------------------------------------------------------------------------------------
@@ -937,6 +1100,27 @@ async def test_a_read_that_fails_on_one_facility_neither_ends_nor_holds_up_the_o
     why = {"raises": "OSError: the network is down", "refused": "slurmctld did not answer", "hangs": "no answer yet"}[how]
     assert f"not read just now ({why})" in _by_id(out)[job].note, out
     await session.app.reconciler.close()
+
+
+async def test_a_wait_that_cannot_begin_leaves_no_read_running(rests, ticks, monkeypatch):
+    """The ledger is locked while the second facility's read is made ready: the first one's stops with the call."""
+    session, bound = _facilities("alpha", "beta")
+    jobs = [_jobs(session, name)[1][0] for name in bound]
+    real = waits._SchedulerWait
+
+    def begin(of, news):
+        if of[0].facility == "beta":
+            raise sqlite3.OperationalError("database is locked")
+        return real(of, news)
+
+    monkeypatch.setattr(waits, "_SchedulerWait", begin)
+    monkeypatch.setattr(waits, "SCHEDULER_S", 0.01)
+    monkeypatch.setattr(waits, "JOIN_S", 0.01)
+    out = await _done(_waiting(session.call().wait_for(jobs, 90)))
+    assert (out.phase, out.reason) == ("refused", "ledger_unreadable"), out
+    reads = bound["alpha"].wait_reads
+    assert reads._waits == []
+    await asyncio.wait_for(reads._task, LIMIT_S)
 
 
 async def test_a_first_read_that_hangs_ends_with_the_wait(rests, ticks, monkeypatch):

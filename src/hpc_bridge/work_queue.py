@@ -394,6 +394,27 @@ def _adopt(app: AppCtx, bid: str) -> Queue | None:
     return q
 
 
+def runs_here(app: AppCtx, qid: str) -> bool:
+    """Whether this process makes the queue's passes: it holds the queue, or the campaign is its session's (one it
+    took over, and holds, is another's again once that has resumed it)."""
+    if _kind(qid) == "batch":
+        return _queue(app, qid) is not None
+    camp = _led(app).campaign(qid)
+    return camp is not None and (_mine(app, camp) or (camp["state"] != "open" and _held_anywhere(app, qid) is not None))
+
+
+def left_behind(app: AppCtx, qid: str) -> bool:
+    """Whether no server makes the queue's passes, its own being gone, and this one would take it over at a call for
+    its status (`_adopt`, `_reads`). Only looked at: nothing is taken."""
+    if runs_here(app, qid):
+        return False
+    if _kind(qid) == "batch":
+        return (live_work.runs_elsewhere(app, qid) is None
+                and _led(app).lease_open(qid, ledger_session.owner_of(app), now=_now()))
+    camp = _led(app).campaign(qid)
+    return camp is not None and _reads(app, camp)
+
+
 def _runs_in_another_server(app: AppCtx, b: dict[str, Any]) -> bool:
     """Whether the batch's lease is a live server's other than this one."""
     host, pid, started = str(b.get("owner_host") or ""), int(b.get("owner_pid") or 0), b.get("owner_start")
