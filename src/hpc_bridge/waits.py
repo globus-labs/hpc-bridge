@@ -39,6 +39,7 @@ from . import (
 from .agents import Agent
 from .context import AppCtx, TaskHandle, facility_caps, facility_key
 from .facility_manager import FacilityContext
+from .governance import tick
 from .ledger import JOB_ENDED, JOB_LIVE, Ledger, LedgerError
 from .models import WaitItem, WaitKind, WaitResult
 from .sched_channel import CallEndpoint
@@ -578,7 +579,7 @@ def _scheduler_read(of: list[_Watch]) -> Callable[[], Awaitable[str | None]]:
             return "a command holds hpc-bridge's login channel"
         led = governance._ledger(on)
         envs = {str((led.job(w.ident) or {}).get("envelope_id")) if isinstance(w, _Job) else w.ident for w in of}
-        t = await governance.tick(on, envelope_ids=sorted(envs))
+        t = await tick(on, envelope_ids=sorted(envs))
         return None if t.ok else t.error or "the scheduler gave no answer"
     return read
 
@@ -643,24 +644,25 @@ async def _until_news(watches: list[_Watch], wait: float) -> tuple[list[_Reader]
 
 async def wait_for(app: AppCtx, agent: Agent, ids: Any, wait_s: Any, *, home: _Home) -> WaitResult:
     """wait_for's answer. Never raises for what an agent sent, nor for a ledger that cannot be read. A swarm's worker is
-    told nothing of the session beyond its own: its answer has no spend, set here so that `calls._fills_spend` leaves it
-    out — as it is where the ledger, which says who is one, was not read."""
+    told nothing of the session beyond its own, so not its spend either (`_tells_spend`, for `calls._fills_spend`); nor
+    is anyone where the ledger, which says who is one, was not read."""
     asked = _asked(ids)
     try:
         own = _own(app, agent)
-        quiet: dict[str, Any] = {} if own is None else {"session_spend": None}
         if isinstance(asked, str):
-            return WaitResult(phase="refused", reason="bad_ids", notice=f"Refused, nothing was waited for: {asked}.",
-                              **quiet)
-        return await _waited_for(app, agent, asked, wait_s, home, own, quiet)
+            out = WaitResult(phase="refused", reason="bad_ids", notice=f"Refused, nothing was waited for: {asked}.")
+        else:
+            out = await _waited_for(app, agent, asked, wait_s, home, own)
+        out._tells_spend = own is None
+        return out
     except (LedgerError, sqlite3.Error) as exc:
-        return WaitResult(phase="refused", reason="ledger_unreadable", session_spend=None, notice=(
+        return WaitResult(phase="refused", reason="ledger_unreadable", notice=(
             f"hpc-bridge's ledger, which keeps what is waited for, could not be read ({type(exc).__name__}: "
             f"{str(exc).rstrip('.')[:200]}). Call again; if it still cannot be read, tell the user."))
 
 
-async def _waited_for(app: AppCtx, agent: Agent, asked: list[str], wait_s: Any, home: _Home, own: _Own | None,
-                      quiet: dict[str, Any]) -> WaitResult:
+async def _waited_for(app: AppCtx, agent: Agent, asked: list[str], wait_s: Any, home: _Home,
+                      own: _Own | None) -> WaitResult:
     watches = [_watch_for(app, agent, i, home, own) for i in asked]
     _, waited = await _until_news(watches, bring_up._wait_limit(wait_s))
     woke = [w for w in watches if w.news]
@@ -673,7 +675,7 @@ async def _waited_for(app: AppCtx, agent: Agent, asked: list[str], wait_s: Any, 
     else:
         notice = None
     return WaitResult(phase="changed" if woke else "timed_out", timed_out=not woke, waited_s=round(waited, 1),
-                      woke=[_echo(w.ident) for w in woke], items=items, notice=notice, **quiet)
+                      woke=[_echo(w.ident) for w in woke], items=items, notice=notice)
 
 
 @dataclass(frozen=True)

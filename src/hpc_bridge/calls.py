@@ -87,8 +87,8 @@ def _fills_spend(tool: Callable[_P, Awaitable[_R]]) -> Callable[_P, Awaitable[_R
     are settled first (warmth._settle_left_behind).
     While D9's clock runs with its earlier work out, the tool's own answer — never an inner helper's, which the login
     runner and the stops read and quote (review round 5, F1) — says why the block is counted and what would end it
-    (warmth._behind_note). A swarm's worker waits for its own things and is told nothing of the session's blocks: its
-    WaitResult comes with `session_spend` set, to None, and is left as it is."""
+    (warmth._behind_note). A swarm's worker waits for its own things and is told nothing of the session's blocks: a
+    WaitResult is filled only where waits.wait_for says that its asker may be told (`_tells_spend`)."""
     @functools.wraps(tool)
     async def answered(*args: _P.args, **kwargs: _P.kwargs) -> _R:
         if (before := _app_of(args, kwargs)) is not None:
@@ -96,7 +96,7 @@ def _fills_spend(tool: Callable[_P, Awaitable[_R]]) -> Callable[_P, Awaitable[_R
         # every scheduler read or cancel that went over an SSH connection already open meanwhile — a stop's question,
         # a block's admission, an adoption — is said in this answer (jobmode.says_ssh_rides; review round 1, E)
         out = await sched_channel.says_ssh_rides(tool)(*args, **kwargs)
-        if isinstance(out, WaitResult) and "session_spend" in out.model_fields_set:
+        if isinstance(out, WaitResult) and not out._tells_spend:
             return out
         if (isinstance(out, (ShellOutcome, EndpointStatus, BatchStatus, WaitResult))
                 and (app := _app_of(args, kwargs)) is not None):

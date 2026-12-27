@@ -88,7 +88,7 @@ def rests(monkeypatch):
 
 @pytest.fixture
 def ticks(monkeypatch):
-    """The scheduler reads a wait sends (governance.tick), each answered at once: `calls` is (facility, its envelopes);
+    """The scheduler reads a wait sends (waits.tick), each answered at once: `calls` is (facility, its envelopes);
     `then[facility]` is awaited in the read, and answers it unless it returns None."""
     t = SimpleNamespace(calls=[], then={}, out=0, most=0)
 
@@ -104,7 +104,7 @@ def ticks(monkeypatch):
             t.out -= 1
         return got or governance.Tick(True)
 
-    monkeypatch.setattr(governance, "tick", tick)
+    monkeypatch.setattr(waits, "tick", tick)
     return t
 
 
@@ -477,10 +477,10 @@ async def test_a_campaign_ends_a_wait_once_no_row_of_it_is_left(world, rests):
             await _rows(app, c.campaign_id, 1)            # one more, for the other tool
         else:
             assert out.phase == "open" and out.counts.done == 2, out
-    [block] = [j for j in app.ledger.jobs() if j["source"] == "campaign_block"][:1] or [None]
-    if block is not None:
-        [item] = (await Core(app).call().wait_for([block["id"]], 90)).items
-        assert item.error == "no_job" and c.campaign_id in item.note, item
+    block = f"job-{uuid.uuid4().hex[:12]}"
+    app.ledger.reserve_block(c.campaign_id, block, session=app.session_token, worst_case=0.001)
+    [item] = (await _done(_waiting(Core(app).call().wait_for([block], 90)))).items
+    assert item.error == "no_job" and f"wait for '{c.campaign_id}'" in item.note, item
 
 
 # ---- swarms ----------------------------------------------------------------------------------------------------------
@@ -531,7 +531,7 @@ async def test_a_command_on_a_swarms_node_wakes_its_holder_and_keeps_its_output(
     [item] = got.items
     assert (got.woke, item.kind, item.state, item.done) == ([out.task_id], "command", "complete", True), got
     assert "exit code 0" in item.note and "simulated" not in got.model_dump_json(), got
-    assert "session_spend" in got.model_fields_set and got.session_spend is None      # not a worker's to know
+    assert got.session_spend is None      # not a worker's to know
     read = await _as(w.app, W1, "poll_task", task_id=out.task_id)
     assert read.phase == "complete" and "simulated" in read.stdout, read
 
@@ -560,7 +560,7 @@ async def test_a_swarms_worker_learns_nothing_of_an_id_that_is_not_its_own(tmp_p
 
     out = await _as(w.app, W1, "wait_for", ids=[sid, commands[0]], wait_s=0)
     assert [i.error for i in out.items] == [None, None] and "1 of 1 of your nodes ready" in out.items[0].note, out
-    assert out.session_spend is None and "session_spend" in out.model_fields_set, out
+    assert out.session_spend is None, out
 
     out = await _as(w.app, COORD, "wait_for", ids=[sid, job, env], wait_s=0)
     assert [i.error for i in out.items] == [None] * 3 and out.session_spend is not None, out

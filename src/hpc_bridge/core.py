@@ -757,7 +757,7 @@ class ToolCall:
             return await waits.wait_for(self._on(), self.agent, ids, wait_s, home=_home_of)
         except Exception as exc:  # noqa: BLE001
             reason, notice = _failure("wait_for", exc)
-            return WaitResult(phase="refused", reason=reason[:200], notice=notice[:400], session_spend=None)
+            return WaitResult(phase="refused", reason=reason[:200], notice=notice[:400])
 
     async def cancel(self, id: str, mode: str = "drain") -> CancelResult:  # noqa: A002
         try:

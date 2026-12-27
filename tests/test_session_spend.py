@@ -25,7 +25,7 @@ import pytest
 
 from hpc_bridge import core, cost, server, spend_view, warmth
 from hpc_bridge.context import AppCtx
-from hpc_bridge.models import BatchStatus, EndpointStatus, ShellOutcome
+from hpc_bridge.models import BatchStatus, EndpointStatus, ShellOutcome, WaitResult
 from hpc_bridge.profile import Profile
 from hpc_bridge.runner import CanaryResult, GlobusRunner
 from hpc_bridge.server import (
@@ -371,8 +371,9 @@ async def _noop() -> None:
 
 
 def test_every_tool_whose_answer_carries_the_figure_fills_it_at_the_boundary():
-    """Every registered tool (reach off and on) that answers with a ShellOutcome, an EndpointStatus or a BatchStatus is
-    a call (core.ToolCall) behind the `_fills_spend` boundary — so a new tool cannot answer without the figure."""
+    """Every registered tool (reach off and on) that answers with a ShellOutcome, an EndpointStatus, a BatchStatus or a
+    WaitResult is a call (core.ToolCall) behind the `_fills_spend` boundary — so a new tool cannot answer without the
+    figure."""
     from mcp.server.fastmcp import FastMCP
 
     boundary = server._fills_spend(_noop).__code__          # every wrapper shares its code
@@ -382,13 +383,13 @@ def test_every_tool_whose_answer_carries_the_figure_fills_it_at_the_boundary():
         server._register_tools(mcp, reach=reach)
         for tool in mcp._tool_manager.list_tools():
             ret = inspect.unwrap(tool.fn).__annotations__.get("return")
-            if getattr(ret, "__name__", ret) in ("ShellOutcome", "EndpointStatus", "BatchStatus"):
+            if getattr(ret, "__name__", ret) in ("ShellOutcome", "EndpointStatus", "BatchStatus", "WaitResult"):
                 carrying.add(tool.name)
                 if getattr(core.ToolCall, tool.name).__code__ is not boundary:
                     missing.append(f"{tool.name} (reach {reach})")
     assert not missing
     assert carrying == {"ensure_endpoint_up", "run_shell", "poll_task", "reset_session", "stop_endpoint",
-                        "teardown_endpoint", "status", "run_batch"}
+                        "teardown_endpoint", "status", "run_batch", "wait_for"}
 
 
 async def test_a_busy_answer_carries_the_figure_through_fastmcps_own_tool_run():
@@ -411,7 +412,7 @@ async def test_a_busy_answer_carries_the_figure_through_fastmcps_own_tool_run():
 def test_the_figure_says_whose_blocks_it_counts():
     """Review round 1: the field says whose work it counts — since the one spend system's step 4, everything the
     session started, not its compute blocks alone."""
-    for model in (ShellOutcome, EndpointStatus, BatchStatus):
+    for model in (ShellOutcome, EndpointStatus, BatchStatus, WaitResult):
         said = model.model_fields["session_spend"].description or ""
         assert "blocks" in said and "job" in said and "swarm" in said and "campaign" in said, model.__name__
 

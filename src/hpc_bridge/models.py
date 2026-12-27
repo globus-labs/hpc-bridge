@@ -2020,6 +2020,9 @@ class WaitResult(_OmitsNullReason):
     session_spend_basis: SessionSpendBasis = None
     session_spend_other: SessionSpendOther = None
     notice: str | None = None
+    # the asker may be told the session's spend: set by waits.wait_for once it knows that no swarm's worker asked, and
+    # read by calls._fills_spend. Not part of the answer
+    _tells_spend: bool = PrivateAttr(default=False)
 
 
 EndpointStatus.model_rebuild()   # its `swarms` are defined above
