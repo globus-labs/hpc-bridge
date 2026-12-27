@@ -433,7 +433,9 @@ def telemetry_off(cell: Cell) -> dict:
         cell.sh(f"touch {d}/go")
         r["end"] = cell.wait("the job to end", lambda: (lambda s: s if cell.ended(s) else None)(cell.state(native)),
                              600, every=2.0)
-        r["checks"]["the job ended normally"] = r["end"] in ("F", "COMPLETED")
+        # (its command's own exit code: a scheduler's word for a job that ends, PBS's E then F, does not say how it did)
+        r["exit_code"] = cell.sh(f"cat {d}/exit_code", check=False).strip()
+        r["checks"]["the job ended normally"] = r["exit_code"] == "0"
         cell.wait("no sampler nor launcher left on any node",
                   lambda: not any(cell.samplers(n) + cell.launchers(n) for n in cell.nodes), 30)
         r["checks"]["no sampler (nor its launcher) left on any node once the job ended"] = True
