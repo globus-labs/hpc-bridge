@@ -41,7 +41,7 @@ An answer gives each block the first of those names that shows that block and no
 - `nodes`: a page of them, the worst flag first, then what runs before what ended; `nodes_omitted` and `next_offset` for the rest. Only a record's current run is shown. A node that runs and sent no sample yet has a row that says so and no numbers.
 - `custom`, the numbers a program wrote to `$HPCB_METRICS_FILE`: all of them in an answer of 4 nodes or fewer, the first 6 by name a node in a longer one (`custom_omitted` counts the rest, and the notice says `limit=4` shows them). `custom_age_s` is how long before the sample they were written: add the row's `age_s`.
 - `detail="series"`: 4 nodes at most, 20 points a node: more samples than that go into stretches of equal length, the mean of each for CPU and GPU, the highest for memory. With more nodes than that in view and no `id` it is refused (`needs_id`).
-- `services`, on a holder: the ports that programs on its nodes advertise now, in short ([[services]] `of_record`), from the ledger; a worker's holder has those of the nodes it holds only. All of its swarm's are in `status(detail="services")`.
+- `services`, on a holder: the ports that programs on its nodes advertise now, in short ([[services]] `of_record`), from the ledger, 16 at most (the notice says how many there are); a worker's holder has those of the nodes it holds only. All of its swarm's are in `status(detail="services")`.
 - `flag_meanings`: what each flag in this answer means and what to do about it (`MEANINGS`), once each. `unread`, `no_sample` and `silent` are said to be unknown, never idle.
 - Empty fields are not sent ([[models]] `_OmitsEmpty`).
 

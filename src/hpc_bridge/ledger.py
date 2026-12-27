@@ -937,8 +937,9 @@ SAMPLES_MAX = 300_000
 # older one changes nothing. `kind`, `ref`: the record of the mailbox it was read from, as a sample's; `host`: the
 # node's name; `fabric_host`: the address other nodes reach it at, as the node resolved it; `t`: its own clock; `at`:
 # our clock at the read that took it; `body`: JSON — `services` (services.clean_services), and `unread`, `node`, `lead`
-# where it has them. A service is said once, when it changes, so a row is kept as long as its record is live and dropped
-# with it (prune_services). It never moves a steward row, its evidence, or any job, block, campaign or envelope row.
+# where it has them. With telemetry off a mailbox is read only when someone asks, so an old row does not say that its
+# node ended: it is kept as long as its record is live and dropped with it (prune_services). It never moves a steward
+# row, its evidence, or any job, block, campaign or envelope row.
 SERVICES_MAX = 20_000   # the whole table's bound, whatever the number of nodes (at most ~6 kB a row: 8 services)
 
 # A Jobs-mode job's states (batch phase 2a). Admission holds a reservation from `reserved` on; a job the scheduler can
@@ -3291,9 +3292,9 @@ class Ledger:
 
     def prune_services(self, before: float, *, most: int | None = None) -> int:
         """The services read before `before` (our clock) dropped where their record is over or gone, or their node
-        program said its own end — a live one's are kept however old: an unchanged service is said once — and, `most`
-        given, the oldest past `most` rows in all (SERVICES_MAX). A node job's are kept under its name, which its
-        script's path has (node_job.origin_of). How many."""
+        program said its own end — a live one's are kept however old: its mailbox may be read only when someone asks —
+        and, `most` given, the oldest past `most` rows in all (SERVICES_MAX). A node job's are kept under its name,
+        which its script's path has (node_job.origin_of). How many."""
         live = ", ".join(repr(s) for s in JOB_LIVE)
         with self._tx(immediate=True) as c:
             n = int(c.execute(

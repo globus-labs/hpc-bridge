@@ -459,6 +459,14 @@ def _view(led: Ledger, ask: _Ask, scope: _Scope, unread: str, now: float,
                    series=_full(led, scope, r.h, start, now) if ask.series else None) for r in page]
     said = services.known(led, now, [(holders[i]["kind"], holders[i]["ref"]) for i in shown], sampled=sampled)
     summaries = [_holder(holders[i], names[i], [r.h for r in rows if r.holder == i], scope, now, said) for i in shown]
+    cut = {}
+    for s in summaries:
+        s.services, words = services.cut(s.services, s.id)
+        if words:
+            cut[s.id] = words
+    if cut:   # (one sentence, whatever the number of records)
+        first, *others = cut
+        notes.append(cut[first] + (f" The same goes for {services.few(others)}." if others else ""))
     if ask.offset and not page:
         notes.append(f"offset {ask.offset} is past the last of the {len(rows)} nodes.")
     if ask.series and left:

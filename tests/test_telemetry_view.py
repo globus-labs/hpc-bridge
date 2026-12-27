@@ -408,6 +408,37 @@ async def test_a_record_s_services_up_now_are_listed_in_short(s):
     assert _sent(await _ask(s, id=JOB)) == before
 
 
+async def test_of_a_record_s_many_services_sixteen_are_listed_and_where_the_rest_are_is_said(s):
+    """A wide job can advertise eight on each of its nodes: an answer about load is not the place for them all."""
+    _job(s, nodes=3)
+    agents = _sampled(s, JOB, [BUSY, BUSY, BUSY])
+
+    def says(i, seq, count, ref=JOB):
+        assert services.take(s.led, "job", ref, {
+            "v": 1, "kind": "services", "agent": agents[i], "seq": seq, "t": T0 - 20, "record": ref, "host": f"c00{i}",
+            "node": i, **({"lead": agents[0]} if i else {}), "services": [
+                {"name": f"s{k}", "port": 8000 + k, "protocol": "http", "ready": True, "listening": True,
+                 "loopback_only": False, "meta": {}} for k in range(count)]}, T0 - 19)
+
+    says(0, 900, 8)
+    says(1, 900, 8)
+    out = await _ask(s, id=JOB)
+    assert len(out.holders[0].services) == 16 and "services" not in (out.notice or "")
+    says(2, 900, 8)
+    for ident in (JOB, None):
+        out = await _ask(s, id=ident)
+        assert len(out.holders[0].services) == services.SHOWN_MAX
+        assert out.notice.count("16 of the 24 services") == 1
+        assert f'status(detail="services", id="{JOB}")' in out.notice
+    other = _job(s, "job-ffffffffffff", nodes=3, native_id="2002")
+    agents = _sampled(s, other, [BUSY, BUSY, BUSY])
+    for i in range(3):
+        says(i, 900, 8, other)
+    out = await _ask(s)                                   # one sentence, whatever the number of records
+    assert [len(h.services) for h in out.holders] == [16, 16] and out.notice.count("16 of the 24 services") == 1
+    assert out.notice.count("The same goes for job-") == 1 and JOB in out.notice and other in out.notice
+
+
 async def test_the_bill_the_nodes_not_sampled_and_the_flags_are_the_page_s(s):
     """One definition for both: the tool's figures are those of the page's data (telemetry.timeline)."""
     _job(s, nodes=4, whole_node=1)

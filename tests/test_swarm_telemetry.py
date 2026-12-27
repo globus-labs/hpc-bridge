@@ -326,6 +326,23 @@ async def test_the_drawer_lists_what_a_job_s_programs_advertise_as_text(tmp_path
     assert "<img src=x onerror=alert(1)>" in got["text"] and got["tags"] == 0
     for words in ("10.20.0.3:8000", "http", HOSTS[2], "ready", "store"):
         assert words in got["text"], got
+    assert "servicesTotal" not in h and "shown" not in got["text"]
+
+
+@pytest.mark.skipif(NODE is None, reason="the page's script runs under node")
+async def test_the_drawer_lists_sixteen_services_of_a_job_and_says_how_many_there_are(tmp_path, monkeypatch):
+    w, sid = await _sampled_swarm(tmp_path, monkeypatch, skip_sampling=(3,))
+    for n in w.exchange.nodes.values():
+        _advertise(w, n, *(f"n{n.node}-s{i}" for i in range(8 if n.node < 3 else 1)))
+    await telemetry.read_once(w.app)
+    p = telemetry.timeline(_ledger(), w.clock.t)
+    h = _holder(p, _job_of(sid))
+    assert (len(h["services"]), h["servicesTotal"]) == (16, 25)
+    got = _page_js(p, f"""
+        const h = DATA.holders.find((x) => x.ref === {json.dumps(_job_of(sid))});
+        return {{text: servicesTable(h).textContent}};""")
+    assert "n0-s0" in got["text"] and "n3-s0" not in got["text"]
+    assert "16 of 25 services shown" in got["text"] and 'status(detail="services"' in got["text"]
 
 
 async def test_the_whole_page_with_a_swarm_runs_in_jsdom(tmp_path, monkeypatch):
@@ -861,11 +878,15 @@ async def test_with_telemetry_and_stewards_off_a_swarm_s_services_are_there(tmp_
     w, sid = await _swarm(tmp_path, monkeypatch)
     monkeypatch.setattr(telemetry, "_now", w.clock)
     _on_telemetry(w, False)
-    _advertise(w, next(n for n in w.exchange.nodes.values() if n.node == 1), "infer")
+    node = next(n for n in w.exchange.nodes.values() if n.node == 1)
+    _advertise(w, node, "infer")
     out = await _services(w, COORD)
     assert _names(out) == ["infer"] and out["notice"].count(config.STEWARDS_ARE_OFF_WORDS) == 1
     out = await _services(w, COORD, id=sid)
     assert _names(out) == ["infer"] and config.STEWARDS_ARE_OFF_WORDS not in (out.get("notice") or "")
-    assert out["services"][0]["stale"] is False                             # an unchanged node sends nothing at all
-    w.clock.advance(1800)
+    assert out["services"][0]["stale"] is False
+    w.clock.advance(1800)                                      # its mailbox is read now, and says nothing newer: a node
+    assert (await _services(w, COORD, id=sid))["services"][0]["stale"] is True      # says its list again every 300 s
+    _advertise(w, node, "infer")
+    w.clock.advance(3)
     assert (await _services(w, COORD, id=sid))["services"][0]["stale"] is False

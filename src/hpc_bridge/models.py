@@ -1155,7 +1155,8 @@ class ServiceInfo(_OmitsEmpty):
     whether something listens). In another record's own answer `facility`, `holder` and the times are left out."""
 
     name: str
-    host: str | None = Field(default=None, description="where other nodes reach it: that node's own address")
+    host: str | None = Field(default=None, description="where other nodes reach it: that node's own address; left "
+                                                       "out when not known")
     port: int
     protocol: Literal["tcp", "http", "grpc"]
     ready: bool = Field(description="its program says it is ready")
@@ -1168,7 +1169,8 @@ class ServiceInfo(_OmitsEmpty):
                                                          "it")
     node: str | None = None
     walltime_left_s: int | None = Field(default=None, description="what is left of its job's walltime")
-    age_s: int | None = Field(default=None, description="how long ago the node said so: it speaks on a change only")
+    age_s: int | None = Field(default=None, description="how long ago the node said so: every 5 minutes, and "
+                                                       "on a change")
     stale: bool = Field(default=False, description=(
         "the node went quiet, or its mailbox could not be read lately: it may be gone"))
     ended: bool | None = Field(default=None, description="its job or block is over: nothing is there now")
@@ -1190,7 +1192,7 @@ class BatchStatus(_OmitsNullFootprint):
     `envelope`; phase open | exhausted | draining | closed). With no id it lists the ledger (`kind` list, phase listed:
     `entries`, `total`, `next_offset`), and with detail="services" what the programs on its nodes advertise (`kind`
     services, phase listed: `services`, `total`, `next_offset`; a job's and a swarm's own answer has its `services`
-    too, where it has any)."""
+    too, where it has any: 16 at most, and the notice says how many there are)."""
 
     phase: BatchPhase
     kind: Literal["batch", "job", "envelope", "list", "campaign", "swarm", "services"] = "batch"

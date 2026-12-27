@@ -807,6 +807,17 @@ def test_every_value_is_typed_and_bounded():
     assert "custom" not in got and "custom_age_s" not in got      # a job that writes no numbers itself: no key at all
 
 
+def test_an_integer_past_a_float_s_range_is_no_number_either():
+    """JSON has them, and math.isfinite raises for one: the sample would be lost, and the read of the evidence beside
+    it failed."""
+    huge = json.loads("1" + "0" * 400)
+    got = telemetry.clean_sample({
+        "v": 1, "kind": "sample", "agent": AGENT, "seq": 3, "t": huge, "node_cpu_pct": huge, "load1": huge,
+        "ncpu": -huge, "mem_total_mb": 4000, "gpus": [{"util": huge, "mem": 5, "total": huge}]})
+    assert got is not None and (got["t"], got["node_cpu_pct"], got["load1"], got["ncpu"]) == (None, None, None, None)
+    assert got["mem_total_mb"] == 4000.0 and got["gpus"] == [{"util": None, "mem": 5.0, "total": None}]
+
+
 @pytest.mark.parametrize(("raw", "kept", "dropped"), METRICS, ids=[str(i) for i in range(len(METRICS))])
 def test_a_job_s_own_metrics_are_checked_again_here_by_the_node_s_rule(raw, kept, dropped):
     """What comes off the exchange is not trusted to be what the node program checked: the same rule, written twice

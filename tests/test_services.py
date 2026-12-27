@@ -3,12 +3,13 @@
 What is pinned:
 - what comes off the exchange is checked again, field by field: a service is where its NODE is, so an entry that says a
   host of its own is refused, and an address that would send a client to its own machine is not kept;
-- a node's newest word replaces the one before; an unchanged service is said once, so its age is no sign that it is gone
-  (`stale` is: we have not read its mailbox lately, or its node went quiet);
+- a node's newest word replaces the one before; its age is no sign that a service is gone (`stale` is: we have not read
+  its mailbox lately, or its node, which says its list again every 300 s, went quiet by its own last word);
 - its job's or block's end ends it, and so does the start of another run;
 - status(detail="services"): what is up now, the ended ones too where an id is given, the mailboxes read first whether
   telemetry is on or not; the line that forwards one to the user's machine, only over an SSH connection open now;
-- a job's own answer has them in short, and is what it was before where there are none.
+- a job whose services file nothing reads is said to be one, never to advertise nothing;
+- a job's own answer has them in short, sixteen at most, and is what it was before where there are none.
 
 Who sees what of a swarm is tests/test_swarm_telemetry.py's; the reads that bring an event, tests/test_telemetry.py's,
 test_node_job.py's and test_swarm_telemetry.py's. The event is the node program's (`counterpart.py`), written by hand.
@@ -38,7 +39,7 @@ from hpc_bridge.server import AppCtx
 from tests.fakes import FakeFacility
 from tests.support.sessions import _facilities
 from tests.swarm_world import FakeClock
-from tests.test_telemetry_view import CAMP, HOUR, JOB, T0, _block, _campaign, _job, _sent
+from tests.test_telemetry_view import BUSY, CAMP, HOUR, JOB, T0, _block, _campaign, _job, _sampled, _sent
 
 IP = "10.20.0.7"
 AGENT = "11111111-2222-4333-8444-555555555555"
@@ -170,6 +171,15 @@ def test_what_is_no_services_event_is_dropped(over):
     assert services.clean_services({**_event(_svc()), **over}) is None
 
 
+@pytest.mark.parametrize("t", [10 ** 400, -10 ** 400, math.inf, math.nan, "now", True],
+                         ids=["huge", "-huge", "inf", "nan", "text", "bool"])
+def test_a_clock_that_is_no_number_does_not_cost_the_event(s, t):
+    """JSON has integers past a float's range, which math.isfinite raises for."""
+    assert services.take(s.led, "job", JOB, _event(_svc(), t=t), T0) is True
+    [row] = s.led.services_rows()
+    assert row["t"] is None and row["body"]["services"] == [_svc()]
+
+
 def test_what_is_no_message_at_all_is_dropped():
     assert [services.clean_services(x) for x in (None, [], "services", 7)] == [None] * 4
 
@@ -250,6 +260,15 @@ async def test_what_the_node_could_not_tell_is_left_out_and_a_loopback_one_is_sa
     assert "listening" not in got and (got["loopback_only"], got["ready"], got["host"]) == (True, False, "c000")
 
 
+@pytest.mark.parametrize("host", ["localhost", "127.0.0.1", "LOCALHOST.", "0.0.0.0", "169.254.1.2"])
+async def test_a_node_s_own_name_is_no_address_either_where_it_leads_to_the_client_itself(s, host):
+    """The name stands in for the address the node could not say, checked as that one is."""
+    agent = _steward(s, _job(s))
+    _says(s, agent, _svc(), fabric_host="127.0.0.1", host=host)
+    [got] = (await _ask(s))["services"]
+    assert "host" not in got and (got["port"], got["holder"]) == (8000, JOB)
+
+
 async def test_an_unchanged_service_is_not_stale_however_long_ago_it_was_said(s):
     agent = _steward(s, _job(s))
     _says(s, agent, _svc(), ago=1500)
@@ -266,6 +285,47 @@ async def test_it_is_stale_once_its_mailbox_is_not_read_or_its_node_went_quiet(s
     assert [x["stale"] for x in (await _ask(s))["services"]] == [True]
     _heard(s, agent, seq=501)
     assert [x["stale"] for x in (await _ask(s))["services"]] == [False]
+
+
+async def test_another_node_of_the_job_is_judged_by_its_own_last_word_not_by_its_lead_s(s):
+    """A node beside the steward's names it as its `lead`, whose end is its end. But the lead's heartbeat says nothing
+    of the other node: it says its list again every 300 s, so nothing in 900 s is silence."""
+    lead = _steward(s, _job(s))
+    beside = str(uuid.uuid4())
+    other = lambda ago, seq: _says(s, beside, _svc(), ago=ago, seq=seq, host="c001", node=1, lead=lead)   # noqa: E731
+    other(21 * 60, 2)
+    _says(s, lead, _svc("own", 8001), ago=21 * 60)
+    s.led.read_result("job", JOB, ok=True, now=s.clock.t - 5)
+    assert s.led.stewards_of("job", JOB)[0]["last_heard"] == s.clock.t - 20   # the lead beats
+    stale = lambda out: {x["name"]: x["stale"] for x in out["services"]}   # noqa: E731
+    assert stale(await _ask(s)) == {"infer": True, "own": False}
+    other(300, 3)
+    assert stale(await _ask(s)) == {"infer": False, "own": False}
+    s.clock.advance(services.QUIET_S - 300 + 30)             # its last word: longer before the read than is allowed
+    _heard(s, lead, seq=501)
+    assert stale(await _ask(s)) == {"infer": True, "own": False}
+
+
+async def test_with_samples_another_node_may_be_silent_for_three_of_their_periods(s):
+    lead, beside = _sampled(s, _job(s), [BUSY, BUSY])        # (the newest 30 s ago, the mailbox read 5 s ago)
+    _says(s, beside, _svc(), ago=1500, seq=1, host="c001", node=1, lead=lead)
+    assert [x["stale"] for x in (await _ask(s))["services"]] == [False]
+    s.clock.advance(180)
+    _heard(s, lead, seq=501)                                 # its lead beats on; its own samples stopped
+    assert [x["stale"] for x in (await _ask(s))["services"]] == [True]
+    s.app.telemetry = False                                  # …old ones are no evidence where none is read any more
+    _says(s, beside, _svc(), ago=400, seq=2, host="c001", node=1, lead=lead)
+    assert [x["stale"] for x in (await _ask(s))["services"]] == [False]
+
+
+async def test_a_word_read_only_now_is_as_old_as_its_node_said_it(s):
+    """With telemetry off a mailbox is read when someone asks: what waited there since may be of a node long gone."""
+    lead = _steward(s, _job(s))
+    s.app.telemetry = False
+    old = _event(_svc(), agent=str(uuid.uuid4()), t=s.clock.t - 1800, record=JOB, host="c001", node=1, lead=lead)
+    assert services.take(s.led, "job", JOB, old, s.clock.t - 1)
+    [got] = (await _ask(s))["services"]
+    assert (got["stale"], got["age_s"]) == (True, 1800)
 
 
 async def test_its_job_s_end_ends_it(s):
@@ -384,8 +444,62 @@ async def test_with_stewards_off_it_says_once_what_nothing_watches(s):
     _campaign(s)
     s.app.stewards = False
     assert (await _ask(s))["notice"].count(config.STEWARDS_ARE_OFF_WORDS) == 1 and s.asked == [None]
-    assert config.STEWARDS_ARE_OFF_WORDS in (await _ask(s, _job(s)))["notice"]
-    assert config.STEWARDS_ARE_OFF_WORDS not in (await _ask(s, CAMP))["notice"]
+    of_job, of_camp = (await _ask(s, _job(s)))["notice"], (await _ask(s, CAMP))["notice"]
+    assert config.STEWARDS_ARE_OFF_WORDS in of_job and "No service is advertised" not in of_job
+    # (a campaign none of whose blocks is a node job of its own: its nodes too are read by its steward alone)
+    assert of_camp.startswith(f"Nothing reads the services file of {CAMP}") and "stewards are off" in of_camp
+    assert config.STEWARDS_ARE_OFF_WORDS not in of_camp and "No service is advertised" not in of_camp
+
+
+def _no_box(s, ref: str = JOB, why: str = "no_exchange_consent", *, kind: str = "job") -> str:
+    """The record has no steward, and why."""
+    s.led.add_steward_box(kind, ref, mailbox=None, why_none=why, exchange=None, now=s.clock.t - 1800)
+    return ref
+
+
+@pytest.mark.parametrize("why, words", [
+    ("no_exchange_consent", "the optional consent for it was not given"),
+    ("unreachable", "its facility's compute nodes cannot reach the exchange"),
+    ("small_install", "too small to install the node program there"), (None, "no steward was placed for it")])
+async def test_a_job_whose_services_file_nothing_reads_is_said_to_be_one(s, why, words):
+    """`No service is advertised` would have an agent wait for a server that is already up."""
+    _job(s)
+    if why:
+        _no_box(s, why=why)
+    for args in ({}, {"active_only": True}):
+        out = await _ask(s, JOB, **args)
+        assert out["total"] == 0 and out["notice"].startswith(f"Nothing reads the services file of {JOB}")
+        assert words in out["notice"] and "No service is advertised" not in out["notice"]
+        assert (why or "small") not in out["notice"]
+    s.led.update_job(JOB, state="done", sched_state="COMPLETED")
+    assert (await _ask(s, JOB))["notice"] == f"No service is advertised by '{JOB}'."   # over: nothing to wait for
+
+
+async def test_with_no_id_it_says_once_which_live_jobs_nothing_watches(s):
+    refs = [_no_box(s, _job(s, f"job-{i:012x}", native_id=f"200{i}")) for i in range(5)]
+    _no_box(s, _job(s, "job-aaaaaaaaaaaa", "gamma", native_id="2010"))      # at a facility that is not this session's
+    _no_box(s, _job(s, "job-bbbbbbbbbbbb", state="done", native_id="2011"))
+    out = await _ask(s)
+    assert out["total"] == 0 and out["notice"].count("Nothing reads") == 1 and out["notice"].count("consent") == 1
+    assert ", ".join(refs[:3]) + " and 2 more" in out["notice"] and refs[4] not in out["notice"]
+    assert "job-aaaaaaaaaaaa" not in out["notice"] and "job-bbbbbbbbbbbb" not in out["notice"]
+    assert "No service is advertised" not in out["notice"]
+    _says(s, _steward(s, _job(s)), _svc())                                  # beside one that is watched
+    out = await _ask(s)
+    assert [x["holder"] for x in out["services"]] == [JOB] and "Nothing reads" in out["notice"]
+    assert (await _ask(s, JOB)).get("notice") is None                       # nothing of the others in its own answer
+
+
+async def test_a_facility_endpoint_s_block_with_no_steward_is_said_and_a_node_job_s_own_is_not(s):
+    block = _block(s)
+    _no_box(s, block, "small", kind="block")
+    for ident in (None, "block"):
+        out = await _ask(s, ident)
+        assert "the services file of block," in out["notice"] and "too small to carry one" in out["notice"]
+    row = _job(s, "job-cccccccccccc", source="pool_block", native_id="3001")
+    s.led._con.execute("update block set row = ?", (row,))                  # its own node program says what is there
+    for ident in (None, "block"):
+        assert "Nothing reads" not in (await _ask(s, ident))["notice"]
 
 
 async def test_a_read_that_is_late_or_fails_still_answers_with_what_was_known(s):
@@ -473,6 +587,21 @@ async def test_a_job_s_own_answer_has_its_services_in_short_and_is_what_it_was_w
     s.led.update_job(JOB, state="done")
     assert _sent(await s.core.call().status(id=JOB)) == bare                            # ended: none up now
     assert s.asked == []                                                                  # no read of its own
+
+
+async def test_a_job_s_own_answer_has_sixteen_services_at_most_and_says_how_many_there_are(s, monkeypatch):
+    lead = _steward(s, _job(s))
+    many = [_svc(f"s{i}", 8000 + i) for i in range(8)]
+    _says(s, lead, *many, node=0)
+    for node in (1, 2):
+        out = services.attach(s.app, IMPLICIT, JOB, BatchStatus(kind="job", phase="running", notice="It runs."))
+        assert (len(out.services), out.notice) == (8 * node, "It runs.")
+        _says(s, str(uuid.uuid4()), *many, host=f"c00{node}", node=node, lead=lead)
+    out = services.attach(s.app, IMPLICIT, JOB, BatchStatus(kind="job", phase="running", notice="It runs."))
+    assert len(out.services) == services.SHOWN_MAX == 16
+    assert out.notice.startswith("It runs. 16 of the 24 services") and (
+        f'status(detail="services", id="{JOB}")' in out.notice)
+    assert (await _ask(s, JOB))["total"] == 24
 
 
 async def test_an_answer_whose_services_cannot_be_read_is_the_answer_it_was(s, monkeypatch):

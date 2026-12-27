@@ -1,7 +1,7 @@
 """The services that programs on our nodes advertise: a port another job can use (vault `Modules/services.md`).
 
 A program on a node writes a name and a port to the services file of its job; the node program there checks whether
-something listens and sends the node's whole list when it changes (a `services` event). This module
+something listens and sends the node's whole list when it changes, and every 300 s (a `services` event). This module
 
 - keeps such an event as a mailbox read hands it over (`clean_services`, `take`), whichever read that is and whether
   telemetry is on or not: it comes from a program on a node, so every field is checked again. A service is where the
@@ -12,8 +12,8 @@ something listens and sends the node's whole list when it changes (a `services` 
 - answers status(detail="services") (`answer`), and gives a job's, a swarm's and node_telemetry's answers and the
   user's page their short lists (`attach`, `of_record`).
 
-An unchanged service is said once, so its age is no sign that it is gone. It is `stale` when we have not read its
-mailbox lately, or its node, which had been sending, went quiet. It starts, changes and bills nothing."""
+A service is `stale` when we have not read its mailbox lately, or its own node went quiet (`_quiet`). A record whose
+services file nothing reads is said to be one, never to advertise nothing. It starts, changes and bills nothing."""
 from __future__ import annotations
 
 import ipaddress
@@ -44,9 +44,11 @@ META_KEYS = 8
 _WHOLE_MAX = 2 ** 53      # an integer past this is not the same number in JSON's readers
 
 READ_AGAIN_S = 2.0        # a mailbox read this lately is not read again for the next ask
+QUIET_S = 900.0           # a node says its list again every 300 s: nothing of it in three of those is silence
 RUN_SKEW_S = 60.0         # a node of a run starts at most this long before its lead does (two nodes' clocks)
 FORWARD_S = 5.0           # the look for an SSH connection already open, in all
 LIMIT_MAX = 50            # services in one answer, at most
+SHOWN_MAX = 16            # …and of one record, in an answer that is about something else (`cut`)
 
 _Key = tuple[str, str]    # a record: its kind and its ref (as steward_box and telemetry.by_holder key them)
 
@@ -184,8 +186,8 @@ class Node:
 
 def known(led: Ledger, now: float, only: Collection[_Key] | None = None, *, sampled: bool = True) -> list[Node]:
     """The nodes that ever said what they advertise and whose record the ledger still has (`only`: those of these
-    records), as the ledger has them now. `sampled`: telemetry is on, so a node that stopped sending its samples went
-    quiet. Reads the ledger only."""
+    records), as the ledger has them now. `sampled`: telemetry is on, so a node's samples are a word of it too. Reads
+    the ledger only."""
     from . import telemetry
 
     if not led.has_services():
@@ -207,7 +209,7 @@ def known(led: Ledger, now: float, only: Collection[_Key] | None = None, *, samp
             if rec.get("swarm"):
                 out += _of_swarm(led, ref, rec, theirs, now, sampled)
             else:
-                out += _of_stewards(led, (kind, ref), rec, theirs, now)
+                out += _of_stewards(led, (kind, ref), rec, theirs, now, sampled)
     return sorted(out, key=lambda n: (n.ended, n.facility or "", n.key, n.idx or 0, n.name or ""))
 
 
@@ -218,13 +220,18 @@ def _recorded(led: Ledger, kind: str, ref: str) -> bool:
 
 def _node(key: _Key, r: Mapping[str, Any], rec: Mapping[str, Any], now: float, **of: Any) -> Node:
     body = r.get("body") or {}
-    at, t = float(r["at"]), r.get("t")
-    # when the node said it, by its own clock; never later than our read of it
-    said_at = min(at, float(t)) if isinstance(t, int | float) else at
     return Node(**{"key": key, "facility": rec.get("facility"), "job": key[1] if key[0] == "job" else None,
                    "swarm": None, "idx": body.get("node"), "name": r.get("host"),
-                   "address": r.get("fabric_host") or r.get("host"), "services": tuple(body.get("services") or ()),
-                   "unread": bool(body.get("unread")), "age_s": max(0, round(now - said_at)), **of})
+                   # (its own name stands in for an address it could not say, where that name leads to it)
+                   "address": r.get("fabric_host") or _address(r.get("host")),
+                   "services": tuple(body.get("services") or ()), "unread": bool(body.get("unread")),
+                   "age_s": max(0, round(now - _said_at(r))), **of})
+
+
+def _said_at(r: Mapping[str, Any]) -> float:
+    """When the node said it, by its own clock; never later than our read of it."""
+    at, t = float(r["at"]), r.get("t")
+    return min(at, float(t)) if isinstance(t, int | float) else at
 
 
 def _left(began: Any, walltime: Any, now: float) -> int | None:
@@ -240,14 +247,20 @@ def _over(rec: Mapping[str, Any], heard: float) -> bool:
     return heard <= float(bound) if bound is not None else bool(rec.get("ended"))
 
 
-def _silent(read_at: Any, heard: float | None, now: float, allowed_s: float) -> bool:
+def _silent(read_at: float, heard: float, now: float, allowed_s: float) -> bool:
     """What we know of the node is old: no read of its mailbox succeeded lately, or it had sent nothing for `allowed_s`
-    when the last one did (`heard`: its last word; None: it sends nothing between two changes)."""
+    when the last one did (`heard`: its last word)."""
     from .stewards import SILENT_S
 
-    if not isinstance(read_at, int | float) or now - float(read_at) > SILENT_S:
-        return True
-    return heard is not None and float(read_at) - heard > allowed_s
+    return now - read_at > SILENT_S or read_at - heard > allowed_s
+
+
+def _quiet(led: Ledger, r: Mapping[str, Any], read_at: Any, sampled: bool, now: float) -> bool:
+    """`_silent`, of a node whose program has no heartbeat of its own, by its OWN last word and no other node's: its
+    samples, or where there are none the list itself. `read_at`: its mailbox's last good read."""
+    last = _last_sample(led, str(r["agent"]), sampled)
+    heard, allowed_s = (max(_said_at(r), last[0]), last[1]) if last else (_said_at(r), QUIET_S)
+    return _silent(max(float(r["at"]), float(read_at or 0.0)), heard, now, allowed_s)
 
 
 def _last_sample(led: Ledger, agent: str, sampled: bool) -> tuple[float, float] | None:
@@ -261,10 +274,11 @@ def _last_sample(led: Ledger, agent: str, sampled: bool) -> tuple[float, float] 
     return float(s["at"]), max(SILENT_S, telemetry.SILENT_PERIODS * every)
 
 
-def _of_stewards(led: Ledger, key: _Key, rec: Mapping[str, Any], rows: Iterable[dict[str, Any]],
-                 now: float) -> list[Node]:
+def _of_stewards(led: Ledger, key: _Key, rec: Mapping[str, Any], rows: Iterable[dict[str, Any]], now: float,
+                 sampled: bool) -> list[Node]:
     """A record watched by stewards (submit_job's jobs, a facility endpoint's blocks): each steward's own node, and the
-    others of its job, whose node programs name the steward they stand beside (`lead`)."""
+    others of its job, whose node programs name the steward they stand beside (`lead`): its run is theirs and its end
+    ends them, but its heartbeat says nothing of whether they are still there."""
     from .stewards import SILENT_S
 
     box = led.steward_box(*key) or {}
@@ -273,7 +287,8 @@ def _of_stewards(led: Ledger, key: _Key, rec: Mapping[str, Any], rows: Iterable[
     newest = {str(s.get("native") or ""): s for s in runs if s.get("started_at") is not None}
     out = []
     for r in rows:
-        agent, at = str((r.get("body") or {}).get("lead") or r["agent"]), float(r["at"])
+        lead, at = (r.get("body") or {}).get("lead"), float(r["at"])
+        agent = str(lead or r["agent"])
         run = next((s for s in runs if s["agent"] == agent), {})
         rivals = [s for native, s in newest.items() if not run.get("native") or native == run["native"]]
         # (a steward whose `started` never came: of the current run unless another started since)
@@ -285,8 +300,9 @@ def _of_stewards(led: Ledger, key: _Key, rec: Mapping[str, Any], rows: Iterable[
         end = run.get("end_time")
         left = (max(0, round(float(end) - now)) if isinstance(end, int | float) else
                 _left(run.get("t_started"), rec.get("walltime_s"), now))
-        out.append(_node(key, r, rec, now, ended=ended, left_s=None if ended else left,
-                         stale=not ended and _silent(max(at, float(box.get("read_at") or 0.0)), heard, now, SILENT_S)))
+        quiet = (_quiet(led, r, box.get("read_at"), sampled, now) if lead else
+                 _silent(max(at, float(box.get("read_at") or 0.0)), heard, now, SILENT_S))
+        out.append(_node(key, r, rec, now, ended=ended, stale=not ended and quiet, left_s=None if ended else left))
     return out
 
 
@@ -302,8 +318,7 @@ def _of_swarm(led: Ledger, ref: str, rec: Mapping[str, Any], rows: Iterable[dict
         at, last = float(r["at"]), _last_sample(led, str(r["agent"]), sampled)
         ended = (sw["state"] not in ("open", "closing") or n["state"] in ("ended", "refused")
                  or _over(rec, max(at, last[0] if last else 0.0)))
-        quiet = n["state"] == "not answering" or _silent(
-            max(at, float(sw.get("read_at") or 0.0)), max(at, last[0]) if last else None, now, last[1] if last else 0.0)
+        quiet = n["state"] == "not answering" or _quiet(led, r, sw.get("read_at"), sampled, now)
         out.append(_node(("job", ref), r, rec, now, swarm=sw["id"], idx=n["idx"], name=r.get("host") or n.get("host"),
                          ended=ended, stale=not ended and quiet,
                          left_s=None if ended else _left(sw.get("started_at"), rec.get("walltime_s"), now)))
@@ -321,14 +336,13 @@ def _of_node_job(led: Ledger, key: _Key, job: Mapping[str, Any], rows: Iterable[
     began, over = job.get("lead_started_at"), job.get("state") not in JOB_LIVE or bool(rec.get("ended"))
     out = []
     for idx, r in newest.items():
-        at, t, last = float(r["at"]), r.get("t"), _last_sample(led, str(r["agent"]), sampled)
+        t = r.get("t")
         if idx == 0:
             earlier = job.get("lead_agent") not in (None, r["agent"])
         else:
             earlier = began is not None and t is not None and float(t) < float(began) - RUN_SKEW_S
         ended = over or earlier
-        quiet = _silent(max(at, float(job.get("box_read_at") or 0.0)), max(at, last[0]) if last else None, now,
-                        last[1] if last else 0.0)
+        quiet = _quiet(led, r, job.get("box_read_at"), sampled, now)
         left = _left(job.get("run_started_at") or began, job.get("walltime_s"), now)
         out.append(_node(key, r, rec, now, job=str(job["id"]), idx=idx, ended=ended, stale=not ended and quiet,
                          left_s=None if ended else left))
@@ -354,6 +368,20 @@ def compact(nodes: Iterable[Node]) -> list[ServiceInfo]:
 def of_record(nodes: Iterable[Node], key: _Key, idx: Collection[int] | None = None) -> list[ServiceInfo]:
     """`compact` of one record's nodes (`idx`: those with these indices)."""
     return compact(n for n in nodes if n.key == key and (idx is None or n.idx in idx))
+
+
+def few(names: Sequence[str], most: int = 3) -> str:
+    """Names in a sentence: the first `most`, and how many more."""
+    more = f" and {len(names) - most} more" if len(names) > most else ""
+    return ", ".join(names[:most]) + more
+
+
+def cut(up: Sequence[ServiceInfo], ident: str) -> tuple[list[ServiceInfo], str]:
+    """The services of a record (`ident`, as status takes it) that an answer about something else has: SHOWN_MAX at
+    most, and what to say where there are more (a wide job's nodes can advertise eight each)."""
+    return list(up[:SHOWN_MAX]), "" if len(up) <= SHOWN_MAX else (
+        f"{SHOWN_MAX} of the {len(up)} services of {ident} are here: status(detail=\"services\", id=\"{ident}\") lists "
+        "them all.")
 
 
 # ---- who may see what ------------------------------------------------------------------------------------------------
@@ -442,12 +470,13 @@ async def answer(app: AppCtx, agent: Agent, ident: str | None = None, *, facilit
         page = every[offset:offset + limit]
         services, forward = await _with_forwards(app, page)
         more = offset + limit < len(every)
+        unwatched = "" if worker else _unwatched(app, look, scope, now)
         return BatchStatus(
             kind="services", phase="listed", services=services, total=len(every), offset=offset,
             next_offset=offset + limit if more else None, notice=telemetry_view._said(
-                *(() if worker else scope.notes), unread, "" if worker else _unwatched(app, look.ask.id),
+                *(() if worker else scope.notes), unread, unwatched,
                 *(_no_use(n) for n in nodes if n.unread and not n.ended), forward,
-                "" if every else _none_words(look, scope, worker)) or None)
+                "" if every else _none_words(look, scope, worker, bool(unwatched))) or None)
     except telemetry_view._Refused as exc:
         return BatchStatus(kind="services", phase="refused", reason=exc.reason, notice=exc.notice)
     except (LedgerError, sqlite3.Error) as exc:
@@ -457,8 +486,8 @@ async def answer(app: AppCtx, agent: Agent, ident: str | None = None, *, facilit
 
 
 def attach(app: AppCtx, agent: Agent, ident: str, out: BatchStatus) -> BatchStatus:
-    """A job's or a swarm's own answer with what its nodes advertise now, where they do and this agent may see it: from
-    the ledger, with no read of its own. Any failure leaves the answer as it was."""
+    """A job's or a swarm's own answer with what its nodes advertise now (`cut`), where they do and this agent may see
+    it: from the ledger, with no read of its own. Any failure leaves the answer as it was."""
     from . import telemetry, telemetry_view
 
     try:
@@ -469,7 +498,9 @@ def attach(app: AppCtx, agent: Agent, ident: str, out: BatchStatus) -> BatchStat
     except (telemetry_view._Refused, LedgerError, sqlite3.Error):
         return out
     # (a campaign's block has its campaign's nodes in scope: here only its own)
-    out.services = compact(n for n in nodes if ident in (n.job, n.swarm))
+    out.services, more = cut(compact(n for n in nodes if ident in (n.job, n.swarm)), ident)
+    if more:
+        out.notice = telemetry_view._said(out.notice or "", more)
     return out
 
 
@@ -487,9 +518,32 @@ async def _read(app: AppCtx, led: Ledger, scope: _Scope) -> str:
                                 "read now: of those, this is what was known before.")
 
 
-def _unwatched(app: AppCtx, ident: str | None) -> str:
-    """Said where this server has no stewards, unless the id is of something that needs none."""
-    return "" if app.stewards or (ident or "").startswith(("swm-", "hnd-", "camp-")) else config.STEWARDS_ARE_OFF_WORDS
+def _unwatched(app: AppCtx, look: _Look, scope: _Scope, now: float) -> str:
+    """What to say where a service may be up that this server cannot see: the record asked for, or with no id one that
+    runs now, has no mailbox for its nodes to say it in, and why. A swarm's nodes and those of a block that is a node
+    job need no steward: their own node programs say theirs."""
+    from . import telemetry
+
+    if not app.stewards and look.ask.id is None:
+        return config.STEWARDS_ARE_OFF_WORDS
+    names, why = [], []
+    for key in (look.led.live_records() if scope.only is None else sorted(scope.only)):
+        rec = telemetry._record(look.led, *key, now)
+        if rec["ended"] or rec.get("swarm") or rec.get("unheard") or (
+                scope.only is None and rec["facility"] not in scope.facilities):
+            continue
+        box = look.led.steward_box(*key)
+        # (a block's is written once it is asked for: one still queued may have none yet)
+        if (app.stewards and box and box.get("mailbox")) or (
+                box is None and key[0] == "block" and rec["phase"] == "queued"):
+            continue
+        if not app.stewards and key[0] != "campaign":
+            return config.STEWARDS_ARE_OFF_WORDS
+        names.append(_name(look, key, rec["facility"]))
+        why.append(telemetry.no_steward(box) if app.stewards else "stewards are off in this server")
+    return "" if not names else (
+        f"Nothing reads the services file{'s' if len(names) > 1 else ''} of {few(names)}, so a service there is not "
+        f"seen here; {'; '.join(dict.fromkeys(why))}.")
 
 
 def _no_use(node: Node) -> str:
@@ -497,32 +551,36 @@ def _no_use(node: Node) -> str:
             f"a port, a protocol ({', '.join(PROTOCOLS)}) and ready, no host, and meta of numbers and booleans only.")
 
 
-def _none_words(look: _Look, scope: _Scope, worker: bool) -> str:
+def _none_words(look: _Look, scope: _Scope, worker: bool, unwatched: bool) -> str:
+    """Said where the answer has no service. `unwatched`: some may be up that are not seen (`_unwatched` said so), so
+    it is never said that there is none."""
     from . import telemetry_view
 
     if scope.only is not None and not scope.only and scope.empty:
         return scope.empty   # (nothing is in scope: no facility is connected; a worker holds no node)
     if worker:
         return "No service is advertised on your swarm's nodes now."
+    if unwatched:
+        return "" if look.ask.id is not None else "No service is seen here now."
     if look.ask.id is not None:
         return f"No service is advertised by {telemetry_view._echo(look.ask.id)}."
     return "No service is advertised now."
 
 
 def _names(look: _Look, of: Mapping[_Key, Node]) -> dict[_Key, str]:
-    """Each record's id, as status takes it. A compute block has none of its own: "block" where that names it, else
-    with its facility, else with its scheduler's id there (as node_telemetry names one)."""
+    return {key: node.swarm or _name(look, key, node.facility) for key, node in of.items()}
+
+
+def _name(look: _Look, key: _Key, facility: str | None) -> str:
+    """A record's id, as status takes it. A compute block has none of its own: "block" where that names it, else with
+    its facility, else with its scheduler's id there (as node_telemetry names one)."""
     from .telemetry_view import _BLOCK_AT
 
-    out = {}
-    for key, node in of.items():
-        out[key] = node.swarm or key[1]
-        if key[0] == "block":
-            at = f"{_BLOCK_AT}{node.facility}"
-            rec = look.led.block_record(key[1]) or {}
-            out[key] = next((n for n in ("block", at) if look.named(n) == {key}),
-                            f"{at} ({rec.get('job') or key[1].rpartition('/')[2]})")
-    return out
+    if key[0] != "block":
+        return key[1]
+    at, rec = f"{_BLOCK_AT}{facility}", look.led.block_record(key[1]) or {}
+    return next((n for n in ("block", at) if look.named(n) == {key}),
+                f"{at} ({rec.get('job') or key[1].rpartition('/')[2]})")
 
 
 # ---- the way in from the user's own machine --------------------------------------------------------------------------

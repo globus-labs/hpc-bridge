@@ -91,9 +91,7 @@ def _now() -> float:
 
 
 def _bounded(v: Any, hi: float) -> float | None:
-    if isinstance(v, bool) or not isinstance(v, int | float) or not math.isfinite(v) or v < 0:
-        return None
-    return float(min(v, hi))
+    return float(min(v, hi)) if _real(v) and v >= 0 else None
 
 
 def clean_metrics(raw: Any) -> tuple[dict[str, float], bool]:
@@ -1445,11 +1443,7 @@ def by_holder(led: Ledger, now: float, *, hours: float, start: float,
                     rate_words=str(rec["rate_words"]), nodes=rec["nodes"], facts=rec)
         hd = holders[(kind, ref)] = holder(h)
         hd["live"] = bool(rec["live"])   # (not live: past its walltime bound, `unconfirmed`)
-        box = led.steward_box(kind, ref)
-        hd["why"] = hd["unheard"] or (
-                     "no steward heard yet" if box is not None and box.get("mailbox") else
-                     f"no steward: {_NO_STEWARD.get(str(box.get('why_none')), str(box.get('why_none')))}"
-                     if box is not None and box.get("why_none") else "no steward was placed for it")
+        hd["why"] = hd["unheard"] or no_steward(led.steward_box(kind, ref))
     out = []
     for hd in holders.values():
         sampled_now = hd["swarm"] is not None or (hd["kind"], hd["ref"]) in sampling
@@ -1489,8 +1483,8 @@ def timeline(led: Ledger, now: float, *, minutes: int = 180) -> dict[str, Any]:
     node (`_node_series`; a swarm's with their `idx`, `worker` and `nodeState`) over the last `minutes`, the last minute
     now. Bounded: `minutes` columns a node (the ledger keeps at most SAMPLES_KEPT samples a steward). Silence is a gap,
     never a value; the page derives the flags minute by minute with telemetry's rules (`flags_of`'s thresholds, passed
-    here). A holder whose nodes advertise services has them too (`services`, hpc_bridge.services). Reads the ledger
-    only."""
+    here). A holder whose nodes advertise services has them too (`services`, hpc_bridge.services: the first SHOWN_MAX,
+    and `servicesTotal` where there are more). Reads the ledger only."""
     from . import services
 
     T = max(15, int(minutes))
@@ -1504,7 +1498,9 @@ def timeline(led: Ledger, now: float, *, minutes: int = 180) -> dict[str, Any]:
     for hd in out:
         hd["nodes"] = [nd for nd in (_node_series(h, start, T) for h in hd.pop("holdings")) if nd is not None]
         if up := services.of_record(said, (hd["kind"], hd["ref"])):
-            hd["services"] = [s.model_dump() for s in up]
+            hd["services"] = [s.model_dump() for s in up[:services.SHOWN_MAX]]
+            if len(up) > services.SHOWN_MAX:
+                hd["servicesTotal"] = len(up)
         sid = _short(hd["kind"], hd["ref"])   # a short id for the page, unique
         seen[sid] = seen.get(sid, 0) + 1
         hd["id"] = sid if seen[sid] == 1 else f"{sid}~{seen[sid]}"
@@ -1522,6 +1518,7 @@ SAMPLERS_SILENT = ("no sample from their node samplers (none yet, or none can ru
 # why a record has no steward (steward_box.why_none), in the page's words
 _NO_STEWARD = {"unreachable": "its facility's compute nodes cannot reach the exchange",
                "small": "too small to carry one (the footprint rule)",
+               "small_install": "too small to install the node program there",
                "no_exchange_consent": "no exchange token here (the optional consent for it was not given)",
                "token_short": "the exchange token would not last its walltime",
                "installing": "the node program was still being installed", "install_failed": "the install failed",
@@ -1530,3 +1527,11 @@ _NO_STEWARD = {"unreachable": "its facility's compute nodes cannot reach the exc
                "array": "an array job placed before stewards served one"}
 # a row written before #399 says `consent` for what is now `no_exchange_consent`: the same words, never the raw key
 _NO_STEWARD["consent"] = _NO_STEWARD["no_exchange_consent"]
+
+
+def no_steward(box: Mapping[str, Any] | None) -> str:
+    """Why no steward is heard of a record, by its steward_box row (None: it has none)."""
+    if box is None or not (box.get("mailbox") or box.get("why_none")):
+        return "no steward was placed for it"
+    why = str(box.get("why_none"))
+    return "no steward heard yet" if box.get("mailbox") else f"no steward: {_NO_STEWARD.get(why, why)}"
