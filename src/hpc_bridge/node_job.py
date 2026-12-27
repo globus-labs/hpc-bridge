@@ -84,12 +84,18 @@ def check_idle(idle_s: float, nodes: int, lead_only: bool) -> None:
         raise ValueError(f"idle_s: the lead of a job of {nodes} nodes cannot tell that the others are idle")
 
 
+# what the job's script greps the facility home's counterpart.py for before it says when the job began (`--t0`): the
+# node program there may be an earlier build's by the time the job starts (the file is the home's, and another
+# hpc-bridge may have installed its own meanwhile), and that one refuses a flag it does not know: the job would end
+T0_MARK = '"scratch": a.scratch, "t0": a.t0'
+
+
 def body(app: AppCtx, *, sched: str, holder: str, job_id: str, mailbox: str, deadline_at: float, dead_man_s: int,
          whole_node: bool, idle_s: float, lead_only: bool, results_in_scratch: bool, comment: str,
          setup: str = "") -> list[str]:
-    """The lines of a job's script below its scheduler directives: the setup, if any (`_setup_lines`), the job's hosts
-    in order, its scheduler variables for the commands on every node, one node program per other host (the launch
-    line), and the lead's in the foreground. `holder` is whose the job is (the program's `--swarm`)."""
+    """The lines of a job's script below its scheduler directives: when it began, the setup, if any (`_setup_lines`),
+    the job's hosts in order, its scheduler variables for the commands on every node, one node program per other host
+    (the launch line), and the lead's in the foreground. `holder` is whose the job is (the program's `--swarm`)."""
     ad = adapter_for(sched)
     how = facility_meta(app).swarm_launch or DEFAULT_LAUNCH.get(sched, "ssh")
     # the job's hosts in order, and its own scheduler variables for the commands on EVERY node (one reached over ssh
@@ -126,6 +132,7 @@ def body(app: AppCtx, *, sched: str, holder: str, job_id: str, mailbox: str, dea
     scrub = session_shell.ENDPOINT_VENV_SCRUB.rstrip("\n").split("\n")
     return [
         f"# {comment}: frozen when it was written; its sha256 is on the ledger",
+        "__hpcb_t0=$(date +%s.%N)",
         *(_setup_lines(setup) if setup else []),
         f"__hpcb_dir={row_engine.quoted_dir(sched_jobs.job_dir(app, job_id))}",
         *scratch,
@@ -137,6 +144,10 @@ def body(app: AppCtx, *, sched: str, holder: str, job_id: str, mailbox: str, dea
         hosts,
         *job_env,
         f'__hpcb_cmd="{cmd}"',
+        "# when the job began, for its programs' start-up timings: not for an earlier build's, which has no --t0",
+        f"""if grep -qF '{T0_MARK}' "$__hpcb_cp/counterpart.py" 2>/dev/null; then""",
+        '  __hpcb_cmd="$__hpcb_cmd --t0=$__hpcb_t0"',
+        "fi",
         "# a word single-quoted for another shell (the ssh line's remote part goes through sh -c)",
         r"""__hpcb_q() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }""",
         "# one counterpart per other node (how a process reaches another node: ONE line, chosen per facility)",

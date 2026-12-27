@@ -37,7 +37,8 @@ def quick(monkeypatch: Any, clock: Any) -> None:
     monkeypatch.setattr(node_install, "RESULT_SEEN_S", 0.0)
     monkeypatch.setattr(node_job, "CALL_TIMEOUT_S", 0.3)
     monkeypatch.setattr(node_job, "LATE_S", 0.1)
-    for name in ("METER_S", "METER_QUEUED_S", "HEAR_EVERY_S", "HEAR_SLOWLY_S", "FILES_EVERY_S", "END_SETTLE_S"):
+    for name in ("METER_S", "METER_QUEUED_S", "HEAR_EVERY_S", "HEAR_SLOWLY_S", "LOOK_EVERY_S", "FILES_EVERY_S",
+                 "END_SETTLE_S"):
         monkeypatch.setattr(counterpart_pool, name, 0.0)
     monkeypatch.setattr(work_queue, "REST_EVERY_S", 0.0)
     for mod in (pool_terms, sched_channel, stewards, work_queue):

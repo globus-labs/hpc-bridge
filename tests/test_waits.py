@@ -817,6 +817,108 @@ async def test_a_swarms_node_ready_ends_its_coordinators_wait(tmp_path, monkeypa
     assert (await _done(wait)).swarm.swarm_id == sid
 
 
+async def _queued_swarm(tmp_path, monkeypatch, *, hear_s: float = 0.02):
+    """A swarm of two agents, its job queued, with no loop beside the waits: only they listen for its nodes, every
+    `hear_s`. `reads`: the mailboxes read, each with the calls in flight on its facility then."""
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    _clocked(w, monkeypatch)
+    _node_env(w, monkeypatch)
+    monkeypatch.setattr(swarm_nodes, "START_HEAR_S", hear_s)
+    monkeypatch.setattr(swarm_nodes, "HEAR_AGAIN_S", 0.0)
+    sid = (await _open(w, g, agents=2)).swarm.swarm_id
+    real, w.reads = w.exchange.read_started, []
+
+    async def read(mailbox, keep):
+        w.reads.append((list(w.app.calls_in_flight.values()), w.app.lock.locked(), sched_channel.SSH_RIDES.get()))
+        await real(mailbox, keep)
+
+    w.exchange.read_started = read
+    return w, sid
+
+
+@needs_bash
+@pytest.mark.parametrize("queued_s", [0, 3600])
+@pytest.mark.parametrize("tool", ["wait_for", "status"])
+async def test_a_wait_hears_a_swarms_nodes_start_itself(tmp_path, monkeypatch, rests, tool, queued_s):
+    """No tick and no loop: a wait slept until the next tick, up to 60 s after the node had said that it started. It
+    listens as often after an hour in the queue, when the loop does not."""
+    w, sid = await _queued_swarm(tmp_path, monkeypatch)
+    w.clock.advance(queued_s)
+    rests.app = w.app
+    ask = {"ids": [sid]} if tool == "wait_for" else {"id": sid}
+    wait = _waiting(_as(w.app, COORD, tool, wait_s=90, **ask))
+    await _still_waits(rests, wait)
+    began = time.monotonic()
+    w.exchange.start(w, hosts=HOSTS[:2])
+    out = await _done(wait)
+    assert time.monotonic() - began < 5
+    if tool == "wait_for":
+        assert out.woke == [sid] and "nodes ready" in out.items[0].note, out
+    else:
+        assert "free" in [n.state for n in out.swarm.nodes], out
+    assert rests.held == [] and w.reads and all(r == ([], False, sched_channel.DETACHED) for r in w.reads), w.reads
+    assert {c[1] for c in w.exchange.calls} == {"status"}, w.exchange.calls   # it renews no lease
+
+
+@needs_bash
+async def test_a_wait_listens_no_more_once_every_node_of_the_swarm_is_known(tmp_path, monkeypatch, rests):
+    w, sid = await _queued_swarm(tmp_path, monkeypatch)
+    w.exchange.start(w, hosts=HOSTS[:2])
+    assert "2 of 2 nodes ready" in (await _as(w.app, COORD, "wait_for", ids=[sid], wait_s=90)).items[0].note
+    n = len(w.reads)
+    wait = _waiting(_as(w.app, COORD, "wait_for", ids=[sid], wait_s=90))
+    await rests(20)
+    assert not wait.done() and len(w.reads) == n
+    wait.cancel()
+
+
+@needs_bash
+async def test_a_stopped_wait_leaves_its_read_of_a_swarms_mailbox_to_finish(tmp_path, monkeypatch, rests):
+    """What a read has taken off the exchange is nowhere else: cut off with the wait (Esc), it could lose the one
+    message a node sends."""
+    w, sid = await _queued_swarm(tmp_path, monkeypatch)
+    monkeypatch.setattr(swarm_nodes, "CALL_TIMEOUT_S", 20.0)
+    w.exchange.start(w, hosts=HOSTS[:2])
+    real, go, reading = w.exchange.read_started, asyncio.Event(), asyncio.Event()
+
+    async def slow(mailbox, keep):
+        reading.set()
+        await go.wait()
+        await real(mailbox, keep)
+
+    w.exchange.read_started = slow
+    wait = _waiting(_as(w.app, COORD, "wait_for", ids=[sid], wait_s=90))
+    await asyncio.wait_for(reading.wait(), LIMIT_S)
+    wait.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await wait
+    go.set()
+    for _ in range(500):
+        if not w.app.reconciler.running():
+            break
+        await asyncio.sleep(0.01)
+    assert [n["state"] for n in _ledger().swarm_nodes(sid)] == ["free", "free"] and not w.app.reconciler.running()
+
+
+@needs_bash
+async def test_a_worker_is_woken_by_its_own_node_and_told_of_no_other(tmp_path, monkeypatch, rests):
+    w, sid = await _queued_swarm(tmp_path, monkeypatch)
+    handle = (await _assign(w, sid, "alice")).handle                                  # node 0, still to start
+    assert (await _on(w, W1, handle, "true")).phase == "cold_start"
+    wait = _waiting(_as(w.app, W1, "wait_for", ids=[sid], wait_s=90))
+    await _still_waits(rests, wait)
+    w.exchange.start(w, hosts=HOSTS[:2])
+    box = w.exchange.boxes[str(_ledger().swarm(sid)["mailbox"])]
+    own = box.pop(next(i for i, said in enumerate(box) if said["node"] == 0))         # its message is still on its way
+    while [n["state"] for n in _ledger().swarm_nodes(sid)] != ["starting", "free"]:   # node 1 is another's
+        await rests()
+    await _still_waits(rests, wait)
+    box.append(own)
+    [item] = (await _done(wait)).items
+    assert item.error is None and "1 of 1 of your nodes ready" in item.note, item
+
+
 @needs_bash
 async def test_a_swarms_node_that_cannot_start_ends_a_wait(tmp_path, monkeypatch, rests):
     """No node is ready before it or after it: the one more that is lost is the news."""
@@ -873,6 +975,20 @@ async def test_a_command_on_a_swarms_node_is_waited_for_in_a_process_with_nothin
     out = await _done(wait)
     [item] = out.items
     assert (out.woke, item.state, item.done) == ([task], "complete", True) and "exit code 0" in item.note, out
+
+
+@needs_bash
+async def test_a_status_waits_for_a_swarm_in_a_process_with_nothing_connected(tmp_path, monkeypatch, rests):
+    """As wait_for does. The swarm's owner hears its nodes; this process sees them on the ledger."""
+    w, sid = await _queued_swarm(tmp_path, monkeypatch)
+    app = _unbound_app()
+    app.exchange = w.exchange.view()
+    wait = _waiting(_as(app, COORD, "status", id=sid, wait_s=90))
+    await _still_waits(rests, wait)
+    w.exchange.start(w, hosts=HOSTS[:2])
+    await swarm_nodes.hear_starting(w.app, sid)
+    out = await _done(wait)
+    assert [n.state for n in out.swarm.nodes] == ["free", "free"], out
 
 
 @needs_bash

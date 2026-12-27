@@ -94,10 +94,11 @@ FILES_EVERY_S = 10.0        # between two reads of the same chunk's files
 END_SETTLE_S = 60.0         # after a chunk is over: until then a file that is not there may still be on its way (NFS)
 ABORT_READ_S = 600.0        # an abort waits this long for the results of blocks that are gone, then does without
 LAST_READ_S = 65.0          # ...after one last read: longer than the login node is given for it (chunk_evidence.read)
-HEAR_EVERY_S = 10.0         # between two reads of a starting block's mailbox
+HEAR_EVERY_S = 2.5          # between two reads of a starting block's mailbox
 HEAR_SLOWLY_S = 30.0        # ...once it has waited QUEUED_LONG_S in the queue
 QUEUED_LONG_S = 600.0
 QUIET_START_S = 60.0        # a block that runs this long and has not said so: its directory is read
+LOOK_EVERY_S = 10.0         # ...no more often than this, on the login node; nor what an ended block left
 METER_S = 30.0              # between two readings of the scheduler, with a block running
 METER_QUEUED_S = 60.0       # ...and with none running
 REST_S = 60.0               # after a submit that did not go, or a block that came to nothing
@@ -616,7 +617,7 @@ class CounterpartPoolBackend(PoolBackend):
         for jid, r in unjudged.items():
             if r.get("mailbox"):
                 self.boxes[jid] = str(r["mailbox"])
-            if not self._waiting(jid) and self._due(f"hear {jid}", HEAR_EVERY_S):
+            if not self._waiting(jid) and self._due(f"hear {jid}", LOOK_EVERY_S):
                 tasks.append(self._beside(app, f"end of {jid}",
                                           lambda jid=jid: self._judge(app, rec, jid)))  # type: ignore[misc]
         running = any(r["state"] == "running" for r in live)
@@ -690,6 +691,8 @@ class CounterpartPoolBackend(PoolBackend):
         if row.get("lead_agent") or row.get("state") != "running":
             return
         if unread is None and pool_terms._now() - float(row.get("run_started_at") or 0.0) < QUIET_START_S:
+            return
+        if not self._due(f"look {jid}", LOOK_EVERY_S):
             return
         try:
             said = await node_job.look(app, jid)
