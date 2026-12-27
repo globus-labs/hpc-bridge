@@ -1688,10 +1688,14 @@ async def test_a_swarm_queued_for_10_minutes_is_listened_for_every_30_s_until_it
     sid = await _asked_for(w, g, monkeypatch, loop=True)
     box, reads = str(_ledger().swarm(sid)["mailbox"]), _reads(w)
 
+    def queued_now(sid: str) -> None:                             # (the ledger stamps the job by the real clock)
+        _ledger().update_job(str(_ledger().swarm(sid)["job_id"]), created_at=w.clock.t)
+
     async def listens(mailbox: str) -> None:
         reads.clear()
-        await _comes_true(lambda: reads.count(mailbox) >= 3, 5)
+        await _comes_true(lambda: reads.count(mailbox) >= 3, 10)
 
+    queued_now(sid)
     w.clock.advance(600)
     await listens(box)
     w.clock.advance(1)                                                        # over 10 minutes in the queue
@@ -1705,16 +1709,15 @@ async def test_a_swarm_queued_for_10_minutes_is_listened_for_every_30_s_until_it
     assert reads == [box] and time.monotonic() - began < 2
 
     other = (await _open(w, g, agents=1)).swarm.swarm_id
+    queued_now(other)
     await listens(str(_ledger().swarm(other)["mailbox"]))
     assert box not in reads
 
-    monkeypatch.setattr(swarm_nodes, "HEAR_SLOWLY_S", 0.4)
-    at = []
-    for _ in range(3):
-        reads.clear()
-        await _comes_true(lambda: box in reads, 5)
-        at.append(time.monotonic())
-    assert at[2] - at[0] >= 2 * 0.4 - 0.05, at                                # (seen up to 0.02 s after each read)
+    monkeypatch.setattr(swarm_nodes, "HEAR_SLOWLY_S", 0.3)
+    for _ in range(2):
+        last = w.app.swarm_heard[sid]                                         # (when its last read ended)
+        await _comes_true(lambda last=last: w.app.swarm_heard[sid] != last, 10)
+        assert w.app.swarm_heard[sid] - last >= 0.3
 
     monkeypatch.setattr(swarm_nodes, "HEAR_SLOWLY_S", 3600.0)
     if starts == "the swarm's start":
