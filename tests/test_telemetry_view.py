@@ -386,6 +386,17 @@ async def test_a_job_still_queued_holds_no_node_yet_and_bills_nothing(s):
         "queued", None, None, None, None) and out.nodes == []
 
 
+async def test_a_job_that_samples_before_the_meter_read_its_start_runs(s):
+    """The ledger says queued until the scheduler is asked again, up to a minute after the node's first sample."""
+    _job(s, state="queued", native_id="77", started=60)
+    _sampled(s, JOB, [BUSY], minutes=1, started=60)
+    [h] = (await _ask(s, id=JOB)).holders
+    assert (h.phase, h.nodes_reporting) == ("running", 1)
+    assert h.walltime_left_s == pytest.approx(2 * HOUR - 60, abs=2)
+    s.clock.t += 600   # quiet since: whether it still runs is the scheduler's to say
+    assert (await _ask(s, id=JOB)).holders[0].phase == "queued"
+
+
 async def test_a_node_that_started_and_sent_no_sample_yet_has_a_row_that_says_so(s):
     """A job's first minute: its node said it started, and its first sample is not there."""
     _job(s, started=20)

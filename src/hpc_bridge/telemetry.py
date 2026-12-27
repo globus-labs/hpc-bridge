@@ -1423,9 +1423,10 @@ def by_holder(led: Ledger, now: float, *, hours: float, start: float,
                      if box is not None and box.get("why_none") else "no steward was placed for it")
     out = []
     for hd in holders.values():
+        sampled_now = hd["swarm"] is not None or (hd["kind"], hd["ref"]) in sampling
+        if hd["live"] and hd["phase"] == "queued" and sampled_now:   # its nodes sample before the meter read its start
+            hd["phase"] = "running"
         if hd["swarm"] is not None:   # no steward: its counterparts sample its nodes
-            if hd["live"] and hd["phase"] == "queued":   # its counterparts sample before the meter read its start
-                hd["phase"] = "running"
             hd["why"] = "no sample from their counterparts yet" if hd["phase"] != "queued" else ""
             got = {h.node["idx"] for h in hd["holdings"] if h.current and h.node is not None}
             for n in hd["swarm"]["nodes"]:   # which of its nodes have a series on the page
