@@ -604,6 +604,37 @@ async def test_an_agent_refused_waits_for_a_newer_usable_credential_never_the_re
             p.kill()
 
 
+async def test_a_steward_waiting_for_a_credential_still_tells_its_job_s_samplers_that_it_is_there(tmp_path):
+    """They end once `steward.state` has not changed for LEAD_SILENT_S: a refusal of that long (a laptop asleep past
+    its credential's life) ended every one of them, though their job, and its steward, went on."""
+    path = tmp_path / "credential"
+    watch = counterpart.CredentialWatch(str(path), {})
+    p = _sleeper()
+    try:
+        st = _shared(tmp_path, p.pid)
+        st.hb_s = 0.0                                                         # each look, in place of every 30 s
+        st.registered(str(uuid.uuid4()))
+        now = [0.0]
+        end = counterpart.JobEnd(st.dir, st.task or "", t0=None, walltime_s=1e6, mono=lambda: now[0])
+        looks: list[str | None] = []
+
+        async def sleep(_s: float) -> None:
+            now[0] += counterpart.LEAD_SILENT_S - 1.0
+            looks.append(end.why())
+            if len(looks) == 4:
+                path.touch(0o600)
+                path.write_text("tok-new\n")
+
+        assert await counterpart.wait_newer_credential(watch, st, None, need_exp=False, sleep=sleep)
+        assert looks == [None] * 4
+        assert end.why() is None
+        now[0] += counterpart.LEAD_SILENT_S                                   # one that is silent is gone, as before
+        assert "said nothing" in str(end.why())
+    finally:
+        p.kill()
+        p.wait()
+
+
 def test_refused_is_academys_403_or_401_and_nothing_else():
     from academy.exception import BadEntityIdError, ForbiddenError, UnauthorizedError
 

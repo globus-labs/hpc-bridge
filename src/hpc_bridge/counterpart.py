@@ -3883,25 +3883,6 @@ async def register(factory: Any, agent: Any, name: str, *, tries: int = 1,
             await asyncio.sleep(wait)
 
 
-def run_agent(factory: Any, agent: Any, name: str, *, tries: int = 1) -> None:   # pragma: no cover
-    """Register `agent` (an Academy Agent class) on the exchange as `name` (`register`) and run it once, until it
-    shuts down: JSON only (A1: a pickled call is refused before it is read), its listen stream guarded
-    (`guard_listen`). The sampler role's; the other two run theirs again after a refused credential
-    (`run_through_refusals`)."""
-    from academy.runtime import Runtime, RuntimeConfig
-    from academy.serialize import SerializationStrategy
-
-    JSON = SerializationStrategy.JSON
-
-    async def run() -> None:
-        reg = await register(factory, agent, name, tries=tries)
-        cfg_rt = RuntimeConfig(allowed_deserializers={JSON}, default_serializer=JSON)
-        await Runtime(agent(), exchange_factory=factory, registration=reg, config=cfg_rt).run_until_complete()
-
-    guard_listen()
-    asyncio.run(run())
-
-
 async def keep_connected(agent: Any, watch: CredentialWatch, shutdown: asyncio.Event,
                          look: Callable[[], None] = lambda: None) -> None:   # pragma: no cover
     """An agent's hold on the exchange, looked at every CRED_POLL_S until it shuts down: the credential read again
@@ -3937,7 +3918,7 @@ def keep_heartbeat(client: Any) -> None:
     client._start_heartbeat()
 
 
-# ---- the credential refused, and the agent run again as itself (the swarm role's and the steward's) -----------------
+# ---- the credential refused, and the agent run again as itself (every role's) ---------------------------------------
 # A token the exchange rejects (it expired: a laptop asleep past its life, no rotation; or it was revoked) ends an
 # agent's Runtime: its listen stream raises Academy's ForbiddenError (or UnauthorizedError). The node program does NOT
 # end then: it waits for a NEWER credential in the 0600 file (present, private, not past the expiry written beside it,
@@ -4425,8 +4406,19 @@ async def wait_newer_credential(watch: CredentialWatch, st: Steward, rejected: s
     """The steward's wait for a `newer_credential` (`need_exp`: a facility block's, which must state its expiry): until
     its job script has ended (`Steward.script_alive`) — not merely its payload: a terminal event claimed meanwhile (the
     payload's exit, a SIGTERM) is sent once the agent runs again, and job.sh's own wait for that report (at most 15 s
-    after the exit, `steward.done`) bounds how long its script lives on for it."""
-    return await newer_credential(watch, rejected, st.script_alive, need_exp=need_exp, sleep=sleep)
+    after the exit, `steward.done`) bounds how long its script lives on for it. Its state is written again at its
+    heartbeat's pace meanwhile: it says nothing on the exchange, and its job's samplers on the other nodes, refused as
+    it is, would read that silence as their job's end (`JobEnd`)."""
+    kept = time.monotonic()
+
+    def waiting() -> bool:
+        nonlocal kept
+        if time.monotonic() - kept >= st.hb_s:
+            kept = time.monotonic()
+            st.keep_state()
+        return st.script_alive()
+
+    return await newer_credential(watch, rejected, waiting, need_exp=need_exp, sleep=sleep)
 
 
 def resumed(agent_id: str, name: str) -> Any:   # pragma: no cover - academy's model
@@ -4864,9 +4856,10 @@ class JobNode:
 
 
 def sampler_agent(jn: JobNode, end: JobEnd, watch: CredentialWatch) -> Any:   # pragma: no cover
-    """Its Academy agent: `take_samples` (`swarm_samples` into the job's mailbox) and `watch_end` (`JobEnd.why` off the
-    event loop, and the credential read again when rewritten, every SAMPLER_LOOK_S; its job ending shuts it down), which
-    also looks at its node's services, and pushes them when they change (`Advertiser`)."""
+    """Its Academy agent class (one instance per run, over the same `jn`: `_sampler_main`): `take_samples`
+    (`swarm_samples` into the job's mailbox) and `watch_end` (`JobEnd.why` off the event loop, and the credential read
+    again when rewritten, every SAMPLER_LOOK_S; its job ending shuts it down), which also looks at its node's services,
+    and pushes them when they change (`Advertiser`)."""
     from academy.agent import Agent, action, loop
 
     services = Advertiser(jn)
@@ -4956,13 +4949,54 @@ def ready_before(ready: Callable[[], bool], end: JobEnd, sleep: Callable[[float]
     return True
 
 
+async def _sampler_main(factory: Any, jn: JobNode, end: JobEnd, watch: CredentialWatch,
+                        name: str) -> None:   # pragma: no cover - runs with academy
+    """The sampler's agent, registered as `name` and run until its job ends: through refused credentials
+    (`run_through_refusals`), as the same agent, its `seq` and what it has said of its node's services going on. While
+    it waits for a newer one its job's end ends it, as at any other time (`JobEnd`). Any other error is raised."""
+    from academy.runtime import Runtime, RuntimeConfig
+    from academy.serialize import SerializationStrategy
+
+    JSON = SerializationStrategy.JSON
+    # an error end never closes its own mailbox (a clean one does): the same agent runs again in it
+    config = RuntimeConfig(allowed_deserializers={JSON}, default_serializer=JSON, terminate_on_error=False)
+    cls = sampler_agent(jn, end, watch)
+    reg: Any = None   # its registration, kept: every run is the same agent's
+
+    def waiting() -> bool:
+        end.ended = end.why()
+        if end.ended is not None:
+            log.info("its job is ending (%s): the sampler ends", end.ended)
+        return end.ended is None
+
+    async def run() -> str:
+        """One run: `refused`, `over`, or an error raised."""
+        nonlocal reg
+        try:
+            if reg is None:
+                reg = await register(factory, cls, name, tries=REGISTER_TRIES)
+            uid = str(reg.agent_id.uid)
+            _REFUSED.discard(uid)
+            await Runtime(cls(), exchange_factory=factory, registration=reg, config=config).run_until_complete()
+            return "refused" if uid in _REFUSED and not jn.stopped else "over"
+        except Exception as exc:
+            if refused(exc):   # (or, its job ending, its own shutdown's last calls)
+                return "over" if jn.stopped else "refused"
+            raise
+
+    async def newer(rejected: str | None) -> bool:
+        return await newer_credential(watch, rejected, waiting)
+
+    await run_through_refusals(run, newer, watch, lambda: jn.id)
+
+
 def run_sampler(argv: list[str]) -> int:   # pragma: no cover - runs on the facility, with academy installed
     """The sampler role: PDEATHSIG first, its output onto its own log beside job.sh (`own_output`); counterpart.json not
     to be read: gone at once, on every node; idle on its steward's node or as a second one. With telemetry off
     (counterpart.json names no period) it has nothing to say until its job names a service on its node, and waits for
     that (or for telemetry turned on) before it loads Academy or connects. Then it waits for its steward's id (and a
-    usable credential on the hosted exchange) and runs as `hpcb-sampler-<job>-<host>` until its job ends, idling if it
-    cannot. Returns 0 (main()'s 1 if anything escapes)."""
+    usable credential on the hosted exchange) and runs as `hpcb-sampler-<job>-<host>` until its job ends
+    (`_sampler_main`), idling if it cannot. Returns 0 (main()'s 1 if anything escapes)."""
     die_with_parent(orphan_exits=False)
     own_output(argv)
     kw = parse_sampler_args(argv)
@@ -5006,8 +5040,9 @@ def run_sampler(argv: list[str]) -> int:   # pragma: no cover - runs on the faci
             return 0
         jn.lead = end.lead
         log.info("this sampler samples its node beside its job's steward (agent %s)", end.lead)
-        run_agent(steward_factory(cfg, headers), sampler_agent(jn, end, watch),
-                  f"hpcb-sampler-{jn.cancel_id or kw['record']}-{host}", tries=REGISTER_TRIES)
+        guard_listen()
+        asyncio.run(_sampler_main(steward_factory(cfg, headers), jn, end, watch,
+                                  f"hpcb-sampler-{jn.cancel_id or kw['record']}-{host}"))
     except Exception as exc:  # noqa: BLE001 - one line; then it idles until its job ends
         log.warning("this sampler stopped sampling: %s", why(exc))
     return idle(end, "it could not go on sampling") if end.ended is None else 0

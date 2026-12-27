@@ -41,7 +41,7 @@ from hpc_bridge import counterpart, login, node_install, sched_jobs, stewards, t
 from hpc_bridge.ledger import Ledger, Owner
 from tests.support import node_home
 from tests.test_exchange_cut import _until
-from tests.test_steward_exchange import TapExchange, _close, _events, _gather, _home
+from tests.test_steward_exchange import TapExchange, _close, _credential, _events, _gather, _home
 from tests.test_stewards import HOUR, TOKEN, _script, _submit, _world
 
 BASH = shutil.which("bash")
@@ -661,6 +661,62 @@ async def test_with_telemetry_off_the_shipped_sampler_connects_only_to_say_a_ser
         await _until(lambda: proc.poll() is not None, s=20, what="it outlived its job's exit")
         assert proc.returncode == 0 and await _events(ex, reader, box) == []
         assert "Traceback" not in _log(job) and (tmp_path / "launcher.log").read_text() == "", _log(job)[-3000:]
+    finally:
+        stop.set()
+        await asyncio.gather(beat, return_exceptions=True)
+        await _close(proc, (maker, reader), ex)
+
+
+@pytest.mark.slow
+async def test_a_refused_sampler_goes_on_as_the_same_agent_once_a_newer_credential_is_there(tmp_path):
+    """As a steward's and a swarm's node's agent does. It stopped for good, so its node's services stayed as they were
+    last said until its job ended. While it waits for the newer one its job's end still ends it."""
+    from hpc_bridge.exchange import AcademyExchange
+
+    ex = TapExchange(allowed={"reader", "tok-A"})
+    url = await ex.start()
+    maker, reader = AcademyExchange(url, "reader"), AcademyExchange(url, "reader")
+    home, job = _home(tmp_path, url, FAST)
+    proc, stop = None, asyncio.Event()
+    (job / "services").mkdir()
+    named = job / "services" / f"{os.uname().nodename}.json"
+
+    async def steward() -> None:
+        n = 1
+        while not stop.is_set():
+            _speak(job, n)
+            n += 1
+            await asyncio.sleep(0.3)
+
+    async def refuse(times: int) -> None:
+        ex.allowed = {"reader"}
+        ex.cut(got[0]["agent"])                                                  # its listen stream reopens: 403
+        await _until(lambda: _log(job).count("the exchange refused its credential") == times, s=60,
+                     what="it never saw its credential refused")
+
+    named.write_text(json.dumps([{"name": "store", "port": 6379}]))
+    beat = asyncio.ensure_future(steward())
+    got: list[dict] = []
+    try:
+        box = await maker.new_mailbox("job")
+        cred = _credential(home, "tok-A")
+        proc = _start(tmp_path, home, job, box)
+        await _gather(ex, reader, box, got, lambda g: len(g) > 0, s=60, what="its service never came")
+        await refuse(1)
+        named.unlink()                                                           # its service goes meanwhile
+        await asyncio.sleep(2.5)
+        assert proc.poll() is None and await _events(ex, reader, box) == []
+        _credential(home, "tok-B")                                               # the next rotation's
+        os.utime(cred, (time.time() + 1, time.time() + 1))
+        ex.allowed = {"reader", "tok-B"}
+        await _gather(ex, reader, box, got, lambda g: len(g) > 1, s=60, what="its service was never said to be gone")
+        assert [[s["name"] for s in e["services"]] for e in got] == [["store"], []], got
+        assert got[1]["agent"] == got[0]["agent"] and got[1]["seq"] > got[0]["seq"]
+        await refuse(2)
+        (job / "exit_code").write_text("0\n")
+        await _until(lambda: proc.poll() is not None, s=20, what="it outlived its job's exit")
+        assert proc.returncode == 0 and "its command exited" in _log(job)
+        assert "stopped sampling" not in _log(job) and "idles" not in _log(job), _log(job)[-3000:]
     finally:
         stop.set()
         await asyncio.gather(beat, return_exceptions=True)
