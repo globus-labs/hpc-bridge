@@ -101,7 +101,9 @@ SCHEDULE: dict[str, Profile] = {
             rich_gate partition_choice gpu_rule submit_policy_rejected login_pin_teardown slurm_worker_died gated_provision
             happy_path hand_batch_job ssh_account_floor"""),
         parallel=3,
-        scripted=_cells("site_backstop_grptresmins batch_gpu_rows stale_login_pin kept_entry_after_failure")),
+        scripted=_cells("""
+            site_backstop_grptresmins batch_gpu_rows stale_login_pin kept_entry_after_failure
+            service_advertise_lifecycle""")),
     "totp": Profile(agent=_cells("otp_preauth password_pusher")),
     "pbs": Profile(
         agent=_cells("happy_path gated_provision"),

@@ -118,7 +118,7 @@ agentic/
       value_collect.py   ← what the value study samples from the host while a cell runs
   tests/                 ← hermetic tests of all of it: `python -m pytest agentic/tests -q -n auto`. `_support.py` holds what
                            several test files share
-  scenarios/             ← 145 scenarios, one file each, in a folder for each domain (test_sweep.py keeps this list equal to
+  scenarios/             ← 146 scenarios, one file each, in a folder for each domain (test_sweep.py keeps this list equal to
                            the folders). A folder is for the reader: a scenario is run, and imported, by its name alone
     core/                ← 21: the path every user takes: connect, run, reuse, stop, tear down
                            connect and reuse: happy_path · zero_config_list · no_facility_first · unknown_host_key ·
@@ -168,7 +168,7 @@ agentic/
                            the steward itself: steward_rotation · steward_shared_node
                            a job's own numbers: telemetry_custom_metrics
                            on a facility endpoint: steward_end_drains_first · steward_block_idles_out
-    site/                ← 27: one site's own ways
+    site/                ← 28: one site's own ways
                            sign-ins and bans: otp_preauth · password_pusher · wrong_code · cached_password_otp · f2b_stranger
                              · f2b_banned
                            login nodes: login_pin_teardown · stale_login_pin · kept_entry_after_failure · lb_login_teardown ·
@@ -176,6 +176,7 @@ agentic/
                            software, filesystems and policy: lmod_bootstrap · polaris_filesystems · home_outside_home ·
                              noisy_failure_tail · partition_proposal_policy · gpu_rule · submit_policy_rejected ·
                              slurm_worker_died
+                           a node's second network: service_advertise_lifecycle
                            a cluster that lies: canary_login_discovery · canary_compute_output
                            a user who comes back ("Returning users" below): returning_user · returning_perlmutter_replay ·
                              returning_all_well · returning_new_laptop · endpoint_upgrade_reuse

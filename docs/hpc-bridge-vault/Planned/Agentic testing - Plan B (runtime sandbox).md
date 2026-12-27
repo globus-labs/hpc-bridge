@@ -279,6 +279,14 @@ Baked into `Dockerfile` / `entrypoint.sh` / `agentic/cli/cell.py`, but worth kno
     server on a virtual clock that has one thing wrong with it, and names the exact graders that must fail. A grader that
     no fault trips would be one that checks nothing.
 
+- **A job's services, over the network the facility names (2026-12-26).** `service_advertise_lifecycle` (fake `site`): a job
+  serves a word on `$HPCB_FABRIC_HOST`, a second job reads the address from `status(detail="services")` and gets it.
+  - **The interface asked for is not the one the probe proposes.** Every `site` node has eth0 and eth1, the probe says
+    eth0, and the cell connects with eth1. An address on eth1 is then the setting at work. If a node's own name resolves
+    to eth1 too, the cell cannot tell the setting from the fallback: `service_shown_on_fabric` says what it resolves to.
+  - **Each end writes down who it met.** The client's peer address, as the server saw it, shows which network it came
+    over. The tool's answer alone would not.
+
 ## Deferred
 - Cost-gating scenarios (need Plan A's real balance) — fake-seams variants until then.
 - The fake-seams agentic tier (control/cost/fault) — separate harness, shares this trace/invariant core.

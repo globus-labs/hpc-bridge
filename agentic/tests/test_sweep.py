@@ -389,7 +389,8 @@ def test_the_held_and_failed_details_paths_run_once_per_sweep_under_the_script_o
     scripted = [(c["argv"], c["profile"]) for c in calls if c["tool"] == "cell" and c["operator"] == "script"]
     assert scripted == [("polaris_filesystems", "polaris"), ("lmod_bootstrap", "lmod"),
                         ("site_backstop_grptresmins", "site"), ("batch_gpu_rows", "site"),
-                        ("stale_login_pin", "site"), ("kept_entry_after_failure", "site")]
+                        ("stale_login_pin", "site"), ("kept_entry_after_failure", "site"),
+                        ("service_advertise_lifecycle", "site")]
     assert "    [script] polaris_filesystems (script) — RESULT: OK" in summary
     assert any((root / "agentic" / "runs").glob("sweep-*-polaris-script-polaris_filesystems.log"))
     # --paid-only: none (no paid cell on either profile, so neither is booted)
