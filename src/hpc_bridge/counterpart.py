@@ -1254,10 +1254,12 @@ class Steward:
                  clock: Callable[[], float] = time.time, t_proc: float = T_PROC,
                  later: Callable[[float, Callable[[], None]], None] = _timer,
                  early: list[tuple[str, float]] | None = None, batch: int | None = None,
-                 batch_start: str | None = None, exclude: int | None = None, whole_node: bool = False) -> None:
+                 batch_start: str | None = None, exclude: int | None = None, whole_node: bool = False,
+                 interface: str | None = None) -> None:
         self.id = ""                  # its Academy agent id, once registered
         self.mailbox, self.record, self.dir = mailbox, record, dir
         self.whole_node = bool(whole_node)   # its job holds its node alone: every GPU there is its own (#395)
+        self.interface = interface   # what its job's script says its facility's workers use (`fabric_host`)
         self.walltime_s, self.payload, self.hb_s = float(walltime_s), bool(payload), float(hb_s)
         self.host = host
         self.batch, self.batch_start, self.exclude = batch, batch_start, exclude
@@ -1773,8 +1775,9 @@ def request_key(cancel_id: str) -> str:
 def make_request(kw: Mapping[str, Any], env: Mapping[str, str], *, keeper: int) -> dict[str, Any] | None:
     """What a job's attach hands its node's process: the steward's settings (ids and paths, never a secret), its job's
     identity as the environment says it (the node's process runs in another job's), the job script it watches (`batch`,
-    and its start time), its keeper (the attach's parent: job.sh's background subshell), and whether its job holds its
-    node alone (`WHOLE_NODE_VAR` in the attach's environment, set by job.sh). None with no job."""
+    and its start time), its keeper (the attach's parent: job.sh's background subshell), and what job.sh says in the
+    attach's environment: whether its job holds its node alone (`WHOLE_NODE_VAR`), and the network interface its
+    facility's workers use (`INTERFACE_VAR`). None with no job."""
     ident = job_identity(env)
     if ident is None or not kw.get("batch"):
         return None
@@ -1782,7 +1785,7 @@ def make_request(kw: Mapping[str, Any], env: Mapping[str, str], *, keeper: int) 
             "dir": kw["dir"], "walltime_s": kw["walltime_s"], "payload": bool(kw.get("payload")), "t0": kw.get("t0"),
             "hb_s": kw.get("hb_s", HB_S), "batch": int(kw["batch"]), "batch_start": proc_start(int(kw["batch"])),
             "keeper": keeper, "env": {k: env[k] for k in IDENTITY_VARS if env.get(k)},
-            "whole_node": env.get(WHOLE_NODE_VAR) == "1"}
+            "whole_node": env.get(WHOLE_NODE_VAR) == "1", "interface": plain_interface(env.get(INTERFACE_VAR))}
 
 
 def write_request(spool: str, req: Mapping[str, Any]) -> str:
@@ -1911,7 +1914,7 @@ def steward_of(req: Mapping[str, Any], *, host: str, clock: Callable[[], float] 
                    hb_s=float(req.get("hb_s") or HB_S), env=dict(req.get("env") or {}), host=host, clock=clock,
                    later=later, batch=int(req["batch"]), batch_start=req.get("batch_start"),
                    exclude=int(req["keeper"]) if isinstance(req.get("keeper"), int) else None,
-                   whole_node=req.get("whole_node") is True)
+                   whole_node=req.get("whole_node") is True, interface=plain_interface(req.get("interface")))
 
 
 # ---- the telemetry role: what a steward samples of its node and its job (vault `Planned/Node telemetry.md`) --------

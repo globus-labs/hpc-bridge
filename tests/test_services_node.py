@@ -15,22 +15,27 @@ something listens on each port — and pushes the whole list on change. What the
 (f) the events: a node's, a steward's and a sampler's, each with its own identity, none past its end;
 (g) Linux only: a real port of this process, and the node's real network.
 
-Only the standard library and the node program are imported, so the file also runs in the fake node container
-(`--noconftest`), as the gate's Linux run does.
+Nothing here reaches a network, an exchange or a scheduler.
 """
 from __future__ import annotations
 
 import errno
 import ipaddress
+import json
+import os
 import subprocess
 import sys
+import uuid
 from pathlib import Path
 
 import pytest
 
 from hpc_bridge import counterpart as cp
+from hpc_bridge import node_install
 
 LINUX = pytest.mark.skipif(not sys.platform.startswith("linux"), reason="the kernel's own files: Linux only")
+JOB = "job-0123456789ab"
+BOX = str(uuid.uuid4())
 
 
 # ---- (a) the address other nodes reach this one by -------------------------------------------------------------------
@@ -200,3 +205,25 @@ def test_on_linux_an_interface_s_own_address_is_read_from_the_kernel():
     assert isinstance(net.inet6(), str) if Path("/proc/net/if_inet6").exists() else True
     # loopback is never the answer, even asked for
     assert not cp.fabric_host("lo").startswith("127.")
+
+
+def test_the_interface_a_launch_names_reaches_the_job_s_agent_in_the_node_s_shared_process(tmp_path):
+    """A node's one process serves jobs that asked for different interfaces (two machines' jobs never meet on a node,
+    but a facility's entry may change between two): each job's own, by its attach's request, never the process's
+    environment. No plain name, none asked for."""
+    kw = {"mailbox": BOX, "record": JOB, "dir": str(tmp_path), "walltime_s": 600.0, "payload": True, "t0": None,
+          "batch": os.getpid()}
+    env = {"SLURM_JOB_ID": "4242001"}
+    for word, want in ((None, None), ("", None), ("hsn0.561", "hsn0.561"), ("['hsn0', 'hsn1']", None)):
+        req = cp.make_request(kw, {**env, **({} if word is None else {cp.INTERFACE_VAR: word})}, keeper=1)
+        assert req is not None and req["interface"] == want
+        assert cp.steward_of(json.loads(json.dumps(req)), host="node-07").interface == want
+        assert cp.steward_of({**req, "interface": word}, host="node-07").interface == want   # read as checked
+    del req["interface"]                                                       # an earlier build's attach says none
+    assert cp.steward_of(req, host="node-07").interface is None
+
+
+@pytest.mark.parametrize("said", [None, "", ["hsn0", "hsn1"], "hsn0; id", "$(id)", "address_by_hostname()", "a" * 16])
+def test_the_launch_s_word_for_the_interface_is_a_plain_name_or_empty(said):
+    assert node_install.interface_word("hsn0.561") == "HPCB_COUNTERPART_IFACE=hsn0.561"
+    assert node_install.interface_word(said) == "HPCB_COUNTERPART_IFACE=''"

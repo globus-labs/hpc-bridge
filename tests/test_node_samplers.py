@@ -103,6 +103,7 @@ def test_a_job_s_monitors_go_out_as_its_own_facility_does_whichever_wrote_the_ho
     on.app.facility.profile.node_proxy = other                       # the last install: the other machine's
     installed = node_install.node_config(on.app, "https://exchange.example.invalid")
     on.app.facility.profile.node_proxy = own
+    on.app.facility.profile.interface = "hsn0.561" if own else None  # what its workers bind to, as its entry says
     nh = on.home / node_install.COUNTERPART_DIR
     node_home.program(nh / node_home.ARCH / "venv" / "bin" / "python", "#!/bin/sh\nexit 0\n")
     (nh / "counterpart.py").write_bytes(node_install.shipped())
@@ -110,7 +111,8 @@ def test_a_job_s_monitors_go_out_as_its_own_facility_does_whichever_wrote_the_ho
     ways = on.home / "ways"
     ways.touch()
     node_home.program(nh / node_install.NODE_PYTHON,                 # notes how each role was told to go out, and ends
-                      f'#!/bin/sh\necho "$3=${{HPCB_COUNTERPART_PROXY-unset}}" >> "{ways}"\n'
+                      '#!/bin/sh\necho "$3=${HPCB_COUNTERPART_PROXY-unset} by ${HPCB_COUNTERPART_IFACE-unset}" '
+                      f'>> "{ways}"\n'
                       f'exit {sched_jobs.ATTACH_STOP}\n')
     launcher = {"slurm": tmp_path / "bin" / "srun", "pbs": tmp_path / "pals" / "bin" / "mpiexec"}[sched]
     node_home.program(launcher, '#!/bin/sh\nif [ "$1" = --version ]; then echo "slurm 23.11.4"; exit 0; fi\n'
@@ -123,8 +125,9 @@ def test_a_job_s_monitors_go_out_as_its_own_facility_does_whichever_wrote_the_ho
     subprocess.run([BASH], input=text, text=True, check=True, timeout=30, stdout=subprocess.DEVNULL,
                    env={"PATH": f"{launcher.parent}:{os.environ['PATH']}", "HOME": str(on.home),
                         "PBS_NODEFILE": str(tmp_path / "nodefile")})
+    by = f"{own or ''} by {'hsn0.561' if own else ''}"
     assert installed.get("proxy") == other and sorted(ways.read_text().splitlines()) == [
-        f"sampler={own or ''}", f"steward={own or ''}"]
+        f"sampler={by}", f"steward={by}"]
 
 
 @pytest.mark.parametrize("case", ["one_node", "no_steward", "may_not_carry"])
@@ -186,8 +189,8 @@ def _launch(tmp: Path, sched: str, path: list[Path], *, task: str = "", nodefile
 
 
 def _cmd(tmp: Path, task: str = "") -> list[str]:
-    return ["/usr/bin/env", f"HPCB_COUNTERPART_PROXY={PROXY}", f"{tmp}/nh/node-python", f"{tmp}/nh/counterpart.py",
-            "--role", "sampler", "--mailbox", BOX,
+    return ["/usr/bin/env", f"HPCB_COUNTERPART_PROXY={PROXY}", "HPCB_COUNTERPART_IFACE=",
+            f"{tmp}/nh/node-python", f"{tmp}/nh/counterpart.py", "--role", "sampler", "--mailbox", BOX,
             "--record", JOB, "--dir", f"{tmp}/job", "--lead", os.uname().nodename, "--walltime-s", "3600", "--t0",
             "1700000000.5", *(["--task", task] if task else [])]
 

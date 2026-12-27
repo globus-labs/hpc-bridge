@@ -258,6 +258,9 @@ class FacilityMeta:
       partitions (`quick_partition`: None when it says nothing);
     - `scratch_root`, `node_proxy`, `node_exchange`: the session-shell root and what a compute node reaches the
       exchange through (the profile's, else the facility's own: a facility endpoint's catalog entry);
+    - `interface`: the network interface its workers bind to, as the profile or the entry says it (None when that is
+      not one text: a list); a node resolves the address other nodes reach it by from it
+      (`node_install.interface_word`);
     - `auth_method`: "ssh-key" | "mfa-otp" (the entry's), None when unsaid; `swarm_launch`: how a swarm reaches its
       nodes, when the entry says."""
 
@@ -273,6 +276,7 @@ class FacilityMeta:
     scratch_root: str | None
     node_proxy: str | None
     node_exchange: str | None
+    interface: str | None
     auth_method: str | None
     swarm_launch: str | None
 
@@ -293,6 +297,7 @@ def meta_of(facility: object) -> FacilityMeta:
         scratch_root=_text(getattr(facility, "scratch_root", None)),
         node_proxy=_text(getattr(prof, "node_proxy", None)) or _text(getattr(facility, "node_proxy", None)),
         node_exchange=_text(getattr(prof, "node_exchange", None)) or _text(getattr(facility, "node_exchange", None)),
+        interface=_text(getattr(prof, "interface", None)) or _text(getattr(facility, "interface", None)),
         auth_method=_text(getattr(facility, "auth_method", None)),
         swarm_launch=_text(getattr(facility, "swarm_launch", None)),
     )

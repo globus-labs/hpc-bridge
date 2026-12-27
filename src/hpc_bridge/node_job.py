@@ -109,7 +109,8 @@ def body(app: AppCtx, *, sched: str, holder: str, job_id: str, mailbox: str, dea
             assert_never(ad.name)
     # -E: a PYTHONHOME or PYTHONPATH the setup exports is for the commands, not for the program's own interpreter
     flags = "-E " if setup else ""
-    way = node_install.proxy_word(facility_meta(app).node_proxy)   # its own facility's way to the exchange
+    meta = facility_meta(app)   # its own facility's way to the exchange, and the network its nodes reach each other by
+    way = f"{node_install.proxy_word(meta.node_proxy)} {node_install.interface_word(meta.interface)}"
     cmd = (f"env {way} '$__hpcb_cp/{node_install.NODE_PYTHON}' {flags}'$__hpcb_cp/counterpart.py' "
            f"--swarm {holder} --job {job_id} "
            f"--dir '$__hpcb_dir' --dead-man-s {dead_man_s} --deadline {int(deadline_at)} --mailbox {mailbox} "

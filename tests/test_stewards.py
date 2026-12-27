@@ -634,7 +634,7 @@ async def test_job_sh_with_a_steward_is_the_same_script_plus_exactly_its_lines(t
     # a whole-node job (this partition's): its attach says so in its environment, so its sampler counts the node's
     # GPUs as its own (#395); never a flag, which an older node program would refuse
     assert spec.whole_node
-    assert f"""{sched_jobs.WHOLE_NODE_VAR}=1 HPCB_COUNTERPART_PROXY='' "$__hpcb_nh/node-python\"""" in keeper
+    assert f"""{sched_jobs.WHOLE_NODE_VAR}=1 HPCB_COUNTERPART_PROXY='' HPCB_COUNTERPART_IFACE='' "$__hpcb_nh/node-python\"""" in keeper
     from hpc_bridge import counterpart
 
     assert sched_jobs.WHOLE_NODE_VAR == counterpart.WHOLE_NODE_VAR and "--whole-node" not in keeper
