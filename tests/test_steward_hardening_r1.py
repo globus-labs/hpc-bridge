@@ -211,12 +211,12 @@ def test_a_running_steward_keeps_its_own_builds_files_after_a_switch(tmp_path):
 # ---- 2. the breaker counts only the exchange's own failure, in a row ---------------------------------------------------
 
 @pytest.mark.slow
-async def test_a_mailbox_call_cut_short_by_the_placements_budget_counts_nothing(on, monkeypatch):  # noqa: F811
-    """The reviewer's repro, turned around: a healthy exchange (0.8 s a mailbox), a slow login shape whose credential
-    write takes 0.75 of the placement's budget, so the mailbox call gets what is left and times out. Those are the
-    placement's budget, not the exchange: the breaker stays closed, and the next placement gets its mailbox.
-    (Sized so the steps before the write may take up to ~0.5 s on a loaded CI runner and the shape still holds.)"""
-    monkeypatch.setattr(stewards, "PLACE_BUDGET_S", 2.0)                 # (30 s in use; the shape is the same)
+async def test_a_slow_credential_write_takes_none_of_the_mailbox_calls_time(on, monkeypatch):  # noqa: F811
+    """The reviewer's repro, turned around: a healthy exchange and a slow login shape, whose two round trips do not fit
+    the placement's budget one after the other. The mailbox call then got what the write left and timed out; the two
+    now run side by side, so the placement gets its mailbox. (Each takes about half the budget: room for the steps
+    before them on a loaded CI runner.)"""
+    monkeypatch.setattr(stewards, "PLACE_BUDGET_S", 2.8)                 # (30 s in use; the shape is the same)
     real_write, made_by = node_install.write_credential, on.exchange.new_mailbox
 
     async def slow_write(app, tok, expires_at=None):
@@ -224,15 +224,12 @@ async def test_a_mailbox_call_cut_short_by_the_placements_budget_counts_nothing(
         return await real_write(app, tok, expires_at)
 
     async def healthy(kind: str = "swarm") -> str:
-        await asyncio.sleep(0.8)
+        await asyncio.sleep(1.5)
         return made_by(kind)
 
     assert (await _place(on, "job-0000000000w0")).mailbox is not None    # warm: the install done, as in use
     on.exchange.new_mailbox = healthy
     monkeypatch.setattr(node_install, "write_credential", slow_write)
-    for i in range(stewards.BREAKER_FAILURES + 1):
-        assert (await _place(on, f"job-00000000000{i}")).why_none == "mailbox"
-    monkeypatch.setattr(node_install, "write_credential", real_write)    # the login node recovers
     got = await _place(on, "job-0000000000a1")
     assert got.mailbox is not None and stewards.local(on.app).exchange_failures == 0, got
 

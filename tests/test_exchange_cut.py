@@ -433,7 +433,7 @@ async def test_a_counterparts_started_message_waits_in_the_swarms_mailbox_for_an
         argv = [sys.executable, "-I", str(home / ".hpc-bridge" / "counterpart" / "counterpart.py"),
                 "--swarm", "swm-0123456789ab", "--job", "job-box", "--node", "0", "--dir", str(job),
                 "--dead-man-s", "600", "--deadline", str(int(time.time()) + 600), "--mailbox", box,
-                "--native", "9156633", "--lead"]
+                "--native", "9156633", "--lead", f"--t0={time.time() - 5:.3f}"]
         log = (tmp_path / "counterpart.log").open("w")
         proc = subprocess.Popen(argv, env={"HOME": str(home), "PATH": os.environ.get("PATH", "/usr/bin:/bin")},
                                 stdout=log, stderr=subprocess.STDOUT, cwd=str(job))
@@ -446,6 +446,9 @@ async def test_a_counterparts_started_message_waits_in_the_swarms_mailbox_for_an
         while not got and time.monotonic() < end:                               # the restarted server's looks
             await later.read_started(box, got.append)
         assert [(m["counterpart"], m["node"], m["swarm"]) for m in got] == [(cp, 0, "swm-0123456789ab")], got
+        steps = got[0]["timings"]                                               # where its start-up time went
+        assert list(steps) == ["t0", "t_proc", "t_imported", "t_registered", "t_running"], steps
+        assert None not in steps.values() and list(steps.values()) == sorted(steps.values()), steps
         again: list = []
         await later.read_started(box, again.append)
         assert again == []                                                      # read once

@@ -45,6 +45,13 @@ installed plugin only when that version changes); git tags mark releases.
   well as batches. The session's other calls go on while it waits.
 - **All the waits of a session share one question to each facility's scheduler**, about every 8 s, however many jobs they
   wait for.
+- **A node that has started is seen within a few seconds.** A swarm's node was noticed up to 60 s after it came up, on
+  billed time, and a campaign's block up to 10 s after. While nodes are starting, hpc-bridge now listens for them about every
+  3 s, and `status`, `wait_for` and `status(id, wait_s=…)` listen too, so a wait ends as soon as a node is ready. A `status`
+  of a swarm whose nodes are starting takes about a second longer, 4 s at most. The login node and the scheduler are read
+  no more often than before.
+- **A job with a steward is submitted sooner**, usually by a second or more: its credential is written and its mailbox made
+  at the same time, no longer one after the other.
 
 ### How your nodes are used
 
@@ -86,6 +93,8 @@ installed plugin only when that version changes); git tags mark releases.
 
 ### For people who work on hpc-bridge
 
+- **A node says where its start-up time went.** The `started` message of a swarm's or a campaign block's node carries the
+  five times a steward's does (`timings`: the job's script, the interpreter, Academy imported, registered, running).
 - **`python -m agentic view`** writes the stored runs as one web page, or serves it on 127.0.0.1: a table of the runs with
   filters, what the live tier last proved of each facility, and for each run a timeline of what it used beside its story,
   with the failed checks first and each at its step. It reads the bundles and the `facility-status` branch, starts

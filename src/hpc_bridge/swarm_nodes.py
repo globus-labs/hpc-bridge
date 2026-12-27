@@ -16,11 +16,14 @@ counterparts it has no id for, the account, takeover, the deadline, the coordina
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
+import math
 import posixpath
 import re
 import secrets
 import shlex
+import time
 from typing import Any, Literal, NamedTuple
 
 from . import governance, ledger_session, live_work, meter, node_install, sched_channel, sched_jobs, scheduler_ops
@@ -53,6 +56,7 @@ from .swarm_sched import (
     _login_run,
     _maybe,
     _now,
+    _owner_is_me,
     _read_gone,
     _read_job,
     _record_task_id,
@@ -74,6 +78,10 @@ from .swarm_sched import (
 
 RENEW_S = 60.0                    # the owner renews every counterpart's lease this often (its tick)
 LOOP_S = RENEW_S                  # the owner's loop ticks this often (real time)
+START_HEAR_S = 2.5                # …and between two ticks only listens this often for nodes that are starting: their
+#                                   mailbox on the exchange, never a renewal nor the login node (`hear_starting`)
+HEAR_AGAIN_S = 2.0                # a swarm's mailbox read this recently is not read again for that, whoever asks
+HEAR_WAIT_S = 4.0                 # what a `status` waits for such a read (which goes on after it)
 COORDINATOR_LAPSE_S = 900.0       # D14: the coordinator is gone after this long with no call…
 ACTIVE_GRACE_S = 900.0            # …and a worker is active (D20) with a call this recent, or a command running
 NODE_WAIT_S = 20.0                # a node command's sync-wait, well below a harness's 180 s per call
@@ -721,6 +729,8 @@ PHASES = {"requested": "waiting", "open": "open", "closing": "draining", "closed
 
 
 async def status(app: AppCtx, agent: Agent, swarm_id: str) -> BatchStatus:
+    """What a swarm is doing, from the ledger. While nodes of it are starting their mailbox is read first, for at most
+    HEAR_WAIT_S (`hear_starting`), so one that came up just now is there."""
     ensure_loop(app)
     led = _led(app)
     row = led.swarm(swarm_id)
@@ -728,6 +738,7 @@ async def status(app: AppCtx, agent: Agent, swarm_id: str) -> BatchStatus:
         return BatchStatus(kind="swarm", phase="refused", reason="unknown_swarm",
                            notice=f"No swarm {swarm_id!r} in the ledger.")
     touch(app, agent, row)
+    await hear_starting(app, swarm_id, wait_s=HEAR_WAIT_S)
     accrue(led, swarm_id, _now())
     row = led.swarm(swarm_id) or row
     t = _terms(row)
@@ -1095,7 +1106,44 @@ async def _hear_started(app: AppCtx, row: dict[str, Any], now: float) -> None:
             pass
         finally:   # its counterparts' samples it took off the exchange: kept (telemetry on), never lost to this read
             _keep_samples(led, row, samples)
+    app.swarm_heard[sid] = time.monotonic()
     await _adopt(app, row, [], now)
+
+
+_HEARING = "listening for a swarm's nodes"   # its kind among the server's background work (reconciler)
+
+
+def _starting(app: AppCtx, led: Ledger, row: dict[str, Any] | None) -> bool:
+    """Whether this process may hear of a node of swarm `row` soon: it owns the swarm, which is open with its job
+    submitted, and a node's counterpart is not known yet. A look at the record: it takes nothing over (`tick` does)."""
+    return (row is not None and row["state"] == "open" and row.get("job_id") not in (None, "", "submitting")
+            and _owner_is_me(app, row) and bool(_missing(led, str(row["id"]))))
+
+
+async def hear_starting(app: AppCtx, sid: str, *, wait_s: float | None = None) -> None:
+    """The nodes of swarm `sid` that started since the last look, without waiting for the tick: `_hear_started` alone,
+    so no lease, bill or login node is touched. Nothing to do where none is starting (`_starting`).
+
+    The loop, a `status` and every wait share one read a swarm, and none follows another within HEAR_AGAIN_S. The read
+    is a task of the server's own, and `wait_s` bounds the caller only: a read cut off can take a message off the
+    exchange and lose it, and a node says only once that it started. So it goes on after a caller that has waited long
+    enough, or was stopped, and what it finds is on the ledger for the next one."""
+    led = _led(app)
+    row = led.swarm(sid)
+    if row is None or not _starting(app, led, row):
+        return
+    reading = next(iter(app.reconciler.running(_HEARING, sid)), None)
+    if reading is None:
+        if time.monotonic() - app.swarm_heard.get(sid, -math.inf) < HEAR_AGAIN_S:
+            return
+
+        async def read() -> None:
+            with contextlib.suppress(Exception):   # not heard this look, as in the tick: the next one
+                await _hear_started(on_its_facility(app, row), row, _now())
+
+        reading = app.reconciler.start_or_none(_HEARING, read(), key=sid, context=sched_channel.detached_context())
+    if reading is not None:
+        await asyncio.wait({reading}, timeout=wait_s)
 
 
 def _box_keep(app: AppCtx, led: Ledger, row: dict[str, Any], now: float,
@@ -1339,11 +1387,28 @@ def _looping(app: AppCtx) -> bool:
         return True
 
 
+async def _until_next_tick(app: AppCtx) -> None:
+    """The loop's LOOP_S between two ticks. Every START_HEAR_S of it the ledger is looked at, and where a swarm's nodes
+    are starting they are listened for; that never holds up the tick."""
+    end = time.monotonic() + LOOP_S
+    while (left := end - time.monotonic()) > 0:
+        await asyncio.sleep(min(START_HEAR_S, left))
+        if (left := end - time.monotonic()) <= 0:
+            return
+        try:
+            led = _led(app)
+            starting = [str(row["id"]) for row in led.swarms(states=("open",)) if _starting(app, led, row)]
+            await asyncio.gather(*(hear_starting(app, sid, wait_s=left) for sid in starting))
+        except Exception:  # noqa: BLE001 - not heard now: a later look, or the tick
+            pass
+
+
 def ensure_loop(app: AppCtx) -> None:
     """This process's background loop — started by any swarm call and at bind (`batch_autoloop`): reconcile once,
     then a tick every LOOP_S while a swarm on any facility can bill, its name is swept, or its own login session is
-    still to reset (`_sweeping`). The telemetry's reads start with it (`telemetry.ensure_reads`, with telemetry on:
-    its counterparts' samples are read from the swarm's mailbox once a minute)."""
+    still to reset (`_sweeping`); between two ticks it listens for nodes that are starting (`_until_next_tick`). The
+    telemetry's reads start with it (`telemetry.ensure_reads`, with telemetry on: its counterparts' samples are read
+    from the swarm's mailbox once a minute)."""
     from . import telemetry
 
     if app.batch_autoloop:
@@ -1362,7 +1427,7 @@ def ensure_loop(app: AppCtx) -> None:
             except Exception:  # noqa: BLE001 - a failed tick is the next one's; the dead-man switch is the backstop
                 pass
             app.swarm_ticks += 1
-            await asyncio.sleep(LOOP_S)
+            await _until_next_tick(app)
 
     # (None from a synchronous caller: the next async call starts it)
     app.swarm_loop = app.reconciler.start_or_none("swarm loop", run(), context=sched_channel.detached_context())

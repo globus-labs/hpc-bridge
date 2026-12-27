@@ -749,6 +749,28 @@ def test_its_start_records_its_id_and_status_shows_whats_running(tmp_path):
     n.act("reset", {})
 
 
+def test_its_start_says_where_its_start_up_time_went(tmp_path):
+    """The five times of a steward's `started`, beside what an earlier server reads there. An agent run again after a
+    refused credential says the same."""
+    from tests.swarm_world import FakeClock
+
+    clock = FakeClock()
+    n = _node(tmp_path, clock=clock, t0=clock.t - 9.5, t_proc=clock.t - 1)
+    assert n.timings == {"t0": clock.t - 9.5, "t_proc": clock.t - 1, "t_imported": None, "t_registered": None,
+                         "t_running": None}
+    came_up = clock.t
+    for step in ("t_imported", "t_registered"):   # (`_swarm_main`'s: tests/test_exchange_cut.py runs it)
+        n.timings[step] = clock.advance(2)
+    clock.advance(1)
+    first = n.started()
+    assert first == {"kind": "started", "swarm": n.swarm_id, "job": n.job_id, "node": 1, "host": "h1",
+                     "counterpart": n.id, "lead": False, "seq": 1, "began": came_up,
+                     "timings": {"t0": came_up - 9.5, "t_proc": came_up - 1, "t_imported": came_up + 2,
+                                 "t_registered": came_up + 4, "t_running": came_up + 5}}
+    clock.advance(3600)
+    assert n.started() == first == json.loads(json.dumps(first))
+
+
 def test_parse_args_reads_what_the_job_script_passes():
     from hpc_bridge import counterpart
 
@@ -759,7 +781,7 @@ def test_parse_args_reads_what_the_job_script_passes():
         "swarm_id": "swm-0123456789ab", "job_id": "job-0123456789ab", "node": 2, "dir": "/x/jobs/job-0123456789ab",
         "dead_man_s": 3600.0, "deadline": 1796260000.0, "native": "1001.pbsserver", "scheduler": "pbs",
         "lead": False, "mailbox": None, "idle_s": 0.0, "whole_node": True, "lead_only": False,
-        "scratch": None}
+        "scratch": None, "t0": None}
     assert counterpart.parse_args([*argv, "--lead"])["lead"] is True
     # the swarm's mailbox, for its one "started" message (every build's job.sh passes it)
     box = "0b7c9a52-1d3e-4f60-8a71-92b3c4d5e6f7"
@@ -1565,6 +1587,179 @@ async def test_at_its_deadline_the_swarm_drains_and_its_job_ends(tmp_path, monke
     assert _settle(lambda: _job_ended(w))
     await swarm_nodes.tick(w.app)
     assert _ledger().swarm(sid)["state"] == "closed"
+
+
+# ---- nodes that are starting are heard within seconds, and nothing else goes faster ------------------------------------
+
+def _reads(w) -> list[str]:
+    """Every read of a mailbox for "started" messages from now on, by the mailbox."""
+    real, reads = w.exchange.read_started, []
+
+    async def read(mailbox, keep):
+        reads.append(mailbox)
+        await real(mailbox, keep)
+
+    w.exchange.read_started = read
+    return reads
+
+
+def _states(sid: str) -> list[str]:
+    return [n["state"] for n in _ledger().swarm_nodes(sid)]
+
+
+async def _comes_true(pred, s: float) -> float:
+    """How long until `pred()` holds: `s` seconds at most."""
+    began = time.monotonic()
+    while not pred():
+        assert time.monotonic() - began < s, "it never came to pass"
+        await asyncio.sleep(0.02)
+    return time.monotonic() - began
+
+
+async def _asked_for(w, g, monkeypatch, *, agents: int = 2, loop: bool = False) -> str:
+    """A swarm open, its job queued. `loop`: with its owner's loop, as production runs it, after its first tick."""
+    _clocked(w, monkeypatch)
+    _node_env(w, monkeypatch)
+    w.app.batch_autoloop = loop
+    sid = (await _open(w, g, agents=agents)).swarm.swarm_id
+    if loop:
+        await _comes_true(lambda: w.app.swarm_ticks >= 1, 15)
+    return sid
+
+
+@pytest.mark.slow
+async def test_the_loop_hears_a_starting_node_within_5_s_and_renews_and_reads_the_scheduler_as_before(
+        tmp_path, monkeypatch):
+    """At the product's own times. A node that came up just after a tick was found by the next one, 60 s later."""
+    from hpc_bridge import swarm_nodes, waits
+
+    n = swarm_nodes
+    assert (n.RENEW_S, n.LOOP_S, n.SILENT_S, n.STALE_S, n.CONFIRM_GRACE_S) == (60, 60, 180, 180, 120)
+    assert n.HEAR_AGAIN_S < n.START_HEAR_S <= 3 and waits.POLL_S <= 0.5
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    sid = await _asked_for(w, g, monkeypatch, loop=True)
+    ticks, sent, beat = w.app.swarm_ticks, len(w.login.commands), _ledger().swarm(sid)["heartbeat"]
+    w.exchange.start(w, hosts=HOSTS[:2])
+    w.clock.advance(30)
+    assert await _comes_true(lambda: _states(sid) == ["free", "free"], 5) < 5
+    assert {c[1] for c in w.exchange.calls} == {"status"}, w.exchange.calls   # each asked who it is; no lease renewed
+    assert (w.app.swarm_ticks, len(w.login.commands)) == (ticks, sent)        # nothing on the login node
+    row = _ledger().swarm(sid)
+    assert row["heartbeat"] == beat and row["started_at"] == w.clock.t - 30   # its bill runs from the node's own start
+
+
+async def test_the_loop_listens_only_while_a_node_is_starting_and_its_ticks_come_as_before(tmp_path, monkeypatch):
+    from hpc_bridge import swarm_nodes
+
+    monkeypatch.setattr(swarm_nodes, "START_HEAR_S", 0.05)
+    monkeypatch.setattr(swarm_nodes, "HEAR_AGAIN_S", 0.0)
+    monkeypatch.setattr(swarm_nodes, "LOOP_S", 1.0)
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    sid = await _asked_for(w, g, monkeypatch, loop=True)
+    reads, ticks = _reads(w), w.app.swarm_ticks
+    began = time.monotonic()
+    await _comes_true(lambda: len(reads) >= 5, 5)                             # its job is queued: every look listens
+    w.exchange.start(w, hosts=HOSTS[:2])
+    await _comes_true(lambda: _states(sid) == ["free", "free"], 5)
+    await asyncio.sleep(0.1)
+    reads.clear()
+    await _comes_true(lambda: w.app.swarm_ticks >= ticks + 2, 10)
+    assert reads == []                                                        # each node known: no look listens
+    assert w.app.swarm_ticks - ticks <= time.monotonic() - began + 1          # never more than one tick a LOOP_S
+
+
+async def test_a_slow_read_of_the_mailbox_never_holds_up_the_loops_next_tick(tmp_path, monkeypatch):
+    """The ticks renew the leases of the nodes that are up."""
+    from hpc_bridge import swarm_nodes
+
+    monkeypatch.setattr(swarm_nodes, "START_HEAR_S", 0.05)
+    monkeypatch.setattr(swarm_nodes, "HEAR_AGAIN_S", 0.0)
+    monkeypatch.setattr(swarm_nodes, "LOOP_S", 0.3)
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    await _asked_for(w, g, monkeypatch, loop=True)
+    monkeypatch.setattr(swarm_nodes, "CALL_TIMEOUT_S", 20.0)
+    real, hung = w.exchange.read_started, []
+
+    async def read(mailbox, keep):
+        if not hung and w.app.reconciler.running(swarm_nodes._HEARING):       # between two ticks; theirs go through
+            hung.append(mailbox)
+            await asyncio.sleep(3600)
+        await real(mailbox, keep)
+
+    w.exchange.read_started = read
+    await _comes_true(lambda: hung, 5)
+    ticks = w.app.swarm_ticks
+    await _comes_true(lambda: w.app.swarm_ticks >= ticks + 2, 5)
+
+
+async def test_a_status_shows_a_node_that_came_up_just_now(tmp_path, monkeypatch):
+    from hpc_bridge import swarm_nodes
+
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    sid = await _asked_for(w, g, monkeypatch)
+    reads = _reads(w)
+    w.exchange.start(w, hosts=HOSTS[:2])
+    box = w.exchange.boxes[str(_ledger().swarm(sid)["mailbox"])]
+    held = box.pop(next(i for i, said in enumerate(box) if said["node"] == 1))   # its message is still on its way
+
+    async def shown() -> list[str]:
+        return [n.state for n in (await _as(w.app, COORD, "status", id=sid)).swarm.nodes]
+
+    assert await shown() == ["free", "starting"]                              # no tick, no loop
+    box.append(held)
+    assert await shown() == ["free", "starting"] and len(reads) == 1          # read just now: not again so soon
+    monkeypatch.setattr(swarm_nodes, "HEAR_AGAIN_S", 0.0)
+    assert await shown() == ["free", "free"] and len(reads) == 2
+    assert await shown() == ["free", "free"] and len(reads) == 2              # all known: nothing to listen for
+    assert {c[1] for c in w.exchange.calls} == {"status"}
+
+
+async def test_a_status_waits_a_little_for_a_slow_exchange_and_never_cuts_its_read(tmp_path, monkeypatch):
+    """A node says once that it started, and a read that is cut off can take that and lose it: the read goes on after
+    the status that began it has answered, or was stopped, and those that come meanwhile share it."""
+    from hpc_bridge import swarm_nodes
+
+    monkeypatch.setattr(swarm_nodes, "HEAR_WAIT_S", 0.2)
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    sid = await _asked_for(w, g, monkeypatch)
+    monkeypatch.setattr(swarm_nodes, "CALL_TIMEOUT_S", 20.0)
+    w.exchange.start(w, hosts=HOSTS[:2])
+    real, go, reads = w.exchange.read_started, asyncio.Event(), []
+
+    async def slow(mailbox, keep):
+        reads.append(mailbox)
+        await go.wait()
+        await real(mailbox, keep)
+
+    w.exchange.read_started = slow
+    stopped = asyncio.ensure_future(_as(w.app, COORD, "status", id=sid))
+    await _comes_true(lambda: reads, 5)
+    stopped.cancel()                                                          # Esc
+    began = time.monotonic()
+    got = await asyncio.gather(*(_as(w.app, COORD, "status", id=sid) for _ in range(3)))
+    assert time.monotonic() - began < 5 and len(reads) == 1
+    assert [[n.state for n in st.swarm.nodes] for st in got] == [["starting"] * 2] * 3
+    go.set()
+    await _comes_true(lambda: _states(sid) == ["free", "free"], 5)
+    assert len(reads) == 1
+
+
+async def test_only_the_swarms_owner_listens_and_only_while_it_is_open(tmp_path, monkeypatch):
+    from tests.swarm_world import new_server
+
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    sid = await _asked_for(w, g, monkeypatch)
+    reads = _reads(w)
+    w2 = new_server(w, first_gone=False)
+    assert (await _as(w2.app, COORD, "status", id=sid)).swarm.state == "open" and reads == []
+    _ledger().close_swarm(sid, reason="the test ends it", now=w.clock.t)
+    assert (await _as(w.app, COORD, "status", id=sid)).swarm.state == "closing" and reads == []
 
 
 async def test_a_second_processs_open_leaves_the_counterparts_to_the_swarms_owner(tmp_path, monkeypatch):

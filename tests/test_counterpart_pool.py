@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import itertools
 import json
 import os
 import random
@@ -18,6 +19,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -70,6 +72,8 @@ def _sized(world, kind):
 WORLDS = {"pbs": _sized(pbs_world, "pbs"), "slurm": _sized(slurm_world, "slurm")}
 POOL = {"max_blocks": 2, "walltime": "01:00:00", "task_walltime_s": 60, "partition": "capacity", "whole_node": True,
         "workers_per_node": 2}
+PACES = {name: getattr(counterpart_pool, name) for name in (   # as the product has them: `quick` makes them 0
+    "METER_S", "METER_QUEUED_S", "HEAR_EVERY_S", "HEAR_SLOWLY_S", "LOOK_EVERY_S")}
 
 
 # ---- which pool a campaign takes -------------------------------------------------------------------------------------
@@ -448,6 +452,59 @@ def test_the_schedulers_start_of_a_block_is_what_its_time_runs_from(site, schedu
     assert type(room()) is Room
     site.w.clock.t = limit + 5
     assert type(room()) is not Room
+
+
+@pytest.mark.slow
+def test_a_starting_block_is_listened_for_every_few_seconds_and_the_login_node_read_no_more_often(site):
+    """At the product's own paces, a pass a second. The mailbox is on the exchange; the block's directory, and what an
+    ended one left, are read on the login node: at the pace the mailbox was read at before."""
+    now = [1_000.0]
+    site.mp.setattr(counterpart_pool, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    heard, looked = [], []
+
+    async def hear(app, box, *, job_id, keep, **kw):
+        heard.append(now[0])
+
+    async def look(app, jid):
+        looked.append(now[0])
+        raise node_job.NoAnswer("the login node is slow")
+    site.mp.setattr(node_job, "hear", hear)
+    site.mp.setattr(node_job, "look", look)
+
+    def pace(s: int) -> tuple[list[float], list[float]]:
+        """The seconds between two reads of the mailbox, and between two of the login node, over `s` seconds."""
+        heard.clear()
+        looked.clear()
+        for _ in range(s):
+            now[0] += 1
+            site.w.clock.advance(1)
+            site.tick()
+        return [[b - a for a, b in itertools.pairwise(at)] for at in (heard, looked)]
+
+    site.open({"max_blocks": 1})
+    site.rows(1)
+    site.until(site.queued, "a block submitted")
+    native = site.queued()[0]
+    for name, s in PACES.items():
+        site.mp.setattr(counterpart_pool, name, s)
+
+    mailbox, login_node = pace(30)                                   # in the queue
+    assert len(mailbox) >= 8 and max(mailbox) <= 3 and not looked
+    site.w.clock.advance(counterpart_pool.QUEUED_LONG_S)
+    pace(5)
+    mailbox, login_node = pace(65)                                   # in the queue for long
+    assert mailbox and min(mailbox) >= counterpart_pool.HEAR_SLOWLY_S == 30 and not looked
+    site.sched.set(native, state="RUNNING", start_time=site.w.clock.t, elapsed=1)
+    site.meter()
+    site.w.clock.advance(counterpart_pool.QUIET_START_S)
+    pace(5)
+    mailbox, login_node = pace(35)                                   # it runs, and has not said so for a minute
+    assert max(mailbox) <= 3 and login_node and min(login_node) >= counterpart_pool.LOOK_EVERY_S == 10
+    site.end(native, "FAILED")
+    site.meter()
+    pace(5)
+    mailbox, login_node = pace(35)                                   # it ended: what it left says what it came to
+    assert len(site.blocks("failed")) == 1 and login_node and min(login_node) >= 10 <= min(mailbox)
 
 
 def test_the_smallest_walltime_leaves_time_for_a_block_to_start(site):
