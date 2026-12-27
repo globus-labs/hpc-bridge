@@ -86,6 +86,10 @@ installed plugin only when that version changes); git tags mark releases.
 
 ### For people who work on hpc-bridge
 
+- **`python -m agentic view`** writes the stored runs as one web page, or serves it on 127.0.0.1: a table of the runs with
+  filters, what the live tier last proved of each facility, and for each run a timeline of what it used beside its story,
+  with the failed checks first and each at its step. It reads the bundles and the `facility-status` branch, starts
+  nothing, and is no part of the installed plugin.
 - **Two test runs at once never share a state dir**, even when the shell sets `HPC_BRIDGE_STATE_DIR`: each run makes its own
   inside it. The harness tests that start a stand-in endpoint manager give it a name of its own in every run, so another copy
   of the suite no longer finds it.
