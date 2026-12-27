@@ -73,7 +73,7 @@ import contextvars
 import re
 import time
 import uuid
-from collections.abc import Iterable, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -83,6 +83,7 @@ from .context import AppCtx, facility_caps, facility_key, facility_meta, facilit
 from .facility.base import UepContract, meta_of, uep_of
 from .ledger import JOB_LIVE, Ledger
 from .models import validate_node_proxy
+from .sched_channel import detached_context
 from .sizing import pool_mb
 
 # The footprint rule's floors: the memory a node of the allocation holds, in the scheduler's MB (what --mem asks and
@@ -507,27 +508,28 @@ async def _no_consent(app: AppCtx) -> Ready:
 # steward, as for any other reason — and then tried again: a mailbox made closes the breaker, one more failure opens it
 # for another cool-down (while the exchange stays down, one placement in each tries it). Only the exchange's own
 # failure counts (`_new_mailbox`): its call raised, or timed out with its whole CALL_TIMEOUT_S — never a call cut short
-# by the placement's own budget (a slow credential write before it, review round 1), nor a placement that answers
-# before it (`small`, `consent`, `installing`, …). "In a row": a failure more than BREAKER_QUIET_S after the one before
-# counts afresh, so blips days apart never add up (and one right after a cool-down is still in a row).
+# by the placement's own budget (a slow install or token refresh before it), nor a placement that answers before it
+# (`small`, `consent`, `installing`, …). "In a row": a failure more than BREAKER_QUIET_S after the one before counts
+# afresh, so blips days apart never add up (and one right after a cool-down is still in a row).
 
 def _breaker_open(app: AppCtx) -> bool:
     return _now() < local(app).exchange_skip_until
 
 
-async def _new_mailbox(app: AppCtx, kind: str, wait_s: float) -> str:
+async def _new_mailbox(app: AppCtx, kind: str, wait_s: float, *, beside: Awaitable[None] | None = None) -> str:
     """The record's mailbox on the exchange (a UUID: it goes into job.sh), within `wait_s` — CALL_TIMEOUT_S, or less
     when that is all the placement has left — kept on the breaker: a mailbox made closes it; the exchange's own failure
-    counts toward opening it. Raises as the call did."""
+    counts toward opening it. Raises as the call did. `beside`: the placement's step that runs at the same time and
+    comes first in what is said of it: a failure here is counted, and raised, only once that step went well; if it did
+    not, its own failure is raised."""
     loc = local(app)
     try:
         box = str(uuid.UUID(str(await asyncio.wait_for(_maybe(exchange.exchange_of(app).new_mailbox(kind)), wait_s))))
-    except TimeoutError:
-        if wait_s >= CALL_TIMEOUT_S:   # it had its whole call: the exchange did not answer
+    except Exception as exc:
+        if beside is not None:
+            await beside
+        if not isinstance(exc, TimeoutError) or wait_s >= CALL_TIMEOUT_S:   # (it had its whole call, and no answer)
             _breaker_failed(loc)
-        raise
-    except Exception:
-        _breaker_failed(loc)
         raise
     loc.exchange_failures, loc.exchange_skip_until = 0, 0.0   # closed: count and cool-down (review round 2)
     return box
@@ -588,11 +590,40 @@ async def _place(app: AppCtx, kind: str, *, walltime_s: float, footprint_ok: boo
     step[0] = "installing"
     if (why := await _install(app, deadline)) is not None:
         return Placement(None, why)
+    if tok is None:
+        step[0] = "mailbox"
+        return Placement(await _new_mailbox(app, kind, min(CALL_TIMEOUT_S, left())), None, may_host)
+    return Placement(await _credential_and_mailbox(app, kind, tok, left, step), None, may_host)
+
+
+async def _credential_and_mailbox(app: AppCtx, kind: str, tok: str, left: Callable[[], float],
+                                  step: list[str]) -> str:
+    """The credential written (by EVERY placement: see `_credential`) and the record's mailbox made, side by side:
+    neither needs the other, and each is a round trip of a second or more. The mailbox, once both are done.
+
+    What fails is said, and counted, as if the mailbox came second: until the credential is written the step is
+    `install_failed`, whatever becomes of the mailbox, and the exchange's breaker counts nothing. A placement that
+    fails, runs out of time or is stopped leaves no mailbox: the call that makes it is a task of the server's own, which
+    goes on to its answer, and one that it made is then ended (`_end_unused`)."""
     step[0] = "install_failed"
-    if tok is not None:   # written by EVERY placement: see `_credential`
-        await _credential(app, tok, wait_s=left())
-    step[0] = "mailbox"
-    return Placement(await _new_mailbox(app, kind, min(CALL_TIMEOUT_S, left())), None, may_host)
+    writing = app.reconciler.start("write of the nodes' credential", _credential(app, tok, wait_s=left()), awaited=True)
+    making = app.reconciler.start("record's mailbox", _new_mailbox(app, kind, min(CALL_TIMEOUT_S, left()),
+                                                                   beside=writing),
+                                  context=detached_context(), awaited=True)
+    try:
+        await writing
+        step[0] = "mailbox"
+        return await asyncio.shield(making)
+    except BaseException:
+        app.reconciler.start_or_none("end of an unused mailbox", _end_unused(app, making), context=detached_context())
+        raise
+
+
+async def _end_unused(app: AppCtx, making: asyncio.Task[str]) -> None:
+    """The mailbox `making` makes ended on the exchange, if it makes one: its placement is over."""
+    await asyncio.wait({making})
+    if not making.cancelled() and making.exception() is None:
+        await discard(app, Prepared(Placement(making.result())))
 
 
 async def _install(app: AppCtx, deadline: float) -> str | None:

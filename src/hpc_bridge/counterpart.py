@@ -89,7 +89,7 @@ from collections import deque
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Any, NamedTuple, Protocol
 
-T_PROC = time.time()     # the interpreter is up (a steward's `started` timings)
+T_PROC = time.time()     # the interpreter is up (the `timings` of a `started`)
 
 SOCK_READ_S = 60.0       # an exchange stream silent this long is dead (the hosted exchange pings every 15 s)
 
@@ -398,7 +398,8 @@ class Node:
                  deadline: float, native: str, scheduler: str = "pbs", lead: bool = False, host: str = "",
                  proxy: str | None = None, clock: Callable[[], float] = time.time, grace_s: float = GRACE_S,
                  mailbox: str | None = None, idle_s: float = 0.0, whole_node: bool = True,
-                 lead_only: bool = False, scratch: str | None = None, interface: str | None = None) -> None:
+                 lead_only: bool = False, scratch: str | None = None, interface: str | None = None,
+                 t0: float | None = None, t_proc: float = T_PROC) -> None:
         self.id = str(uuid.uuid4())
         self.mailbox = mailbox   # the swarm's own, on the exchange: its one "started" message goes there (`started`)
         self.swarm_id, self.job_id, self.node, self.dir = swarm_id, job_id, int(node), dir
@@ -414,6 +415,10 @@ class Node:
         self.last_heard = clock()
         self.began = self.last_heard   # when it came up, seconds into its job: the start hpc-bridge bills from until
         #                                it reads the scheduler's own (`started`)
+        # where its start-up time went, as a steward's says it: the job script's start (the head node's clock), this
+        # process up, academy imported, registered on the exchange, its agent running. None: not reached, or not told
+        self.timings: dict[str, float | None] = {"t0": t0, "t_proc": t_proc, "t_imported": None,
+                                                 "t_registered": None, "t_running": None}
         self.idle_s = float(idle_s)    # the lead stops once no command has run for this long (`_idle`); 0: never
         self._busy_at = self.began     # when a command was last seen running, or came
         self._looked = self.began      # when `_idle` last counted what the commands detached
@@ -457,9 +462,13 @@ class Node:
 
     def started(self) -> dict[str, Any]:
         """Its one message to the swarm's mailbox: who it is, so hpc-bridge renews its lease with no login shape. In
-        the shape of an earlier build's `started` event, so an earlier server's collector reads it too."""
+        the shape of an earlier build's `started` event, so an earlier server's collector reads it too; `timings` is
+        beside it, and an agent run again after a refused credential says those of its first run."""
+        if self.timings["t_running"] is None:
+            self.timings["t_running"] = self.clock()
         return {"kind": "started", "swarm": self.swarm_id, "job": self.job_id, "node": self.node, "host": self.host,
-                "counterpart": self.id, "lead": self.lead, "seq": 1, "began": self.began}
+                "counterpart": self.id, "lead": self.lead, "seq": 1, "began": self.began,
+                "timings": dict(self.timings)}
 
     def sample_event(self, body: Mapping[str, Any]) -> dict[str, Any] | None:
         """A `sample` of its node (the telemetry role: `NodeSampler.sample`'s numbers, only SAMPLE_FIELDS), in a
@@ -1104,11 +1113,12 @@ def parse_args(argv: list[str]) -> dict[str, Any]:
     p.add_argument("--no-whole-node", dest="whole_node", action="store_false")   # its job shares its nodes (a slice)
     p.add_argument("--lead-only", action="store_true")   # the job's one shell is the lead's (every node is told)
     p.add_argument("--scratch")   # the scratch root: a command's `result` may be there too, not under --dir only
+    p.add_argument("--t0", type=_lenient_time)   # the job script's start, for the timings (node_job.T0_MARK)
     a = p.parse_args(argv)
     return {"swarm_id": a.swarm, "job_id": a.job, "node": a.node, "dir": a.dir, "dead_man_s": a.dead_man_s,
             "deadline": a.deadline, "native": a.native, "scheduler": a.scheduler, "lead": a.lead,
             "mailbox": a.mailbox, "idle_s": a.idle_s, "whole_node": a.whole_node,
-            "lead_only": a.lead_only, "scratch": a.scratch}
+            "lead_only": a.lead_only, "scratch": a.scratch, "t0": a.t0}
 
 
 # ================================================================================================================
@@ -4097,6 +4107,7 @@ async def _swarm_main(cfg: dict[str, Any], node: Node, watch: CredentialWatch, n
     from academy.runtime import Runtime, RuntimeConfig
     from academy.serialize import SerializationStrategy
 
+    node.timings["t_imported"] = time.time()
     JSON = SerializationStrategy.JSON
     # an error end never closes its own mailbox (a clean one does): the same agent runs again in it
     config = RuntimeConfig(allowed_deserializers={JSON}, default_serializer=JSON, terminate_on_error=False)
@@ -4119,6 +4130,7 @@ async def _swarm_main(cfg: dict[str, Any], node: Node, watch: CredentialWatch, n
         try:
             if reg is None:
                 reg = await register(factory, cls, name, tries=REGISTER_TRIES, until=time.monotonic() + left())
+                node.timings["t_registered"] = time.time()
             uid = str(reg.agent_id.uid)
             _REFUSED.discard(uid)
             while True:

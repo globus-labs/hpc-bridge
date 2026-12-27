@@ -137,6 +137,26 @@ def _submits(w) -> list[list[str]]:
 
 # ---- the script ------------------------------------------------------------------------------------------------------
 
+@pytest.mark.parametrize("build", ["this one", "an earlier one"])
+async def test_its_programs_are_told_when_the_job_began_unless_they_are_an_earlier_builds(w, build):
+    """The node program is the facility home's: by the time a job starts, another hpc-bridge may have installed its own
+    build there. An earlier one refuses a flag it does not know, and the job would end at once."""
+    native, _box = await _submitted(w, spec=_spec(nodes=2), setup="sleep 1")
+    program = counterpart_dir(w) / "counterpart.py"
+    if build != "this one":
+        text = program.read_text()
+        assert text.count(node_job.T0_MARK) == 1
+        program.write_text(text.replace(node_job.T0_MARK, '"scratch": a.scratch'))
+    before = time.time()
+    nodes = w.exchange.start(w, hosts=HOSTS[:2], native=native)
+    if build != "this one":
+        assert not any("--t0" in arg for args in w.exchange.started for arg in args), w.exchange.started
+        assert [n.started()["timings"]["t0"] for n in nodes] == [None, None]
+        return
+    lead, other = (n.started()["timings"]["t0"] for n in nodes)
+    assert lead == other and before - 1 <= lead <= time.time() - 1   # from the script's first line: the setup is in it
+
+
 @pytest.mark.parametrize(("said", "args"), [(None, ["--no-whole-node"]), (False, ["--no-whole-node"]), (True, [])])
 @pytest.mark.parametrize("scheduler", ["pbs", "slurm"])
 def test_whether_a_job_has_its_nodes_to_itself_is_read_from_its_directives_unless_it_is_said(tmp_path, scheduler, said,
