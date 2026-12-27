@@ -1,9 +1,10 @@
 """What a run used on the cluster, over the run's time.
 
-It is read from hpc-bridge's own answers, call by call, and from nothing else: a block is queued from the call that asked
-for it, running from the first answer that says it is up, and stopped only once an answer says so. What no answer
-settled stays open: `draining` (a stop that was not confirmed) or still up when the run ended. No facility, cluster or
-scenario is named here.
+It is read from hpc-bridge's own answers, call by call: a block is queued from the call that asked for it, running from the
+first answer that says it is up, and stopped only once an answer says so. What no answer settled stays open: `draining`
+(a stop that was not confirmed) or still up when the run ended. An answer comes some seconds after the fact, so where the
+cluster's own log has the moment, the block's bar begins and ends there (`settle`); the log never settles whether a block
+was stopped. No facility, cluster or scenario is named here.
 
 Every kind of resource is a `Life`, a list of stretches in one of these states:
 
@@ -338,19 +339,28 @@ class Used:
             elif status == "draining" and life.end is None:
                 life.enter("draining", c.t_call, i, str(r.get("notice") or ""))
 
-    def settle(self, ended: dict[str, float]) -> None:
+    def settle(self, began: list[float], ended: dict[str, float]) -> None:
         """What only the whole run tells, once every call is read: a batch, its campaign and the block it ran on were up by
-        the start of its first task, and a block that another took the place of ended when the cluster's own log says so
-        (`ended`: a job's end)."""
+        the start of its first task, and a block that is over ran between the times the cluster's own log gives: `began`,
+        when a node's program started (it names no job, so it counts where one block alone was asked for by then), and
+        `ended`, when a job was cancelled."""
         for batch in [x for x in self.lives if x.kind == "batch"]:
             for row in (row for row in batch.rows.values() if row["t0"] is not None):
                 for x in self.lives:
                     if x is batch or (x.kind == "block" and x.facts.get("job") == row.get("job_id")) or (
                             x.kind == "campaign" and batch.ident in x.facts.get("batches", ())):
                         x.was_up(row["t0"])
-        for x in self.lives:
-            if x.kind == "block" and x.end == REPLACED and x.facts.get("job") in ended:
-                x.stretches[-1]["t1"], x.end = ended[x.facts["job"]], "ended"
+        bills = [x for x in self.lives if x.kind in ("block", "job", "campaign", "swarm") and x.stretches]
+        for t in began:
+            there = [x for x in bills if (x.stretches[0]["t0"] or 0.0) <= t and (x.end is None or t <= (x.stretches[-1]["t1"] or 0.0))]
+            if len(there) == 1 and there[0].kind == "block":
+                there[0].was_up(t)
+        for x in bills:
+            at = ended.get(str(x.facts.get("job"))) if x.kind == "block" and x.end else None
+            last = x.stretches[-1]
+            if at is not None and at >= (last["t0"] or 0.0) and (x.end == REPLACED or at < (last["t1"] or 0.0)):
+                last["t1"] = at
+                x.end = "ended" if x.end == REPLACED else x.end
 
     # ---- what it comes to ----------------------------------------------------------------------------------------------
 

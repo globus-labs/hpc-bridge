@@ -407,7 +407,7 @@ def _told(bundle: Path, rec: dict[str, Any]) -> dict[str, Any]:
     for i, c in enumerate(trace.calls):
         used.read(i, c)
     marks = _marks(bundle, session)
-    used.settle({m["job"]: m["t"] for m in reversed(marks) if m.get("job")})
+    used.settle([m["t"] for m in marks if not m.get("job")], {m["job"]: m["t"] for m in reversed(marks) if m.get("job")})
     compute = used.compute(_looked_after(rec))
     dialogue = _dialogue(rec, trace, seen)
     for x in dialogue:   # a prose reply has no time of its own: it came after what it answered

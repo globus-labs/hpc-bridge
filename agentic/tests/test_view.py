@@ -7,6 +7,7 @@ import re
 import shutil
 import subprocess
 import threading
+from datetime import UTC, datetime
 from http.client import HTTPConnection
 from pathlib import Path
 
@@ -123,6 +124,26 @@ def test_a_stop_that_nothing_confirmed_is_never_shown_as_stopped(tmp_path: Path,
     assert spans(block)[-1] == ("draining", 40, 50) and block["stretches"][-1]["open"] and block["end"] is None
     assert r["compute"] == {"state": state, "label": label}
     assert r["spend"]["at_most"] is (state == "draining")
+
+
+def test_a_blocks_bar_begins_and_ends_when_the_clusters_own_log_says(tmp_path: Path) -> None:
+    def log(b: Bundle) -> dict:
+        path = b.write()
+        ended = datetime.fromtimestamp(START + 60, UTC).strftime("%Y-%m-%dT%H:%M:%S")
+        (path / "endpoint-logs.txt").write_text(json.dumps({"node": 0, "host": "n1", "began": START + 22.5}) + "\n"
+                                                f"slurmstepd-n1: error: *** JOB 7 ON n1 CANCELLED AT {ended} ***\n")
+        return extract.run(path)
+
+    stopped = Bundle(tmp_path, "stopped")
+    block_up(stopped)
+    stopped.call("stop_endpoint", {"facility": "north"}, {"status": "down", "block_state": "cold"}, 58, 70)
+    [block] = tracks(log(stopped), "block")
+    assert spans(block) == [("queued", 10, 22.5), ("running", 22.5, 60)] and block["end"] == "stopped"
+    unsure = Bundle(tmp_path, "unsure", n=1)
+    block_up(unsure)
+    unsure.call("stop_endpoint", {"facility": "north"}, {"status": "draining", "block_state": "cold"}, 58, 70)
+    r = log(unsure)
+    assert r["compute"]["state"] == "draining" and tracks(r, "block")[0]["end"] is None   # the log does not settle a stop
 
 
 def test_a_block_nothing_stopped_is_left_up(tmp_path: Path) -> None:
@@ -383,6 +404,21 @@ def test_no_text_is_smaller_than_12px() -> None:
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="needs node to read the scripts")
+def test_no_script_hides_a_name_that_all_of_them_share() -> None:
+    """The four scripts are one scope: a local `place` once hid the function that says where a run was, and every row of
+    the table said a number instead."""
+    source = {n: (ASSETS / n).read_text() for n in render.SCRIPTS}
+    shared = {m for s in source.values() for m in re.findall(r"^(?:function|const|let) (\w+)", s, re.M)}
+    hidden = []
+    for name, s in source.items():
+        for line in re.sub(r"^(?:function|const|let) \w+", "", s, flags=re.M).splitlines():
+            made = " ".join(re.findall(r"\b(?:const|let) ([^;]*)", line))
+            given = " ".join(a or b for a, b in re.findall(r"\(([\w, \[\]{}]*)\) =>|\b(\w+) =>", line))
+            names = set(re.findall(r"(?:^|, )[\[{]?(\w+)[\]}]?(?= =|,|$)", made)) | set(re.findall(r"\w+", given))
+            hidden += [f"{name}: {x}" for x in names & shared]
+    assert not hidden
+
+
 def test_the_scripts_parse(tmp_path: Path) -> None:
     page = render.render(extract.payload(tmp_path, tmp_path))
     script = tmp_path / "page.js"

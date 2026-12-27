@@ -5,12 +5,13 @@ const LEVELS = {connects: "Connects", runs: "Runs a command", full: "Full set"};
 
 function proofCell(p) {
   if (!p) return el("td", {class: "nw"}, chip("none", "Not tried"));
+  const later = p.skipped && String(p.skipped.reason || "").replace(/^\w+: /, "");   // "runs: not configured": the column says the level
   const [kind, words] = p.result === "pass" ? ["ok", "Passed"] : p.result === "fail" ? ["failed", "Failed"] : ["none", String(p.result)];
   const cost = p.spend ? Number(p.spend.toPrecision(3)) + (p.unit ? " " + p.unit : "") : null;
   return el("td", {title: [p.reason, p.commit && "commit " + p.commit].filter(Boolean).join(" · ")}, chip(kind, words),
     el("span", {class: "sub nw"}, [p.at && ago(p.at), p.version, cost].filter(Boolean).join(" · ")),
-    p.release === "draining" ? el("span", {class: "sub nw"}, "its stop was not confirmed") : null,
-    p.skipped ? el("span", {class: "sub"}, "skipped " + (p.skipped.at ? ago(p.skipped.at) : "since") + (p.skipped.reason ? ": " + p.skipped.reason : "")) : null);
+    p.release === "draining" ? el("span", {class: "sub nw"}, icon("risk"), " its stop was not confirmed") : null,
+    p.skipped ? el("span", {class: "sub"}, "tried again " + (p.skipped.at ? ago(p.skipped.at) : "since") + ", and skipped" + (later ? ": " + later : "")) : null);
 }
 function matrix() {
   const all = DATA.facilities;
@@ -18,12 +19,14 @@ function matrix() {
   const levels = Object.keys(LEVELS).filter((l) => all.some((f) => Object.values(f.routes).some((r) => own(r, l) && r[l])));
   const routes = all.flatMap((f) => Object.entries(f.routes).map(([name, proofs]) => ({f, name, proofs})));
   const proofs = routes.flatMap((r) => levels.map((l) => r.proofs[l]).filter(Boolean));
-  const failed = proofs.filter((p) => p.result === "fail").length, newest = Math.max(0, ...proofs.map((p) => p.at || 0));
+  const failed = proofs.filter((p) => p.result === "fail").length, at = proofs.map((p) => p.at).filter(Boolean).sort();
+  const newest = at.length && ago(at[at.length - 1]), oldest = at.length && ago(at[0]), unsure = proofs.filter((p) => p.release === "draining").length;
   const top = levels[levels.length - 1];
   const reached = top ? routes.filter((r) => r.proofs[top] && r.proofs[top].result === "pass").length : 0;
   const line = [plural(all.length, "facility", "facilities"), top && reached + " of " + plural(routes.length, "route") + " passed “" + LEVELS[top].toLowerCase() + "”",
-    failed ? failed + " failed" : "none failed", newest && "last tried " + ago(newest)].filter(Boolean).join(" · ");
-  return el("details", {class: "matrix"}, el("summary", null, el("b", null, "Facilities, live "), el("span", {class: "muted"}, line)),
+    failed ? failed + " failed" : "none failed", newest && "last tried " + (newest === oldest ? newest : newest.replace(/ ago$/, "") + " to " + oldest)].filter(Boolean).join(" · ");
+  return el("details", {class: "matrix"}, el("summary", null, el("b", null, "Facilities, live "), el("span", {class: "muted"}, line),
+      unsure ? el("span", {class: "after"}, icon("risk"), " " + plural(unsure, "stop") + " not confirmed") : null),
     el("div", {class: "tablebox"}, el("table", {class: "t"},
       el("thead", null, el("tr", null, ["Facility", "Scheduler", "Route", ...levels.map((l) => LEVELS[l]), "What it needs"].map((h) => el("th", {scope: "col"}, h)))),
       el("tbody", null, routes.map((r, i) => el("tr", null,
@@ -60,27 +63,28 @@ function why(r) {
   const flagged = r.checks.filter((c) => c.tier === "flagged").length;
   return flagged ? flagged + " flagged" : null;
 }
+const MAY_BILL = new Set(["draining", "left"]);   // how a run's compute was left, where it may bill still
 const SHOWN_FIRST = ["FAILED", "SETUP FAILED", "INFRA", "RATE_LIMITED", "INTERRUPTED", "NOT RECORDED"];
-const COLUMNS = [["Run", "21%"], ["Verdict", "19%"], ["Where", "15%"], ["Operator", "14%"], ["Compute", "15%"], ["Spend", "11%", "r"], ["Took", "8%", "r"]];
+const COLUMNS = [["Run", "20%"], ["Verdict", "18%"], ["Where", "13%"], ["Operator", "17%"], ["Compute", "14%"], ["Spend", "10%", "r"], ["Took", "8%", "r"]];
 
 function ledger(rows) {
   const byVerdict = S.sort === "verdict";
-  const place = (r) => { const at = SHOWN_FIRST.indexOf(r.verdict); return at < 0 ? SHOWN_FIRST.length : at; };
-  const sorted = byVerdict ? [...rows].sort((a, b) => place(a) - place(b)) : rows;
+  const rank = (r) => { const at = SHOWN_FIRST.indexOf(r.verdict); return at < 0 ? SHOWN_FIRST.length : at; };
+  const sorted = byVerdict ? [...rows].sort((a, b) => rank(a) - rank(b)) : rows;
   const line = (text, cls) => el("span", {class: (cls ? cls + " " : "") + "clip", title: text}, text);
   const heading = ([name, width, cls]) => el("th", {scope: "col", class: cls, style: "width:" + width},
     name === "Verdict" ? el("button", {class: "sortable", type: "button", title: "Failures first, or the newest first", onclick: () => go({sort: byVerdict ? "" : "verdict"})},
       byVerdict ? "Verdict, failures first ▾" : "Verdict") : name + (name === "Run" && !byVerdict ? ", newest first" : ""));
   return el("div", {class: "tablebox"}, el("table", {class: "t runs"}, el("thead", null, el("tr", null, COLUMNS.map(heading))),
     el("tbody", null, sorted.map((r) => {
-      const [kind, words] = verdict(r.verdict), open = {run: r.id};
+      const [kind, words] = verdict(r.verdict), open = {run: r.id}, [used, left] = r.compute.label.split(" · "), [amount, unit] = spend(r);
       return el("tr", {class: "click", onclick: (e) => { if (!e.target.closest("a")) go(open); }},
         el("td", null, el("a", {class: "run clip", href: hash(open), title: r.what}, r.scenario), line(when(r.at), "sub")),
         el("td", null, chip(kind, words), why(r) ? line(why(r), "sub") : null),
         el("td", null, line(place(r)), line(r.route ? r.route + " route" : NONE, "sub")),
         el("td", null, line(r.operator), model(r) || r.persona ? line([model(r), r.persona].filter(Boolean).join(" · "), "sub") : null),
-        el("td", null, line(r.compute.label.split(" · ")[0]), r.compute.label.includes(" · ") ? line(r.compute.label.split(" · ")[1], "sub") : null),
-        el("td", {class: "r num"}, r.spend ? line(spent({...r.spend, unit: null})) : el("span", {class: "muted"}, "not stated"), r.spend && r.spend.unit ? line(r.spend.unit, "sub") : null),
+        el("td", null, line(used), left ? el("span", {class: "sub clip", title: left}, MAY_BILL.has(r.compute.state) ? [icon("risk"), " "] : null, left) : null),
+        el("td", {class: "r num"}, line(amount, unit ? null : "muted"), unit ? line(unit, "sub") : null),
         el("td", {class: "r num nw"}, r.wall == null ? NONE : span(r.wall)));
     }))), sorted.length ? null : el("p", {class: "empty muted"}, DATA.runs.length ? "No run matches these filters." : "No run is stored in " + DATA.runsDir + "."));
 }

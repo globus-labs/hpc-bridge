@@ -35,6 +35,7 @@ const VERDICTS = {"OK": ["ok", "Passed"], "FAILED": ["failed", "Failed"], "INFRA
   "RATE_LIMITED": ["risk", "Rate limited"], "INTERRUPTED": ["risk", "Interrupted"], "NOT RECORDED": ["none", "Not recorded"]};
 function verdict(v) { return own(VERDICTS, v) ? VERDICTS[v] : ["none", String(v)]; }
 const NONE = "—";
+function broken(s) { return String(s).replace(/\\n/g, "\n"); }   // a check quotes an answer with its line breaks written out
 function plural(n, one, many) { return n.toLocaleString() + " " + (n === 1 ? one : many || one + "s"); }
 function two(n) { return String(n).padStart(2, "0"); }
 /* A moment of the run: 1:07 is a minute and seven seconds after it began. */
@@ -46,7 +47,7 @@ function span(s) {
   if (s < 10) return (s < 0.05 ? "0" : s.toFixed(1)) + " s";
   if (s < 59.5) return Math.round(s) + " s";
   const m = Math.round(s / 60);
-  if (s < 600) return Math.floor(Math.round(s) / 60) + " min " + Math.round(s) % 60 + " s";
+  if (s < 600) return Math.floor(Math.round(s) / 60) + " min" + (Math.round(s) % 60 ? " " + Math.round(s) % 60 + " s" : "");
   return m < 60 ? m + " min" : Math.floor(m / 60) + " h " + m % 60 + " min";
 }
 function when(epoch) {
@@ -56,9 +57,10 @@ function ago(epoch) {
   const h = (Date.now() / 1000 - epoch) / 3600;
   return h < 1 ? "within the hour" : h < 48 ? Math.round(h) + " h ago" : Math.round(h / 24) + " days ago";
 }
-function spent(s) {
-  if (!s) return "not stated";
-  return (s.at_most ? "at most " : "") + (s.amount ? Number(s.amount.toPrecision(3)) : 0) + (s.unit ? " " + s.unit : "");
+/* What a run spent, as its answers state it: [amount, unit]. One that used no compute spent none, stated or not. */
+function spend(r) {
+  if (r.compute.state === "none" && !(r.spend && r.spend.amount)) return ["none", null];
+  return r.spend ? [(r.spend.at_most ? "at most " : "") + Number((r.spend.amount || 0).toPrecision(3)), r.spend.unit] : ["not stated", null];
 }
 function place(r) { return (r.target && r.facility && r.target.startsWith(r.facility) ? r.target : r.facility) || NONE; }   // "fake · site" says both
 function model(r) { return r.model && r.model !== r.operator ? r.model.split("/").pop() : null; }
@@ -135,7 +137,7 @@ function zoomed() {
 function facts(r) {
   const cells = [["Where", [place(r), r.route && r.route + " route"].filter(Boolean).join(", ")],
     ["Operator", [r.operator, model(r)].filter(Boolean).join(" · ")], ["Took", r.wall == null ? "not timed" : span(r.wall)],
-    ["Compute", r.compute.label], ["Spend", spent(r.spend)], ["Began", when(r.at)]];
+    ["Compute", MAY_BILL.has(r.compute.state) ? [icon("risk"), " " + r.compute.label] : r.compute.label], ["Spend", spend(r).filter(Boolean).join(" ")], ["Began", when(r.at)]];
   const passed = r.checks.filter((c) => c.tier === "passed").length;
   return el("dl", {class: "facts"}, cells.map(([k, v]) => el("div", null, el("dt", null, k), el("dd", null, v || NONE))),
     el("div", null, passed ? el("button", {class: "linkbtn", type: "button", onclick: () => OPEN_RUN.story.passed()}, plural(passed, "check") + " passed")
@@ -149,7 +151,7 @@ function failures(r) {
     chip(c.tier === "failed" ? "failed" : "risk", c.name));
   return el("div", {class: "verdicts"}, r.why ? [icon("risk"), el("span", {class: "why", title: r.why}, r.why)] : null,
     failed.length ? el("span", {class: "lab"}, plural(failed.length, "check") + " failed:") : null, failed.map(jump),
-    failed.length === 1 && !flagged.length ? el("span", {class: "why", title: failed[0].detail}, failed[0].detail) : null,
+    failed.length === 1 && !flagged.length ? el("span", {class: "why", title: failed[0].detail}, broken(failed[0].detail)) : null,
     flagged.length ? el("span", {class: "lab"}, plural(flagged.length, "check") + " flagged, not counted:") : null, flagged.map(jump));
 }
 

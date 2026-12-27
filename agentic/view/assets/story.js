@@ -2,12 +2,12 @@
    and what the checks made of it, each check at the step it is about. The failures are open; what passed is one line. */
 
 /* ---------- text a model wrote ---------- */
-/* **bold** and `code` in one line of it. */
+/* **bold** and `code` in one line of it. An empty pair of backquotes is no code: it does not open one either. */
 function inline(line) {
-  return line.split(/(\*\*[^*]+\*\*|`[^`]+`)/).map((s) => (s.length > 4 && s.startsWith("**") && s.endsWith("**") ? el("b", null, s.slice(2, -2))
+  return line.split(/(\*\*[^*]+\*\*|``|`[^`]+`)/).map((s) => (s.length > 4 && s.startsWith("**") && s.endsWith("**") ? el("b", null, s.slice(2, -2))
     : s.length > 2 && s.startsWith("`") && s.endsWith("`") ? el("code", null, s.slice(1, -1)) : s));
 }
-/* The little Markdown the agents write (headings, bold, code, tables) as elements; the rest as it stands. */
+/* The little Markdown the agents write (headings, lists, bold, code, tables) as elements; the rest as it stands. */
 function prose(text) {
   const out = [], lines = String(text).trim().split("\n"), cells = (l) => l.trim().replace(/^\||\|$/g, "").split("|").map((c) => c.trim());
   for (let i = 0; i < lines.length; i++) {
@@ -20,7 +20,8 @@ function prose(text) {
       continue;
     }
     const heading = lines[i].match(/^#{1,6}\s+(.*)/);
-    out.push(heading ? el("b", null, inline(heading[1])) : inline(lines[i]), "\n");
+    const code = /^(?: {4}|\t)\s*[^\s*-]/.test(lines[i]);   // a line set in by four is a command
+    out.push(heading ? el("b", null, inline(heading[1])) : code ? el("code", null, lines[i]) : inline(lines[i].replace(/^(\s*)[-*]\s+/, "$1• ")), "\n");
   }
   const box = el("div", {class: "prose"}, out);
   if (lines.length <= 14 && text.length < 1500) return box;
@@ -53,20 +54,20 @@ function callBody(c) {
 /* The questions of an AskUserQuestion call, each with what the user chose. */
 function questions(d, c) {
   const asked = d ? d.asked : (Array.isArray(c.input.questions) ? c.input.questions : []).map((q) => ({question: q && q.question, options: [], answer: null}));
-  return el("dl", {class: "qa"}, asked.map((q) => [el("dt", null, q.question || "(no question)"), q.options.length ? el("div", {class: "options"}, "Offered: " + q.options.join(" · ")) : null,
+  return el("dl", {class: "qa"}, asked.map((q) => [el("dt", null, inline(q.question || "(no question)")), q.options.length ? el("div", {class: "options"}, "Offered: " + q.options.join(" · ")) : null,
     el("dd", null, q.answer ? [el("span", {class: "said-by"}, "User: "), Array.isArray(q.answer) ? q.answer.join(", ") : String(q.answer)] : el("span", {class: "muted"}, "No answer was given"))]));
 }
 function callout(g, first) {
   const kind = g.tier === "failed" ? "failed" : g.tier === "flagged" ? "risk" : "none";
   if (!first) return el("p", {class: "meta"}, icon(kind), " " + g.name + " names this call too");
-  return el("div", {class: "callout " + g.tier}, icon(kind), el("div", null, el("b", null, g.name), g.tier === "flagged" ? el("span", {class: "muted"}, " (flagged, not counted in the verdict)") : null, el("p", null, g.detail)));
+  return el("div", {class: "callout " + g.tier}, icon(kind), el("div", null, el("b", null, g.name), g.tier === "flagged" ? el("span", {class: "muted"}, " (flagged, not counted in the verdict)") : null, el("p", {class: "detail"}, broken(g.detail))));
 }
 
 /* ---------- the story ---------- */
 function story(r) {
   const steps = [];   // {id, t0, t1, node}, and `near`: its time, or that of the step before one that has none
   const bad = r.checks.filter((g) => g.tier === "failed" || g.tier === "flagged");
-  const list = el("ol", {class: "steps"}), parts = [];   // the headings of a chain's phases: {t0, t1, node}
+  const list = el("ol", {class: "steps"}), parts = [];   // the headings of a chain's phases, each with the steps under it
 
   function step(id, t0, t1, head, body, dialogueNote) {
     const time = t0 == null ? null : [clock(t0), t1 != null && t1 - t0 >= 0.95 ? el("span", null, span(t1 - t0)) : null];
@@ -74,13 +75,14 @@ function story(r) {
       el("div", {class: "when"}, time), el("div", null, el("div", {class: "head"}, el("button", {class: "pick", type: "button", onclick: () => pick(id, "story")}, head[0]), head.slice(1), dialogueNote ? el("span", {class: "meta"}, dialogueNote) : null), body));
     const before = steps[steps.length - 1];
     steps.push({id, t0, t1: t1 == null ? t0 : t1, near: t0 == null && before ? before.near : t0, node});
+    if (parts.length && id !== "end") parts[parts.length - 1].steps.push(steps[steps.length - 1]);
     list.append(node);
   }
 
   const cfg = [["Goal of the simulated user", r.goal], ["Persona", r.persona], ["Tokens", r.tokens.input ? r.tokens.input.toLocaleString() + " in, " + r.tokens.output.toLocaleString() + " out" : null], ["Commit", r.commit],
     ["Scheduler", r.scheduler], ["Model", r.model], ["Bundle", DATA.runsDir + "/" + r.id]].filter(([, v]) => v);
   step("p0", r.timed ? 0 : null, null, [r.phases.length > 1 ? "A run of " + r.phases.length + " phases" : "The task"], [r.phases.length > 1 || !r.prompt ? null : el("div", {class: "bubble"}, prose(r.prompt)),
-    el("details", {class: "raw"}, el("summary", null, "Run details"), el("div", {class: "box"}, el("dl", {class: "qa", style: "margin:0"}, cfg.map(([k, v]) => [el("dt", {class: "muted"}, k), el("div", null, v)]))))]);
+    el("details", {class: "raw"}, el("summary", null, "Run details"), el("div", {class: "box"}, el("dl", {class: "qa", style: "margin:0"}, cfg.map(([k, v]) => [el("dt", {class: "muted"}, k), el("div", null, inline(String(v)))]))))]);
 
   /* the cluster's own log lines go where their time puts them, among steps that have one */
   const marks = r.marks.map((m, i) => ({...m, id: "m" + i}));
@@ -89,8 +91,8 @@ function story(r) {
   const phaseUpTo = (k) => {
     while (phase < k && phase + 1 < r.phases.length) {
       const p = r.phases[++phase];
-      const next = r.phases[phase + 1], node = el("li", {class: "sep"}, "Phase " + (p.phase + 1) + (p.operator ? ": " + p.operator : ""));
-      parts.push({t0: p.t, t1: next ? next.t : r.wall, node});
+      const node = el("li", {class: "sep"}, "Phase " + (p.phase + 1) + (p.operator === "script" ? ", made by the test's script" : p.operator ? ", driven by " + p.operator : ""));
+      parts.push({steps: [], node});
       list.append(node);
       if (p.prompt) step("p" + (p.phase + 1), p.t, null, ["The task"], el("div", {class: "bubble"}, prose(p.prompt)));
     }
@@ -119,7 +121,7 @@ function story(r) {
 
   /* after the run: the checks about all of it, and those that passed */
   const loose = bad.filter((g) => !g.calls.length), skipped = r.checks.filter((g) => g.tier === "skipped"), passed = r.checks.filter((g) => g.tier === "passed");
-  const lines = (gs) => el("ul", {class: "passed"}, gs.map((g) => el("li", null, el("b", null, g.name), el("span", {class: "muted"}, " " + (g.detail === "ok" ? "" : g.detail)))));
+  const lines = (gs) => el("ul", {class: "passed"}, gs.map((g) => el("li", null, el("b", null, g.name), el("span", {class: "muted"}, " " + (g.detail === "ok" ? "" : broken(g.detail))))));
   const passedBox = passed.length ? el("details", {class: "raw", id: "passed"}, el("summary", null, plural(passed.length, "check") + " passed"), el("div", {class: "box", style: "max-height:none"}, lines(passed))) : null;
   const end = r.dialogue.filter((d) => d.kind === "conclude" && d.note);
   step("end", r.wall, null, ["After the run"], [end.map((d) => el("p", null, el("span", {class: "muted"}, "How the simulated user left it: "), d.note.replace(/^\((?:concluded: )?|\)$/g, ""))), r.unread ? el("p", null, r.unread) : null, loose.map((g) => callout(g, true)),
@@ -146,8 +148,8 @@ function story(r) {
       let shown = 0;
       const away = (from, to) => !!z && from != null && (to < z[0] || from > z[1]);
       for (const s of steps) { s.node.hidden = away(s.near, s.t1 == null ? s.near : s.t1); if (!s.node.hidden) shown++; }
-      for (const p of parts) p.node.hidden = away(p.t0, p.t1);
+      for (const p of parts) p.node.hidden = !!z && p.steps.every((s) => s.node.hidden);
       outside.hidden = !z || shown === steps.length;
-      outside.replaceChildren(shown + " of " + plural(steps.length, "step") + " are in the stretch of time the timeline shows. ", el("button", {class: "linkbtn", type: "button", onclick: () => zoom(null, null)}, "Show all"));
+      outside.replaceChildren(shown + " of " + plural(steps.length, "step") + (shown === 1 ? " is" : " are") + " in the stretch of time the timeline shows. ", el("button", {class: "linkbtn", type: "button", onclick: () => zoom(null, null)}, "Show all"));
     }};
 }

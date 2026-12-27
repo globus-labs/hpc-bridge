@@ -4,15 +4,17 @@
     python -m agentic view --out /tmp/view.html
     python agentic/tests/verify_view_visual.py /tmp/view.html --shots /tmp/shots
 
-It drives an installed Chrome (headless, over a pipe: no package, no port, no network) through the overview with the
-facilities open and four runs, each in two window sizes and both themes, and takes a picture of each. In each state:
+It drives an installed Chrome (headless, over a pipe: no package, no port, no network) through the overview and four runs,
+then through the same page used, each in two window sizes and both themes, and takes a picture of each. In each state:
 
   1. no text is smaller than 11.5px as drawn, and none of the story's own under 13px
   2. each of the timeline's drawings is at 1:1 with the window's pixels
-  3. nothing is wider than the window; no two labels or controls overlap; no label leaves its bar; cut text has its title
+  3. nothing is wider than the window; no two labels or controls overlap; no label leaves its bar, and none beside a bar
+     lies on another; cut text has its title
   4. text has WCAG AA contrast (4.5:1, large 3:1), and the timeline's marks 3:1
   5. in a 1280x800 window a run that used no compute gives its timeline 64px at most, and any other run its story 35%
   6. the page logs no error and asks the network for nothing
+  7. the page says what its data says: each run's scenario, verdict, place, route, operator, compute and spend
 
 It is not part of pytest: it needs a browser, and a page of real runs. Exit 0: every check held. 1: some did not. 2: it
 could not look (no browser, or the page has no run of a scenario it asks for).
@@ -126,6 +128,13 @@ AUDIT = r"""
     const r = t.getBoundingClientRect(), b = t.ownerSVGElement.querySelector('[data-spot="' + t.dataset.bar + '"]').getBoundingClientRect();
     if (r.right > b.right + 1 || r.left < b.left - 1 || r.top < b.top - 1 || r.bottom > b.bottom + 1) say("a label leaves its bar: " + short(t.textContent));
   }
+  for (const t of document.querySelectorAll("text[data-beside]")) {
+    const r = t.getBoundingClientRect();
+    for (const b of t.ownerSVGElement.querySelectorAll(".bar, .mark, .said, .trouble")) {
+      const q = b.getBoundingClientRect();
+      if (Math.min(r.right, q.right) - Math.max(r.left, q.left) > 0.5 && Math.min(r.bottom, q.bottom) - Math.max(r.top, q.top) > 4) say("a label lies on " + name(b) + ": " + short(t.textContent));
+    }
+  }
   for (const e of document.querySelectorAll("body *")) {
     if (!visible(e) || e.closest("svg, .sr") || !e.clientWidth) continue;
     const css = getComputedStyle(e);
@@ -141,6 +150,14 @@ AUDIT = r"""
     room.timeline = Math.round((banner || chart || {height: 0}).height); room.story = Math.round(100 * story.height / innerHeight);
     if (want.budget && want.flat && (!banner || banner.height > 64)) say("a run with no compute gives its timeline " + room.timeline + "px (64 at most)");
     if (want.budget && !want.flat && !want.side && story.height < 0.35 * innerHeight) say("the story has " + room.story + "% of the window (35 at least)");
+  }
+  /* 7: what the page says of each run, against the run */
+  const says = (id, text, words) => { for (const w of words) if (!text.includes(w)) say(id + " does not say " + JSON.stringify(w) + ": " + JSON.stringify(text.slice(0, 160))); };
+  if (want.run) says(want.name, document.querySelector(".top").textContent + document.querySelector(".facts").textContent, want.words);
+  else {
+    const rows = [...document.querySelectorAll("table.runs tbody tr")];
+    if (rows.length !== want.rows.length) say(rows.length + " rows for " + want.rows.length + " runs");
+    rows.forEach((e, i) => { if (want.rows[i]) says("row " + (i + 1), e.textContent, want.rows[i]); });
   }
   return {bad, texts, labels: document.querySelectorAll(".plot text").length, bars: document.querySelectorAll(".plot .bar").length, room};
 })
@@ -246,9 +263,21 @@ class Chrome:
         shutil.rmtree(self.profile, ignore_errors=True)
 
 
+def words(r: dict[str, Any]) -> list[str]:
+    """What the page must say of a run wherever it names it, in the table and on the run's own page."""
+    spend, none = r["spend"], r["compute"]["state"] == "none"
+    amount = "none" if none else "not stated"
+    if spend and (spend["amount"] or not none):
+        amount = f"{float('%.3g' % (spend['amount'] or 0)):.10f}".rstrip("0").rstrip(".")   # three figures, as the page rounds
+    said = [r["scenario"], {"OK": "Passed", "FAILED": "Failed"}.get(r["verdict"]), r["facility"], r["route"] and f"{r['route']} route", r["operator"],
+            *r["compute"]["label"].split(" · "), amount, "at most" if spend and spend["at_most"] else None]
+    return [w for w in said if w]
+
+
 def states(data: dict[str, Any]) -> list[dict[str, Any]]:
-    """The five states every change is judged on, then the same page used: a pane beside the other, waits folded, a zoom,
-    a failure picked, the timeline of a run with no compute shown. A scenario's run is its newest that failed, else its newest."""
+    """The five states every change is judged on, then the same page used: the facilities folded, a pane beside the other,
+    waits folded, a zoom, a failure picked, the timeline of a run with no compute shown, and where the page has one, a run
+    whose compute was left up and one whose stop was not confirmed. A scenario's run is its newest that failed, else its newest."""
     def of(scenario: str) -> dict[str, Any]:
         runs = [r for r in data["runs"] if r["scenario"] == scenario and r["timed"]]
         if not runs:
@@ -258,13 +287,16 @@ def states(data: dict[str, Any]) -> list[dict[str, Any]]:
     def run(name: str, scenario: str, extra: str = "", **more: Any) -> dict[str, Any]:
         r = of(scenario)
         flat = r["compute"]["state"] == "none" and "tl=1" not in extra
-        return {"name": name, "hash": f"#run={r['id']}{extra}", "run": True, "flat": flat, "timeline": not flat, "side": "side=1" in extra, **more}
+        return {"name": name, "hash": f"#run={r['id']}{extra}", "run": True, "flat": flat, "timeline": not flat, "side": "side=1" in extra, "words": words(r), **more}
 
     failed = of("partition_choice")
     step = next((f"c{c['calls'][0]}" for c in failed["checks"] if c["tier"] == "failed" and c["calls"]), "end")
     wall = of("stop_while_running")["wall"]
-    return [{"name": "overview", "hash": "", "before": "document.querySelector('.matrix').open = true", "run": False, "main": True},
-            *[run(s, s, main=True) for s in RUNS],
+    left = {state: next((r for r in data["runs"] if r["timed"] and r["compute"]["state"] == state), None) for state in ("left", "draining")}
+    rows = [words(r) + [c["name"] for c in r["checks"] if c["tier"] == "failed"][:1] for r in data["runs"]]
+    return [{"name": "overview", "hash": "", "before": "document.querySelector('.matrix').open = true", "run": False, "rows": rows},
+            *[run(s, s) for s in RUNS], {"name": "used-ledger", "hash": "", "run": False, "rows": rows},
+            *[{"name": f"used-{state}", "hash": f"#run={r['id']}", "run": True, "flat": False, "timeline": True, "side": False, "words": words(r)} for state, r in left.items() if r],
             run("used-side-by-side", "partition_choice", f"&side=1&step={step}"), run("used-failure-picked", "partition_choice", f"&step={step}"),
             run("used-waits-folded", "stop_while_running", "&waits=1"), run("used-zoomed", "batch_sized_by_user", "&t0=60&t1=125"),
             run("used-zoomed-in-a-wait", "stop_while_running", f"&t0={wall * 0.3:.0f}&t1={wall * 0.5:.0f}&waits=1"),
@@ -295,7 +327,7 @@ def main() -> int:
         return 2
     for r in data["runs"] if a.every_run else ():
         flat = not r["timed"] or r["compute"]["state"] == "none"
-        todo.append((SIZES[0], "light", {"name": r["id"], "hash": f"#run={r['id']}", "run": True, "flat": flat, "timeline": not flat, "side": False, "no_picture": True}))
+        todo.append((SIZES[0], "light", {"name": r["id"], "hash": f"#run={r['id']}", "run": True, "flat": flat, "timeline": not flat, "side": False, "words": words(r), "no_picture": True}))
     if a.shots:
         a.shots.mkdir(parents=True, exist_ok=True)
     url = a.page.resolve().as_uri()
