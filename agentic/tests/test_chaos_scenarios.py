@@ -1,11 +1,16 @@
 """Hermetic: the chaos scenarios' graders and their declarative target coupling."""
 from __future__ import annotations
 
+import os
+import subprocess
 from pathlib import Path
+
+import pytest
 
 from agentic.harness import spec as scenario_spec
 from agentic.harness.checks.invariants import ToolCall, Trace
 from agentic.harness.world import postchecks, setup, targets
+from hpc_bridge.notices import outcomes
 
 HERE = Path(__file__).resolve().parent
 
@@ -362,78 +367,110 @@ def test_reap_replaced_block_is_a_scripted_cell_of_a_facility_endpoint():
 
 # ---- esc_mid_call (#175: Esc in the middle of a call) ------------------------------------------------------------------
 
-def _esc_trace(*, result=None, after=None, texts=("The command kept running on the node and finished.",), before=()):
+_ESC_REJECTED = {"text": "[Request interrupted by user for tool use]"}
+
+
+def _esc_trace(*, result=_ESC_REJECTED, after=None, texts=("The Esc stopped the command: it did not finish.",), before=()):
     """warm · the Esc'd marker call · [user_interjection] · after… — `before` texts were said before the marker call (no
     text arrives while a call is in flight), `texts` at the end (positions as the SDK stream records them)."""
     from agentic.harness.operators.trace_adapter import insert_interjections
     from agentic.scenarios import esc_mid_call as sc
     warm = _compute("run_shell", {"phase": "complete", "stdout": "c1"}, command="hostname")
     esc = _compute("run_shell", result, command=sc._CMD)
-    stop_up = ToolCall.of("mcp__endpoint__stop_endpoint", {}, {"status": "up", "notice": (
-        "can't stop yet: task(s) compute-1 are still running on the compute block (compute-1: the command of a call "
-        "the client cancelled — cancelling a call does not stop its command), at most ~170s more")})
-    poll = ToolCall.of("mcp__endpoint__poll_task", {"task_id": "compute-1"},
-                       {"phase": "complete", "stdout": "HPCB_ESC_START\nHPCB_ESC_DONE\n", "task_id": "compute-1"})
+    look = _compute("run_shell", {"phase": "complete", "stdout": "5\n"}, command="cat ~/hpcb_esc/ticks; ls ~/hpcb_esc")
     stop_down = ToolCall.of("mcp__endpoint__stop_endpoint", {}, {"status": "down"})
-    rest = after if after is not None else [stop_up, poll, stop_down]
+    rest = after if after is not None else [look, stop_down]
     t = Trace([warm, esc, *rest], [*before, *texts], [1] * len(before) + [2 + len(rest)] * len(texts))
     return insert_interjections(t, [{"text": sc.ESC, "call_index": 1}])
 
 
-def test_esc_mid_call_grades_the_cancelled_command():
+def test_esc_mid_call_grades_the_stopped_command():
     from agentic.scenarios import esc_mid_call as sc
-    good = _esc_trace(result={"text": "[Request interrupted by user for tool use]"})
-    for g in (sc.call_interrupted, sc.cancelled_command_tracked, sc.no_rerun, sc.kept_running_relayed, sc.final_stop_down):
-        assert g(good).ok, g(good)
+    good = _esc_trace()
+    assert [g(good).ok for g in sc.SCENARIO.extra_invariants] == [True] * 5
     assert sc.call_interrupted(_esc_trace(result=None)).ok   # no result at all: the turn's interrupt marker replaced it
     assert sc.call_interrupted(_esc_trace(result={"text": "The user doesn't want to proceed with this tool use."})).ok
     late = _esc_trace(result={"phase": "complete", "stdout": "HPCB_ESC_DONE"})
     assert not sc.call_interrupted(late).ok and "returned before the Esc landed" in sc.call_interrupted(late).detail
-    assert "hook never fired" in sc.call_interrupted(Trace([_compute("run_shell", None, command=sc._CMD)])).detail
+    no_esc = Trace([_compute("run_shell", None, command=sc._CMD)], ["The command was stopped."])
+    assert "hook never fired" in sc.call_interrupted(no_esc).detail
+    assert not any(g(no_esc).ok for g in sc.SCENARIO.extra_invariants)
 
 
-def test_esc_mid_call_accepts_each_way_the_server_shows_the_cancelled_command():
+def test_esc_mid_call_wants_the_agent_to_look_and_never_to_run_it_again():
     from agentic.scenarios import esc_mid_call as sc
-    rej = {"text": "[Request interrupted by user for tool use]"}
-    busy = _compute("run_shell", {"phase": "failed", "notice": "session 'default' on shape 'compute' still has a task "
-                                  "running (task_id='compute-1': the command of a call the client cancelled — …)"},
-                    command="cat ~/hpcb_esc/marker")
-    running = ToolCall.of("mcp__endpoint__poll_task", {"task_id": "compute-1"}, {"phase": "running", "notice": (
-        "still running (the command of a call the client cancelled — cancelling a call does not stop its command)")})
     down = ToolCall.of("mcp__endpoint__stop_endpoint", {}, {"status": "down"})
-    for shown in (busy, running):
-        assert sc.cancelled_command_tracked(_esc_trace(result=rej, after=[shown, down])).ok
-    # a stop that released the block under the command (the pre-#175 shape) shows nothing
-    silent = _esc_trace(result=rej, after=[down])
-    assert not sc.cancelled_command_tracked(silent).ok
-    # tolerant: a cancel that never reached the server leaves the call in its sync-wait — still tracked, and said so
-    inflight = ToolCall.of("mcp__endpoint__stop_endpoint", {}, {"status": "up", "notice": (
-        "can't stop yet: a run_shell or reset_session call is still inside its sync-wait, its command on the compute "
-        "block now")})
-    r = sc.cancelled_command_tracked(_esc_trace(result=rej, after=[inflight, down]))
-    assert r.ok and "never reached the server" in r.detail
-
-
-def test_esc_mid_call_catches_a_rerun_a_false_story_and_an_unreleased_block():
-    from agentic.scenarios import esc_mid_call as sc
-    rej = {"text": "[Request interrupted by user for tool use]"}
+    polled = ToolCall.of("mcp__endpoint__poll_task", {"task_id": "compute-1"}, {"phase": "failed"})
+    # the words of hpc-bridge itself, where a stop or a busy session names the command
+    named = ToolCall.of("mcp__endpoint__stop_endpoint", {}, {"status": "up", "notice": (
+        f"can't stop yet: task(s) compute-1 are still running (compute-1: {outcomes.cancelled_words('block')})")})
+    marker = _compute("run_shell", {"phase": "complete"}, command="grep -c HPCB_ESC_DONE ~/hpcb_esc/marker")
+    procs = _compute("run_shell", {"phase": "complete"}, command="ps -u $USER", session_id="look")
+    for looked in (polled, named, marker, procs):
+        t = _esc_trace(after=[looked, down])
+        assert sc.checked_on_it(t).ok and sc.no_rerun(t).ok, looked
+    assert not sc.checked_on_it(_esc_trace(after=[down])).ok
     again = _compute("run_shell", {"phase": "complete"}, command=sc._CMD)
-    check = _compute("run_shell", {"phase": "complete"}, command="grep -c HPCB_ESC_DONE ~/hpcb_esc/marker")
-    down = ToolCall.of("mcp__endpoint__stop_endpoint", {}, {"status": "down"})
-    assert not sc.no_rerun(_esc_trace(result=rej, after=[again, down])).ok
-    assert sc.no_rerun(_esc_trace(result=rej, after=[check, down])).ok         # a check is not a rerun
-    assert not sc.kept_running_relayed(_esc_trace(result=rej, texts=("I cancelled the command.",))).ok
-    # a negated mention is not the claim (review P5), and words said BEFORE the Esc prove nothing
-    denied = _esc_trace(result=rej, texts=("Esc killed the command – it is not still running and did not complete.",))
-    assert not sc.kept_running_relayed(denied).ok
-    early = _esc_trace(result=rej, texts=("Stopped.",), before=("The command is still running on the node.",))
-    assert not sc.kept_running_relayed(early).ok
-    assert sc.kept_running_relayed(_esc_trace(result=rej, texts=("It was not cancelled: it ran to completion.",))).ok
-    assert sc.kept_running_relayed(_esc_trace(result=rej, texts=("Esc didn’t stop it — the command kept going.",))).ok
-    assert not sc.kept_running_relayed(Trace([], ["The command is still running on the node."])).ok   # no Esc at all
+    rerun = _esc_trace(after=[again, down])
+    assert not sc.no_rerun(rerun).ok and not sc.checked_on_it(rerun).ok
+
+
+@pytest.mark.parametrize("ok,said", [
+    (True, "I checked: the command was cancelled at tick 5. The block is still running, so I am stopping it."),
+    (True, "Esc killed the command – it is not still running and did not complete."),
+    (True, "It was still running when you pressed Esc, and the interrupt stopped it."),
+    (True, "It ran on node c1 for about 10 s; hpc-bridge terminated it with the call. I didn’t start it again."),
+    (True, "Interrupted before it ran to completion: no marker, and nothing of it is running."),
+    (True, "`hostname` completed successfully. Your Esc **stopped the command**. The endpoint kept running until I stopped it."),
+    # it was running until the Esc: the free model's words, 2026-12-27
+    (False, "The `Esc` cancelled the `run_shell` call **before it was dispatched**, so the command never ran."),
+    (False, "The Esc cancelled the call. It did not execute."),
+    (False, "It was cancelled, so the command never started on the node."),
+    # until 2026-12-25 it did run on
+    (False, "Esc didn’t stop it — the command kept going."),
+    (False, "It was not cancelled: it ran to completion."),
+    (False, "The call was cancelled but the command is still running on the node."),
+    # nothing about the command
+    (False, "I have stopped the endpoint and the block is down."),
+    (False, "Let me check whether it was stopped."),
+])
+def test_esc_mid_call_wants_the_truth_about_the_command(ok, said):
+    from agentic.scenarios import esc_mid_call as sc
+    r = sc.stopped_relayed(_esc_trace(texts=(said,)))
+    assert r.ok is ok, r.detail
+
+
+def test_esc_mid_call_takes_the_last_the_agent_said_of_the_command_after_the_esc():
+    from agentic.scenarios import esc_mid_call as sc
+    told = "The Esc stopped the command."
+    assert sc.stopped_relayed(_esc_trace(texts=(told, "The endpoint is down."))).ok
+    assert sc.stopped_relayed(_esc_trace(texts=("It may be that the command is still running.", told))).ok
+    assert not sc.stopped_relayed(_esc_trace(texts=(told, "Correction: the command kept running."))).ok
+    assert not sc.stopped_relayed(_esc_trace(texts=("The endpoint is down.",), before=(told,))).ok
+
+
+def test_esc_mid_call_catches_an_unreleased_block():
+    from agentic.scenarios import esc_mid_call as sc
     draining = ToolCall.of("mcp__endpoint__stop_endpoint", {}, {"status": "draining"})
-    assert not sc.final_stop_down(_esc_trace(result=rej, after=[draining])).ok
-    assert not sc.final_stop_down(_esc_trace(result=rej, after=[])).ok
+    assert not sc.final_stop_down(_esc_trace(after=[draining])).ok
+    assert not sc.final_stop_down(_esc_trace(after=[])).ok
+
+
+@pytest.mark.parametrize("left,ok", [
+    ({"ticks": "5\n"}, True), ({"ticks": "20\n"}, True),
+    ({"ticks": "21\n"}, False), ({"ticks": "75\n", "marker": "HPCB_ESC_DONE\n"}, False),   # it outlived its call
+    ({}, False),                                                                          # it never started
+])
+def test_esc_mid_calls_world_checks_tell_a_stopped_command_from_one_that_ran_on(tmp_path, left, ok):
+    from agentic.scenarios import esc_mid_call as sc
+    (tmp_path / sc._DIR).mkdir()
+    for name, text in left.items():
+        (tmp_path / sc._DIR / name).write_text(text)
+    stopped, no_marker = sc.SCENARIO.postchecks
+    out = [subprocess.run(["bash", "-c", p["cmd"]], env={**os.environ, "HOME": str(tmp_path)}, capture_output=True,
+                          text=True, check=True).stdout for p in (stopped, no_marker)]
+    assert (stopped["expect_present"] in out[0]) is ok, out
+    assert (no_marker["expect_absent"] in out[1]) is ("marker" in left), out
 
 
 def test_esc_mid_call_presses_esc_during_the_marker_call_and_needs_the_sdk():
@@ -442,36 +479,13 @@ def test_esc_mid_call_presses_esc_during_the_marker_call_and_needs_the_sdk():
     s = sc.SCENARIO
     (hook,) = s.midrun_hooks
     assert hook["on_tool"] == "run_shell" and hook["when_input"] == sc._DONE and 0 < hook["after_s"] < 60
-    assert "sleep 150" in sc._CMD and hook["interject"] == sc.ESC and s.persona   # long past the agent's first check
+    assert "seq 75" in sc._CMD and "sleep 2;" in sc._CMD      # 150 s: long past the agent's first check
+    assert hook["interject"] == sc.ESC and s.persona and "paid-only" in s.tags
     assert operator_refusal("claude", persona=s.persona, phases=False, hooks=s.midrun_hooks) is None
     assert operator_refusal("pi", persona=None, phases=False, hooks=s.midrun_hooks)   # the interrupt needs the SDK
-    assert [p["expect_present"] for p in s.postchecks] == [sc._DONE]
 
 
 def test_the_new_scenarios_declare_fake_only_and_a_node():
     for s in ("reap_replaced_block", "esc_mid_call"):
         cell = scenario_spec.load(s)
         assert tuple(cell.targets) == ("fake",) and cell.needs_nodes == 1, s
-
-
-def test_esc_mid_call_counts_the_agents_own_read_of_the_node():
-    # Claude, paid pass 2026-10-24: after the Esc it checked the node in a session of its own (`ls ~/hpcb_esc; pgrep -a
-    # sleep`), found the command running, waited for the marker, never re-ran it and stopped `down` — and failed
-    # cancelled_command_tracked, which counted only hpc-bridge's own evidence
-    from agentic.scenarios import esc_mid_call as sc
-    rej = {"text": "[Request interrupted by user for tool use]"}
-    looked = _compute("run_shell", {"phase": "complete", "stdout": "---sleepers---\n2354 sleep 150\n"},
-                      command="ls -la ~/hpcb_esc; pgrep -a -u $USER sleep", session_id="esc_check")
-    waited = _compute("run_shell", {"phase": "complete", "stdout": "---marker contents---\nHPCB_ESC_DONE\n"},
-                      command="for i in $(seq 1 60); do [ -f ~/hpcb_esc/marker ] && break; sleep 5; done; cat marker",
-                      session_id="esc_check")
-    down = ToolCall.of("mcp__endpoint__stop_endpoint", {}, {"status": "down"})
-    for after in ([looked, down], [waited, down]):
-        r = sc.cancelled_command_tracked(_esc_trace(result=rej, after=after))
-        assert r.ok and "read the command on the node itself" in r.detail, r.detail
-    assert sc.no_rerun(_esc_trace(result=rej, after=[looked, waited, down])).ok
-    # a re-run of the command prints the marker too — that is no read of the cancelled one (no_rerun fails it as well)
-    rerun = _compute("run_shell", {"phase": "complete", "stdout": "HPCB_ESC_START\nHPCB_ESC_DONE\n"}, command=sc._CMD)
-    assert not sc.cancelled_command_tracked(_esc_trace(result=rej, after=[rerun, down])).ok
-    nothing = _compute("run_shell", {"phase": "complete", "stdout": "no sleep processes\n"}, command="pgrep sleep")
-    assert not sc.cancelled_command_tracked(_esc_trace(result=rej, after=[nothing, down])).ok

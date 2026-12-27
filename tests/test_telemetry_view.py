@@ -26,12 +26,14 @@ import pytest
 
 from hpc_bridge import config, services, telemetry, telemetry_view
 from hpc_bridge.agents import IMPLICIT
+from hpc_bridge.catalog.bundled import BundledCatalog
 from hpc_bridge.ledger import Ledger, LedgerError, Owner
 from hpc_bridge.profile import Profile
 from hpc_bridge.server import AppCtx
 from tests.fakes import FakeFacility
 from tests.support.sessions import _facilities, _unbound_app
 from tests.swarm_world import FakeClock
+from tests.test_facility_cores import SEEDS
 
 HOUR = 3600.0
 T0 = 1_800_000_000.0
@@ -350,6 +352,38 @@ async def test_a_block_on_an_earlier_endpoint_of_its_facility_is_found_by_its_na
     assert (await _ask(s, id="block", facility=facility)).holders[0].scheduler_id == "3009"
 
 
+def _bound_by_the_personal_route(s) -> None:
+    """beta is the second of a facility's two routes, `crux` and `crux-personal`."""
+    entry = next(e for e in BundledCatalog(SEEDS).entries() if e.id == "crux")
+    s.bound["beta"].bound_entry = entry.route("personal")
+
+
+async def test_a_block_is_found_by_the_name_of_its_facilitys_other_route(s):
+    """Two routes lead into a facility, and the session is bound through one: its records of the other route's, a batch's
+    block among them, keep that one's name, and the bound route answers to both."""
+    _bound_by_the_personal_route(s)
+    assert s.bound["beta"].key == "crux-personal" and "crux" in s.bound["beta"].names
+    _sampled(s, _block(s, "crux", job="3001", endpoint="ep-facility"), [BUSY], kind="block")
+    _batch(s, "batch-0123456789ab", "crux", endpoint_id="ep-facility")
+    [h] = (await _ask(s, id="batch-0123456789ab")).holders
+    assert (h.facility, h.id) == ("crux", "block at crux"), h
+    for name in (h.id, "block at crux (3001)", "block at crux (blk-1)"):
+        [again] = (await _ask(s, id=name)).holders
+        assert again.scheduler_id == "3001", name
+
+    _sampled(s, _block(s, "crux-personal", "blk-2", job="3002"), [BUSY], kind="block")       # …and one of the bound route's
+    for name, job in (("block at crux", "3001"), ("block at crux-personal", "3002"), ("block at crux (3002)", "3002")):
+        assert [h.scheduler_id for h in (await _ask(s, id=name)).holders] == [job], name
+    assert (await _ask(s, id="block at crux (9999)")).reason == "unknown_id"
+
+
+async def test_the_other_routes_name_finds_the_bound_routes_block_where_it_has_none_of_its_own(s):
+    _bound_by_the_personal_route(s)
+    _sampled(s, _block(s, "crux-personal", job="3002"), [BUSY], kind="block")
+    for name in ("block at crux", "block at crux (3002)"):
+        assert [h.scheduler_id for h in (await _ask(s, id=name)).holders] == ["3002"], name
+
+
 async def test_block_with_none_up_shows_the_last_there_was_or_says_there_is_none(s):
     out = await _ask(s, id="block")
     assert out.phase == "empty" and "No compute block at 'beta' is up, or was in the last hour." in out.notice
@@ -490,6 +524,15 @@ async def test_a_job_cancelled_while_it_ran_held_its_nodes(s):
     s.led.update_job(JOB, state="cancelled", ended_at=T0 - 60, charged=0.5)
     [h] = (await _ask(s, id=JOB)).holders
     assert (h.outcome, h.nodes_held, h.nodes_requested) == ("cancelled", 2, None)
+
+
+@pytest.mark.parametrize("seen", ["run_started_at", "live_seen_at"])
+async def test_a_job_cancelled_just_after_it_started_held_its_nodes_though_it_billed_nothing(s, seen):
+    """The first is on its row until the accounting reads it ended, the other for good."""
+    _job(s, nodes=2)
+    s.led.update_job(JOB, state="cancelled", **{seen: T0 - 62}, ended_at=T0 - 60, charged=0.0)
+    [h] = (await _ask(s, id=JOB)).holders
+    assert (h.outcome, h.billed, h.nodes_held, h.nodes_requested) == ("cancelled", 0, 2, None), h
 
 
 async def test_a_block_that_never_came_up_held_no_node(s):

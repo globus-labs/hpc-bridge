@@ -261,11 +261,11 @@ def _postchecks(cell) -> list[str]:
 
 def test_esc_mid_call_counts_the_sessions_own_blocks(run):
     cell = _cell("esc_mid_call")
-    assert _postchecks(cell) == ["marker_written"]
+    assert _postchecks(cell) == ["stopped_with_its_call", "no_marker"]
     (one_block,) = cell.SCENARIO.world_checks
     run.session_block(1)
     assert _check(one_block, run).ok
-    run.session_block(2, "COMPLETED", 210, 220, 240)                # a relaunch under the cancelled command
+    run.session_block(2, "COMPLETED", 210, 220, 240)                # a second block, for no reason
     assert not _check(one_block, run).ok
 
 

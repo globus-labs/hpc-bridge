@@ -285,7 +285,7 @@ class _Look:
             self._at(ident, at)
             if one:
                 return self._block_of(ident, at, which.removesuffix(")"))
-            return self._compute_block(None, self._key(at))
+            return self._block_at(at)
         if kind == "job":
             return self._job(ident)
         if kind == "swm":
@@ -375,16 +375,22 @@ class _Look:
         mine = self._compute_block(ctx.state.endpoint_id, ctx.key) if ctx is not None else here
         return mine if mine.only else here   # (none on its endpoint: one that an earlier endpoint of it left up)
 
-    def _key(self, name: str) -> str:
-        """The facility's name in the records."""
+    def _keys(self, name: str) -> tuple[str, ...]:
+        """The facility's names in the records: `name` as given, and the key of the bound facility that answers to it.
+        A facility with two routes has two, and a block keeps the name of the route it came up by."""
         ctx = self._bound(name)
-        return name if ctx is None else ctx.key
+        return (name,) if ctx is None or ctx.key == name else (name, ctx.key)
+
+    def _block_at(self, name: str) -> _Scope:
+        """The compute block of the facility `name`: of the first of its names in the records that has one."""
+        found = [self._compute_block(None, key) for key in self._keys(name)]
+        return next((scope for scope in found if scope.only), found[-1])
 
     def _block_of(self, ident: str, facility: str, which: str) -> _Scope:
         """The one block of the facility whose scheduler's id, or whose request, is `which`: up or not, and whenever."""
-        key = self._key(facility)
+        keys = self._keys(facility)
         blocks = [b for b in self.led.open_blocks(since=0.0)
-                  if b.get("facility") == key and which and which in (b.get("job"), b["request"])]
+                  if b.get("facility") in keys and which and which in (b.get("job"), b["request"])]
         if not blocks:
             self._unknown(ident)
         return self._blocks(blocks[-1:])
@@ -392,8 +398,7 @@ class _Look:
     def named(self, name: str) -> frozenset[_Key]:
         """The records that `name`, a block's in an answer, stands for when it is given as an id."""
         try:
-            scope = self._this_block(None) if name == "block" else self._compute_block(
-                None, self._key(name.removeprefix(_BLOCK_AT)))
+            scope = self._this_block(None) if name == "block" else self._block_at(name.removeprefix(_BLOCK_AT))
         except _Refused:   # no facility is the current one
             return frozenset()
         return scope.only or frozenset()
@@ -606,7 +611,7 @@ def _holds_none(hd: Mapping[str, Any]) -> bool:
         return bool(hd["phase"] == "queued")
     if hd["kind"] == "block":
         return bool(hd["sinceWhat"] == "submitted")   # (it never came up)
-    return hd["outcome"] in ("cancelled", "refused") and not hd["billed"]
+    return hd["outcome"] in ("cancelled", "refused") and not hd["billed"] and not hd["ran"]
 
 
 def _known(v: Any) -> str | None:
