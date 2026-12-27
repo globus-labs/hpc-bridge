@@ -9,6 +9,7 @@ COMMANDS = {   # command: its module, whose main(argv) returns the exit code, an
     "suite": ("agentic.cli.suite", "a matrix of scenarios, models and personas on the pool of test users"),
     "sweep": ("agentic.cli.sweep", "every scenario on every fake-cluster profile"),
     "regrade": ("agentic.harness.regrade", "grade stored runs again with today's checks"),
+    "view": ("agentic.cli.view", "stored runs and the facilities' state, as one web page"),
 }
 
 

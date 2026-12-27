@@ -28,6 +28,9 @@ agentic/
                            a dozen of them on two clusters, the check after a change
     host_cell.py         ← `run --target facility:<id>`: one scenario on a real facility, as a process of this machine
     facility_plan.py     ← what such a run may do, read from the maintainer's settings, and every reason to refuse it
+    view.py              ← `view`: the stored runs as one web page (see "Reading runs in a browser" below)
+  view/                  ← that page: `extract.py` reads the bundles, `tracks.py` what each run used and when, `render.py`
+                           joins the data and `assets/` into one HTML file
   sweep_endpoints.py     ← sweep the harness' Globus Compute residue: orphan managers in the fake login containers +
                            stale `hpc-bridge-fake-*` / `hpc-bridge-dev` endpoint records (dry-run by default; `--apply`)
   harness/               ← a Python package, like `agentic/` itself: run its modules from the checkout's root,
@@ -116,7 +119,7 @@ agentic/
       value_study.py     ← the value study's tasks, graders and metrics ("The value study" below)
       value_collect.py   ← what the value study samples from the host while a cell runs
   tests/                 ← hermetic tests of all of it: `python -m pytest agentic/tests -q -n auto`. `_support.py` holds what
-                           several test files share
+                           several test files share. `verify_view_visual.py` is not one of them: it needs a browser
   scenarios/             ← 142 scenarios, one file each, in a folder for each domain (test_sweep.py keeps this list equal to
                            the folders). A folder is for the reader: a scenario is run, and imported, by its name alone
     core/                ← 20: the path every user takes: connect, run, reuse, stop, tear down
@@ -207,6 +210,22 @@ python -m agentic suite --scenarios happy_path,gated_provision \
 ```
 Every run writes a provenance bundle to `agentic/runs/<runid>-<scenario>/` — start with its
 `transcript.md`. Env knobs per run: `HPCB_MODEL`, `HPCB_EFFORT`, `HPCB_PERSONA`, `HPCB_NO_SKILL`.
+
+**Reading runs in a browser.**
+```bash
+python -m agentic view --open                # the newest 100 runs, as one page: agentic/runs/view.html
+python -m agentic view 1800000000 --open     # one run: its id, the start of it, or a pattern ('*spend_refusal')
+python -m agentic view --serve               # on 127.0.0.1, read again at each load
+```
+The first view is a table of the runs, with a filter for each of facility, target, route, operator, model, scenario and
+verdict; what `live/` last proved of each facility is folded away above it. A run opens as a timeline (each login node,
+block, command, batch, job and swarm: waiting, running, or stopping with no word yet that it stopped) beside its story,
+which starts with the checks that failed and puts each at the step it names. Drag over the timeline to see a part of it.
+
+Everything on the page is read from the bundles, through the readers `regrade` uses, and from the `facility-status`
+branch as last fetched; what a bundle does not say, the page says is not recorded. It starts no run and asks nothing of a
+facility. The file loads nothing, so it can be moved, but it holds what the runs hold (account names, job ids, paths):
+keep it to yourself. After a change to the page, look at it with `python agentic/tests/verify_view_visual.py <page>`.
 
 **Who plays the simulated user.** A scenario with a persona has a second model answer the agent's questions.
 `HPCB_SIM_BACKEND` says which: `claude` (Haiku, on the subscription) or `alcf` (the `HPCB_ALCF_*` model, free). Unset, it

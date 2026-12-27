@@ -1,0 +1,96 @@
+/* overview.js: every run on the page as one table, with its filters, and the facilities' state above it. */
+
+/* ---------- the facilities ---------- */
+const LEVELS = {connects: "Connects", runs: "Runs a command", full: "Full set"};
+
+function proofCell(p) {
+  if (!p) return el("td", {class: "nw"}, chip("none", "Not tried"));
+  const [kind, words] = p.result === "pass" ? ["ok", "Passed"] : p.result === "fail" ? ["failed", "Failed"] : ["none", String(p.result)];
+  const cost = p.spend ? Number(p.spend.toPrecision(3)) + (p.unit ? " " + p.unit : "") : null;
+  return el("td", {title: [p.reason, p.commit && "commit " + p.commit].filter(Boolean).join(" · ")}, chip(kind, words),
+    el("span", {class: "sub nw"}, [p.at && ago(p.at), p.version, cost].filter(Boolean).join(" · ")),
+    p.release === "draining" ? el("span", {class: "sub nw"}, "its stop was not confirmed") : null,
+    p.skipped ? el("span", {class: "sub"}, "skipped " + (p.skipped.at ? ago(p.skipped.at) : "since") + (p.skipped.reason ? ": " + p.skipped.reason : "")) : null);
+}
+function matrix() {
+  const all = DATA.facilities;
+  if (!all.length) return el("p", {class: "meta"}, "Facilities: their state is not in this checkout. ", el("code", null, "git fetch origin facility-status"), " brings it.");
+  const levels = Object.keys(LEVELS).filter((l) => all.some((f) => Object.values(f.routes).some((r) => own(r, l) && r[l])));
+  const routes = all.flatMap((f) => Object.entries(f.routes).map(([name, proofs]) => ({f, name, proofs})));
+  const proofs = routes.flatMap((r) => levels.map((l) => r.proofs[l]).filter(Boolean));
+  const failed = proofs.filter((p) => p.result === "fail").length, newest = Math.max(0, ...proofs.map((p) => p.at || 0));
+  const top = levels[levels.length - 1];
+  const reached = top ? routes.filter((r) => r.proofs[top] && r.proofs[top].result === "pass").length : 0;
+  const line = [plural(all.length, "facility", "facilities"), top && reached + " of " + plural(routes.length, "route") + " passed “" + LEVELS[top].toLowerCase() + "”",
+    failed ? failed + " failed" : "none failed", newest && "last tried " + ago(newest)].filter(Boolean).join(" · ");
+  return el("details", {class: "matrix"}, el("summary", null, el("b", null, "Facilities, live "), el("span", {class: "muted"}, line)),
+    el("div", {class: "tablebox"}, el("table", {class: "t"},
+      el("thead", null, el("tr", null, ["Facility", "Scheduler", "Route", ...levels.map((l) => LEVELS[l]), "What it needs"].map((h) => el("th", {scope: "col"}, h)))),
+      el("tbody", null, routes.map((r, i) => el("tr", null,
+        el("td", {class: "nw"}, i && routes[i - 1].f === r.f ? el("span", {class: "sr"}, r.f.name) : el("b", null, r.f.name)), el("td", null, r.f.scheduler || NONE),
+        el("td", null, r.name), levels.map((l) => proofCell(r.proofs[l])), el("td", {class: "muted"}, r.f.needs[r.name] || NONE)))))),
+    el("p", {class: "note meta"}, "As live/ last left it, read from " + DATA.facilitySource + "."));
+}
+
+/* ---------- the runs ---------- */
+function facetOf(r, k) { return (k === "verdict" ? verdict(r.verdict)[1] : r[k]) || NONE; }
+function matching(but) { return DATA.runs.filter((r) => FACETS.every(([k]) => k === but || !S[k] || facetOf(r, k) === S[k])); }
+
+/* Each list counts the runs the other lists leave, so that a choice never leads to an empty table unseen. */
+function filters(shown) {
+  const lists = FACETS.map(([k, label]) => {
+    const n = new Map();
+    for (const r of matching(k)) n.set(facetOf(r, k), (n.get(facetOf(r, k)) || 0) + 1);
+    if (S[k] && !n.has(S[k])) n.set(S[k], 0);
+    const pickOne = el("select", {class: S[k] ? "on" : null, onchange: (e) => go({[k]: e.target.value})}, el("option", {value: ""}, "All"),
+      [...n].sort((a, b) => a[0].localeCompare(b[0])).map(([v, c]) => el("option", {value: v}, v + " (" + c + ")")));
+    pickOne.value = S[k];
+    return el("label", null, label, pickOne);
+  });
+  const none = FACETS.every(([k]) => !S[k]);
+  return el("div", {class: "filters", role: "group", "aria-label": "Filters"}, lists,
+    el("button", {class: "btn", type: "button", disabled: none, onclick: () => go(Object.fromEntries(FACETS.map(([k]) => [k, ""])))}, "Reset"),
+    el("span", {class: "count meta"}, shown.length === DATA.runs.length ? plural(shown.length, "run") : shown.length + " of " + plural(DATA.runs.length, "run")));
+}
+
+function why(r) {
+  const bad = r.checks.filter((c) => c.tier === "failed");
+  if (bad.length) return bad[0].name + (bad.length > 1 ? " and " + (bad.length - 1) + " more" : "");
+  if (r.why) return r.why;
+  const flagged = r.checks.filter((c) => c.tier === "flagged").length;
+  return flagged ? flagged + " flagged" : null;
+}
+const SHOWN_FIRST = ["FAILED", "SETUP FAILED", "INFRA", "RATE_LIMITED", "INTERRUPTED", "NOT RECORDED"];
+const COLUMNS = [["Run", "21%"], ["Verdict", "19%"], ["Where", "15%"], ["Operator", "14%"], ["Compute", "15%"], ["Spend", "11%", "r"], ["Took", "8%", "r"]];
+
+function ledger(rows) {
+  const byVerdict = S.sort === "verdict";
+  const place = (r) => { const at = SHOWN_FIRST.indexOf(r.verdict); return at < 0 ? SHOWN_FIRST.length : at; };
+  const sorted = byVerdict ? [...rows].sort((a, b) => place(a) - place(b)) : rows;
+  const line = (text, cls) => el("span", {class: (cls ? cls + " " : "") + "clip", title: text}, text);
+  const heading = ([name, width, cls]) => el("th", {scope: "col", class: cls, style: "width:" + width},
+    name === "Verdict" ? el("button", {class: "sortable", type: "button", title: "Failures first, or the newest first", onclick: () => go({sort: byVerdict ? "" : "verdict"})},
+      byVerdict ? "Verdict, failures first ▾" : "Verdict") : name + (name === "Run" && !byVerdict ? ", newest first" : ""));
+  return el("div", {class: "tablebox"}, el("table", {class: "t runs"}, el("thead", null, el("tr", null, COLUMNS.map(heading))),
+    el("tbody", null, sorted.map((r) => {
+      const [kind, words] = verdict(r.verdict), open = {run: r.id};
+      return el("tr", {class: "click", onclick: (e) => { if (!e.target.closest("a")) go(open); }},
+        el("td", null, el("a", {class: "run clip", href: hash(open), title: r.what}, r.scenario), line(when(r.at), "sub")),
+        el("td", null, chip(kind, words), why(r) ? line(why(r), "sub") : null),
+        el("td", null, line(place(r)), line(r.route ? r.route + " route" : NONE, "sub")),
+        el("td", null, line(r.operator), model(r) || r.persona ? line([model(r), r.persona].filter(Boolean).join(" · "), "sub") : null),
+        el("td", null, line(r.compute.label.split(" · ")[0]), r.compute.label.includes(" · ") ? line(r.compute.label.split(" · ")[1], "sub") : null),
+        el("td", {class: "r num"}, r.spend ? line(spent({...r.spend, unit: null})) : el("span", {class: "muted"}, "not stated"), r.spend && r.spend.unit ? line(r.spend.unit, "sub") : null),
+        el("td", {class: "r num nw"}, r.wall == null ? NONE : span(r.wall)));
+    }))), sorted.length ? null : el("p", {class: "empty muted"}, DATA.runs.length ? "No run matches these filters." : "No run is stored in " + DATA.runsDir + "."));
+}
+
+function overview() {
+  const shown = matching(null), count = (v) => DATA.runs.filter((r) => r.verdict === v).length;
+  const failed = count("FAILED"), passed = count("OK"), other = DATA.runs.length - failed - passed;
+  const which = DATA.asked ? plural(DATA.runs.length, "run") : DATA.stored > DATA.runs.length ? "The newest " + DATA.runs.length + " of " + plural(DATA.stored, "run") : plural(DATA.runs.length, "run");
+  return [el("header", {class: "top"}, el("h1", null, "hpc-bridge test runs"), el("span", {class: "meta"}, DATA.runsDir + " · read " + when(DATA.made) + (DATA.commit ? " at " + DATA.commit : "")),
+    el("div", {class: "right"}, themeButton())),
+  el("main", {class: "wrap"}, el("p", {class: "lead"}, which + ": " + [passed + " passed", failed + " failed", other ? other + " without a verdict" : null].filter(Boolean).join(", ") + "."),
+    matrix(), filters(shown), ledger(shown))];
+}

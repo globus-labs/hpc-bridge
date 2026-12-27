@@ -92,7 +92,7 @@ files = ["src/hpc_bridge", "live",   # live/: the live facility runner (a top-le
          "agentic/harness/world", "agentic/harness/operators", "agentic/harness/provenance.py", "agentic/harness/infra.py",
          "agentic/harness/output.py",
          "agentic/harness/spec.py", "agentic/harness/grading.py", "agentic/harness/run.py", "agentic/harness/regrade.py",
-         "agentic/cli", "agentic/scenarios", "agentic/__main__.py"]
+         "agentic/cli", "agentic/view", "agentic/scenarios", "agentic/__main__.py"]
 mypy_path = "src"
 explicit_package_bases = true      # agentic/scenarios/<folder>/ has no __init__.py (see agentic/scenarios/__init__.py)
 ignore_missing_imports = true      # mcp / globus_sdk / globus_compute_sdk stubs are partial
@@ -128,7 +128,7 @@ disallow_subclassing_any = true
 module = ["agentic.harness.world.*", "agentic.harness.operators.*", "agentic.harness.provenance", "agentic.harness.infra",
           "agentic.harness.output",
           "agentic.harness.spec", "agentic.harness.grading", "agentic.harness.run", "agentic.harness.regrade",
-          "agentic.cli.*", "agentic.__main__"]
+          "agentic.cli.*", "agentic.view.*", "agentic.__main__"]
 disallow_untyped_defs = true
 disallow_incomplete_defs = true
 check_untyped_defs = true

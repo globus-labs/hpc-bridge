@@ -29,6 +29,10 @@ installed plugin only when that version changes); git tags mark releases.
 
 ### For people who work on hpc-bridge
 
+- **`python -m agentic view`** writes the stored runs as one web page, or serves it on 127.0.0.1: a table of the runs with
+  filters, what the live tier last proved of each facility, and for each run a timeline of what it used beside its story,
+  with the failed checks first and each at its step. It reads the bundles and the `facility-status` branch, starts
+  nothing, and is no part of the installed plugin.
 - **The live tier's scenarios are in eight folders by domain**, `agentic/scenarios/<domain>/<name>.py`: `core`, `spend`,
   `batch`, `mep`, `swarm`, `stewards`, `site` and `value`. A scenario is still run, and imported, by its name alone. Nine that
   no sweep ran are gone: `aurora_pbs_bringup`, `long_job_30m`, `mep_compute_only`, `mep_no_account`, `needs_login_paste`,
