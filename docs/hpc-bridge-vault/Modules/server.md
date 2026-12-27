@@ -7,7 +7,7 @@
 
 | Tools | Module |
 |---|---|
-| `list_facilities`, `complete_preauth`, `run_batch`, `status`, `cancel`, `submit_job`, `open_campaign`, `report_issue` | [[core]], over [[work_queue]], [[sched_jobs]], [[issue_report]] |
+| `list_facilities`, `complete_preauth`, `run_batch`, `status`, `cancel`, `submit_job`, `open_campaign`, `node_telemetry`, `report_issue` | [[core]], over [[work_queue]], [[sched_jobs]], [[telemetry_view]], [[issue_report]] |
 | `authenticate`, `complete_login` | [[login_gate]] |
 | `connect_facility` | [[connect]] |
 | `ensure_endpoint_up` | [[bring_up]] |
@@ -19,7 +19,7 @@ What each tool takes and answers: [[The MCP tools]].
 
 ## `facility=`
 
-Every tool that works on a facility takes an optional `facility` (`_OnFacility`: one description, shared, so every schema says the same). Left out, the call is for the facility its agent connected last, so a session with one facility never needs it. A name that is not connected is a tool error that says what is connected. `status` and `report_issue` had a `facility` of their own before, with their own meaning, and keep it. See [[Several facilities at once]].
+Every tool that works on a facility takes an optional `facility` (`_OnFacility`: one description, shared, so every schema says the same). Left out, the call is for the facility its agent connected last, so a session with one facility never needs it. A name that is not connected is a tool error that says what is connected. `status` and `report_issue` had a `facility` of their own before, with their own meaning, and keep it; `node_telemetry`'s is a filter too, and an id it is given never picks the facility (an answer that did would tell a swarm's worker that the id exists). See [[Several facilities at once]].
 
 ## The tool surface
 

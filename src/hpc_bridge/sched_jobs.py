@@ -481,7 +481,8 @@ def job_script(app: AppCtx, *, job_id: str, envelope_id: str, spec: Spec, deadli
                steward: str | None = None, steward_host: bool = True) -> str:
     """The job's frozen script: the facility's own directives (`facility_directives`), the header from the terms (every
     value checked: none can become code), the session's cwd and env as they were at submit (copied beside the script
-    by the call that writes it), the command (base64), its exit code written beside the script. A Slurm job's
+    by the call that writes it), where the command may write numbers of its own for its node's samples
+    (HPCB_METRICS_FILE), the command (base64), its exit code written beside the script. A Slurm job's
     `--deadline` is DEADLINE_MARK here: the writing call says the deadline in the cluster's own local time (sbatch
     reads it so, and no TZ is forced on sbatch). `steward`: the job's mailbox when a steward was placed for it
     (hpc_bridge.stewards) — its lines (`steward_lines`) start it beside the payload; None, and the script is exactly
@@ -525,6 +526,12 @@ def job_script(app: AppCtx, *, job_id: str, envelope_id: str, spec: Spec, deadli
                   *env_mod.activation_sh(env_mod.activation_of(spec.env_rec),
                                          env_mod.nonce_for(spec.env_rec, job_id)).rstrip("\n").split("\n")]
     lines += [
+        # said after the session's env and the job's, so neither can say another; the node program works the same path
+        # out for itself (counterpart.metrics_name). $HPCB_METRICS_DIR is for a job's ranks on its other nodes
+        "# the job's own numbers, for its node's samples: one JSON object of names and numbers",
+        'export HPCB_METRICS_DIR="$__hpcb_dir/metrics"',
+        'export HPCB_METRICS_FILE="$HPCB_METRICS_DIR/$(uname -n)${__hpcb_task:+.$__hpcb_task}.json"',
+        'mkdir -p -m 700 "$HPCB_METRICS_DIR" 2>/dev/null || :',
         f'( eval "$(printf %s {b64} | base64 --decode)" )',
         "__hpcb_rc=$?",
         'echo "$__hpcb_rc" > "$__hpcb_dir/exit_code${__hpcb_task:+.$__hpcb_task}"',

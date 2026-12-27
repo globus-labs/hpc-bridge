@@ -19,6 +19,7 @@ status or phase. `headline` never raises.
 from __future__ import annotations
 
 import re
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -40,6 +41,7 @@ from .models import (
     PreauthStatus,
     ShellOutcome,
     SwarmResult,
+    TelemetryView,
 )
 
 MAX = 140          # a headline's most characters (a host's tool row is about that wide)
@@ -457,6 +459,21 @@ def _issue(res: IssueDraft, call: Call) -> str:
                  "log excerpt included" if res.log_excerpt else None)
 
 
+def _telemetry(res: TelemetryView, call: Call) -> str:
+    """node_telemetry's answer: how many nodes, what looks wrong on how many of them, and how recent it is."""
+    if res.phase != "shown":
+        return _join("node_telemetry refused", _reason(res.reason)) if res.phase == "refused" else "no node to show"
+    shown = res.nodes_shown or 0
+    n = shown + (res.nodes_omitted or 0)
+    flags = Counter[str]()
+    for h in res.holders:
+        flags.update(h.flag_counts)
+    wrong = ", ".join(f"{k} {words}" for f, k in flags.most_common() if (words := _reason(f)))
+    age = res.newest_sample_age_s
+    return _join(f"{n} node{'s' if n != 1 else ''}" + (f", {shown} shown" if shown < n else ""), wrong,
+                 f"newest sample {ago(age)} old" if age is not None else "no sample")
+
+
 def _generic(result: Any, call: Call) -> str:
     """Any other answer: its tool and its status or phase (a literal); never its notice."""
     state = getattr(result, "status", None) or getattr(result, "phase", None)
@@ -478,4 +495,5 @@ _HEADLINES: tuple[tuple[type, Callable[[Any, Call], str]], ...] = (
     (SwarmResult, _swarm),
     (NodeResult, _node),
     (IssueDraft, _issue),
+    (TelemetryView, _telemetry),
 )

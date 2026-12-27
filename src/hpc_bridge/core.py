@@ -43,6 +43,7 @@ from . import (
     stopping,
     swarm,
     swarm_nodes,
+    telemetry_view,
     warmth,
     work_queue,
 )
@@ -86,6 +87,7 @@ from .models import (
     PreauthStatus,
     ShellOutcome,
     SwarmResult,
+    TelemetryView,
 )
 from .notices.block import _block_stays_notice
 from .notices.connect import _no_facility_notice
@@ -728,6 +730,16 @@ class ToolCall:
         except Exception as exc:  # noqa: BLE001
             reason, notice = _failure("status", exc)
             return BatchStatus(batch_id=id, phase="refused", reason=reason, notice=notice)
+
+    async def node_telemetry(self, id: str | None = None, facility: str | None = None,  # noqa: A002
+                             hours: float = 1.0, detail: str = "summary", offset: int = 0,
+                             limit: int = 16) -> TelemetryView:
+        try:   # (the id does not choose the facility here: to do so would tell a swarm's worker that the id exists)
+            return await telemetry_view.answer(self._on(), self.agent, id=id, facility=facility, hours=hours,
+                                               detail=detail, offset=offset, limit=limit)
+        except Exception as exc:  # noqa: BLE001
+            reason, notice = _failure("node_telemetry", exc)
+            return TelemetryView(phase="refused", reason=reason[:200], notice=notice[:400])
 
     async def cancel(self, id: str, mode: str = "drain") -> CancelResult:  # noqa: A002
         try:

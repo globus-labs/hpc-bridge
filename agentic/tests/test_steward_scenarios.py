@@ -26,6 +26,7 @@ JOB_CELLS = ("steward_job_exit", "steward_job_cancel", "steward_job_walltime", "
              "steward_node_lost")
 FACILITY_CELLS = ("steward_end_drains_first", "steward_block_idles_out")   # a facility endpoint's block: `stewards_pbs_mep`
 STEP6_CELLS = ("steward_rotation", "steward_shared_node")   # step 6 (Planned/Stewards.md §15): `stewards` only
+SLURM_CELLS = (*STEP6_CELLS, "telemetry_custom_metrics")
 JOB, NATIVE, BOX = "job-0123456789ab", "41", "5f0c2d6e-0000-4000-8000-000000000001"
 AGENT = "0b1d3c4e-1111-4222-8333-444455556666"
 EID = "3a4b5c6d-7e8f-4a0b-9c1d-2e3f4a5b6c7d"
@@ -133,7 +134,7 @@ def test_the_sweep_boots_each_steward_profile_once_and_runs_its_cells_under_the_
     assert r.returncode == 0, r.stdout + r.stderr
     assert not [c for c in calls if c["tool"] == "suite"]
     scripted = [(c["argv"], c["profile"], c["operator"]) for c in calls if c["tool"] == "cell"]
-    assert scripted == ([(c, "stewards", "script") for c in (*JOB_CELLS, *STEP6_CELLS)]
+    assert scripted == ([(c, "stewards", "script") for c in (*JOB_CELLS, *SLURM_CELLS)]
                         + [(c, "stewards_pbs", "script") for c in JOB_CELLS])
     assert [(c["tool"], c["argv"]) for c in calls if c["tool"] in ("up.sh", "down.sh")] == [
         ("up.sh", "--profile stewards"), ("down.sh", "--profile stewards --wipe"),
@@ -425,8 +426,8 @@ def test_the_block_world_checks_read_one_job_its_steward_and_the_idle_release(le
 
 # ---- step 6 (Planned/Stewards.md §15): rotation and a 403, the shared process ---------------------------------------------
 
-@pytest.mark.parametrize("cell", STEP6_CELLS)
-def test_the_step6_cells_are_scripted_on_stewards_alone(cell):
+@pytest.mark.parametrize("cell", SLURM_CELLS)
+def test_the_slurm_only_cells_are_scripted_on_stewards_alone(cell):
     mod = _mod(cell)
     s = mod.SCENARIO
     assert s.targets == ("fake",) and s.operators == ("script",) and s.persona is None
@@ -547,3 +548,68 @@ def test_the_step6_world_checks(ledger, monkeypatch):
     wrong = sacct.replace("77_2|COMPLETED", "77_2|CANCELLED by 2000")   # an end() that reached another task
     r = asyncio.run(sw.array_tasks_witnessed(_ctx(t_arr, [("sacct", wrong)]), ended_task="1"))
     assert not r.ok and "touched no other task" in r.detail, r
+
+
+# ---- a job's own numbers in its node's samples (telemetry_custom_metrics) ------------------------------------------------
+
+_JOBS = {"valid": "job-00000000000a", "malformed": "job-00000000000b", "link": "job-00000000000c",
+         "fifo": "job-00000000000d"}
+_NODE = {"host": "c1", "age_s": 5, "node_mem_pct": 31.0}
+
+
+def _metrics_trace(**nodes: list[dict]) -> Trace:
+    """What the script says of its four jobs, and a node_telemetry answer for each node named by its case."""
+    good = {"valid": [{"custom": {"loss": -1.25, "step": 12.0}, "custom_age_s": 0.4}],
+            **{case: [{"unread": ["cgroup", "custom"]}] for case in ("malformed", "link")},
+            "fifo": [{"unread": ["custom"], "series": {"age_s": [65, 5]}}]}
+    calls = [ToolCall("node_telemetry", {"id": _JOBS[case]}, {
+                 "phase": "shown", "holders": [{"id": _JOBS[case], "kind": "job"}], "nodes": [{**_NODE, **node}]})
+             for case, answers in {**good, **nodes}.items() for node in answers]
+    return Trace(calls, texts=[f"HPCB_METRICS_JOB {case} {job}" for case, job in _JOBS.items()])
+
+
+def _metrics_graded(t: Trace) -> dict[str, bool]:
+    return {r.name.removeprefix("metrics_"): r.ok for fn in _mod("telemetry_custom_metrics").SCENARIO.extra_invariants
+            if (r := fn(t)).name.startswith("metrics_")}
+
+
+def test_the_metrics_cell_passes_when_each_file_reads_as_it_should():
+    assert set(_metrics_graded(_metrics_trace()).values()) == {True}
+
+
+@pytest.mark.parametrize("nodes, failed", [
+    ({"valid": [{"custom": {"loss": -1.25}, "custom_age_s": 0.4, "unread": ["custom"]}]}, "valid_shown"),   # one lost
+    ({"valid": [{"custom": {"loss": -1.25, "step": 12.0}}]}, "valid_shown"),                       # no age
+    ({"valid": [{"custom": {"loss": -1.25, "step": 12.0}, "custom_age_s": 1.0}, {}]}, "valid_shown"),    # then gone
+    ({"malformed": [{}]}, "bad_refused"),                                                          # said nowhere
+    ({"fifo": [{"unread": ["custom"], "node_mem_pct": None, "series": {"age_s": [65, 5]}}]}, "bad_refused"),
+    ({"malformed": [{"unread": ["custom"]}, {"custom": {"loss": -1.25, "step": 12.0}}]}, "bad_refused"),   # another's
+    ({"fifo": [{"unread": ["custom"], "series": {"age_s": [5]}}]}, "fifo_never_stops_samples"),    # sampled once
+])
+def test_the_metrics_cell_fails_on_each_thing_it_is_for(nodes, failed):
+    got = _metrics_graded(_metrics_trace(**nodes))
+    assert [name for name, ok in got.items() if not ok] == [failed], got
+
+
+def test_the_metrics_cell_fails_on_a_link_that_was_read():
+    got = _metrics_graded(_metrics_trace(link=[{"unread": ["custom"]}, {"custom": {"behind_the_link": 7.0}}]))
+    assert [name for name, ok in got.items() if not ok] == ["bad_refused", "link_never_read"], got
+
+
+def test_the_metrics_cell_reads_the_ledgers_samples(tmp_path, monkeypatch):
+    from hpc_bridge.ledger import Ledger
+
+    led = Ledger.open(tmp_path)
+    monkeypatch.setattr(sw.bc, "ledger_path", lambda: led.path)
+    cell = _mod("telemetry_custom_metrics")
+    ctx = types.SimpleNamespace(trace=_metrics_trace())
+
+    def sample(case: str, seq: int, **body) -> None:
+        assert led.add_sample("job", _JOBS[case], {"agent": f"agent-{case}", "seq": seq, "host": "c1", "t": T, **body}, T)
+
+    for case in _JOBS:
+        sample(case, 1, **({"custom": cell.NUMBERS} if case == "valid" else {"unknown": ["custom"]}))
+    assert asyncio.run(cell.in_the_ledger(ctx)).ok
+    sample("malformed", 2, custom=cell.NUMBERS)                        # a job with another's numbers
+    r = asyncio.run(cell.in_the_ledger(ctx))
+    assert not r.ok and "['malformed']" in r.detail, r

@@ -134,6 +134,11 @@ def stewards_of(kind: str, ref: str) -> list[dict]:
                  (kind, ref))
 
 
+def samples_of(job_id: str) -> list[dict]:
+    """The samples the ledger keeps of a job's nodes (`node_sample`, each `body` its JSON), oldest first."""
+    return _rows("select * from node_sample where kind = 'job' and ref = ? order by at, seq", (job_id,))
+
+
 # ---- reading a trace -----------------------------------------------------------------------------------------------------
 
 def said_of(c: ToolCall) -> str:

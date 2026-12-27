@@ -282,7 +282,8 @@ async def test_asking_for_a_swarm_still_submits_nothing(tmp_path, monkeypatch):
 
 def test_assign_node_is_the_one_new_tool_with_two_flat_arguments():
     tools = _tools()
-    later = {"assign_node", "report_issue"}   # report_issue: the bug report (2026-12-15), not a swarm tool
+    # report_issue: the bug report (2026-12-15); node_telemetry: how nodes are used (2026-12-26): neither a swarm tool
+    later = {"assign_node", "report_issue", "node_telemetry"}
     assert set(tools) == set(REQUIRED_PHASE2) | later, sorted(set(tools) ^ (set(REQUIRED_PHASE2) | later))
     schema = tools["assign_node"].inputSchema
     assert set(schema["properties"]) == {"swarm_id", "worker"}               # any free node: no `node` argument
@@ -493,6 +494,28 @@ def test_a_session_keeps_its_cwd_and_env_and_two_sessions_are_apart(tmp_path):
     assert got["state"] == "exited" and str(here) in got["tail"] and "X=kept" in got["tail"], got
     other = _wait_exit(n, _run(n, "b", "pwd; echo X=${HPCB_X:-none}"))
     assert str(here) not in other["tail"] and "X=none" in other["tail"], other
+
+
+def test_every_command_of_a_node_is_told_its_nodes_metrics_file_and_a_session_never_keeps_it(tmp_path):
+    """HPCB_METRICS_FILE is the file its node's samples read (`metrics_at`), in a directory of the job made as the node
+    starts; every session of the node has the same one, and a session's env keeps neither, whatever a command sets."""
+    from hpc_bridge import counterpart
+
+    n = _node(tmp_path, node=1)
+    n.announce()
+    mdir = tmp_path / "job" / "metrics"
+    assert n.metrics_at == (str(mdir), "node1.json") and mdir.stat().st_mode & 0o777 == 0o700
+    show = 'echo "$HPCB_METRICS_DIR $HPCB_METRICS_FILE ${KEPT:-none}"'
+    got = _wait_exit(n, _run(n, "a", f"{show}; echo '{{\"loss\": -0.25}}' > \"$HPCB_METRICS_FILE\"; export KEPT=1 "
+                                     "HPCB_METRICS_FILE=/mine HPCB_SERVICES_DIR=/mine HPCB_FABRIC_HOST=mine"))
+    assert got["rc"] == 0 and got["tail"] == f"{mdir} {mdir}/node1.json none\n", got
+    assert counterpart.read_metrics(*n.metrics_at)["custom"] == {"loss": -0.25}
+    kept = {ln.split("=")[0] for ln in (tmp_path / "job" / "node1" / "a" / "env").read_text().splitlines()}
+    assert "export KEPT" in kept and not {n for n in kept if n.startswith(("export HPCB_METRICS_", "export HPCB_SERVICES_",
+                                                                           "export HPCB_FABRIC_HOST"))}, sorted(kept)
+    assert _wait_exit(n, _run(n, "a", show))["tail"] == f"{mdir} {mdir}/node1.json 1\n"
+    assert _wait_exit(n, _run(n, "b", show))["tail"] == f"{mdir} {mdir}/node1.json none\n"
+    assert _node(tmp_path, node=2).metrics_at == (str(mdir), "node2.json")   # one file a node
 
 
 def test_a_command_is_a_ticket_polled_to_its_exit_and_its_tail_is_cut_to_the_end(tmp_path):

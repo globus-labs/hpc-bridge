@@ -2,7 +2,7 @@
 // Usage: node dashboard_dom.js <path to the jsdom package> <page.html>. No network: the page is inline, no resource is
 // loaded; the canvas is a no-op. Prints one JSON object: the errors, the summary line, the overview's rows (the
 // ended-not-confirmed group's too, `gone`), each one's page text (opened by the URL hash, as a click does) and its
-// chart's node rows, the legend each page drew, and the footer.
+// chart's node rows, its first node's own part (`node`), the legend each page drew, and the footer.
 const {JSDOM, VirtualConsole} = require(process.argv[2]);
 const fs = require("fs");
 const html = fs.readFileSync(process.argv[3], "utf8");
@@ -30,7 +30,7 @@ const out = {fleetline: text(doc.querySelector(".fleetline")), footer: text(doc.
              clear: text(doc.querySelector("details.unconfirmed .clear")),
              holders: [...doc.querySelectorAll("tr.jrow")].map((r) => ({id: r.getAttribute("data-h"), text: text(r),
                                                                         gone: !!r.closest("details.unconfirmed")})),
-             drawers: {}, lead: {}, legends: {}, rows: {}};
+             drawers: {}, lead: {}, legends: {}, rows: {}, node: {}};
 const go = (hash) => { w.location.hash = hash; w.dispatchEvent(new w.HashChangeEvent("hashchange")); };
 for (const h of out.holders) {
   go("h=" + encodeURIComponent(h.id));
@@ -41,6 +41,7 @@ for (const h of out.holders) {
                     notSampled: doc.querySelectorAll(".drawer .nosample-row").length,
                     band: !!doc.querySelector(".drawer .crow.env")};
   go("h=" + encodeURIComponent(h.id) + "&n=0");   // its first node's own charts
+  out.node[h.id] = text(doc.querySelector(".drawer .nodedetail"));
 }
 for (const win of ["15m", "1h", "3h"]) go("w=" + win);
 go("");

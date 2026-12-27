@@ -16,7 +16,10 @@ _VALID_SESSION_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 # this also self-heals a `.env` already dirtied by an older build.
 # NB: HOSTNAME (scheduler/compute-node injected) is filtered, but NOT bare HOST — that's a
 # common user var (e.g. HOST=0.0.0.0 for a dev server) we must let the session persist.
-_VOLATILE_NAME_GLOBS = "SLURM*|HOSTNAME|PBS_*|PMI_*|OMPI_*|FLUX_*"
+# Nor what hpc-bridge itself tells the commands of ONE job or node: where to write their metrics (HPCB_METRICS_*), and
+# the names kept for its services and its fabric address. Carried into the next job, each would name the last one's
+# (counterpart._SKIP_ENV: the same names, for the sessions a node keeps).
+_VOLATILE_NAME_GLOBS = "SLURM*|HOSTNAME|PBS_*|PMI_*|OMPI_*|FLUX_*|HPCB_METRICS_*|HPCB_SERVICES_*|HPCB_FABRIC_HOST"
 
 # -- the wrong-block guard ---------------------------------------------------------------------------------------------
 # The scheduler job a worker runs in: Slurm's or PBS's job id, empty on a LocalProvider block. The canary reports this

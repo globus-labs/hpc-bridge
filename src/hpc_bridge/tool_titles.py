@@ -18,6 +18,7 @@ TOOL_TITLES = {
     "login_shell": "Run a command on the login node over SSH",
     "status": "Check a batch, job or campaign",
     "cancel": "Cancel a batch, job or campaign",
+    "node_telemetry": "Show how the nodes are used",
     "run_batch": "Run a batch of tasks",
     "submit_job": "Submit a scheduler job",
     "open_campaign": "Open a campaign",

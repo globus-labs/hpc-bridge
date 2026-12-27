@@ -33,6 +33,23 @@ installed plugin only when that version changes); git tags mark releases.
 - **A login node that comes up after `connect_facility` has answered** now says that the allocations are not read yet, and to
   call `connect_facility` again for them.
 
+### How your nodes are used
+
+- **Your agent can see how busy its nodes are: a new tool, `node_telemetry`.** For the session's jobs, blocks, campaigns and
+  swarms, or for one id, it shows each node's newest CPU, memory and GPU use, and what looks wrong: a process killed for
+  memory, memory near the job's limit, GPUs or CPUs idle while they bill. Each job also has its bill so far and its walltime
+  left. `detail="series"` adds up to 20 points a node over the hours asked for. It only reads, and bills nothing. It fetches
+  newer samples first, for 2.5 s at most. A node that sent no sample is said to be unknown, never idle. A worker of a swarm
+  sees only the nodes it holds. The tool is always there, so there are now 16 tools by default, and 21 with
+  `HPC_BRIDGE_REACH=1`.
+- **A job can add numbers of its own to its node's samples**, such as a loss, a step or a rate. It writes one flat JSON object
+  of names and numbers to the file `$HPCB_METRICS_FILE` names (at most 24 names and 4 KB), and the next sample carries them.
+  They come back as `custom` in `node_telemetry`, with how old the file was, and on the node page. The variable is set in
+  `submit_job` jobs, and in the commands of swarms, compute blocks and campaigns on your own endpoint, but not in a block on a
+  facility's endpoint. The file is read and never run. A link, a FIFO, another user's file or a malformed one is not used, and
+  the sample says that `custom` could not be read. A filesystem that hangs costs only these numbers.
+- **A session no longer carries one job's `HPCB_METRICS_*`, `HPCB_SERVICES_*` or `HPCB_FABRIC_HOST` into the next.**
+
 ### For people who work on hpc-bridge
 
 - **`python -m agentic view`** writes the stored runs as one web page, or serves it on 127.0.0.1: a table of the runs with
@@ -42,6 +59,8 @@ installed plugin only when that version changes); git tags mark releases.
 - **Two test runs at once never share a state dir**, even when the shell sets `HPC_BRIDGE_STATE_DIR`: each run makes its own
   inside it. The harness tests that start a stand-in endpoint manager give it a name of its own in every run, so another copy
   of the suite no longer finds it.
+- **A new scripted scenario, `telemetry_custom_metrics`** (the `stewards` profile): four jobs on one node, each with a metrics
+  file of its own (good, malformed, a link, a FIFO).
 - **The live tier's scenarios are in eight folders by domain**, `agentic/scenarios/<domain>/<name>.py`: `core`, `spend`,
   `batch`, `mep`, `swarm`, `stewards`, `site` and `value`. A scenario is still run, and imported, by its name alone. Nine that
   no sweep ran are gone: `aurora_pbs_bringup`, `long_job_30m`, `mep_compute_only`, `mep_no_account`, `needs_login_paste`,

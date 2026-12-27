@@ -19,7 +19,7 @@
 > A refused command leaves the session exactly as it was, so after the user confirms the replacement block the same `session_id` picks up its saved `cwd` and env on the new block. The state lives on the shared filesystem, not on the block.
 
 > [!warning] Don't freeze scheduler runtime vars
-> The env diff drops volatile, scheduler-injected names (`SLURM*`, `HOSTNAME`, `PBS_*`, … — `_VOLATILE_NAME_GLOBS`). Otherwise the first command's `$SLURM_JOB_ID` would be frozen into `.env` and replayed into a *later, different* allocation.
+> The env diff drops volatile, scheduler-injected names (`SLURM*`, `HOSTNAME`, `PBS_*`, … — `_VOLATILE_NAME_GLOBS`). Otherwise the first command's `$SLURM_JOB_ID` would be frozen into `.env` and replayed into a *later, different* allocation. The same goes for what hpc-bridge tells one job or node (`HPCB_METRICS_*`, `HPCB_SERVICES_*`, `HPCB_FABRIC_HOST`): a carried `HPCB_METRICS_FILE` would have the next job write its numbers into the last one's directory. A node keeps its sessions itself and leaves out the same `HPCB_*` names ([[counterpart]] `_SKIP_ENV`).
 
 > [!warning] Record-safe env persistence
 > The env is diffed per-variable via base64 fingerprints and re-emitted with `printf %q`, so a multi-line value can't leave an orphan line that breaks the next `. .env` (which would silently drop the whole session env).
