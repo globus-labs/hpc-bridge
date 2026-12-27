@@ -5,6 +5,7 @@ import shutil
 import signal
 import subprocess
 import time
+from pathlib import Path
 
 import pytest
 
@@ -824,7 +825,7 @@ def test_a_tee_that_has_ended_and_nobody_reaped_is_not_waited_for(tmp_path):
     command then took 2 s more, the wait's whole limit."""
     tee = subprocess.Popen(["true"])                         # ended, and ours to reap: a zombie until then
     try:
-        _Running.until(lambda: ") Z " in open(f"/proc/{tee.pid}/stat").read())
+        _Running.until(lambda: ") Z " in Path(f"/proc/{tee.pid}/stat").read_text())
         _waits_for(tmp_path, f"{tee.pid}\n").communicate(timeout=20)
     finally:
         tee.wait()
