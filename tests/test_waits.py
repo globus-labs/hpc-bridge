@@ -1,0 +1,734 @@
+"""One wait for everything that takes time: `wait_for(ids, wait_s)`, and `status(id, wait_s)` for every kind of id
+(hpc_bridge.waits).
+
+Before: `status(wait_s)` waited for a batch only and was ignored for the rest, so an agent with a job, a batch and a
+command out polled each in turn. The rules a wait keeps, each with its test here:
+
+- it holds nothing while it rests: a connect_facility or a teardown_endpoint goes through at once, and ends it for the
+  ids of that facility;
+- one read of a facility's scheduler serves all that is waited for there, every SCHEDULER_S, and none is sent while a
+  command holds hpc-bridge's login channel; ids of a facility not connected are read from the ledger alone;
+- it takes nothing: a command's output is still poll_task's, also once the call was stopped (Esc);
+- what is unknown, over, or new at the first look answers at once;
+- a row or an array task that ends cleanly does not end it; one more error, a change of state, a swarm's node ready and
+  the end of the whole do;
+- a swarm's worker learns nothing of an id outside its swarm, nor the session's spend;
+- the answer's `session_spend` is that of after the wait;
+- a read that fails or hangs on one facility neither ends nor holds up the wait on the others.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import math
+import time
+import uuid
+from types import SimpleNamespace
+
+import pytest
+
+from hpc_bridge import bring_up, governance, ledger_session, server, swarm_nodes, waits, work_queue
+from hpc_bridge.agents import Agent
+from hpc_bridge.commands import LoginWorker
+from hpc_bridge.context import AppCtx
+from hpc_bridge.core import Core
+from hpc_bridge.models import WaitResult
+from hpc_bridge.warmth import _shape_runtime
+from tests.support.facility_pool import POOL, _opened, _pool_runners, _rows, world
+from tests.support.node_block import node_jobs
+from tests.support.runners import _FakeRunner, _Res
+from tests.support.sessions import _facilities, _warm_app
+from tests.swarm_world import BASH, HOSTS, pbs_world
+from tests.test_batch_phase1 import _batch_app, _ok_report, _start
+from tests.test_batch_phase2a import _confirmed
+from tests.test_loaded_login_node import slurm
+from tests.test_rebind_guard import connects
+from tests.test_swarm_phase2 import COORD, OTHER_ROOT, W2, W3_OTHER, _call, _fake_globus, _ledger
+from tests.test_swarm_phase3 import W1, _as, _assign, _clocked, _node_env, _on, _open, _running
+
+_FIXTURES = (world, node_jobs, slurm, connects)   # pytest fixtures, used by name below
+needs_bash = pytest.mark.skipif(BASH is None, reason="needs bash")
+LIMIT_S = 30   # a ceiling for what must happen at once: far under the 90 s the waits here ask for
+
+
+@pytest.fixture
+def rests(monkeypatch):
+    """The waits under test look every 10 ms, and a test acts while one rests (`await rests()`: it rested twice more,
+    so every look before that is over). `held`: what a wait of `app` held whenever it rested — a facility's lock, a call
+    in flight."""
+    real, seen = waits._rest, asyncio.Condition()
+
+    class Rests:
+        def __init__(self) -> None:
+            self.n, self.app, self.held = 0, None, []
+
+        async def __call__(self, times: int = 2) -> None:
+            async with seen:
+                want = self.n + times
+                await asyncio.wait_for(seen.wait_for(lambda: self.n >= want), LIMIT_S)
+
+    rests = Rests()
+
+    async def rest(news, s):
+        for v in rests.app.views() if rests.app is not None else ():
+            if v.lock.locked() or v.calls_in_flight:
+                rests.held.append((v.here.key, v.lock.locked(), list(v.calls_in_flight.values())))
+        async with seen:
+            rests.n += 1
+            seen.notify_all()
+        await real(news, s)
+
+    monkeypatch.setattr(waits, "_rest", rest)
+    monkeypatch.setattr(waits, "POLL_S", 0.01)
+    monkeypatch.setattr(waits, "NODE_S", 0.02)
+    monkeypatch.setattr(waits, "NODE_REST_S", 0.02)
+    monkeypatch.setattr(work_queue, "TICK_S", 0.02)
+    return rests
+
+
+@pytest.fixture
+def ticks(monkeypatch):
+    """The scheduler reads a wait sends (governance.tick), each answered at once: `calls` is (facility, its envelopes);
+    `then[facility]` is awaited in the read, and answers it unless it returns None."""
+    t = SimpleNamespace(calls=[], then={}, out=0, most=0)
+
+    async def tick(app, *, envelope_ids=None, **_kw):
+        key = app.here.key
+        t.calls.append((key, tuple(envelope_ids or ())))
+        t.out += 1
+        t.most = max(t.most, t.out)
+        try:
+            await asyncio.sleep(0)
+            got = await t.then[key]() if key in t.then else None
+        finally:
+            t.out -= 1
+        return got or governance.Tick(True)
+
+    monkeypatch.setattr(governance, "tick", tick)
+    return t
+
+
+def _jobs(session: Core, facility: str, n: int = 1, **fields) -> tuple[str, list[str]]:
+    """An open envelope of this session on `facility`, with `n` jobs queued there: their ids, as the ledger has them."""
+    app = session.app
+    led, now = ledger_session.ledger_of(app), time.time()
+    env = f"env-{uuid.uuid4().hex[:12]}"
+    led.add_envelope(env, facility=facility, account=None, unit="node-hours", cap=1000.0, deadline=now + 86400,
+                     approved_by=app.session_token, owner=ledger_session.owner_of(app), endpoint_id=f"ep-{facility}")
+    jobs = []
+    for i in range(n):
+        jobs.append(f"job-{uuid.uuid4().hex[:12]}")
+        led.reserve_job(env, jobs[-1], session=app.session_token, worst_case=1.0, walltime_s=3600.0, rate=1.0,
+                        scheduler="slurm", deadline=now + 86400)
+        led.update_job(jobs[-1], **{"native_id": str(100 + i), "state": "queued", "sched_state": "PENDING",
+                                    "metered_at": now, **fields})
+    return env, jobs
+
+
+def _waiting(call) -> asyncio.Task:
+    return asyncio.ensure_future(call)
+
+
+async def _done(wait: asyncio.Task):
+    return await asyncio.wait_for(wait, LIMIT_S)
+
+
+def _by_id(out: WaitResult) -> dict:
+    return {i.id: i for i in out.items}
+
+
+async def _still_waits(rests, wait: asyncio.Task) -> None:
+    await rests(4)
+    assert not wait.done(), wait.result()
+
+
+# ---- it holds nothing while it rests ---------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("tool", ["wait_for", "status"])
+async def test_a_teardown_goes_through_at_once_during_a_wait_and_ends_it(tool, rests, ticks):
+    session, _bound = _facilities("alpha", "beta")
+    _env, [job] = _jobs(session, "alpha")
+    _env, [other] = _jobs(session, "beta")
+    rests.app = session.app
+    call = session.call()
+    wait = _waiting(call.wait_for([job, other], 90) if tool == "wait_for" else call.status(job, wait_s=90))
+    await rests()
+    down = await asyncio.wait_for(session.call(facility="alpha").teardown_endpoint(jobs="keep"), LIMIT_S)
+    assert down.status == "draining" and down.reason != "call_in_flight", down
+    out = await _done(wait)
+    assert rests.held == []
+    if tool == "status":
+        assert out.reason == "endpoint_changed" and "endpoint" in out.notice, out
+        return
+    mine, theirs = out.items
+    assert (out.phase, out.timed_out, out.woke) == ("changed", False, [job]), out
+    assert (mine.error, mine.facility) == ("endpoint_changed", "alpha") and "alpha" in mine.note, mine
+    assert (theirs.id, theirs.error, theirs.state, theirs.changed) == (other, None, "queued", False), theirs
+
+
+@needs_bash
+@pytest.mark.usefixtures("node_jobs")
+@pytest.mark.parametrize("tool", ["wait_for", "status"])
+async def test_a_connect_goes_through_at_once_during_a_wait_and_ends_it(tool, slurm, connects, rests):
+    """With the scheduler's own reads: a wait's read is no call in flight either."""
+    app = slurm.app
+    job = (await _confirmed(app, command="sleep 3600", envelope={"cap": 20})).job.job_id
+    rests.app = app
+    call = Core(app).call()
+    wait = _waiting(call.wait_for([job], 90) if tool == "wait_for" else call.status(job, wait_s=90))
+    await rests()
+    connects.then = lambda: setattr(app.state, "endpoint_id", "another-eid")
+    res = await asyncio.wait_for(server._connect_facility(app, "fakehpc"), LIMIT_S)
+    assert res.phase == "needs_account" and connects.calls == ["fakehpc"], res     # (`busy` where a call is in flight)
+    out = await _done(wait)
+    assert rests.held == []
+    assert "endpoint_changed" in (out.reason if tool == "status" else out.items[0].error or ""), out
+
+
+async def test_a_wait_on_a_batch_holds_nothing_either(rests):
+    app, _rt, _runner = await _batch_app(workers=3)
+    batch = (await _start(app, n=6)).batch_id
+    rests.app = app
+    for call in (Core(app).call().wait_for([batch], 0.3), server._status(app, batch, wait_s=0.3)):
+        await _done(_waiting(call))
+    assert rests.n and rests.held == []
+
+
+async def test_a_facility_taken_out_of_the_session_ends_the_wait_on_it(rests, ticks):
+    session, bound = _facilities("alpha", "beta")
+    _env, [job] = _jobs(session, "alpha")
+    wait = _waiting(session.call().wait_for([job], 90))
+    await rests()
+    session.app.facility_manager.drop(bound["alpha"])
+    [item] = (await _done(wait)).items
+    assert item.error == "endpoint_changed" and "alpha is not connected any more" in item.note, item
+
+
+# ---- one read of a scheduler for all that is waited for there --------------------------------------------------------
+
+async def test_one_read_of_a_scheduler_a_cycle_serves_every_job_there(rests, ticks, monkeypatch):
+    assert 5 <= waits.SCHEDULER_S <= 10
+    session, _bound = _facilities("alpha", "beta")
+    env_a, jobs_a = _jobs(session, "alpha", 10)
+    env_b, jobs_b = _jobs(session, "beta", 2)
+    out = await session.call().wait_for([*jobs_a, env_a, *jobs_b], 0.3)
+    assert (out.phase, out.timed_out, out.woke) == ("timed_out", True, []), out
+    assert sorted(ticks.calls) == [("alpha", (env_a,)), ("beta", (env_b,))]
+
+    ticks.calls.clear()
+    monkeypatch.setattr(waits, "SCHEDULER_S", 0.05)      # …and again a cycle later, never two at once on a facility
+    wait = _waiting(session.call().wait_for([*jobs_a, env_a], 90))
+    await rests(40)
+    assert not wait.done() and 2 <= len(ticks.calls) < rests.n, (ticks.calls, rests.n)
+    assert set(ticks.calls) == {("alpha", (env_a,))}
+    wait.cancel()
+
+
+async def test_no_scheduler_read_is_sent_while_a_command_holds_the_login_channel(rests, ticks, monkeypatch):
+    monkeypatch.setattr(waits, "SCHEDULER_S", 0.01)
+    session, _bound = _facilities("alpha", "beta")
+    held = {"alpha"}
+
+    class Channel(LoginWorker):
+        def busy(self, app):
+            return "login-1" if app.here.key in held else None
+
+    session.app.login_channel = Channel()
+    for v in session.app.views():
+        assert v.login_channel is session.app.login_channel
+    _env, [job] = _jobs(session, "alpha")
+    _env, [other] = _jobs(session, "beta")
+    out = await session.call().wait_for([job, other], 0.2)
+    assert {k for k, _ in ticks.calls} == {"beta"}, ticks.calls
+    assert "not read just now (a command holds hpc-bridge's login channel)" in _by_id(out)[job].note, out
+    assert "not read" not in _by_id(out)[other].note, out
+    held.clear()                                          # let go: the next cycle asks
+    assert "not read" not in (await session.call().wait_for([job], 0.2)).items[0].note
+    assert "alpha" in {k for k, _ in ticks.calls}
+
+
+async def test_ids_of_a_facility_not_connected_are_read_from_the_ledger_and_said_so(rests, ticks):
+    session, _bound = _facilities("alpha")
+    env, [job] = _jobs(session, "gamma")
+    led = session.app.ledger
+    wait = _waiting(session.call().wait_for([job, env], 90))
+    await _still_waits(rests, wait)                       # no reason to end the wait by itself
+    led.update_job(job, state="running", sched_state="RUNNING")     # another server's read
+    out = await _done(wait)
+    assert out.woke == [job] and ticks.calls == [], out   # (its envelope's state is as before)
+    assert _by_id(out)[job].state == "running", out
+    for item in out.items:
+        assert item.facility == "gamma" and "gamma is not connected" in item.note and "ledger" in item.note, item
+
+
+# ---- it takes nothing ------------------------------------------------------------------------------------------------
+
+async def _long_command() -> tuple[Core, _FakeRunner, str]:
+    app = _warm_app("")
+    runner = _FakeRunner("fake-eid", _Res(0, "", ""), pending=True)
+    app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: runner
+    session = Core(app)
+    out = await session.call().run_shell("sleep 600; echo slept")
+    assert out.phase == "running" and out.task_id, out
+    return session, runner, out.task_id
+
+
+async def test_a_command_that_ends_wakes_the_wait_and_its_output_is_still_poll_tasks(rests):
+    session, runner, task = await _long_command()
+    wait = _waiting(session.call().wait_for([task], 90))
+    await _still_waits(rests, wait)
+    runner.futures[-1].finish(_Res(0, "slept\n", ""))
+    out = await _done(wait)
+    [item] = out.items
+    assert (out.woke, item.kind, item.state, item.done, item.changed) == ([task], "task", "complete", True, True), out
+    assert "slept" not in out.model_dump_json() and f"poll_task('{task}')" in item.note, out
+    again = await session.call().wait_for([task], 90)     # still there: over already, it answers at once
+    assert (again.phase, again.items[0].changed) == ("changed", False), again
+    read = await session.call().poll_task(task)
+    assert (read.phase, read.stdout) == ("complete", "slept\n"), read
+
+
+async def test_a_wait_stopped_by_the_user_takes_nothing_and_leaves_its_read_to_finish(rests, ticks):
+    """Esc: the command's output stays, and a scheduler read under way is not cut short (what it reads is written to the
+    ledger; cut, its command would still hold the login channel)."""
+    session, runner, task = await _long_command()
+    session.app.machine = "alpha"
+    env, [job] = _jobs(session, "alpha")
+    go, read = asyncio.Event(), []
+
+    async def slow():
+        await go.wait()
+        read.append(1)
+
+    ticks.then["alpha"] = slow
+    wait = _waiting(session.call().wait_for([task, job], 90))
+    await rests()
+    wait.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await wait
+    assert ticks.calls == [("alpha", (env,))] and len(waits._KEPT) == 1
+    go.set()
+    await asyncio.wait_for(asyncio.gather(*waits._KEPT), LIMIT_S)
+    assert read == [1] and len(ticks.calls) == 1          # it finished, and asked nothing more
+    runner.futures[-1].finish(_Res(0, "slept\n", ""))
+    assert (await session.call().poll_task(task)).stdout == "slept\n"
+
+
+# ---- the first look --------------------------------------------------------------------------------------------------
+
+async def test_what_is_unknown_or_over_answers_at_once(rests, ticks):
+    session, _bound = _facilities("alpha")
+    _env, [job, over] = _jobs(session, "alpha", 2)
+    session.app.ledger.update_job(over, state="done", sched_state="COMPLETED", exit_code=0)
+    made_up = ["job-ffffffffffff", "batch-ffffffffffff", "env-ffffffffffff", "camp-ffffffffffff", "swm-ffffffffffff",
+               "compute-9", "login-9", "hnd-ffffffffffff.1", "block:alpha", ""]
+    for ident in [*made_up, over]:
+        out = await _done(_waiting(session.call().wait_for([job, ident], 90)))
+        item = _by_id(out)[ident]
+        assert (out.phase, out.timed_out, out.woke) == ("changed", False, [ident]), out
+        assert "Leave the ids in `woke` out of the next wait" in out.notice, out
+        if ident == over:
+            assert (item.state, item.done, item.changed, item.error) == ("done", True, False, None), item
+            assert "exit code 0" in item.note, item
+        else:
+            assert (item.kind, item.state, item.done, item.error) == (None, "unknown", False, "unknown_id"), item
+
+
+async def test_what_the_first_read_finds_new_answers_at_once(rests, ticks):
+    session, _bound = _facilities("alpha")
+    _env, [job] = _jobs(session, "alpha")
+
+    async def runs():
+        session.app.ledger.update_job(job, state="running", sched_state="RUNNING")
+
+    ticks.then["alpha"] = runs
+    out = await _done(_waiting(session.call().wait_for([job], 90)))
+    assert (out.woke, out.items[0].state, out.items[0].changed) == ([job], "running", True), out
+    assert len(ticks.calls) == 1 and out.notice is None, (ticks.calls, out)
+
+
+async def test_a_look_with_no_wait_makes_the_first_read_all_the_same(rests, ticks):
+    session, _bound = _facilities("alpha")
+    _env, [job] = _jobs(session, "alpha")
+    for wait_s in (0, -5, math.nan):
+        ticks.calls.clear()
+        out = await _done(_waiting(session.call().wait_for([job], wait_s)))
+        assert out.timed_out and len(ticks.calls) == 1, (wait_s, out)
+
+
+async def test_news_in_hand_waits_for_the_first_reads_only_so_long(rests, ticks, monkeypatch):
+    """What is known at once is not held back by a facility slow to answer: it is waited for GRACE_S."""
+    monkeypatch.setattr(waits, "GRACE_S", 0.1)
+    session, _bound = _facilities("alpha")
+    _env, [job] = _jobs(session, "alpha")
+    ticks.then["alpha"] = asyncio.Event().wait            # never answers
+    out = await _done(_waiting(session.call().wait_for([job, "compute-9"], 90)))
+    assert out.woke == ["compute-9"] and out.waited_s < LIMIT_S, out
+    for t in list(waits._KEPT):
+        t.cancel()
+
+
+# ---- what ends a wait, and what does not -----------------------------------------------------------------------------
+
+async def test_a_row_that_ends_cleanly_does_not_end_a_wait_and_one_that_fails_does(rests):
+    app, _rt, runner = await _batch_app(workers=3)        # a window of 2
+    batch = (await _start(app, n=6)).batch_id
+    led = app.ledger
+    wait = _waiting(Core(app).call().wait_for([batch], 90))
+    await rests()
+    for i in range(2):
+        runner.futures[i].finish(_ok_report(i))
+        while led.counts(batch)["done"] <= i:             # the wait's own passes collect it
+            await rests()
+        await _still_waits(rests, wait)
+    runner.futures[2].finish(_ok_report(2, rc=3))
+    out = await _done(wait)
+    [item] = out.items
+    assert (out.woke, item.kind, item.changed, item.done) == ([batch], "batch", True, False), out
+    assert "2 of 6 rows done" in item.note and "1 failed" in item.note, item
+
+
+async def test_the_end_of_the_whole_batch_ends_a_wait(rests):
+    app, _rt, runner = await _batch_app(workers=3)
+    batch = (await _start(app, n=2)).batch_id
+    wait = _waiting(Core(app).call().wait_for([batch], 90))
+    await rests()
+    for i in range(2):
+        runner.futures[i].finish(_ok_report(i))
+    out = await _done(wait)
+    assert (out.items[0].state, out.items[0].done) == ("done", True) and "2 of 2 rows done" in out.items[0].note, out
+
+
+async def test_array_tasks_that_end_cleanly_do_not_end_a_wait(rests, ticks):
+    session, _bound = _facilities("alpha")
+    env, [job] = _jobs(session, "alpha", state="running", sched_state="RUNNING", tasks=8,
+                       array_counts=json.dumps({"RUNNING": 8}))
+    wait = _waiting(session.call().wait_for([job, env], 90))
+    await rests()
+    for n in range(1, 4):
+        session.app.ledger.update_job(job, array_counts=json.dumps({"RUNNING": 8 - n, "COMPLETED": n}))
+        await _still_waits(rests, wait)
+    wait.cancel()
+
+
+@pytest.mark.parametrize("bad", ["FAILED", "TIMEOUT", "OUT_OF_MEMORY", "NODE_FAIL", "CANCELLED"])
+async def test_an_array_task_that_ends_badly_ends_a_wait(bad, rests, ticks):
+    session, _bound = _facilities("alpha")
+    env, [job] = _jobs(session, "alpha", state="running", sched_state="RUNNING", tasks=8,
+                       array_counts=json.dumps({"RUNNING": 6, "COMPLETED": 1, bad: 1}))
+    wait = _waiting(session.call().wait_for([job, env], 90))
+    await _still_waits(rests, wait)                       # one that had failed before is no news
+    session.app.ledger.update_job(job, array_counts=json.dumps({"RUNNING": 5, "COMPLETED": 1, bad: 2}))
+    out = await _done(wait)
+    assert out.woke == [job, env] and f"2 {bad}" in out.items[0].note, out
+    assert not any(i.done for i in out.items), out
+
+
+@pytest.mark.parametrize(("fields", "state", "done"), [
+    ({"state": "running", "sched_state": "RUNNING"}, "running", False),
+    ({"state": "submit_unknown"}, "queued", False),        # (whether it was taken at all: the agent is to ask)
+    ({"state": "done", "sched_state": "COMPLETED", "exit_code": 0}, "done", True),
+    ({"state": "failed", "sched_state": "FAILED", "exit_code": 3}, "failed", True),
+])
+async def test_a_jobs_change_of_state_ends_a_wait(fields, state, done, rests, ticks):
+    session, _bound = _facilities("alpha")
+    _env, [job, other] = _jobs(session, "alpha", 2)
+    wait = _waiting(session.call().wait_for([other, job], 90))
+    await _still_waits(rests, wait)
+    session.app.ledger.update_job(job, **fields)
+    out = await _done(wait)
+    assert out.woke == [job], out
+    assert (out.items[1].state, out.items[1].done, out.items[1].changed) == (state, done, True), out
+
+
+async def test_an_envelope_ends_a_wait_with_its_last_job_not_with_each(rests, ticks):
+    session, _bound = _facilities("alpha")
+    env, jobs = _jobs(session, "alpha", 2)
+    wait = _waiting(session.call().wait_for([env], 90))
+    await rests()
+    ended = {"state": "done", "sched_state": "COMPLETED", "exit_code": 0}
+    session.app.ledger.update_job(jobs[0], **ended)
+    await _still_waits(rests, wait)
+    session.app.ledger.update_job(jobs[1], **ended)
+    out = await _done(wait)
+    assert out.woke == [env] and "0 of its 2 jobs queued or running" in out.items[0].note, out
+    assert not out.items[0].done                          # it is open: a later job may still go in
+
+
+@needs_bash
+async def test_a_campaign_ends_a_wait_once_no_row_of_it_is_left(world, rests):
+    """…and one of its blocks is no job to wait for: the campaign's id is."""
+    app = world.app
+    c = (await _opened(app, {**POOL, "max_blocks": 1})).campaign
+    await _rows(app, c.campaign_id, 1)
+    [runner] = _pool_runners(world, c.token)
+    for call in (lambda: Core(app).call().wait_for([c.campaign_id], 90),
+                 lambda: Core(app).call().status(c.campaign_id, wait_s=90)):
+        wait = _waiting(call())
+        await rests()
+        assert not wait.done(), wait.result()
+        runner.run_queued(world)
+        out = await _done(wait)
+        if isinstance(out, WaitResult):
+            [item] = out.items
+            assert (item.kind, item.state, item.done) == ("campaign", "open", False), out
+            assert "1 of 1 rows done" in item.note and "run_batch adds more" in item.note, item
+            await _rows(app, c.campaign_id, 1)            # one more, for the other tool
+        else:
+            assert out.phase == "open" and out.counts.done == 2, out
+    [block] = [j for j in app.ledger.jobs() if j["source"] == "campaign_block"][:1] or [None]
+    if block is not None:
+        [item] = (await Core(app).call().wait_for([block["id"]], 90)).items
+        assert item.error == "no_job" and c.campaign_id in item.note, item
+
+
+# ---- swarms ----------------------------------------------------------------------------------------------------------
+
+async def _a_swarm(tmp_path, monkeypatch, **over):
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    return w, (await _running(w, g, monkeypatch, **over)).swarm.swarm_id
+
+
+@needs_bash
+async def test_a_swarms_node_ready_ends_its_coordinators_wait(tmp_path, monkeypatch, rests):
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    _clocked(w, monkeypatch)
+    _node_env(w, monkeypatch)
+    sid = (await _open(w, g, agents=2)).swarm.swarm_id
+    wait = _waiting(_as(w.app, COORD, "wait_for", ids=[sid], wait_s=90))
+    await _still_waits(rests, wait)
+    w.exchange.start(w, hosts=HOSTS[:2])
+    await swarm_nodes.tick(w.app)
+    out = await _done(wait)
+    [item] = out.items
+    assert (out.woke, item.kind, item.state, item.done) == ([sid], "swarm", "open", False), out
+    assert "2 of 2 nodes ready" in item.note, item
+
+    led = _ledger()
+    w.clock.advance(60)
+    wait = _waiting(_as(w.app, COORD, "status", id=sid, wait_s=90))
+    await _still_waits(rests, wait)
+    assert led.swarm(sid)["coordinator_call"] == w.clock.t        # a coordinator that waits is there (the dead man's)
+    led.update_swarm_node(sid, 1, state="lost")
+    assert (await _done(wait)).swarm.swarm_id == sid
+
+
+@needs_bash
+async def test_a_command_on_a_swarms_node_wakes_its_holder_and_keeps_its_output(tmp_path, monkeypatch, rests):
+    w, sid = await _a_swarm(tmp_path, monkeypatch, agents=2)
+    monkeypatch.setattr(swarm_nodes, "NODE_WAIT_S", 0.1)
+    handle = (await _assign(w, sid, "alice")).handle
+    go = tmp_path / "go"
+    out = await _on(w, W1, handle, f"until [ -e {go} ]; do sleep 0.05; done; echo simulated")
+    assert out.phase == "running" and out.task_id, out
+    wait = _waiting(_as(w.app, W1, "wait_for", ids=[out.task_id], wait_s=90))
+    await _still_waits(rests, wait)
+    go.write_text("")
+    got = await _done(wait)
+    [item] = got.items
+    assert (got.woke, item.kind, item.state, item.done) == ([out.task_id], "command", "complete", True), got
+    assert "exit code 0" in item.note and "simulated" not in got.model_dump_json(), got
+    assert "session_spend" in got.model_fields_set and got.session_spend is None      # not a worker's to know
+    read = await _as(w.app, W1, "poll_task", task_id=out.task_id)
+    assert read.phase == "complete" and "simulated" in read.stdout, read
+
+
+@needs_bash
+@pytest.mark.slow
+async def test_a_swarms_worker_learns_nothing_of_an_id_that_is_not_its_own(tmp_path, monkeypatch, rests, ticks):
+    """One answer for an id that exists and one that does not, for every kind, and no spend — of a session whose
+    coordinator, asked the same, is told all of it."""
+    monkeypatch.setattr(swarm_nodes, "NODE_WAIT_S", 0.1)
+    w, sid = await _a_swarm(tmp_path, monkeypatch, agents=2)
+    session, led = Core(w.app), _ledger()
+    handles = [(await _assign(w, sid, who)).handle for who in ("alice", "bob")]
+    commands = [(await _on(w, who, h, "sleep 30")).task_id for who, h in zip((W1, W2), handles, strict=True)]
+    env, [job] = _jobs(session, w.app.here.key)
+    w.app.released_spend = 5.0
+    theirs = [commands[1], job, env, str(led.swarm(sid)["job_id"])]
+    made_up = ["hnd-ffffffffffff.1", "job-ffffffffffff", "env-ffffffffffff", "swm-ffffffffffff", "camp-ffffffffffff",
+               "batch-ffffffffffff", "compute-1", "login-1"]
+    said = set()
+    for ident in [*theirs, *made_up]:
+        out = await _done(_waiting(_as(w.app, W1, "wait_for", ids=[ident], wait_s=90)))
+        assert (out.phase, out.items[0].error, out.session_spend) == ("changed", "unknown_id", None), (ident, out)
+        said.add(out.model_dump_json(exclude={"waited_s"}).replace(ident, "X"))
+    assert len(said) == 1 and ticks.calls == [], said
+
+    out = await _as(w.app, W1, "wait_for", ids=[sid, commands[0]], wait_s=0)
+    assert [i.error for i in out.items] == [None, None] and "1 of 1 of your nodes ready" in out.items[0].note, out
+    assert out.session_spend is None and "session_spend" in out.model_fields_set, out
+
+    out = await _as(w.app, COORD, "wait_for", ids=[sid, job, env], wait_s=0)
+    assert [i.error for i in out.items] == [None] * 3 and out.session_spend is not None, out
+
+
+@needs_bash
+async def test_an_agent_of_another_conversation_is_not_told_that_a_swarm_is_there(tmp_path, monkeypatch, rests):
+    """In a process of its own (in the coordinator's it is a worker of the swarm)."""
+    w, sid = await _a_swarm(tmp_path, monkeypatch, agents=2)
+    monkeypatch.setattr("hpc_bridge.swarm._held", lambda app: {})
+    said = set()
+    for ident in (sid, "swm-ffffffffffff"):
+        out = await _call(w.app, "wait_for", agent=W3_OTHER, root=OTHER_ROOT, ids=[ident], wait_s=90)
+        assert out.items[0].error == "unknown_id", out
+        said.add(out.items[0].model_dump_json().replace(ident, "X"))
+    assert len(said) == 1, said
+
+
+# ---- the spend of after the wait -------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("tool", ["wait_for", "status"])
+async def test_the_spend_said_is_that_of_after_the_wait(tool, rests, ticks):
+    session, _bound = _facilities("alpha")
+    _env, [job] = _jobs(session, "alpha")
+    session.app.released_spend = 1.0
+    call = session.call()
+    wait = _waiting(call.wait_for([job], 90) if tool == "wait_for" else call.status(job, wait_s=90))
+    await rests()
+    session.app.released_spend = 7.0                      # what was billed meanwhile
+    session.app.ledger.update_job(job, state="running", sched_state="RUNNING")
+    out = await _done(wait)
+    assert out.session_spend == pytest.approx(7.0) and out.session_spend_unit == "node-hours", out
+
+
+async def test_a_wait_says_what_the_clocks_of_the_session_say(rests, ticks, monkeypatch):
+    """A block's clock that ran during the wait is in the figure (`calls._fills_spend` writes the clocks after it)."""
+    session, _bound = _facilities("alpha")
+    _env, [job] = _jobs(session, "alpha")
+    rt = _shape_runtime(session.app, "compute")
+    rt.warm_since = time.monotonic()
+    wait = _waiting(session.call().wait_for([job], 90))
+    await rests()
+    rt.warm_since -= 3600.0                               # an hour of its block
+    session.app.ledger.update_job(job, state="running", sched_state="RUNNING")
+    out = await _done(wait)
+    assert out.session_spend == pytest.approx(1.0, abs=0.05), out
+
+
+# ---- one facility's trouble is not another's -------------------------------------------------------------------------
+
+@pytest.mark.parametrize("how", ["raises", "refused", "hangs"])
+async def test_a_read_that_fails_on_one_facility_neither_ends_nor_holds_up_the_others(how, rests, ticks, monkeypatch):
+    monkeypatch.setattr(waits, "SCHEDULER_S", 0.02)
+    monkeypatch.setattr(waits, "GRACE_S", 0.3)
+    session, _bound = _facilities("alpha", "beta")
+    _env, [job] = _jobs(session, "alpha")
+    _env, [other] = _jobs(session, "beta")
+
+    async def fails():
+        if how == "raises":
+            raise OSError("the network is down")
+        if how == "hangs":
+            await asyncio.Event().wait()
+        return governance.Tick(False, error="slurmctld did not answer")
+
+    ticks.then["alpha"] = fails
+    wait = _waiting(session.call().wait_for([job, other], 90))
+    await _still_waits(rests, wait)
+    async with asyncio.timeout(LIMIT_S):                  # the reads of the other facility go on
+        while [k for k, _ in ticks.calls].count("beta") < 3:
+            await rests()
+    session.app.ledger.update_job(other, state="running", sched_state="RUNNING")
+    out = await _done(wait)
+    assert out.woke == [other] and _by_id(out)[job].error is None, out
+    if how != "hangs":
+        why = "OSError: the network is down" if how == "raises" else "slurmctld did not answer"
+        assert f"not read just now ({why})" in _by_id(out)[job].note, out
+    for t in list(waits._KEPT):
+        t.cancel()
+
+
+async def test_a_first_read_that_hangs_ends_with_the_wait(rests, ticks, monkeypatch):
+    """A wait with no news waits out its own time, and a shorter one FIRST_S for the first read, never for ever."""
+    monkeypatch.setattr(waits, "FIRST_S", 0.2)
+    session, _bound = _facilities("alpha")
+    _env, [job] = _jobs(session, "alpha")
+    ticks.then["alpha"] = asyncio.Event().wait
+    out = await _done(_waiting(session.call().wait_for([job], 0)))
+    assert out.timed_out and 0.2 <= out.waited_s < LIMIT_S, out
+    for t in list(waits._KEPT):
+        t.cancel()
+
+
+# ---- what is asked ---------------------------------------------------------------------------------------------------
+
+async def test_no_ids_or_more_than_twenty_is_refused_and_one_named_twice_is_one(rests, ticks):
+    session, _bound = _facilities("alpha")
+    _env, jobs = _jobs(session, "alpha", 21)
+    for bad in ([], jobs, jobs[0], [jobs[0], 3], None):
+        out = await session.call().wait_for(bad, 90)
+        assert (out.phase, out.reason, out.items, out.woke) == ("refused", "bad_ids", [], []), (bad, out)
+        assert "nothing was waited for" in out.notice and out.session_spend is not None, out
+    assert ticks.calls == []
+    out = await session.call().wait_for([jobs[2], jobs[1], jobs[2]], 0)
+    assert [i.id for i in out.items] == [jobs[2], jobs[1]], out
+    assert len((await session.call().wait_for(jobs[:20], 0)).items) == 20
+
+
+@pytest.mark.parametrize("asked", [1e9, math.inf, "3600"])
+async def test_one_cap_for_every_wait(asked, rests, ticks, monkeypatch):
+    assert bring_up._WAIT_MAX_S == 90.0
+    monkeypatch.setattr(bring_up, "_WAIT_MAX_S", 0.1)
+    session, _bound = _facilities("alpha")
+    env, [job] = _jobs(session, "alpha")
+    out = await _done(_waiting(session.call().wait_for([job], asked)))
+    assert out.timed_out and out.waited_s < LIMIT_S, out
+    for ident in (job, env):
+        st = await _done(_waiting(session.call().status(ident, wait_s=asked)))
+        assert st.phase in ("queued", "open"), st
+
+
+async def test_a_ledger_that_cannot_be_read_is_said_and_no_spend_with_it(rests, monkeypatch):
+    """Who is a swarm's worker is in the ledger: unread, the session's spend is not said."""
+    import sqlite3
+
+    session, _bound = _facilities("alpha")
+
+    def unreadable(app, agent):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(waits, "_own", unreadable)
+    out = await session.call().wait_for(["compute-1"], 90)
+    assert (out.phase, out.reason, out.session_spend) == ("refused", "ledger_unreadable", None), out
+    assert "database is locked" in out.notice and "Call again" in out.notice, out
+
+
+# ---- status(wait_s) --------------------------------------------------------------------------------------------------
+
+async def test_status_waits_for_a_job_and_for_an_envelope(rests, ticks):
+    session, _bound = _facilities("alpha")
+    env, [job] = _jobs(session, "alpha")
+    for ident in (job, env):
+        session.app.ledger.update_job(job, state="queued", sched_state="PENDING")
+        wait = _waiting(session.call().status(ident, wait_s=90))
+        await _still_waits(rests, wait)
+        session.app.ledger.update_job(job, state="submit_unknown")
+        out = await _done(wait)
+        assert out.reason != "endpoint_changed", out
+
+
+async def test_status_of_what_nothing_here_reads_answers_at_once(rests, ticks):
+    """An id that names nothing, one of a facility not connected: the status says so, and no wait would change it."""
+    session, _bound = _facilities("alpha")
+    env, [job] = _jobs(session, "gamma")
+    for ident in (job, env, "job-ffffffffffff", "env-ffffffffffff", "camp-ffffffffffff", "swm-ffffffffffff",
+                  "batch-ffffffffffff", "compute-1", None):
+        await _done(_waiting(session.call().status(ident, wait_s=90)))
+    assert rests.n == 0
+
+
+async def test_a_named_agents_own_login_command_and_no_others(rests):
+    """`_Own`: what a worker may ask about among the commands of the session."""
+    app: AppCtx = _warm_app("")
+    runner = _FakeRunner("fake-eid", _Res(0, "", ""), pending=True)
+    app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: runner
+    mine, theirs = Agent(id="conv-1"), Agent(id="conv-2")
+    ids = [(await Core(app).call(who).run_shell("sleep 60", shape="login")).task_id for who in (mine, theirs)]
+    own = waits._Own(mine, frozenset({"swm-0123456789ab"}))
+    led = ledger_session.ledger_of(app)
+    assert [own.has(app, led, i) for i in ids] == [True, False], ids
+    assert own.has(app, led, "swm-0123456789ab") and not own.has(app, led, "swm-ffffffffffff")
+    assert not waits._Own(Agent(), frozenset()).has(app, led, ids[0])

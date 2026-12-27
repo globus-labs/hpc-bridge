@@ -459,7 +459,8 @@ def _asked(ids: Any) -> list[str] | str:
     return each
 
 
-_NO_SUCH = "nothing here has this id: job-, batch-, env-, camp- and swm- ids, and those poll_task reads, are waited for"
+_NO_SUCH = ("nothing here has this id: batch-, job-, env-, camp- and swm- ids are waited for, and the task_id of a "
+            "command that still runs")
 
 
 def _watch(app: AppCtx, agent: Agent, ident: str, home: _Home) -> _Watch:

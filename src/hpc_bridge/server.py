@@ -1158,8 +1158,8 @@ async def node_telemetry(
 async def wait_for(
     ctx: Context,
     ids: Annotated[list[str], Field(description=(
-        "1 to 20 ids, on any connected facility: batch-, job-, env-, camp- and swm- ids, and the task ids poll_task "
-        "takes."))],
+        "1 to 20 ids, on any connected facility: batch-, job-, env-, camp- and swm- ids, and the task_id of a command "
+        "that still runs (compute-1, hnd-….1)."))],
     wait_s: Annotated[float, Field(description="How long to wait at most, 90 s at most.")] = 60.0,
 ) -> WaitResult:
     """Wait for several things at once — commands still running, jobs, batches, campaigns, swarms — until the first of
