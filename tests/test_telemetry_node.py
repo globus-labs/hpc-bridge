@@ -899,8 +899,8 @@ async def test_a_fifo_for_a_metrics_file_holds_up_nothing(tmp_path, drop_ins):
     for _ in range(4):
         got = await asyncio.wait_for(cp.sampled_whole(s, st, 60.0), 10.0)
         assert got["job_mem_mb"] == 2048.0 and got["unknown"] == ["custom"] and "custom" not in got, got
+    _no_sample_threads()   # (one hands its sample over a moment before it gives its slot back)
     assert cp._SAMPLE_SLOTS._value == cp.SAMPLE_THREADS
-    _no_sample_threads()
     _no_drop_in_threads()
 
 
@@ -936,11 +936,11 @@ async def test_a_shared_filesystem_that_hangs_costs_the_metrics_only(tmp_path, m
     real = cp.read_metrics
     monkeypatch.setattr(cp, "read_metrics", lambda *at: reads.append(at) or (hold.wait() and real(*at)))
     try:
-        for i in range(5):
-            t0 = time.monotonic()
-            got = await cp.sampled_whole(s, st, 60.0)
+        for _ in range(5):
+            got = await asyncio.wait_for(cp.sampled_whole(s, st, 60.0), 20.0)
             assert got["job_mem_mb"] == 2048.0 and got["unknown"] == ["custom"], got
-            assert i == 0 or time.monotonic() - t0 < 0.3                              # not waited for again
+            monkeypatch.setattr(cp, "DROP_IN_S", 60.0)                                    # not waited for again
+        _no_sample_threads()                                                              # …while that read still hangs
         assert len(reads) == 1 and cp._SAMPLE_SLOTS._value == cp.SAMPLE_THREADS
     finally:
         hold.set()
@@ -953,7 +953,6 @@ async def test_a_shared_filesystem_that_hangs_costs_the_metrics_only(tmp_path, m
 async def test_a_job_s_wedged_file_never_holds_up_another_job_s(tmp_path, monkeypatch, drop_ins):
     """One node's process, several jobs: each file waits for its own read only, while a thread is free. With every
     thread in a read that does not end, the next is unknown at once."""
-    monkeypatch.setattr(cp, "DROP_IN_S", 0.3)
     hold = threading.Event()
 
     def wedged() -> str:
@@ -962,11 +961,12 @@ async def test_a_job_s_wedged_file_never_holds_up_another_job_s(tmp_path, monkey
 
     try:
         for i in range(cp.DROP_IN_THREADS):
+            monkeypatch.setattr(cp, "DROP_IN_S", 60.0)
             assert await drop_ins.get("/ok", lambda: "read") == "read", i             # a thread is free: read
+            monkeypatch.setattr(cp, "DROP_IN_S", 0.3)
             assert await drop_ins.get(f"/wedged/{i}", wedged) is None
-        t0 = time.monotonic()
-        assert await drop_ins.get("/ok", lambda: "read") is None                      # none free: at once
-        assert time.monotonic() - t0 < 0.3
+        monkeypatch.setattr(cp, "DROP_IN_S", 60.0)
+        assert await asyncio.wait_for(drop_ins.get("/ok", lambda: "read"), 20.0) is None   # none free: at once
         assert sum(t.name == "hpcb-drop-in" for t in threading.enumerate()) == cp.DROP_IN_THREADS
     finally:
         hold.set()

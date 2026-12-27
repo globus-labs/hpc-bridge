@@ -33,7 +33,7 @@ from pathlib import Path
 import pytest
 
 from hpc_bridge import counterpart as cp
-from tests.test_telemetry_node import FOUR, JOB_PID, V2_LINE, _drop, _w, _world
+from tests.test_telemetry_node import FOUR, JOB_PID, V2_LINE, _drop, _no_sample_threads, _w, _world
 
 INTEL, AMD, NVIDIA, ASPEED, MATROX = "0x8086", "0x1002", "0x10de", "0x1a03", "0x102b"
 
@@ -176,6 +176,7 @@ async def test_a_node_of_a_slice_reports_the_gpus_the_scheduler_gave_its_job_and
     s, *_ = _world(tmp_path, me_line=V2_LINE, gpus=FOUR, env={
         "SLURM_JOB_ID": "9000001", "SLURM_JOB_GPUS": "1,2", "SLURM_GPUS_ON_NODE": "2"})
     n.parent = JOB_PID
+    _no_sample_threads()
     got = await cp.sampled(s, n, 60.0)
     assert [g["util"] for g in got["gpus"]] == utils and got["unknown"] == [], got
     assert got["job_mem_mb"] is not None and "node_cpu_pct" not in got
@@ -192,6 +193,7 @@ def _config(tmp_path: Path, period: float | None) -> Path:
 
 async def _loop(node: cp.Node, sampler, path: Path, *, until, timeout: float = 10.0) -> list[dict]:
     """`swarm_samples` run until `until(pushed)` holds (or `timeout`), its pushes recorded; then shut down."""
+    _no_sample_threads()   # (an earlier test's sampler holds the process's slots until its threads end)
     pushed: list[dict] = []
     shutdown = asyncio.Event()
 
