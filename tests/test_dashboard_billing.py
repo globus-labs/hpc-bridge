@@ -358,3 +358,18 @@ def test_a_compute_block_s_metered_reservation_is_its_block_s_never_a_holder_of_
     led.update_job("job-ffffffffffff", state="ended", meter_source=governance.RAN_OUT, ended_at=now, charged=1.0,
                    committed=3.2)
     assert [h["ref"] for h in telemetry.timeline(led, now)["holders"]] == []
+
+
+def test_a_node_s_own_part_shows_its_program_s_numbers(tmp_path):
+    """`custom` in its last sample, on the whole page: markup in a name is text there."""
+    from tests.test_dashboard import _sampled_job
+
+    now = time.time()
+    agent = _sampled_job(tmp_path, now, list(range(178)))
+    led = Ledger.open(tmp_path)
+    led.add_samples("job", "job-aaaaaaaaaaaa", [({"agent": agent, "seq": 999, "t": now - 30, "host": "c0001", "ncpu": 8,
+                                                 "custom": {"loss": 0.25, "<b>x</b>": -1.0}, "custom_age_s": 4.0}, now - 30)])
+    led.close()
+    [said] = _run_page(tmp_path, dashboard.page(tmp_path, hours=3.0, now=now))["node"].values()
+    assert "Its program's own numbers, written 4 s before its last sample" in said, said
+    assert "loss 0.25" in said and "<b>x</b> -1" in said, said

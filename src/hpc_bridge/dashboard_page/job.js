@@ -321,6 +321,8 @@ function nodeDetail(nd, win) {
     nd.g ? el("span", null, el("b", {text: nd.g + " GPUs"}), nd.gpuTotal == null ? "" : " × " + gb(nd.gpuTotal) + " GB")
       : el("span", {class: "muted", text: "no GPUs seen"}),
     nd.oomKills ? el("span", null, "OOM kills ", el("b", {text: String(nd.oomKills)})) : null));
+  const own = ownNumbers(nd);
+  if (own) box.append(own);
   // node-wide numbers (other users' work too, on a shared node) are sent only where the job's own cgroup cannot be
   // read: then its charts are the node's, said so
   const nodeWide = nd.cpuSrc !== "job" || nd.memSrc !== "job";
@@ -352,6 +354,22 @@ function nodeDetail(nd, win) {
   box.append(grid);
   box.append(disclosure("raw", {class: "rawbox"}, el("summary", {text: "Its last sample, as its node sent it"}), el("pre", {class: "raw", text: rawSample(nd)})));
   return box;
+}
+
+/* What the program on the node says of itself: the numbers in its $HPCB_METRICS_FILE when its last sample was taken
+   (`custom`), and how old the file was then. The names are the program's: its own entries only, each put in as text.
+   null: it wrote none. */
+function ownNumbers(nd) {
+  const last = nd.last || {}, c = last.custom;
+  const nums = c && typeof c === "object" && !Array.isArray(c) ? Object.entries(c).filter(([, v]) => Number.isFinite(v)) : [];
+  if (nums.length) {
+    const age = last.custom_age_s;
+    return el("div", {class: "kv"}, el("span", {class: "muted", text: "Its program's own numbers"
+      + (Number.isFinite(age) ? `, written ${age < 90 ? Math.round(age) + " s" : span(age)} before its last sample` : "")}),
+      nums.map(([k, v]) => el("span", null, k + " ", el("b", {text: String(Number.isInteger(v) ? v : Number(v.toPrecision(6)))}))));
+  }
+  return Array.isArray(last.unknown) && last.unknown.includes("custom")
+    ? el("div", {class: "kv"}, el("span", {class: "muted", text: "The file at $HPCB_METRICS_FILE could not be used in its last sample"})) : null;
 }
 
 function small(nd, c, win) {
