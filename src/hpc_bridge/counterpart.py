@@ -82,7 +82,7 @@ import threading
 import time
 import uuid
 from collections import deque
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Any, NamedTuple, Protocol
 
 T_PROC = time.time()     # the interpreter is up (a steward's `started` timings)
@@ -184,6 +184,15 @@ DROP_IN_THREADS = 4        # threads reading them at once, at most, in a process
 DROP_IN_AGAIN_S = 0.05     # one caught half written is read once more, this much later
 # the services a node's commands say they run, each in one such file of its node
 SERVICES_DIR = "services"  # …under the job's directory: `HPCB_SERVICES_DIR`, the file in it `HPCB_SERVICES_FILE`
+SERVICES_FILE_MAX = 4096   # the file, at most (bytes)
+SERVICES_MAX = 8           # the services in it, at most…
+SERVICE_META_MAX = 8       # …and the numbers each says of itself (`meta`)
+SERVICE_INT_MAX = 2**53    # a whole number there, at most: past it, a reader in another language gets another number
+_SERVICE_NAME = re.compile(r"[A-Za-z0-9_.-]{1,48}")   # a service's name, and a `meta` key (matched whole)
+SERVICE_PROTOCOLS = ("tcp", "http", "grpc")
+SERVICE_KEYS = frozenset({"name", "port", "protocol", "ready", "meta"})   # all a command may say of one
+SERVICES_AGAIN_S = 30.0    # a file that was no use is read again this often, though it has not changed
+LISTENING = ("/proc/net/tcp", "/proc/net/tcp6")   # the kernel's sockets, the listening ones first
 # ---- the address other nodes reach this node by (`fabric_host`), which its commands are told as HPCB_FABRIC_HOST ----
 INTERFACE_VAR = "HPCB_COUNTERPART_IFACE"   # each launch's own word: the network interface its facility's entry names
 _INTERFACE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,14}")   # a Linux interface's name (the kernel's 15 characters)
@@ -2928,8 +2937,9 @@ def plain_interface(name: Any) -> str | None:
     return name if isinstance(name, str) and _INTERFACE.fullmatch(name) else None
 
 
-def _ip(text: str) -> Any:
-    """The address `text` writes (an IPv4 one written as IPv6 is that IPv4 one), or None."""
+def _ip(text: str | bytes) -> Any:
+    """The address `text` writes (as bytes: the address itself), or None. An IPv4 one written as IPv6 is that IPv4
+    one."""
     import ipaddress
 
     try:
@@ -2999,6 +3009,133 @@ def this_fabric(asked: str | None) -> str:
     if asked not in _FABRIC:
         _FABRIC[asked] = fabric_host(asked)
     return _FABRIC[asked]
+
+
+def _meta(raw: Any) -> tuple[dict[str, float | int | bool], bool]:
+    """A service's `meta` as an event carries it (at most SERVICE_META_MAX finite numbers and booleans, by name), and
+    whether some of it was no use. Never a text: what a workload writes there would be read by whoever asks for the
+    services."""
+    if not isinstance(raw, dict) or len(raw) > SERVICE_META_MAX:
+        return {}, True
+    kept = {k: v for k, v in raw.items()
+            if _SERVICE_NAME.fullmatch(k) and (isinstance(v, bool) or (isinstance(v, int) and abs(v) <= SERVICE_INT_MAX)
+                                               or (isinstance(v, float) and math.isfinite(v)))}
+    return kept, len(kept) < len(raw)
+
+
+def clean_services(raw: Any) -> tuple[list[dict[str, Any]], bool]:
+    """The services of a node's file that are told of, and whether some of it was no use. The file is a list of at most
+    SERVICES_MAX of them: a `name` and a `port`, and where it says so its `protocol` (`tcp` unless said), whether it is
+    `ready` (unless said, it is) and `meta` (`_meta`). One with anything else in those is left out, the others kept; so
+    is one that names a `host`: where a service is, only its node says (`fabric_host`), never its workload. A key that
+    is none of these is left out alone. (services.clean_services: hpc-bridge's own check of the event.)"""
+    if not isinstance(raw, list):
+        return [], True
+    kept: list[dict[str, Any]] = []
+    whole = len(raw) <= SERVICES_MAX
+    for s in raw[:SERVICES_MAX]:
+        if not isinstance(s, dict) or "host" in s:
+            whole = False
+            continue
+        name, port, protocol, ready = s.get("name"), s.get("port"), s.get("protocol", "tcp"), s.get("ready", True)
+        if not (isinstance(name, str) and _SERVICE_NAME.fullmatch(name) and type(port) is int and 0 < port < 65536
+                and protocol in SERVICE_PROTOCOLS and isinstance(ready, bool)):
+            whole = False
+            continue
+        meta, dropped = _meta(s.get("meta", {}))
+        whole = whole and not dropped and s.keys() <= SERVICE_KEYS
+        kept.append({"name": name, "port": port, "protocol": protocol, "ready": ready, "meta": meta})
+    return kept, not whole
+
+
+def read_services(directory: str, name: str) -> tuple[list[dict[str, Any]], bool] | None:
+    """The services named in `directory`/`name` (`clean_services`); None when there is no such file. It is read as a
+    metrics file is (`read_metrics`): by `read_drop_in`'s rules, and once more when caught half written."""
+    for again in (True, False):
+        got = read_drop_in(directory, name, SERVICES_FILE_MAX)
+        if got == ABSENT:
+            return None
+        if not isinstance(got, str):
+            with contextlib.suppress(ValueError, RecursionError):   # (RecursionError: lists nested thousands deep)
+                return clean_services(json.loads(got[0]))
+        if again:
+            time.sleep(DROP_IN_AGAIN_S)
+    return [], True
+
+
+def listeners(paths: Sequence[str] = LISTENING) -> dict[int, list[Any]] | None:
+    """The TCP ports something listens on, on this node: each with the addresses it is bound to. Read from the kernel's
+    own tables, so nothing is ever sent to a service to find out. None: they cannot be read. The kernel lists the
+    listening sockets first, then every connection: the read stops at the first of those."""
+    found: dict[int, list[Any]] = {}
+    for i, path in enumerate(paths):
+        try:
+            with open(path) as fh:
+                next(fh, None)   # its header
+                for line in fh:
+                    f = line.split()
+                    if len(f) < 4:
+                        continue
+                    if f[3] not in ("0A", "03"):   # (03: a connection being made, which some kernels list among them)
+                        break
+                    addr, _, port = f[1].partition(":")
+                    with contextlib.suppress(ValueError):
+                        ip = _ip(b"".join(int(addr[n:n + 8], 16).to_bytes(4, sys.byteorder)
+                                          for n in range(0, len(addr), 8)))
+                        if f[3] == "0A" and ip is not None:
+                            found.setdefault(int(port, 16), []).append(ip)
+        except OSError:
+            if i == 0:
+                return None
+            # (a node with IPv6 off has no tcp6)
+    return found
+
+
+def heard(port: int, ports: Mapping[int, Sequence[Any]] | None, fabric: str) -> tuple[bool | None, bool]:
+    """(`listening`, `loopback_only`) of a service on `port`, from this node's `listeners`. `listening`: something
+    listens there, on every interface or on the address other nodes are given (`fabric`), or on loopback alone, which
+    `loopback_only` says: no other node reaches that one. A port bound to another of the node's interfaces is not
+    listening at the address given. None: not known."""
+    if ports is None:
+        return None, False
+    at = ports.get(port, ())
+    here = _ip(fabric)
+    if any(ip.is_unspecified or (not ip.is_loopback if here is None else ip == here) for ip in at):
+        return True, False
+    alone = bool(at) and all(ip.is_loopback for ip in at)
+    return alone, alone
+
+
+class Seen(NamedTuple):
+    """What one look at a node's services file found (`see_services`)."""
+
+    sig: tuple[int, int, int] | None   # the file's own marks when it was read; None: there is no file any more
+    entries: list[dict[str, Any]]      # the services in it (`clean_services`)
+    unread: bool                       # it, or some of it, was no use
+    ports: dict[int, list[Any]] | None   # what listens on this node now (`listeners`): read when there is a service
+    read_at: float
+
+
+def see_services(at: tuple[str, str], was: Seen | None) -> Seen | None:
+    """One look at the services file `at` (its directory, its name), after `was`, the look before: one `stat`, and a
+    read only when the file has changed since; or a while later (SERVICES_AGAIN_S) when it was no use, since a shared
+    filesystem that fails for a moment leaves no mark on it. What listens is read every time. None: there is no file,
+    and never was. It may block where the filesystem does: `DropIns` bounds it."""
+    now = time.monotonic()
+    gone = None if was is None else Seen(None, [], False, None, now)
+    try:
+        st = os.lstat(os.path.join(*at))
+    except (FileNotFoundError, NotADirectoryError):
+        return gone
+    except OSError:
+        return was   # not known: as it was
+    sig = (st.st_mtime_ns, st.st_size, st.st_ino)
+    if was is None or sig != was.sig or (was.unread and not was.entries and now - was.read_at >= SERVICES_AGAIN_S):
+        got = read_services(*at)
+        if got is None:
+            return gone
+        was = Seen(sig, *got, None, now)
+    return was._replace(ports=listeners() if was.entries else None)
 
 
 # ================================================================================================================

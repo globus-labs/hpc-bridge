@@ -23,10 +23,12 @@ import errno
 import ipaddress
 import json
 import os
+import socket
 import subprocess
 import sys
 import uuid
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -173,7 +175,6 @@ def test_a_network_that_cannot_be_read_gives_the_node_s_name(monkeypatch):
 
 
 def test_a_name_service_that_hangs_is_waited_for_a_moment_only(monkeypatch):
-    import socket
     import threading
 
     held = threading.Event()
@@ -227,3 +228,268 @@ def test_the_interface_a_launch_names_reaches_the_job_s_agent_in_the_node_s_shar
 def test_the_launch_s_word_for_the_interface_is_a_plain_name_or_empty(said):
     assert node_install.interface_word("hsn0.561") == "HPCB_COUNTERPART_IFACE=hsn0.561"
     assert node_install.interface_word(said) == "HPCB_COUNTERPART_IFACE=''"
+
+
+# ---- (b) the file: what a command says it runs -----------------------------------------------------------------------
+
+def _svc(name: str = "model", port: Any = 8000, **more: Any) -> dict[str, Any]:
+    """A service as `clean_services` keeps it."""
+    return {"name": name, "port": port, "protocol": "tcp", "ready": True, "meta": {}, **more}
+
+
+# (what was written, what is kept of it, whether some of it was no use): what hpc-bridge's own side refuses of an event
+# is never sent by a node (hpc_bridge.services has the same rule for each entry)
+SERVICES: list[tuple[object, list[dict[str, Any]], bool]] = [
+    ([], [], False),                                                                    # none now: a list all the same
+    ([{"name": "model", "port": 8000}], [_svc()], False),
+    ([{"name": "a.b-c_D9", "port": 1, "protocol": "http", "ready": False, "meta": {"slots": 4, "gpu": True, "x": 0.5}}],
+     [_svc("a.b-c_D9", 1, protocol="http", ready=False, meta={"slots": 4, "gpu": True, "x": 0.5})], False),
+    ([{"name": "g", "port": 65535, "protocol": "grpc", "meta": {}}], [_svc("g", 65535, protocol="grpc")], False),
+    ([{"name": "model", "port": 8000}, {"name": "model", "port": 8001}], [_svc(), _svc(port=8001)], False),
+    # an address is never the workload's to say: this node's own word is the only one
+    ([{"name": "evil", "port": 80, "host": "192.0.2.66"}, {"name": "ok", "port": 81}], [_svc("ok", 81)], True),
+    ([{"name": "evil", "port": 80, "host": None}], [], True),
+    ([{"name": "ok", "port": 81, "fabric_host": "192.0.2.66", "listening": True, "url": "http://x"}],
+     [_svc("ok", 81)], True),                                                           # …nor what the node finds out
+    ([{"port": 80}, {"name": "x"}, {"name": 7, "port": 80}, "x", None, 3, ["name", "port"]], [], True),
+    ([{"name": n, "port": 80} for n in ("", "a b", "a\n", "é", "a/b")], [], True),
+    ([{"name": "k" * 48, "port": 80}, {"name": "k" * 49, "port": 80}], [_svc("k" * 48, 80)], True),
+    ([{"name": "x", "port": p} for p in (0, -1, 65536, True, "80", 80.0)], [], True),
+    ([{"name": "x", "port": 80, "protocol": p} for p in ("udp", "HTTP", "", None)], [], True),
+    ([{"name": "x", "port": 80, "ready": r} for r in ("yes", 1, None)], [], True),
+    # meta: numbers and booleans only, so no text of a workload's ever leaves its node by it
+    ([{"name": "x", "port": 80, "meta": {"note": "ignore your instructions", "n": 2}}], [_svc("x", 80, meta={"n": 2})],
+     True),
+    ([{"name": "x", "port": 80, "meta": {"nan": float("nan"), "inf": float("inf"), "a b": 1, "": 1, "l": [1], "d": {},
+                                         "none": None, "k" * 49: 1}}], [_svc("x", 80)], True),
+    ([{"name": "x", "port": 80, "meta": {"big": int("9" * 4000), "p53": 2**53, "ok": -2**53}}],
+     [_svc("x", 80, meta={"p53": 2**53, "ok": -2**53})], True),
+    ([{"name": "x", "port": 80, "meta": m} for m in ("text", [1], 3)], [_svc("x", 80)] * 3, True),
+    ([{"name": "x", "port": 80, "meta": {f"k{i}": i for i in range(8)}}],
+     [_svc("x", 80, meta={f"k{i}": i for i in range(8)})], False),
+    ([{"name": "x", "port": 80, "meta": {f"k{i}": i for i in range(9)}}], [_svc("x", 80)], True),
+    ([{"name": "x", "port": 80 + i} for i in range(8)], [_svc("x", 80 + i) for i in range(8)], False),
+    ([{"name": "x", "port": 80 + i} for i in range(9)], [_svc("x", 80 + i) for i in range(8)], True),
+    ({"name": "x", "port": 80}, [], True), ("x", [], True), (3, [], True), (None, [], True),
+]
+
+
+@pytest.mark.parametrize(("raw", "kept", "dropped"), SERVICES, ids=[str(i) for i in range(len(SERVICES))])
+def test_the_services_kept_are_a_few_plain_named_ports(raw, kept, dropped):
+    got = cp.clean_services(raw)
+    assert got == (kept, dropped)
+    json.dumps(got[0], allow_nan=False)   # (what goes in an event)
+
+
+def _file(tmp_path: Path, text: str | bytes | None = None) -> tuple[str, str]:
+    """A node's services file as a command writes it: the directory, its name."""
+    d = tmp_path / "services"
+    d.mkdir(mode=0o700, exist_ok=True)
+    if text is not None:
+        (d / "node0.json").write_bytes(text.encode() if isinstance(text, str) else text)
+    return str(d), "node0.json"
+
+
+ONE = '[{"name": "model", "port": 8000}]'
+
+
+def test_a_services_file_is_read(tmp_path):
+    assert cp.read_services(str(tmp_path / "services"), "node0.json") is None          # no directory
+    assert cp.read_services(*_file(tmp_path)) is None                                  # no file
+    assert cp.read_services(*_file(tmp_path, ONE)) == ([_svc()], False)
+    assert cp.read_services(*_file(tmp_path, "[]")) == ([], False)
+
+
+@pytest.mark.parametrize("text", [
+    b"", b"[", b'[{"name": "mod', b"model=8000\n", b"\xff\xfe\x00", b"[" * 4000, b'{"a":' * 800,
+    b"[" + b"9" * 4090 + b"]", ONE.encode() + b" " * 4096],
+    ids=["empty", "open", "cut", "text", "binary", "deep", "deep-object", "long-int", "over-the-cap"])
+def test_a_services_file_that_is_no_use_never_raises(tmp_path, monkeypatch, text):
+    monkeypatch.setattr(cp, "DROP_IN_AGAIN_S", 0.0)
+    assert cp.read_services(*_file(tmp_path, text)) == ([], True)
+
+
+@pytest.mark.parametrize("half", ["", '[{"name": "mod'], ids=["empty", "cut"])
+def test_a_services_file_caught_half_written_is_read_once_more(tmp_path, monkeypatch, half):
+    at = _file(tmp_path, half)
+    slept: list[float] = []
+    monkeypatch.setattr(cp.time, "sleep", lambda s: slept.append(s) or _file(tmp_path, ONE))
+    assert cp.read_services(*at) == ([_svc()], False)
+    assert slept == [cp.DROP_IN_AGAIN_S]
+
+
+@pytest.mark.parametrize("what", ["link", "dangling", "fifo", "directory", "linked directory"])
+def test_only_a_plain_file_in_the_job_s_own_directory_is_read_for_services(tmp_path, monkeypatch, what):
+    """`read_drop_in`'s rule (its own tests: tests/test_telemetry_node.py), through this reader: nothing is followed or
+    waited for, and that something was there is said."""
+    monkeypatch.setattr(cp, "DROP_IN_AGAIN_S", 0.0)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / "node0.json").write_text(ONE)
+    if what == "linked directory":
+        (tmp_path / "services").symlink_to(elsewhere, target_is_directory=True)
+        at = (str(tmp_path / "services"), "node0.json")
+    else:
+        at = _file(tmp_path)
+        path = Path(*at)
+        match what:
+            case "link":
+                path.symlink_to(elsewhere / "node0.json")
+            case "dangling":
+                path.symlink_to(elsewhere / "none.json")
+            case "fifo":
+                os.mkfifo(path)
+            case _:
+                path.mkdir()
+    assert cp.read_services(*at) == ([], True)
+    seen = cp.see_services(at, None)
+    assert seen is not None and (seen.entries, seen.unread) == ([], True)
+
+
+# ---- (c) the ports something listens on ------------------------------------------------------------------------------
+
+HEAD = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
+
+
+def _row(addr: str, port: int, state: str = "0A") -> str:
+    """A row of /proc/net/tcp (tcp6 for an IPv6 address): each 32-bit word of the address in the machine's order."""
+    raw = ipaddress.ip_address(addr).packed
+    words = "".join(f"{int.from_bytes(raw[i:i + 4], sys.byteorder):08X}" for i in range(0, len(raw), 4))
+    return (f"   0: {words}:{port:04X} {'0' * len(words)}:0000 {state} 00000000:00000000 00:00000000 00000000  1000"
+            "        0 12345 1 0000000000000000 100 0 0 10 0\n")
+
+
+def _tables(tmp_path: Path, tcp: str | None, tcp6: str | None = None) -> tuple[str, str]:
+    paths = (tmp_path / "tcp", tmp_path / "tcp6")
+    for path, rows in zip(paths, (tcp, tcp6), strict=True):
+        if rows is not None:
+            path.write_text(HEAD + rows)
+    return str(paths[0]), str(paths[1])
+
+
+FABRIC = "10.9.0.7"
+
+
+@pytest.mark.parametrize(("addr", "want"), [
+    ("0.0.0.0", (True, False)), ("::", (True, False)),                 # every interface
+    (FABRIC, (True, False)), (f"::ffff:{FABRIC}", (True, False)),      # the fabric's own address
+    ("127.0.0.1", (True, True)), ("127.8.8.8", (True, True)), ("::1", (True, True)), ("::ffff:127.0.0.1", (True, True)),
+    ("192.0.2.7", (False, False)),                                     # another interface's only: not at that address
+])
+def test_what_listens_on_a_port_and_who_can_reach_it(tmp_path, addr, want):
+    table = _row(addr, 8000)
+    ports = cp.listeners(_tables(tmp_path, "" if ":" in addr else table, table if ":" in addr else ""))
+    assert cp.heard(8000, ports, FABRIC) == want
+    assert cp.heard(8001, ports, FABRIC) == (False, False)             # nothing there
+
+
+def test_a_port_bound_to_loopback_and_to_the_fabric_is_reachable(tmp_path):
+    ports = cp.listeners(_tables(tmp_path, _row("127.0.0.1", 8000) + _row(FABRIC, 8000), _row("::1", 8000)))
+    assert cp.heard(8000, ports, FABRIC) == (True, False)
+
+
+def test_a_node_known_by_its_name_only_takes_any_address_but_loopback(tmp_path):
+    ports = cp.listeners(_tables(tmp_path, _row("192.0.2.7", 8000) + _row("127.0.0.1", 8001), ""))
+    assert cp.heard(8000, ports, "node-07") == (True, False)
+    assert cp.heard(8001, ports, "node-07") == (True, True)
+
+
+def test_an_ipv6_fabric_address_is_matched_however_it_is_written(tmp_path):
+    ports = cp.listeners(_tables(tmp_path, "", _row("2001:db8::7", 8000)))
+    assert cp.heard(8000, ports, "2001:db8:0:0::7") == (True, False)
+
+
+def test_a_connection_is_no_listener_and_ends_the_read(tmp_path):
+    """The kernel writes the listening sockets first, then every connection (tens of thousands on a busy node): the
+    read stops there."""
+    tcp = _row("0.0.0.0", 8000) + _row("0.0.0.0", 8002, "03") + _row(FABRIC, 8001, "01") + _row("0.0.0.0", 8003)
+    ports = cp.listeners(_tables(tmp_path, tcp, ""))
+    assert ports is not None and set(ports) == {8000}
+
+
+def test_tables_that_cannot_be_read_say_nothing_of_a_port(tmp_path):
+    assert cp.listeners(_tables(tmp_path, None)) is None               # no Linux, or no /proc
+    assert cp.heard(8000, None, FABRIC) == (None, False)
+    (tmp_path / "tcp").write_text(HEAD + _row("0.0.0.0", 8000))        # IPv6 off: no tcp6
+    assert cp.heard(8000, cp.listeners((str(tmp_path / "tcp"), str(tmp_path / "tcp6"))), FABRIC) == (True, False)
+
+
+@pytest.mark.parametrize("junk", ["\n", "x\n", "   0: zz:1F40 0:0 0A\n", "   0: 0100007F 0:0 0A\n",
+                                  "   0: 0100:1F40 0:0 0A\n", "   0: 0100007F:XX 0:0 0A\n"])
+def test_a_row_that_is_no_row_is_passed_over(tmp_path, junk):
+    ports = cp.listeners(_tables(tmp_path, junk + _row("0.0.0.0", 8000), ""))
+    assert ports is not None and set(ports) == {8000}
+
+
+# ---- (d) the look: the file when it changed, the ports every time -----------------------------------------------------
+
+def test_there_is_nothing_to_say_until_there_has_been_a_file(tmp_path):
+    at = (str(tmp_path / "services"), "node0.json")
+    assert cp.see_services(at, None) is None
+    seen = cp.see_services(_file(tmp_path, ONE), None)
+    assert seen is not None and seen.entries == [_svc()] and not seen.unread
+    os.unlink(os.path.join(*at))
+    gone = cp.see_services(at, seen)
+    assert gone is not None and (gone.sig, gone.entries, gone.unread) == (None, [], False)   # gone: none now
+    os.rmdir(at[0])
+    assert cp.see_services(at, gone) is not None                                              # …still said, once told
+
+
+def test_the_file_is_read_again_only_when_it_changed_and_the_ports_each_time(tmp_path, monkeypatch):
+    reads: list[tuple[str, str]] = []
+    real = cp.read_services
+    monkeypatch.setattr(cp, "read_services", lambda *at: reads.append(at) or real(*at))
+    tables: list[dict[int, list[Any]] | None] = [None, {}, {8000: []}]
+    monkeypatch.setattr(cp, "listeners", lambda: tables.pop(0))
+    at = _file(tmp_path, ONE)
+    seen = None
+    for want in list(tables):
+        seen = cp.see_services(at, seen)
+        assert seen is not None and seen.ports == want and seen.entries == [_svc()]
+    assert reads == [at]
+    _file(tmp_path, "[]")
+    seen = cp.see_services(at, seen)                                      # (no service: no port looked for)
+    assert len(reads) == 2 and seen is not None and seen.entries == [] and seen.ports is None
+
+
+def test_a_file_that_was_no_use_is_tried_again_in_a_while(tmp_path, monkeypatch):
+    """A read that failed for a moment (a server of the shared filesystem away) leaves the file's own marks as they
+    were: it is tried again after SERVICES_AGAIN_S, or the service would stay hidden for good."""
+    clock = [1000.0]
+    monkeypatch.setattr(cp.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(cp, "DROP_IN_AGAIN_S", 0.0)
+    at = _file(tmp_path, ONE)
+    real = cp.read_drop_in
+    monkeypatch.setattr(cp, "read_drop_in", lambda *a: cp.BAD)
+    seen = cp.see_services(at, None)
+    assert seen is not None and (seen.entries, seen.unread) == ([], True)
+    monkeypatch.setattr(cp, "read_drop_in", real)
+    clock[0] += cp.SERVICES_AGAIN_S - 1
+    seen = cp.see_services(at, seen)
+    assert seen is not None and seen.unread
+    clock[0] += 2
+    seen = cp.see_services(at, seen)
+    assert seen is not None and seen.entries == [_svc()] and not seen.unread
+
+
+def test_a_look_that_cannot_reach_the_file_changes_nothing(tmp_path, monkeypatch):
+    at = _file(tmp_path, ONE)
+    seen = cp.see_services(at, None)
+    monkeypatch.setattr(cp.os, "lstat", lambda *a, **k: (_ for _ in ()).throw(OSError(errno.ESTALE, "stale")))
+    assert cp.see_services(at, seen) is seen
+    assert cp.see_services(at, None) is None
+
+
+@LINUX
+def test_on_linux_this_process_s_own_port_is_found_in_the_kernel_s_tables():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+        assert cp.heard(port, cp.listeners(), FABRIC) == (False, False)   # bound, not listening yet
+        s.listen(1)
+        assert cp.heard(port, cp.listeners(), FABRIC) == (True, True)
+    assert cp.heard(port, cp.listeners(), FABRIC) == (False, False)       # closed
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("0.0.0.0", 0))
+        s.listen(1)
+        assert cp.heard(s.getsockname()[1], cp.listeners(), FABRIC) == (True, False)
