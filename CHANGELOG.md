@@ -49,8 +49,6 @@ installed plugin only when that version changes); git tags mark releases.
   facility's endpoint. The file is read and never run. A link, a FIFO, another user's file or a malformed one is not used, and
   the sample says that `custom` could not be read. A filesystem that hangs costs only these numbers.
 - **A session no longer carries one job's `HPCB_METRICS_*`, `HPCB_SERVICES_*` or `HPCB_FABRIC_HOST` into the next.**
-- **The node page opens even when a sample holds a number that JSON cannot carry** (NaN or infinity). One such sample had kept
-  the whole page from opening.
 
 ### For people who work on hpc-bridge
 
