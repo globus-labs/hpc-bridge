@@ -29,11 +29,11 @@ from typing import Any, TypeVar
 from . import cost, governance, ledger_session, meter, sched_channel
 from .context import AppCtx, BlockClock, facility_key
 from .ledger import JOB_LIVE, Ledger, LedgerError
-from .models import BatchStatus, BilledBasis, EndpointStatus, ShellOutcome
+from .models import BatchStatus, BilledBasis, EndpointStatus, ShellOutcome, WaitResult
 from .resources import BILLING_UNITS, NODE_HOURS
 
 # The answers that carry `session_spend` (with_session_spend).
-Answer = TypeVar("Answer", bound=ShellOutcome | EndpointStatus | BatchStatus)
+Answer = TypeVar("Answer", bound=ShellOutcome | EndpointStatus | BatchStatus | WaitResult)
 
 # What a ledger that cannot be used now raises: an answer is never lost for one
 _UNREADABLE = (LedgerError, sqlite3.Error)

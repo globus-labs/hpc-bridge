@@ -37,7 +37,7 @@ REPL = {"ensure_endpoint_up", "authenticate", "complete_login", "complete_preaut
         "connect_facility", "stop_endpoint", "teardown_endpoint", "login_shell", "run_shell", "poll_task",
         "reset_session"}
 MANAGE = {"status", "cancel"}                          # see and end reach work: always there
-LOOK = {"node_telemetry"}                              # how the nodes are used, the session's block's too: always there
+LOOK = {"node_telemetry", "wait_for"}                  # how the nodes are used, and one wait for anything: always there
 REPORT = {"report_issue"}                              # drafts a bug report for hpc-bridge itself: always there
 START = {"run_batch", "submit_job", "open_campaign", "open_swarm", "assign_node"}
 HIDDEN_ARGS = {"confirm_spend", "node"}                # run_shell's: an envelope's yes, a swarm's node
@@ -124,7 +124,7 @@ def test_an_invalid_flag_falls_back_to_off_and_says_so(monkeypatch, capsys, valu
     assert "HPC_BRIDGE_REACH" in err and repr(value) in err and "off" in err, err
 
 
-@pytest.mark.parametrize(("value", "count", "said"), [(None, 16, False), ("1", 21, False), ("maybe", 16, True)])
+@pytest.mark.parametrize(("value", "count", "said"), [(None, 17, False), ("1", 22, False), ("maybe", 17, True)])
 def test_the_server_reads_the_flag_once_when_it_starts(value, count, said):
     """The real start: a fresh interpreter imports the server, as `hpc-bridge` does, and lists its tools."""
     env = {k: v for k, v in os.environ.items() if k != "HPC_BRIDGE_REACH"}

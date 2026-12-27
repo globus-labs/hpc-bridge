@@ -131,6 +131,13 @@ def touch(app: AppCtx, agent: Agent, row: dict[str, Any]) -> None:
         _led(app).update_swarm(row["id"], coordinator_call=_now())
 
 
+def heard(app: AppCtx, agent: Agent, handle: str) -> None:
+    """The holder of `handle` waits for a command on its node: it is there (`_active`), as a poll would say."""
+    led = _led(app)
+    led.update_swarm_handle(handle, last_call=_now())
+    touch(app, agent, led.swarm(str((led.swarm_handle(handle) or {}).get("swarm_id"))) or {})
+
+
 # ---- assignment ------------------------------------------------------------------------------------------------------
 
 def _node_refusal(reason: str, notice: str, sid: str | None = None) -> NodeResult:
@@ -472,6 +479,13 @@ async def poll(app: AppCtx, agent: Agent, task_id: str, wait: float) -> ShellOut
     return out
 
 
+async def look_at(app: AppCtx, node: dict[str, Any], ticket: str, wait: float) -> dict[str, Any]:
+    """What `node`'s counterpart says of a command, waiting up to `wait` for its end: only looked at — its outcome is
+    not taken as read by its agent, which `poll` does. Raises when it does not answer."""
+    return dict(await exchange_of(app).call(str(node["counterpart"]), "poll", {"ticket": ticket, "wait_s": wait},
+                                            timeout=wait + CALL_TIMEOUT_S))
+
+
 def _sent_while_closing(led: Ledger, agent: Agent, handle: str, ticket: str
                         ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]] | None:
     """A poll of the caller's own command, already sent, whose outcome has not reached it yet, while its swarm is
@@ -703,6 +717,9 @@ async def cancel_swarm(app: AppCtx, agent: Agent, swarm_id: str, mode: str) -> C
 
 # ---- status ----------------------------------------------------------------------------------------------------------
 
+PHASES = {"requested": "waiting", "open": "open", "closing": "draining", "closed": "closed"}   # by its record's state
+
+
 async def status(app: AppCtx, agent: Agent, swarm_id: str) -> BatchStatus:
     ensure_loop(app)
     led = _led(app)
@@ -745,9 +762,8 @@ async def status(app: AppCtx, agent: Agent, swarm_id: str) -> BatchStatus:
                      accounting_read_at=bill.read_at if coord else None,
                      dead_man_minutes=t.dead_man_minutes, deadline_at=deadline,
                      billed_basis=bill.basis if coord else None)  # type: ignore[arg-type]
-    phase = {"requested": "waiting", "open": "open", "closing": "draining", "closed": "closed"}[row["state"]]
     queued = _queued_words(row, job, t, deadline)
-    return BatchStatus(kind="swarm", phase=phase, swarm=sw,  # type: ignore[arg-type]
+    return BatchStatus(kind="swarm", phase=PHASES[row["state"]], swarm=sw,  # type: ignore[arg-type]
                        envelope=governance.envelope_info(app, env, now=now) if env else None, notice=(
                            f"Swarm {swarm_id}: {row['state']}; {len(nodes)} node(s) shown, "
                            + _bill_words(bill, job, env)

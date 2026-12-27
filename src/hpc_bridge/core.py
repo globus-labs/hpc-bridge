@@ -44,6 +44,7 @@ from . import (
     swarm,
     swarm_nodes,
     telemetry_view,
+    waits,
     warmth,
     work_queue,
 )
@@ -88,6 +89,7 @@ from .models import (
     ShellOutcome,
     SwarmResult,
     TelemetryView,
+    WaitResult,
 )
 from .notices.block import _block_stays_notice
 from .notices.connect import _no_facility_notice
@@ -333,13 +335,21 @@ async def _status(app: AppCtx, id: str | None = None, detail: str = "summary", o
             except UnknownFacility:   # not connected: only its records are known
                 return out
         return await commands._with_footprint(app, out, wait=False)
+    # the wait comes first, on its own: what answers below may count as a call in flight, which a teardown waits for
+    ended = (await waits.for_status(app, agent, id, wait_s, home=_home_of)
+             if detail in work_queue.DETAILS or not str(id).startswith("batch-") else waits.Ended())
     if isinstance(id, str) and id.startswith("swm-"):   # swarm phase 3: its job and its nodes
-        return await swarm_nodes.status(app, agent, id)
-    if isinstance(id, str) and id.startswith(("job-", "env-")):   # batch phase 2a: Jobs mode and the envelope
-        return await sched_jobs.status(app, id)
-    if isinstance(id, str) and id.startswith("camp-"):   # batch phase 3a: a campaign
-        return await work_queue.status_campaign(app, id)
-    return await work_queue.status(app, id, detail=detail, offset=offset, limit=limit, wait_s=wait_s)
+        out = await swarm_nodes.status(app, agent, id)
+    elif isinstance(id, str) and id.startswith(("job-", "env-")):   # batch phase 2a: Jobs mode and the envelope
+        out = await sched_jobs.status(app, id)
+    elif isinstance(id, str) and id.startswith("camp-"):   # batch phase 3a: a campaign
+        out = await work_queue.status_campaign(app, id, ended.busy)
+    else:
+        out = await work_queue.status(app, id, detail=detail, offset=offset, limit=limit, busy=ended.busy)
+    if ended.moved is not None:
+        out.reason = out.reason or "endpoint_changed"
+        out.notice = f"{ended.moved}. {out.notice or ''}".strip()
+    return out
 
 
 async def _cancel(app: AppCtx, id: str, mode: str = "drain", *,  # noqa: A002 - the tool's own name
@@ -740,6 +750,14 @@ class ToolCall:
         except Exception as exc:  # noqa: BLE001
             reason, notice = _failure("node_telemetry", exc)
             return TelemetryView(phase="refused", reason=reason[:200], notice=notice[:400])
+
+    @calls._fills_spend
+    async def wait_for(self, ids: list[str], wait_s: float = 60.0) -> WaitResult:
+        try:   # (no id chooses the facility, as in node_telemetry)
+            return await waits.wait_for(self._on(), self.agent, ids, wait_s, home=_home_of)
+        except Exception as exc:  # noqa: BLE001
+            reason, notice = _failure("wait_for", exc)
+            return WaitResult(phase="refused", reason=reason[:200], notice=notice[:400], session_spend=None)
 
     async def cancel(self, id: str, mode: str = "drain") -> CancelResult:  # noqa: A002
         try:
