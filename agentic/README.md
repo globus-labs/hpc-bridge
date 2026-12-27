@@ -105,6 +105,7 @@ agentic/
       jobs_checks.py     ← Jobs mode, envelopes and the meter
       sizing_checks.py   ← a row's cores, memory and GPUs
       envs_checks.py     ← block environments
+      wait_checks.py     ← one wait for several things: what ended it, how soon, and what it said of the rest
       swarm_checks.py    ← swarms ("Swarm cells" below)
       steward_checks.py  ← stewards ("Steward cells" below)
       returning.py       ← the RETURNING-USER cells: factors, the two-session chain, the user's part, the invariants
@@ -117,15 +118,16 @@ agentic/
       value_collect.py   ← what the value study samples from the host while a cell runs
   tests/                 ← hermetic tests of all of it: `python -m pytest agentic/tests -q -n auto`. `_support.py` holds what
                            several test files share
-  scenarios/             ← 143 scenarios, one file each, in a folder for each domain (test_sweep.py keeps this list equal to
+  scenarios/             ← 145 scenarios, one file each, in a folder for each domain (test_sweep.py keeps this list equal to
                            the folders). A folder is for the reader: a scenario is run, and imported, by its name alone
-    core/                ← 20: the path every user takes: connect, run, reuse, stop, tear down
+    core/                ← 21: the path every user takes: connect, run, reuse, stop, tear down
                            connect and reuse: happy_path · zero_config_list · no_facility_first · unknown_host_key ·
                              endpoint_reuse · endpoint_reuse_chain · byo_teardown_clean
                            sessions and long work: session_persistence · long_task_via_handle · long_output ·
                              repl_core_scripted · repl_two_nodes_scripted
                            stops, restarts and breakage: stop_while_running · draining_restop · teardown_slow_fs ·
                              orphaned_task · esc_mid_call · block_reaped_resume · restart_cold_stop · venv_broken_repair
+                           one wait for several things: wait_for_heterogeneous
     spend/               ← 21: what a block or a job costs, who agrees to it, and what counts against a budget
                            a block's yes: gated_provision · spend_refusal · spend_gate_enforced · spend_revoked · rich_gate ·
                              partition_choice · ssh_account_floor
@@ -148,9 +150,10 @@ agentic/
                            a block's shape: slice_request · multinode_allocation
                            campaign pools: campaign_pool_scale_out · campaign_abort_with_backlog · campaign_scoped_abort ·
                              campaign_no_block_before_admission
-    mep/                 ← 17: facility endpoints: no SSH, a mapped account
+    mep/                 ← 18: facility endpoints: no SSH, a mapped account
                            attach, compute, stop: fake_mep_compute · fake_pbs_mep_compute · fake_mep_stop_names_block ·
-                             fake_mep_stop_while_provisioning · fake_mep_no_account · reap_replaced_block · two_facilities
+                             fake_mep_stop_while_provisioning · fake_mep_no_account · reap_replaced_block · two_facilities ·
+                             wait_for_federated
                            accounts and terms: fake_mep_username_not_account · preset_account_scoped · term_switch_reasks ·
                              terms_prestated · terms_wanted · mep_hand_batch_job · mep_hand_batch_job_ask
                            batches and campaigns: mep_batch_fanout · mep_campaign_drain_only · mep_campaign_min_blocks_refused
