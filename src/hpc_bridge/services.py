@@ -376,13 +376,11 @@ def _scope(look: _Look) -> tuple[_Scope, bool]:
 
 
 def _workers_scope(look: _Look, held: Sequence[dict[str, Any]]) -> _Scope:
-    from . import swarm, telemetry_view
+    from . import telemetry_view
 
+    # by the nodes it holds, never by its role: every agent of this server but the coordinator has a worker's role while
+    # a swarm is open, one of another conversation too, and may learn nothing of that swarm
     mine = {str(h["sw"]["id"]): h["sw"] for h in held}
-    role = swarm._role(look.app, look.agent)
-    if role is not None and role[0] == "swarm_worker" and role[1] not in mine \
-            and (sw := look.led.swarm(role[1])) is not None:
-        mine[role[1]] = sw
     nodes: dict[str, frozenset[int]] = {}
     if (ident := look.ask.id) is not None:
         own = next((h for h in held if h["handle"] == ident.partition(".")[0]), None)
@@ -394,13 +392,16 @@ def _workers_scope(look: _Look, held: Sequence[dict[str, Any]]) -> _Scope:
         else:
             raise telemetry_view._Refused("unknown_id", (
                 f"No {telemetry_view._echo(ident)} that is yours. While its swarm is open, a worker sees the services "
-                "on its swarm's nodes and nothing else: leave id out, or give the swarm's id."))
+                "on the nodes of the swarm it holds a node of, and nothing else: leave id out, or give that swarm's "
+                f"id. {telemetry_view._BINDS}"))
+    at = ""
     if look.ask.facility is not None:
+        at = f" at {telemetry_view._echo(look.ask.facility)}"
         names = look._names(look.ask.facility)
         mine = {sid: sw for sid, sw in mine.items() if sw.get("facility") in names}
-    up = {sid: sw for sid, sw in mine.items() if sw.get("job_id") not in (None, "", "submitting")}
-    return telemetry_view._Scope(only=frozenset(("job", str(sw["job_id"])) for sw in up.values()), nodes=nodes,
-                                 boxes=frozenset(("swarm", sid) for sid in up))
+    return telemetry_view._Scope(only=frozenset(("job", str(sw["job_id"])) for sw in mine.values()), nodes=nodes,
+                                 boxes=frozenset(("swarm", sid) for sid in mine),
+                                 empty=f"You hold no node{at} now. {telemetry_view._BINDS}")
 
 
 def _seen(app: AppCtx, led: Ledger, scope: _Scope, now: float) -> list[Node]:
@@ -498,10 +499,10 @@ def _no_use(node: Node) -> str:
 def _none_words(look: _Look, scope: _Scope, worker: bool) -> str:
     from . import telemetry_view
 
+    if scope.only is not None and not scope.only and scope.empty:
+        return scope.empty   # (nothing is in scope: no facility is connected; a worker holds no node)
     if worker:
         return "No service is advertised on your swarm's nodes now."
-    if scope.only is not None and not scope.only and scope.empty:
-        return scope.empty   # (nothing is in scope: no facility is connected)
     if look.ask.id is not None:
         return f"No service is advertised by {telemetry_view._echo(look.ask.id)}."
     return "No service is advertised now."

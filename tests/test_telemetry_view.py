@@ -24,7 +24,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from hpc_bridge import config, telemetry, telemetry_view
+from hpc_bridge import config, services, telemetry, telemetry_view
 from hpc_bridge.agents import IMPLICIT
 from hpc_bridge.ledger import Ledger, LedgerError, Owner
 from hpc_bridge.profile import Profile
@@ -387,6 +387,25 @@ async def test_a_job_of_one_node_whole(s):
                  "billed_basis": h["billed_basis"], "rate_per_hour": 2.0, "walltime_left_s": 5400}
     assert n == {"host": "c000", "age_s": 30, "cpu_pct": 50.0, "mem_pct": 50.0, "mem_mb": 8000.0, "gpu_pct": [91, 88],
                  "gpu_mem_pct": [75, 78], "custom": {"loss": 0.25, "step": 1200.0}, "custom_age_s": 12.0}
+
+
+async def test_a_record_s_services_up_now_are_listed_in_short(s):
+    """What a client needs to reach one; its age and the rest are status(detail="services")'s. None is said for a
+    record that has none (above: no field of it), nor once the program took its own back."""
+    _job(s)
+    agent, = _sampled(s, JOB, [BUSY])
+    before = _sent(await _ask(s, id=JOB))
+    ev = {"v": 1, "kind": "services", "agent": agent, "seq": 900, "t": T0 - 20, "record": JOB, "host": "c000",
+          "fabric_host": "10.20.0.7", "services": [{"name": "infer", "port": 8000, "protocol": "http", "ready": True,
+                                                    "listening": True, "loopback_only": False, "meta": {}}]}
+    assert services.take(s.led, "job", JOB, ev, T0 - 19)
+    out = _sent(await _ask(s, id=JOB))
+    assert out["holders"][0].pop("services") == [{"name": "infer", "host": "10.20.0.7", "port": 8000,
+                                                  "protocol": "http", "ready": True, "listening": True,
+                                                  "loopback_only": False, "node": "c000", "stale": False}]
+    assert out == before
+    assert services.take(s.led, "job", JOB, {**ev, "seq": 901, "services": []}, T0 - 9)
+    assert _sent(await _ask(s, id=JOB)) == before
 
 
 async def test_the_bill_the_nodes_not_sampled_and_the_flags_are_the_page_s(s):

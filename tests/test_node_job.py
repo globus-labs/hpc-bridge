@@ -454,6 +454,22 @@ async def test_the_samples_a_read_takes_are_kept_whatever_became_of_the_rest(pbs
         [("job", JOB, agent, 2), ("job", JOB, agent, 4)] if on else [])
 
 
+@pytest.mark.parametrize("on", [True, False], ids=["telemetry", "no telemetry"])
+async def test_what_the_node_advertises_is_kept_by_the_read_that_takes_it_telemetry_or_not(pbs, on):
+    """A read takes it off the exchange, as a sample. Only this job's."""
+    pbs.app.stewards, pbs.app.telemetry = True, on
+    box, agent = pbs.exchange.new_mailbox("job"), str(uuid.uuid4())
+    for seq, job, port in ((2, JOB, 8000), (3, JOB, 8001), (4, "job-ffffffffffff", 8002)):
+        pbs.exchange.post(box, {"v": 1, "kind": "services", "agent": agent, "seq": seq, "t": 5.0, "record": job,
+                                "host": HOSTS[0], "node": 0, "fabric_host": "10.20.0.7", "services": [
+                                    {"name": "infer", "port": port, "protocol": "http", "ready": True,
+                                     "listening": True, "loopback_only": False, "meta": {}}]})
+    await node_job.hear(pbs.app, box, job_id=JOB, keep=lambda _got: None)
+    row, = ledger_of(pbs.app).services_rows()
+    assert (row["kind"], row["ref"], row["agent"], row["seq"], row["fabric_host"]) == ("job", JOB, agent, 3, "10.20.0.7")
+    assert [s["port"] for s in row["body"]["services"]] == [8001]
+
+
 async def test_a_start_that_could_not_be_kept_is_the_callers_error(pbs):
     box = pbs.exchange.new_mailbox("job")
     pbs.exchange.post(box, _event())
