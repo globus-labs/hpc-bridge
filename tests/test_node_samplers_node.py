@@ -223,7 +223,8 @@ def test_one_sampler_a_node_a_second_one_there_idles(tmp_path):
 
 def _node(**kw) -> cp.JobNode:
     env = {"SLURM_JOB_ID": "4242", "SLURM_ARRAY_JOB_ID": "4240", "SLURM_ARRAY_TASK_ID": "2"}
-    n = cp.JobNode(mailbox=BOX, record="job-0123456789ab", host="c2", lead=kw.pop("lead", LEAD),
+    n = cp.JobNode(mailbox=BOX, record="job-0123456789ab", dir=kw.pop("dir", "/scratch/u/jobs/job-0123456789ab"),
+                   host="c2", lead=kw.pop("lead", LEAD),
                    env=kw.pop("env", env), **kw)
     n.id = str(uuid.uuid4())
     return n
@@ -269,11 +270,23 @@ def test_a_node_sampler_answers_status_and_nothing_else():
         assert "refused" in n.act(action, {}), action
 
 
+def test_its_metrics_file_is_its_own_node_s_and_task_s_beside_its_steward_s():
+    """A job over several nodes writes one file a node (`$HPCB_METRICS_DIR/$(uname -n).json`, its task's index in it):
+    a sampler reads its own node's, never the one its job script's node was told."""
+    own = "/scratch/u/jobs/job-0123456789ab/metrics"
+    assert _node(env={"PBS_JOBID": "9000001.pbs-made-up"}).metrics_at == (own, "c2.json")
+    assert _node().metrics_at == (own, "c2.2.json")                             # an array's task
+    assert _node(env={}, task="7").metrics_at == (own, "c2.7.json")
+
+
 async def test_its_samples_go_through_the_swarm_node_s_loop_with_its_steward_named(tmp_path, monkeypatch):
     monkeypatch.setattr(cp, "until_tick", lambda period, now=None: 0.02)
     s, *_ = _world(tmp_path)
-    n = _node(whole_node=True)
+    n = _node(whole_node=True, dir=str(tmp_path / "job"))
     n.parent, n.telemetry_s = JOB_PID, 60.0
+    (tmp_path / "job" / "metrics").mkdir(parents=True)
+    (tmp_path / "job" / "metrics" / "c2.2.json").write_text('{"step": 7}')       # its node's rank
+    (tmp_path / "job" / "metrics" / "c1.2.json").write_text('{"step": 1}')       # the job script's node's
     cfg = tmp_path / "counterpart.json"
     cfg.write_text(json.dumps({"exchange": "https://exchange.example.invalid", "telemetry_s": 60.0}))
     pushed: list[dict] = []
@@ -296,6 +309,7 @@ async def test_its_samples_go_through_the_swarm_node_s_loop_with_its_steward_nam
     assert count >= 3 and len(pushed) == count
     assert all(e["lead"] == LEAD and e["host"] == "c2" and e["period_s"] == 60.0 for e in pushed), pushed[0]
     assert pushed[0]["job_cpus"] == 5                                          # its job's cgroup, on its node
+    assert all(e["custom"] == {"step": 7.0} and e["custom_age_s"] >= 0 for e in pushed), pushed[0]
 
 
 # ---- 5. it dies with its launcher's process, even idle (Linux: PR_SET_PDEATHSIG) -----------------------------------

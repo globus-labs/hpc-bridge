@@ -73,8 +73,8 @@ in one of two ways. Start with vault [`Home.md`](docs/hpc-bridge-vault/Home.md),
   `facility=`.
 - **Layers.** `server.py` is only the MCP side. `core.py` is the session without a transport, over `connect`,
   `bring_up`, `commands`, `stopping` and `calls`. `reconciler.py` owns the background tasks.
-- **Tools:** 15 by default; 20 with `HPC_BRIDGE_REACH=1`, which adds the ones that start batches, jobs, campaigns and
-  swarms. `status` and `cancel` are always there. Vault `Reference/The MCP tools.md`.
+- **Tools:** 16 by default; 21 with `HPC_BRIDGE_REACH=1`, which adds the ones that start batches, jobs, campaigns and
+  swarms. `status`, `cancel` and `node_telemetry` are always there. Vault `Reference/The MCP tools.md`.
 - **Stewards and node telemetry** are on by default (`HPC_BRIDGE_STEWARDS=0`, `HPC_BRIDGE_TELEMETRY=0` turn them off).
   `hpc-bridge dashboard` shows the nodes. Vault `Modules/stewards.md`, `Modules/telemetry.md`;
   [`docs/user/stewards.md`](docs/user/stewards.md).
@@ -98,7 +98,7 @@ scripts/fresh_user_session.sh                  # as a brand-new user (scratch to
 |---|---|
 | Unit tests | 10,860 passed, 63 skipped (10,923 collected: 10,024 not marked `slow`, 899 marked) |
 | `agentic/tests` | 3,688 passed, 1 skipped |
-| Live-agent tier (`agentic/scenarios/`) | 142 scenarios in eight folders by domain, of which 74 define a script (no model); `python -m agentic sweep --tier smoke` runs a dozen of them on two clusters |
+| Live-agent tier (`agentic/scenarios/`) | 143 scenarios in eight folders by domain, of which 75 define a script (no model); `python -m agentic sweep --tier smoke` runs a dozen of them on two clusters |
 | Fake cluster | 18 profiles (`agentic/fakecluster/profiles/`); 4 network topologies |
 
 The `returning` sweep profile also runs one scenario once for each of the 22 rows of

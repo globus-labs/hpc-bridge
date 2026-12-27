@@ -192,6 +192,8 @@ class Local:
     # the boxes whose mailbox the exchange said is gone (never read again by that loop)
     read_backoff: dict[tuple[str, str], tuple[int, float]] = field(default_factory=dict)
     read_gone: set[tuple[str, str]] = field(default_factory=set)
+    # the mailboxes a telemetry pass is reading now -> how that read went, once it ended (telemetry._claim)
+    reading: dict[tuple[str, str], asyncio.Future[str]] = field(default_factory=dict)
     # the placement's breaker (`_breaker_open`, `_new_mailbox`): placements in a row whose mailbox the exchange itself
     # failed to make, when the last of them failed, and the time (`_now`) before which no placement is tried
     exchange_failures: int = 0

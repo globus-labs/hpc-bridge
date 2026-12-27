@@ -16,6 +16,8 @@ OpenPBS is agentic/fakecluster/bin/node_samplers_cell.py):
 4. **The shipped sampler against a real exchange** (Academy's own server on 127.0.0.1): it registers, pushes samples
    naming its steward into the job's mailbox — each one hpc-bridge keeps (`clean_sample`) and the page counts —, and
    ends with its job (its exit code, its steward's silence); with telemetry off it ends at once, sending nothing.
+5. **job.sh tells the job's commands where to write their own numbers** (`HPCB_METRICS_FILE`, `HPCB_METRICS_DIR`): the
+   file its node's samples read, one a node and an array task, whatever the session or the job's env had there.
 """
 from __future__ import annotations
 
@@ -23,6 +25,7 @@ import asyncio
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -31,7 +34,7 @@ from pathlib import Path
 
 import pytest
 
-from hpc_bridge import login, node_install, sched_jobs, stewards, telemetry
+from hpc_bridge import counterpart, login, node_install, sched_jobs, stewards, telemetry
 from hpc_bridge.ledger import Ledger, Owner
 from tests.support import node_home
 from tests.test_exchange_cut import _until
@@ -158,8 +161,6 @@ def _launch(tmp: Path, sched: str, path: list[Path], *, task: str = "", nodefile
     an older one with no sampler role where `role` is False; a venv for machines of `arch`), with only `path` on PATH
     beside the system's; returns what the launcher was called with (or samplers.log, where none was). `before`: shell
     run first."""
-    from hpc_bridge import counterpart
-
     d = tmp / "job"
     d.mkdir(exist_ok=True)
     (tmp / "nh").mkdir(exist_ok=True)
@@ -598,3 +599,43 @@ async def test_the_shipped_sampler_sends_nothing_with_telemetry_off_or_before_it
         assert ("telemetry is off" if case == "telemetry_off" else "before it could sample") in said, said
     finally:
         await _close(proc, (maker, reader), ex)
+
+
+# ---- 5. the job's own numbers ----------------------------------------------------------------------------------------
+
+def _run(on, *, task: str = "", steward: str | None = None, **kw) -> tuple[subprocess.CompletedProcess, Path]:
+    """A one-node job's script, run under bash as its scheduler would (its array task's index where `task`), and its
+    directory; its session had set the metrics variables itself."""
+    spec = _spec(on.app, nodes=1, array="0-9" if task else None, **kw)
+    text = sched_jobs.job_script(on.app, job_id=JOB, envelope_id="env-0123456789ab", spec=spec, deadline=time.time(),
+                                 steward=steward)
+    d = Path(sched_jobs.job_dir(on.app, JOB))
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "session.env").write_text("export HPCB_METRICS_FILE=/elsewhere/x.json\nexport HPCB_METRICS_DIR=/elsewhere\n")
+    index = "SLURM_ARRAY_TASK_ID" if on.app.facility.profile.scheduler == "slurm" else "PBS_ARRAY_INDEX"
+    env = {"PATH": os.environ["PATH"], "HOME": str(on.home), **({index: task} if task else {})}
+    return subprocess.run([BASH], input=text, text=True, capture_output=True, timeout=60, env=env), d
+
+
+@pytest.mark.parametrize("steward", [BOX, None], ids=["a steward", "no steward"])
+@pytest.mark.parametrize("task", ["", "3"], ids=["a job", "a task"])
+@pytest.mark.parametrize("sched", ["slurm", "pbs"])
+def test_a_job_s_commands_write_their_numbers_where_their_node_s_samples_read_them(on, sched, task, steward):
+    """The script says the path and the node program works it out for itself (from the job's directory, its own node's
+    name and the task): the two must agree, on both schedulers, and with no steward's lines in the script."""
+    on.app.facility.profile.scheduler = sched
+    p, d = _run(on, task=task, steward=steward,
+                command='echo "$HPCB_METRICS_DIR"; sh -c \'printf "{\\"loss\\": -0.5}" > "$HPCB_METRICS_FILE"\'')
+    assert p.returncode == 0 and p.stdout.splitlines() == [str(d / "metrics")], (p.stdout, p.stderr)
+    assert stat.S_IMODE((d / "metrics").stat().st_mode) == 0o700
+    node = counterpart.JobNode(mailbox=BOX, record=JOB, dir=str(d), host=counterpart.node_name(), lead=None, task=task,
+                               env={})
+    assert counterpart.read_metrics(*node.metrics_at)["custom"] == {"loss": -0.5}, os.listdir(d / "metrics")
+
+
+def test_a_metrics_directory_that_cannot_be_made_costs_the_job_nothing(on):
+    d = Path(sched_jobs.job_dir(on.app, JOB))
+    d.mkdir(parents=True)
+    (d / "metrics").write_text("in the way")
+    p, _ = _run(on, command="echo ran; exit 3")
+    assert (p.returncode, p.stdout, p.stderr) == (3, "ran\n", "") and (d / "exit_code").read_text() == "3\n"

@@ -18,6 +18,9 @@ worker, no swarm id, nothing while queued. Now:
   sampled";
 - the swarm's job row asks no rerun (its script's `-r n`), so the page never says "may have re-run" for it;
 - `status()` with no id lists the swarm itself;
+- `node_telemetry` (hpc_bridge.telemetry_view) keeps `swarm_nodes.status`'s rule: a worker sees the nodes it holds now,
+  since they were given to it, and nothing of anyone else's, of the job or of its bill; every other id, one that exists
+  or not, gets it one answer. Its coordinator sees them all; any other agent is told a swarm is left out, and no more;
 - the server's backstop to gap 1: a job holding whole nodes whose partition's entry says they have GPUs, whose samples
   list none, reads its GPUs unknown on the page and in the flags (no "CPU idle while billed").
 """
@@ -34,7 +37,7 @@ from hpc_bridge.models import PartitionShape
 from tests.swarm_world import BASH, HOSTS, MINQ, pbs_world
 from tests.test_dashboard_legible_r3 import NODE
 from tests.test_dashboard_legible_r3 import _run_js as _page_js
-from tests.test_swarm_phase2 import COORD, _fake_globus, _ledger
+from tests.test_swarm_phase2 import COORD, W2, W3_OTHER, _fake_globus, _ledger
 from tests.test_swarm_phase3 import W1 as WORKER1
 from tests.test_swarm_phase3 import _as, _assign, _clocked, _node_env, _on, _open, _running
 
@@ -167,7 +170,7 @@ async def test_a_swarm_another_process_owns_is_left_to_it(tmp_path, monkeypatch)
     _ledger().update_swarm(sid, owner_pid=999_999_999)
     n = next(iter(w.exchange.nodes.values()))
     _post(w, n, BUSY)
-    assert telemetry._swarms_to_read(w.app, _ledger()) == []
+    assert telemetry._swarms_to_read(w.app, _ledger(), set()) == []
     await telemetry.read_once(w.app)
     assert _ledger().samples_since(0) == [] and w.exchange.boxes[n.mailbox]   # still waiting, for its owner
 
@@ -446,3 +449,199 @@ def test_the_page_says_its_gpus_are_unknown_and_flags_no_cpu_idle(tmp_path):
         const win = windowOf("1h"), s = holderSummary(h, win);
         return {{gpuUnknown: holderNow(h, win).gpuUnknown, waste: s.wasteNow.length}};""")
     assert got == {"gpuUnknown": True, "waste": 0}
+
+
+# ---- who sees what of it: node_telemetry ----------------------------------------------------------------------------
+
+JOB = "job-0123456789ab"   # a job of the same session, on another node of the facility
+CUSTOM = {"loss": 0.5}
+
+
+async def _asked(w, caller, **args) -> dict:
+    """node_telemetry's answer as `caller` gets it, through FastMCP."""
+    return json.loads((await _as(w.app, caller, "node_telemetry", **args)).model_dump_json())
+
+
+async def _watched(tmp_path, monkeypatch):
+    """`_sampled_swarm` with bob's agent bound to his node too, and a job of the session beside the swarm: each worker's
+    handle, by its name."""
+    from hpc_bridge.ledger import Owner
+
+    w, sid = await _sampled_swarm(tmp_path, monkeypatch)
+    monkeypatch.setattr(telemetry, "_now", w.clock)
+    led, now = _ledger(), w.clock.t
+    handles = {h["worker"]: h["handle"] for h in led.swarm_handles(sid)}
+    assert (await _on(w, W2, handles["bob"], "true")).exit_code == 0
+    led.add_envelope("env-0123456789ab", facility=w.app.here.key, account=None, unit="node-hours", cap=100.0,
+                     deadline=now + 48 * 3600, approved_by="s1", owner=Owner.here(), now=now - 600)
+    led.reserve_job("env-0123456789ab", JOB, session="s1", worst_case=8.0, state="running", native_id="7007",
+                    walltime_s=7200.0, scheduler="pbs", partition="other", now=now - 600)
+    led.update_job(JOB, metered_at=now - 60)
+    return w, sid, handles
+
+
+async def test_a_worker_is_shown_its_own_node_and_nothing_of_anyone_else_s(tmp_path, monkeypatch):
+    w, sid, handles = await _watched(tmp_path, monkeypatch)
+    for args in ({}, {"id": handles["alice"]}, {"id": handles["alice"] + ".1"}, {"id": sid},
+                 {"facility": w.app.here.key}, {"detail": "series"}, {"limit": 50, "hours": 168}):
+        out = await _asked(w, WORKER1, **args)
+        assert out["phase"] == "shown" and [n["host"] for n in out["nodes"]] == [HOSTS[0]], (args, out)
+        [h] = out["holders"]
+        assert (h["id"], h["kind"], h["nodes_held"], h["nodes_reporting"]) == (sid, "swarm", 1, 1), h
+        assert not {"billed", "billing", "billed_basis", "rate_per_hour", "unit", "scheduler_id", "swarm"} & h.keys()
+        text = json.dumps(out)
+        native = str(_ledger().job(_job_of(sid))["native_id"])
+        for theirs in (*HOSTS[1:], "bob", handles["bob"], _job_of(sid), native, JOB, "7007", "other"):
+            assert theirs not in text, (args, theirs)
+        assert "nodes_omitted" not in out and "holders_omitted" not in out and "left out" not in out.get("notice", "")
+    out = await _asked(w, W2)
+    assert [(n["host"], n["flags"]) for n in out["nodes"]] == [(HOSTS[1], ["cpu_idle_billed"])]
+
+
+async def test_every_other_id_gets_a_worker_one_answer_whether_it_exists_or_not(tmp_path, monkeypatch):
+    """The words must not tell a worker that a node, a job or a swarm of another's is there — nor may naming its
+    facility, or a mailbox read for it."""
+    from hpc_bridge import swarm_nodes
+
+    w, sid, handles = await _watched(tmp_path, monkeypatch)
+    read = []
+    monkeypatch.setattr(swarm_nodes, "read_box", lambda *a, **k: read.append(a) or pytest.fail("a mailbox was read"))
+    exist = [handles["bob"], f"{handles['bob']}.1", _job_of(sid), JOB, "block"]
+    not_there = ["hnd-ffffffffffff", "job-ffffffffffff", "swm-ffffffffffff", "camp-ffffffffffff", "batch-ffffffffffff",
+                 "node 1", HOSTS[1]]
+    said = set()
+    for ident in exist + not_there:
+        for more in ({}, {"facility": w.app.here.key}, {"detail": "series"}):
+            out = await _asked(w, WORKER1, id=ident, **more)
+            assert (out["phase"], out["reason"]) == ("refused", "unknown_id"), (ident, out)
+            said.add(json.dumps({k: v.replace(ident, "X") if isinstance(v, str) else v for k, v in out.items()}))
+    assert len(said) == 1 and read == [], said
+
+
+async def test_an_agent_with_no_node_of_the_swarm_is_shown_none_and_told_no_id(tmp_path, monkeypatch):
+    w, sid, handles = await _watched(tmp_path, monkeypatch)
+    hidden = (sid, _job_of(sid), "alice", "bob", *HOSTS, *handles.values())
+    for caller in (W3_OTHER, None):
+        out = await _asked(w, caller)
+        assert not out.get("nodes"), out
+        assert not any(x in json.dumps(out) for x in hidden), (caller, out)
+        theirs = await _asked(w, caller, id=sid)
+        made_up = await _asked(w, caller, id="swm-ffffffffffff")
+        assert theirs["reason"] == made_up["reason"] == "unknown_id"
+        assert theirs["notice"].replace(sid, "X") == made_up["notice"].replace("swm-ffffffffffff", "X")
+        for ident in (handles["bob"], _job_of(sid)):
+            assert (await _asked(w, caller, id=ident))["reason"] == "unknown_id"
+
+
+async def test_the_coordinator_sees_every_node_its_worker_and_the_bill(tmp_path, monkeypatch):
+    w, sid, handles = await _watched(tmp_path, monkeypatch)
+    out = await _asked(w, COORD, id=sid)
+    [h] = out["holders"]
+    assert (h["id"], h["kind"], h["swarm"], h["nodes_held"], h["nodes_reporting"]) == (_job_of(sid), "job", sid, 4, 4)
+    assert h["rate_per_hour"] == 4.0 and h["billed"] > 0 and h["flag_counts"] == {"cpu_idle_billed": 1}
+    assert [(n["node"], n.get("worker"), n["host"]) for n in out["nodes"]] == [
+        (1, "bob", HOSTS[1]), (0, "alice", HOSTS[0]), (2, None, HOSTS[2]), (3, None, HOSTS[3])]
+    assert (await _asked(w, COORD, id=_job_of(sid)))["nodes"] == out["nodes"]
+    one = await _asked(w, COORD, id=handles["bob"])                       # one node: no figure of the whole job's
+    assert [n["host"] for n in one["nodes"]] == [HOSTS[1]] and one["holders"][0]["nodes_held"] == 1
+    assert not {"billed", "billing", "rate_per_hour"} & one["holders"][0].keys()
+    everything = await _asked(w, COORD)
+    assert {h["id"] for h in everything["holders"]} == {_job_of(sid), JOB} and everything["nodes_shown"] == 4
+
+
+async def test_a_worker_given_a_used_node_sees_nothing_of_whoever_had_it(tmp_path, monkeypatch):
+    """Its samples, the kills counted and the numbers written before are the one's who held it then."""
+    w, sid, handles = await _watched(tmp_path, monkeypatch)
+    node = next(n for n in w.exchange.nodes.values() if n.node == 0)
+    was = {**BUSY, "job_oom_kills": 2, "custom": CUSTOM, "custom_age_s": 5.0}
+
+    def kept(body, minutes_ago=0.0):
+        t = w.clock.t - 60 * minutes_ago
+        seq = max(s["seq"] for s in _ledger().samples_of(node.id, 0)) + 1
+        _ledger().add_samples("job", _job_of(sid), [({"agent": node.id, "seq": seq, "t": t, "host": HOSTS[0], "node": 0,
+                                                      **body}, t)])
+
+    kept(was)
+    assert (await _asked(w, WORKER1))["nodes"][0]["custom"] == CUSTOM
+    w.clock.advance(60)
+    assert (await _as(w.app, COORD, "cancel", id=handles["alice"])).status in ("down", "released", "draining")
+    _ledger().update_swarm_handle(handles["alice"], released_at=w.clock.t)
+    out = await _asked(w, WORKER1, id=handles["alice"])                   # given back: not hers to see any more
+    assert (out["phase"], out["reason"]) == ("refused", "released") and HOSTS[0] not in json.dumps(out)
+    assert (await _asked(w, WORKER1))["phase"] == "empty"
+    w.clock.advance(60)
+    _ledger()._con.execute("insert into swarm_handle (handle, swarm_id, idx, worker, agent_id, assigned_at) values "
+                           "('hnd-cccccccccccc', ?, 0, 'carol', ?, ?)", (sid, "conv-worker-0009", w.clock.t))
+    w.clock.advance(30)
+    out = await _asked(w, "conv-worker-0009")
+    [h] = out["holders"]
+    assert out.get("nodes") is None and (h["nodes_held"], h["not_sampled"]) == (1, 1), out
+    assert h["not_sampled_why"] == "no sample since it was given to you" and "oom_kill" not in json.dumps(out)
+    w.clock.advance(60)
+    kept({**was, "custom_age_s": 600.0})                                   # the old file is still there
+    [n] = (await _asked(w, "conv-worker-0009", detail="series"))["nodes"]
+    assert "custom" not in n and "oom_kills" not in n and "flags" not in n and len(n["series"]["age_s"]) == 1
+    w.clock.advance(60)
+    kept({**was, "job_oom_kills": 3, "custom": {"step": 1.0}})
+    out = await _asked(w, "conv-worker-0009")
+    [n] = out["nodes"]
+    assert (n["oom_kills"], n["custom"], n["flags"]) == (1, {"step": 1.0}, ["oom_kill"])
+    assert "around the time the node was given to you" not in out.get("notice", "")
+
+
+@pytest.mark.parametrize("held_before", [True, False])
+async def test_a_kill_around_a_node_s_hand_over_is_said_to_be_nobody_s_for_sure(tmp_path, monkeypatch, held_before):
+    """The count rose between the last sample before the node was given and the first after: it is shown, since it may
+    be the new worker's own process, and said to be as likely the last one's — where somebody had the node before."""
+    w, sid, _ = await _watched(tmp_path, monkeypatch)
+    node = next(n for n in w.exchange.nodes.values() if n.node == 0)
+    seq = max(s["seq"] for s in _ledger().samples_of(node.id, 0))
+
+    def kept(kills):
+        nonlocal seq
+        seq += 1
+        _ledger().add_samples("job", _job_of(sid), [({"agent": node.id, "seq": seq, "t": w.clock.t, "host": HOSTS[0],
+                                                      "node": 0, **BUSY, "job_oom_kills": kills}, w.clock.t)])
+
+    kept(0)
+    w.clock.advance(50)
+    _ledger()._con.execute("update swarm_handle set agent_id = ?, assigned_at = ? where swarm_id = ? and idx = 0",
+                           ("conv-worker-0009", w.clock.t, sid))
+    if held_before:
+        _ledger()._con.execute("insert into swarm_handle (handle, swarm_id, idx, worker, agent_id, assigned_at, "
+                               "released_at) values ('hnd-aaaaaaaaaaaa', ?, 0, 'carol', ?, ?, ?)",
+                               (sid, WORKER1, w.clock.t - 300, w.clock.t - 5))
+    w.clock.advance(10)
+    kept(1)
+    for _ in range(7):                                                   # …and still, once that sample is not shown
+        out = await _asked(w, "conv-worker-0009")
+        assert out["nodes"][0]["oom_kills"] == 1 and "oom_kill" in out["nodes"][0]["flags"]
+        said = f"On {HOSTS[0]} a process was killed for memory around the time the node was given to you"
+        assert (said in out.get("notice", "")) is held_before
+        w.clock.advance(60)
+        kept(1)
+
+
+async def test_a_node_given_to_another_worker_while_the_mailbox_is_read_is_not_shown(tmp_path, monkeypatch):
+    w, sid, handles = await _watched(tmp_path, monkeypatch)
+    asked = []
+
+    async def moved(app, led, only=None):
+        asked.append(only)
+        led.update_swarm_handle(handles["alice"], released_at=w.clock.t)
+        return 0
+
+    monkeypatch.setattr(telemetry, "refresh", moved)
+    out = await _asked(w, WORKER1)
+    assert out["phase"] == "empty" and HOSTS[0] not in json.dumps(out)
+    assert asked == [{("swarm", sid)}]
+
+
+async def test_once_its_swarm_is_closed_a_worker_is_told_nothing_of_it(tmp_path, monkeypatch):
+    """It is no worker then, and coordinates nothing: the swarm is another agent's."""
+    w, sid, handles = await _watched(tmp_path, monkeypatch)
+    _ledger().update_swarm(sid, state="closed")
+    for ident in (sid, _job_of(sid), handles["alice"], handles["bob"]):
+        assert (await _asked(w, WORKER1, id=ident))["reason"] == "unknown_id", ident
+    text = json.dumps(await _asked(w, WORKER1))
+    assert not any(x in text for x in (sid, _job_of(sid), "bob", *HOSTS)), text

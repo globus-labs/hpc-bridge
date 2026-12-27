@@ -47,6 +47,9 @@ from hpc_bridge.models import (
     SwarmResult,
     SwarmStatus,
     SwarmTerms,
+    TelemetryHolder,
+    TelemetryNode,
+    TelemetryView,
     ToolAnswer,
     _OmitsNullReason,
 )
@@ -143,6 +146,15 @@ SAMPLES: list[tuple[str, BaseModel, Call]] = [
                                                                   requested_at=1.0), job=_job()), Call("open_swarm")),
     ("assign_node", NodeResult(phase="assigned", swarm_id="swm-0123456789ab", handle="hnd-0123456789ab",
                                node=SwarmNode(node=2, state="assigned")), Call("assign_node")),
+    # a host, a worker and the name a program gave a number are not the server's words: none reaches the headline
+    ("node_telemetry", TelemetryView(
+        phase="shown", nodes_shown=1, nodes_omitted=3, next_offset=1, newest_sample_age_s=42, hours=1.0,
+        holders=[TelemetryHolder(id="job-0123456789ab", kind="job", nodes_held=4, nodes_reporting=4,
+                                 flag_counts={"gpu_idle_billed": 2, "oom_kill": 1})],
+        nodes=[TelemetryNode(host=f"node.{SECRET}", worker=NASTY, flags=["oom_kill"], custom={SECRET: 1.0})],
+        notice=NASTY), Call("node_telemetry", facility="anvil")),
+    ("node_telemetry refused", TelemetryView(phase="refused", reason="unknown_id", notice=NASTY),
+     Call("node_telemetry", facility="anvil")),
     # the title and body are the agent's words, the commands hold a path: none of it reaches the headline
     ("report_issue drafted", IssueDraft(phase="drafted", title=NASTY, body=NASTY, body_file="/home/alice/x.md",
                                         search_command=f"gh issue list --search {SECRET}",
@@ -188,6 +200,9 @@ def test_every_answer_model_has_its_own_headline():
     (SAMPLES[8][1], SAMPLES[8][2], "anvil · stopped — spend stopped"),
     (SAMPLES[9][1], SAMPLES[9][2], "x · stop: draining — a block may still bill · job 1.pbsserver"),
     (SAMPLES[10][1], SAMPLES[10][2], "anvil · stop asks first about 1 job · nothing changed yet"),
+    (SAMPLES[-4][1], SAMPLES[-4][2],
+     "4 nodes, 1 shown · 2 gpu idle billed, 1 oom kill · newest sample 42 s old"),
+    (SAMPLES[-3][1], SAMPLES[-3][2], "node_telemetry refused · unknown id"),
     (SAMPLES[-2][1], SAMPLES[-2][2], "issue draft ready — not posted · 3 items scrubbed · log excerpt included"),
     (SAMPLES[-1][1], SAMPLES[-1][2], "report_issue refused — nothing drafted"),
 ])
@@ -409,6 +424,7 @@ FIRST_FOUR = {
     "SwarmResult": ("summary", "phase", "reason", "confirm_command"),
     "NodeResult": ("summary", "phase", "reason", "handle"),
     "IssueDraft": ("summary", "phase", "title", "body_file"),
+    "TelemetryView": ("summary", "phase", "reason", "nodes_shown"),
 }
 # The models that leave out a `reason` that is None (models._OmitsNullReason): a host shows it exactly when there is
 # one, and without it shows these four.
@@ -420,6 +436,7 @@ SHOWN_WITHOUT_REASON = {
     "CampaignResult": ("summary", "phase", "campaign", "terms"),
     "SwarmResult": ("summary", "phase", "confirm_command", "swarm"),
     "NodeResult": ("summary", "phase", "handle", "node"),
+    "TelemetryView": ("summary", "phase", "nodes_shown", "nodes_omitted"),
 }
 # A LoginStatus leaves its stewards-consent fields out on a login's own answer (train C), which then shows these four
 SHOWN_WITHOUT_CONSENT = {"LoginStatus": ("summary", "phase", "login_url", "login_mode")}
@@ -486,6 +503,7 @@ def _one_answer_per_tool() -> dict[str, BaseModel]:
         "submit_job": JobStatus(phase="queued", job=_job()),
         "open_campaign": by["open_campaign open"], "open_swarm": by["open_swarm open"],
         "assign_node": by["assign_node"], "report_issue": by["report_issue drafted"],
+        "node_telemetry": by["node_telemetry"],
     }
 
 

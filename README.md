@@ -177,9 +177,9 @@ hosted Academy exchange (`exchange.academy-agents.org`), so it needs that one ex
 reach the exchange. Each billed job, and each block on a facility's own endpoint, also runs a small steward (about
 80 MB) that reports there: when the work started and ended, a heartbeat, and about once a minute the job's CPU, memory
 and GPU use, a per-minute record linked on the exchange to your Globus identity. A steward sends ids and numbers only,
-never file contents, command output or credentials, and is optional: `HPC_BRIDGE_STEWARDS=0` turns stewards off, and
-`HPC_BRIDGE_TELEMETRY=0` only the per-minute numbers. [The steward beside your work](docs/user/stewards.md) lists every
-field.
+among them the few a job may write to `$HPCB_METRICS_FILE` for it; never other file contents, command output or
+credentials. It is optional: `HPC_BRIDGE_STEWARDS=0` turns stewards off, and `HPC_BRIDGE_TELEMETRY=0` only the
+per-minute numbers. [The steward beside your work](docs/user/stewards.md) lists every field.
 
 ## Status
 

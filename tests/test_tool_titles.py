@@ -37,7 +37,7 @@ async def test_the_titles_a_user_sees_first():
 
 async def test_the_read_only_and_destructive_hints_are_kept():
     tools = await _listed(True)
-    for name in ("list_facilities", "poll_task"):
+    for name in ("list_facilities", "poll_task", "node_telemetry"):
         a = tools[name].annotations
         assert a.readOnlyHint is True and a.openWorldHint is True and a.destructiveHint is None, name
     a = tools["teardown_endpoint"].annotations
@@ -45,7 +45,7 @@ async def test_the_read_only_and_destructive_hints_are_kept():
     a = tools["report_issue"].annotations   # it writes its own draft file and reaches nothing: closed-world
     assert a.readOnlyHint is False and a.destructiveHint is False and a.openWorldHint is False
     for name, t in tools.items():   # every other tool: a title and nothing else, as before
-        if name not in ("list_facilities", "poll_task", "teardown_endpoint", "report_issue"):
+        if name not in ("list_facilities", "poll_task", "node_telemetry", "teardown_endpoint", "report_issue"):
             a = t.annotations
             assert (a.readOnlyHint, a.destructiveHint, a.idempotentHint, a.openWorldHint) == (None,) * 4, name
 

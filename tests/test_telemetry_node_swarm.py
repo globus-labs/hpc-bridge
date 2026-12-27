@@ -33,7 +33,7 @@ from pathlib import Path
 import pytest
 
 from hpc_bridge import counterpart as cp
-from tests.test_telemetry_node import FOUR, JOB_PID, V2_LINE, _w, _world
+from tests.test_telemetry_node import FOUR, JOB_PID, V2_LINE, _drop, _no_sample_threads, _w, _world
 
 INTEL, AMD, NVIDIA, ASPEED, MATROX = "0x8086", "0x1002", "0x10de", "0x1a03", "0x102b"
 
@@ -176,6 +176,7 @@ async def test_a_node_of_a_slice_reports_the_gpus_the_scheduler_gave_its_job_and
     s, *_ = _world(tmp_path, me_line=V2_LINE, gpus=FOUR, env={
         "SLURM_JOB_ID": "9000001", "SLURM_JOB_GPUS": "1,2", "SLURM_GPUS_ON_NODE": "2"})
     n.parent = JOB_PID
+    _no_sample_threads()
     got = await cp.sampled(s, n, 60.0)
     assert [g["util"] for g in got["gpus"]] == utils and got["unknown"] == [], got
     assert got["job_mem_mb"] is not None and "node_cpu_pct" not in got
@@ -192,6 +193,7 @@ def _config(tmp_path: Path, period: float | None) -> Path:
 
 async def _loop(node: cp.Node, sampler, path: Path, *, until, timeout: float = 10.0) -> list[dict]:
     """`swarm_samples` run until `until(pushed)` holds (or `timeout`), its pushes recorded; then shut down."""
+    _no_sample_threads()   # (an earlier test's sampler holds the process's slots until its threads end)
     pushed: list[dict] = []
     shutdown = asyncio.Event()
 
@@ -229,6 +231,26 @@ async def test_where_counterpart_json_names_a_period_the_swarm_role_pushes_sampl
         assert e["kind"] == "sample" and e["node"] == 2 and e["record"] == "job-00000000aa01"
         assert e["period_s"] == 60.0 and e["ncpu"] and "gpu" in e["unknown"]   # Aurora's GPUs: unknown
         assert "cgroup" not in e["unknown"] and e["job_cpus"] == 5               # the job's own cgroup, read
+
+
+async def test_a_node_s_samples_carry_the_numbers_its_commands_write_and_only_its_own(tmp_path, fast):
+    """Each sample reads the node's own file as it is then; what a command writes there that is no use costs the
+    custom part, never the sample (a node with no file: nothing, and nothing unknown)."""
+    s, n, other = _sampler(tmp_path, {}), _node(tmp_path), _node(tmp_path, node=3)
+    for node in (n, other):
+        node.parent, node.telemetry_s = JOB_PID, 60.0
+    cfg = _config(tmp_path, 60.0)
+    path = _drop(n, '{"loss": -0.5, "note": "text"}')
+    got = await _loop(n, s, cfg, until=lambda p: len(p) >= 2)
+    assert got and all(e["custom"] == {"loss": -0.5} and "custom" in e["unknown"] for e in got), got
+    path.write_text('{"loss": -0.75}')
+    [e, *_] = await _loop(n, s, cfg, until=lambda p: len(p) >= 1)
+    assert e["custom"] == {"loss": -0.75} and e["custom_age_s"] >= 0 and "custom" not in e["unknown"]
+    path.write_text("not JSON")
+    [e, *_] = await _loop(n, s, cfg, until=lambda p: len(p) >= 1)
+    assert "custom" not in e and "custom_age_s" not in e and "custom" in e["unknown"] and e["job_cpus"] == 5
+    [e, *_] = await _loop(other, s, cfg, until=lambda p: len(p) >= 1)
+    assert e["node"] == 3 and "custom" not in e and "custom" not in e["unknown"]
 
 
 async def test_with_no_period_the_swarm_role_samples_nothing_and_looks_again(tmp_path, fast):
