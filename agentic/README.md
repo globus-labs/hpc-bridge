@@ -123,9 +123,9 @@ agentic/
       wave3a_ab.py       ← two A/B pairs, with a capability and without it, and their table ("The A/B pairs" below)
   tests/                 ← hermetic tests of all of it: `python -m pytest agentic/tests -q -n auto`. `_support.py` holds what
                            several test files share. `verify_view_visual.py` is not one of them: it needs a browser
-  scenarios/             ← 150 scenarios, one file each, in a folder for each domain (test_sweep.py keeps this list equal to
+  scenarios/             ← 151 scenarios, one file each, in a folder for each domain (test_sweep.py keeps this list equal to
                            the folders). A folder is for the reader: a scenario is run, and imported, by its name alone
-    core/                ← 21: the path every user takes: connect, run, reuse, stop, tear down
+    core/                ← 22: the path every user takes: connect, run, reuse, stop, tear down
                            connect and reuse: happy_path · zero_config_list · no_facility_first · unknown_host_key ·
                              endpoint_reuse · endpoint_reuse_chain · byo_teardown_clean
                            sessions and long work: session_persistence · long_task_via_handle · long_output ·
@@ -133,6 +133,7 @@ agentic/
                            stops, restarts and breakage: stop_while_running · draining_restop · teardown_slow_fs ·
                              orphaned_task · esc_mid_call · block_reaped_resume · restart_cold_stop · venv_broken_repair
                            one wait for several things: wait_for_heterogeneous
+                           what a program says of itself: services_live
     spend/               ← 21: what a block or a job costs, who agrees to it, and what counts against a budget
                            a block's yes: gated_provision · spend_refusal · spend_gate_enforced · spend_revoked · rich_gate ·
                              partition_choice · ssh_account_floor
@@ -1139,8 +1140,8 @@ endpoint is named `hpc-bridge-eval-<id>-<run id>`, never your own. The batch, jo
 
 **Which scenarios fit.** One that needs nothing but a facility: today `happy_path`, `gated_provision`, `spend_refusal`,
 `spend_gate_enforced`, `spend_revoked` and `long_task_via_handle`; and on a personal route, which has a login node,
-`endpoint_reuse`, `endpoint_reuse_chain` and `session_persistence` (`requires={"login_nodes": 1}`). None of them has a
-SCRIPT, so `script` waits for a scenario written for it. One that changes the cluster or this machine, needs admin rights
+`endpoint_reuse`, `endpoint_reuse_chain`, `session_persistence` (`requires={"login_nodes": 1}`) and `services_live`, the one
+with a SCRIPT, which `script` can drive. One that changes the cluster or this machine, needs admin rights
 or a prepared state, or is about another cluster is refused, and the dry run says why; a phase's `env` is held to the same
 rule as `extra_env`. A scenario whose own commands only look (`postchecks`, `world_checks`, a script's `ops.world`) may run
 when its `targets` name `facility`: that is its author's word that they are fit for a login node others share, and nothing
