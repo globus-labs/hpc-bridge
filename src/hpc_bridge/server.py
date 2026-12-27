@@ -305,7 +305,7 @@ _INSTRUCTIONS_POINTER = (
     "over it. Before you provision a billed compute block, present a spend gate, or handle a Globus/MFA login, READ "
     f"the resource {_GUIDANCE_URI} and follow it — it carries the operating rules (select → discover → gate → "
     "provision → wait; compute-only facilities; stop = draining vs down; never detach long jobs). If you cannot read "
-    "the resource, each tool's own description is the fallback."
+    "the resource, each tool's own description is the fallback. To wait on several commands or jobs at once: wait_for."
 )
 
 
