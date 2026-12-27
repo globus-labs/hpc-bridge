@@ -5023,7 +5023,7 @@ def main(argv: list[str] | None = None) -> int:   # pragma: no cover - runs on t
     refuses it: exit status 2)."""
     args = list(argv) if argv is not None else sys.argv[1:]
     if args == ["--fabric-host"]:
-        print(fabric_host(os.environ.get(INTERFACE_VAR)))
+        print(fabric_host(os.environ.get(INTERFACE_VAR)), file=sys.stdout)
         return 0
     pin_venv()
     redact_logs()
