@@ -705,6 +705,45 @@ def test_samples_are_kept_per_steward_up_to_their_bound_and_pruned_by_age(tmp_pa
     assert led.prune_samples(105.5) == 2 and [s["seq"] for s in led.samples_since(0)] == [6]
 
 
+@pytest.mark.parametrize("fleet", [pytest.param(False, id="demo"),
+                                   pytest.param(True, id="fleet", marks=pytest.mark.slow)])
+def test_each_steward_s_newest_samples_are_what_its_flags_need(tmp_path, fleet):
+    """What the tool reads in place of a whole hour of every node: the newest IDLE_N of each, found by the index — and
+    the flags they give are those the whole window gives."""
+    demo, now = _demo(), time.time()
+    (demo.build_fleet if fleet else demo.build)(tmp_path, now)
+    led = Ledger.open(tmp_path)
+    since, n = now - HOUR, telemetry.IDLE_N
+    each: dict[str, list] = {}
+    for s in led.samples_since(since):
+        each.setdefault(s["agent"], []).append(s)
+    newest = led.newest_samples(since, n)
+    assert newest == [s for rows in each.values() for s in sorted(rows, key=lambda s: s["seq"])[-n:]]
+    assert len(each) > (500 if fleet else 4)
+    whole = {h.agent: _keys(h) for h in telemetry.view(led, now, hours=1.0)}
+    assert {h.agent: _keys(h) for h in telemetry.view(led, now, hours=1.0, samples=newest)} == whole
+    agent, rows = next(iter(each.items()))
+    assert led.samples_of(agent, since) == rows and led.samples_of(agent, now + 1) == []
+    plan = " ".join(str(r["detail"]) for r in led._con.execute(
+        "explain query plan select * from node_sample where agent = ? and at >= ? order by seq", (agent, since)))
+    assert "SEARCH" in plan and "agent=?" in plan, plan                         # not all the table's samples
+    led.close()
+
+
+def test_the_sample_before_a_time_is_by_its_node_s_clock_and_never_after_it_was_read(tmp_path):
+    led = Ledger.open(tmp_path)
+    for seq, (t, at) in enumerate([(100.0, 101.0), (160.0, 161.0), (None, 221.0), (900.0, 281.0)], 1):
+        led.add_samples("job", "job-0123456789ab", [({"agent": AGENT, "seq": seq, "t": t, "host": "n1"}, at)])
+    led.add_samples("job", "job-0123456789ab", [({"agent": str(uuid.uuid4()), "seq": 9, "t": 1.0, "host": "n2"}, 2.0)])
+
+    def before(at):
+        got = led.sample_before(AGENT, at)
+        return got and got["seq"]
+
+    assert [before(at) for at in (100.0, 100.5, 161.0, 222.0, 281.0, 281.5)] == [None, 1, 2, 3, 3, 4]
+    led.close()
+
+
 # ---- the view and the flags --------------------------------------------------------------------------------------
 
 def test_the_demo_s_six_scenarios_are_flagged_as_their_rules_say(tmp_path):

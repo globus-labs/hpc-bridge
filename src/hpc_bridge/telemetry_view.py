@@ -38,6 +38,9 @@ CUSTOM_WHOLE_NODES = 4   # an answer of at most this many nodes has all of each 
 CUSTOM_EACH = 6          # …a longer one this many a node: 50 nodes' 24 each would be most of the answer
 _ID_SHOWN = 80           # of a name we do not know, said back
 
+# when a swarm's node counts as its worker's (Ledger.bind_handle)
+_BINDS = "A node given to you is yours from your first command on it."
+
 _Key = tuple[str, str]   # a record: its kind and its ref (as steward_box and telemetry.by_holder key them)
 
 # what each flag (telemetry.flags_of) means, and what an agent can do about it
@@ -245,7 +248,8 @@ class _Look:
                 if was is not None and self.agent.name and was.get("agent_id") == self.agent.name:
                     raise _Refused("released", f"{handle} is given back: its node is not yours any more.")
                 raise _Refused("unknown_id", f"No {_echo(ident)} that is yours. While its swarm is open, a worker sees "
-                               "the nodes it holds and nothing else: leave id out, or give the hnd- handle of one.")
+                               "the nodes it holds and nothing else: leave id out, or give the hnd- handle of one. "
+                               f"{_BINDS}")
             held = mine
         if name is not None:
             names = self._names(name)
@@ -257,7 +261,7 @@ class _Look:
                       boxes=frozenset(("swarm", str(h["sw"]["id"])) for h in held),
                       nodes={ref: frozenset(idx) for ref, idx in nodes.items()},
                       given={(str(h["sw"]["job_id"]), int(h["idx"])): float(h["assigned_at"]) for h in held},
-                      empty=f"You hold no node{'' if name is None else f' at {_echo(name)}'} now.")
+                      empty=f"You hold no node{'' if name is None else f' at {_echo(name)}'} now. {_BINDS}")
 
     # -- any other agent: what an id names
     def _unknown(self, ident: str) -> NoReturn:
@@ -344,8 +348,6 @@ class _Look:
             camp = str(batch["campaign_id"])
             return self._campaign(ident, self.led.campaign(camp), f"{ident} runs on {camp}: all that campaign's nodes "
                                   "are shown.")
-        if batch.get("shape") == "login":
-            return _Scope(only=frozenset(), empty=f"{ident} runs on the login node, so it holds no node.")
         scope = self._compute_block(batch.get("endpoint_id"), str(batch.get("facility")))
         return replace(scope, notes=(f"{ident} runs on the compute block: all of the block is shown.",)) \
             if scope.only else scope
@@ -431,7 +433,7 @@ def _view(led: Ledger, ask: _Ask, scope: _Scope, unread: str, now: float) -> Tel
     if len(shown) < len(holders):
         notes.append("status() lists what is left out here.")
     flags = {f for n in nodes for f in n.flags} | {f for s in summaries for f in s.flag_counts}
-    ages = [now - _taken(r.h.points[-1]) for r in rows]
+    ages = [now - _taken(r.h.points[-1]) for r in rows if r.h.points]
     return TelemetryView(
         phase="shown", hours=ask.hours, nodes_shown=len(nodes), nodes_omitted=left or None,
         next_offset=after if after < len(rows) and page else None,
@@ -450,10 +452,11 @@ def _place(h: Holding) -> tuple[int, str, str]:
 
 
 def _seen(led: Ledger, scope: _Scope, holdings: Iterable[Holding], now: float) -> list[Holding]:
-    """A record's nodes of its current run, as far as the call may see them."""
+    """A record's nodes of its current run, as far as the call may see them: each that was sampled, and each that runs
+    and said it started, its first sample not here yet."""
     out = []
     for h in holdings:
-        if not h.current or not h.points:
+        if not h.current or not (h.points or h.live):
             continue
         if (part := scope.nodes.get(h.ref)) is not None:
             idx = (h.node or {}).get("idx")
@@ -601,9 +604,17 @@ def _walltime_left(hd: Mapping[str, Any], now: float) -> int | None:
 
 
 def _node(h: Holding, now: float, *, holder: str | None, most: int | None, series: Holding | None) -> TelemetryNode:
-    """A node's row: its newest sample (with `series`, its samples over the window too)."""
+    """A node's row: its newest sample (with `series`, its samples over the window too); of one that sent none yet, only
+    which node it is and the flag that says so."""
+    node = h.node or {}
+    row = TelemetryNode(
+        holder=holder, host=h.host, node=node.get("idx"), worker=node.get("worker"), state=node.get("state"),
+        flags=[f.key for f in sorted(h.flags, key=lambda f: telemetry.LEVELS.index(f.level))],
+        ended=None if h.live else True)
+    if not h.points:
+        return row
     full = series or h   # (one of them says whose CPU and memory both speak of)
-    last, node = full.points[-1], h.node or {}
+    last = full.points[-1]
     cpu, mem, own_cpu, own_mem = _now_of(full)
     gpus = [g for g in last.raw.get("gpus") or [] if isinstance(g, dict)]
     kills = last.raw.get("job_oom_kills")
@@ -613,19 +624,18 @@ def _node(h: Holding, now: float, *, holder: str | None, most: int | None, serie
     kept = dict(list(custom.items())[:most])
     age = last.raw.get("custom_age_s")
     unread = last.raw.get("unknown")
-    return TelemetryNode(
-        holder=holder, host=h.host, node=node.get("idx"), worker=node.get("worker"), state=node.get("state"),
-        flags=[f.key for f in sorted(h.flags, key=lambda f: telemetry.LEVELS.index(f.level))],
-        age_s=max(0, round(now - _taken(last))), ended=None if h.live else True,
-        cpu_pct=_pct1(cpu) if own_cpu else None, node_cpu_pct=None if own_cpu else _pct1(cpu),
-        mem_pct=_pct1(mem) if own_mem else None, node_mem_pct=None if own_mem else _pct1(mem),
-        mem_mb=round(used) if telemetry._real(used) else None,
-        gpu_pct=[_whole(g["util"]) if telemetry._real(g.get("util")) else None for g in gpus],
-        gpu_mem_pct=[_whole(telemetry._pct(g.get("mem"), g.get("total"))) for g in gpus],
-        oom_kills=int(kills) if telemetry._real(kills) and kills > 0 else None,
-        unread=[str(u) for u in unread] if isinstance(unread, list) else [],
-        custom=kept, custom_age_s=age if kept and telemetry._real(age) else None,
-        custom_omitted=len(custom) - len(kept) or None, series=_series(full, now) if series is not None else None)
+    row.age_s = max(0, round(now - _taken(last)))
+    row.cpu_pct, row.node_cpu_pct = (_pct1(cpu), None) if own_cpu else (None, _pct1(cpu))
+    row.mem_pct, row.node_mem_pct = (_pct1(mem), None) if own_mem else (None, _pct1(mem))
+    row.mem_mb = round(used) if telemetry._real(used) else None
+    row.gpu_pct = [_whole(g["util"]) if telemetry._real(g.get("util")) else None for g in gpus]
+    row.gpu_mem_pct = [_whole(telemetry._pct(g.get("mem"), g.get("total"))) for g in gpus]
+    row.oom_kills = int(kills) if telemetry._real(kills) and kills > 0 else None
+    row.unread = [str(u) for u in unread] if isinstance(unread, list) else []
+    row.custom, row.custom_omitted = kept, len(custom) - len(kept) or None
+    row.custom_age_s = age if kept and telemetry._real(age) else None
+    row.series = _series(full, now) if series is not None else None
+    return row
 
 
 def _series(h: Holding, now: float) -> TelemetrySeries:
