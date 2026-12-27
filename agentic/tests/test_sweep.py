@@ -67,7 +67,7 @@ def test_the_scripted_cells_that_run_on_more_than_one_scheduler():
                    "stop_asks_every_kind", "hand_submit_gated_adopted")
     assert set(pbs[:-1]) <= set(SCHEDULE["default"].scripted)
     assert set(SCHEDULE["stewards_pbs"].scripted) < set(SCHEDULE["stewards"].scripted)
-    assert SCHEDULE["mep"].scripted == ("reap_replaced_block", "mep_batch_fanout", "two_facilities")
+    assert SCHEDULE["mep"].scripted == ("reap_replaced_block", "mep_batch_fanout", "two_facilities", "wait_for_federated")
     assert SCHEDULE["pbs_mep"].scripted == ("mep_campaign_drain_only", "mep_campaign_min_blocks_refused")
     assert {"site_backstop_grptresmins", "batch_gpu_rows"} <= set(SCHEDULE["site"].scripted)
 

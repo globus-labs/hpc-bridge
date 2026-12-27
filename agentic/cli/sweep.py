@@ -95,7 +95,7 @@ SCHEDULE: dict[str, Profile] = {
             campaign_scoped_abort campaign_no_block_before_admission stop_asks_every_kind repl_core_scripted
             repl_two_nodes_scripted restart_cold_stop batch_rows_overlap batch_cores_fit batch_shared_pool
             batch_memory_kill batch_needs_sizing_then_sized batch_pilot_proposal batch_row_srun env_ssh_build_cache
-            env_ssh_switch""")),
+            env_ssh_switch wait_for_heterogeneous""")),
     "site": Profile(
         agent=_cells("""
             rich_gate partition_choice gpu_rule submit_policy_rejected login_pin_teardown slurm_worker_died gated_provision
@@ -121,7 +121,7 @@ SCHEDULE: dict[str, Profile] = {
             fake_mep_compute fake_mep_stop_names_block fake_mep_no_account fake_mep_username_not_account
             term_switch_reasks preset_account_scoped terms_prestated terms_wanted fake_mep_stop_while_provisioning
             mep_hand_batch_job mep_hand_batch_job_ask"""),
-        scripted=_cells("reap_replaced_block mep_batch_fanout two_facilities"),
+        scripted=_cells("reap_replaced_block mep_batch_fanout two_facilities wait_for_federated"),
         needs_email=True),
     "pbs_mep": Profile(
         agent=_cells("fake_pbs_mep_compute"),

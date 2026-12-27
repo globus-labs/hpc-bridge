@@ -1,13 +1,13 @@
 # Event-driven waits: waking the agent when its job ends
 
 > [!abstract] In one line
-> Designed 2026-12-16, not built. An agent waiting on a job should hear the job end when it ends, at the cost of one scheduler read, rather than poll for it. There are three levels. **(1)** The server's own wait listens on the job's steward mailbox and returns the moment `exit` arrives, falling back to the scheduler when there is no steward. This works for every host. **(2)** A real wake-up through MCP's Tasks extension, for hosts that support it. **(3)** A wake across sessions, which needs an outside hook (future work). The offline spike found that hpc-bridge's MCP SDK (`mcp` 1.30.0) cannot serve the Tasks extension. Level 1 is buildable now; level 2 waits on the `mcp` 2.x migration and the extension.
+> Designed 2026-12-16. **Built 2026-12-26 ([[waits]]): `status(id, wait_s)` waits for every kind of id, up to 90 s, and `wait_for(ids, wait_s)` for several at once, on one scheduler read a facility every 8 s, shared by every wait there. Not built: the listen on the steward's mailbox, a bound past 90 s, and levels 2 and 3.** An agent waiting on a job should hear the job end when it ends, at the cost of one scheduler read, rather than poll for it. There are three levels. **(1)** The server's own wait listens on the job's steward mailbox and returns the moment `exit` arrives, falling back to the scheduler when there is no steward. This works for every host. **(2)** A real wake-up through MCP's Tasks extension, for hosts that support it. **(3)** A wake across sessions, which needs an outside hook (future work). The offline spike found that hpc-bridge's MCP SDK (`mcp` 1.30.0) cannot serve the Tasks extension. Level 1 is buildable now; level 2 waits on the `mcp` 2.x migration and the extension.
 
 _Design note, 2026-12-16, against `main` at 892056b. Docs only: no product code changed. The user approved the note and an offline spike on 2026-12-16. The spike read the installed `mcp` package, hpc-bridge's source and published docs (Context7, code.claude.com, modelcontextprotocol.io); it downloaded nothing and ran nothing live._
 
 ## 0. The calls in brief
 
-1. **Level 1 first, for every host.** `status("job-…", wait_s=…)` becomes a real wait. Today the job path ignores `wait_s` (§1). With a steward heard, the wait listens on the job's mailbox. Without one, it reads the scheduler at a polite pace. Either way it reads the scheduler once at the end, and its answer is the one `status` gives today.
+1. **Level 1 first, for every host.** `status("job-…", wait_s=…)` becomes a real wait (built 2026-12-26 with scheduler reads alone: [[waits]]). With a steward heard, the wait listens on the job's mailbox. Without one, it reads the scheduler at a polite pace. Either way it reads the scheduler once at the end, and its answer is the one `status` gives today.
 2. **The wake reports and never acts.** No resubmit, cancel, release or spend follows from an event. Consent is unchanged (§5).
 3. **Silence is "unknown".** A silent steward, a failed read or no steward at all sends the wait to the scheduler. It never says ended or lost.
 4. **Level 2 lives behind the same call.** On a host that declared the Tasks extension, a wait the bound would cut becomes a task handle that completes when the job ends. It needs the `mcp` 2.x migration plus the extension, from the SDK or written by hpc-bridge (§6.1). Until then, Tasks hosts get level 1.
@@ -17,13 +17,13 @@ _Design note, 2026-12-16, against `main` at 892056b. Docs only: no product code 
 
 ## 1. The problem
 
-How an agent waits at `main` today:
+How an agent waited at `main` when this was written (since 2026-12-26 a job is waited for as a batch is, up to 90 s: [[waits]]):
 
 | What it waits for | How | What each poll costs |
 |---|---|---|
 | A `run_shell` command past the sync-wait | `poll_task(task_id, wait≤600)` | Nothing on the facility: it waits on the Globus Compute future in memory, and the result arrives over AMQP. This is already push. |
-| A batch's rows | `status("batch-…", wait_s≤60)` ([[work_queue|batch]] `status`, `_wait_for_change`) | The ledger and the Compute results. This is already push. |
-| A block coming up | `ensure_endpoint_up(wait_s≤90)` ([[server]] `_wait_for_block`) | An in-memory read of the check it watches. |
+| A batch's rows | `status("batch-…", wait_s≤60)` ([[work_queue|batch]] `status`) | The ledger and the Compute results. This is already push. |
+| A block coming up | `ensure_endpoint_up(wait_s≤90)` ([[bring_up]] `_wait_for_block`) | An in-memory read of the check it watches. |
 | **A `submit_job` job** | **`status("job-…")` with no wait at all**: `server._status` passes `wait_s` only to batches, and [[sched_jobs]] `status(app, ident)` takes none | One meter read (`governance.tick`: `sacct`/`squeue` or `qstat`, as a task on the login shape's one worker). While PENDING, a second read (`queues.while_queued`: `squeue --start` or `qstat -f`). Then up to 6 s on the steward (`stewards.look`). And one model turn. |
 | A job watched by hand | `run_shell("sleep N; squeue …", shape="login")`, then `poll_task` | The login shape's only worker, held for the whole sleep. In the pilot this made a cancel queue behind the loop (finding 1, branch `fix/pilot-findings`). |
 
@@ -37,7 +37,7 @@ The steward already has what is missing. Stewards are designed in [[Stewards]] a
 
 **For the agent, one argument changes.** `status("job-…", wait_s=…)` waits. It is a plain, bounded tool call, so it needs nothing from the host.
 
-**What ends the wait:** the job's phase changes, as `status(wait_s)` already does for a batch (`batch.change_key`):
+**What ends the wait:** the job's phase changes, as `status(wait_s)` already does for a batch ([[waits]] `_Batch.look`):
 - queued → running;
 - running → ended: the current run's steward `exit` or `ending` is read, or the scheduler says the job left `JOB_LIVE`;
 - a requeue: an `ending`, then a newer steward's `started`, or the scheduler listing the job queued again;

@@ -66,8 +66,8 @@ def scenario_source(name: str, settings: str = "", before: str = "") -> str:
 
 _STUB_SERVER = '''#!{python}
 """A stand-in for the hpc-bridge server, over real MCP stdio: answers.json beside it has each tool's answers, in order (the
-last one repeats). It keeps the journal the real server keeps. Beside it, calls.jsonl is what reached it, and env.json the
-names in its environment (never their values)."""
+last one repeats). It keeps the journal the real server keeps, with the event rows events.json gives a tool written before
+its own. Beside it, calls.jsonl is what reached it, and env.json the names in its environment (never their values)."""
 import json, os, time
 from pathlib import Path
 
@@ -78,6 +78,7 @@ from mcp.server.stdio import stdio_server
 
 HERE = Path(__file__).resolve().parent
 ANSWERS = json.loads((HERE / "answers.json").read_text())
+EVENTS = json.loads((HERE / "events.json").read_text())
 (HERE / "env.json").write_text(json.dumps(sorted(os.environ)))
 server = Server("endpoint", instructions="stub server")
 seen = []
@@ -109,6 +110,8 @@ async def call(name, args):
         raise RuntimeError(answer)
     if os.environ.get("HPC_BRIDGE_JOURNAL"):
         with open(os.environ["HPC_BRIDGE_JOURNAL"], "a") as f:
+            for event in EVENTS.get(name, []):
+                f.write(json.dumps({{**event, "ts": time.time()}}) + "\\n")
             f.write(json.dumps({{"ts": time.time(), "ms": 1, "seq": len(seen), "tool": name, "args": args,
                                 "result": answer}}) + "\\n")
     return answer
@@ -123,11 +126,13 @@ anyio.run(main)
 '''
 
 
-def stub_server(folder: Path, answers: dict[str, list]) -> Path:
+def stub_server(folder: Path, answers: dict[str, list], events: dict[str, list[dict]] | None = None) -> Path:
     """Write the stub server into `folder`: a program that takes any arguments, so it can stand where `uv run …
-    hpc-bridge` would. An answer is a payload, a string (the tool fails with it) or "HANG" (no answer until cancelled)."""
+    hpc-bridge` would. An answer is a payload, a string (the tool fails with it) or "HANG" (no answer until cancelled).
+    `events`: by tool, the event rows its journal gets with each call that is answered (`batch.admit`, …)."""
     folder.mkdir(parents=True, exist_ok=True)
     (folder / "answers.json").write_text(json.dumps(answers))
+    (folder / "events.json").write_text(json.dumps(events or {}))
     program = folder / "hpc-bridge-stub"
     program.write_text(_STUB_SERVER.format(python=sys.executable))
     program.chmod(0o755)

@@ -269,6 +269,16 @@ Baked into `Dockerfile` / `entrypoint.sh` / `agentic/cli/cell.py`, but worth kno
   - Its limits: it says how an open model does with hpc-bridge's tools, and nothing of any agent CLI around them; and
     nothing has been run live with it yet.
 
+- **Waits, checked in both records (2026-12-26).** `wait_for_heterogeneous` (fake `default`) and `wait_for_federated`
+  (fake `mep`) grade one wait for several things, from the tool's answers and from the scheduler's own record
+  (`harness/checks/wait_checks.py`).
+  - **The change is placed far from the limit.** A wait of 90 s that ends at its limit looks the same as one that
+    ends at the change, unless the change comes near the middle. Each step's work ends well before the wait's limit, and
+    the grader's margins (`LATE_S`, `AT_ONCE_S`) are for a busy laptop.
+  - **A test server with one fault each.** `agentic/tests/test_wait_scenarios.py` runs the scripts themselves against a
+    server on a virtual clock that has one thing wrong with it, and names the exact graders that must fail. A grader that
+    no fault trips would be one that checks nothing.
+
 ## Deferred
 - Cost-gating scenarios (need Plan A's real balance) — fake-seams variants until then.
 - The fake-seams agentic tier (control/cost/fault) — separate harness, shares this trace/invariant core.

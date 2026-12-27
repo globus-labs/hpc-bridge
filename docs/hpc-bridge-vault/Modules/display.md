@@ -38,6 +38,7 @@ Ids and UUIDs (`endpoint_id`, `batch_id`, a cancel's `id`, a node's `swarm_id`, 
 | `SwarmResult` (open_swarm) | `summary · phase · reason · confirm_command` | `summary · phase · confirm_command · swarm` |
 | `NodeResult` (assign_node) | `summary · phase · reason · handle` | `summary · phase · handle · node` |
 | `TelemetryView` (node_telemetry) | `summary · phase · reason · nodes_shown` | `summary · phase · nodes_shown · nodes_omitted` |
+| `WaitResult` (wait_for) | `summary · phase · reason · timed_out` | `summary · phase · timed_out · waited_s` |
 | `IssueDraft` (report_issue) | `summary · phase · title · body_file` | — |
 
 ## Readers of a result's text

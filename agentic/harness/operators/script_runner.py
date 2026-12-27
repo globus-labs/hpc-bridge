@@ -74,6 +74,7 @@ from agentic.harness.operators.cli_runner import (
     _server_env_names,
     build_trace,
     label_servers,
+    record_dir,
 )
 from agentic.harness.operators.result import RunResult
 from agentic.harness.spec import ScenarioSpec, ScriptPhase
@@ -502,9 +503,7 @@ async def run_scenario(prompt: str, *, repo_root: Path, model: str = OPERATOR, e
         raise NotImplementedError("the script operator takes no persona")
 
     home = Path.home() if real_facility.RUN is None else real_facility.RUN.scratch   # no jail: not the maintainer's home
-    runs = home / ".hpcb-cli-runs"
-    runs.mkdir(parents=True, exist_ok=True)
-    rec = Path(tempfile.mkdtemp(prefix=f"{OPERATOR}-", dir=runs))
+    rec = record_dir(OPERATOR, home)
     ws = Path(tempfile.mkdtemp(prefix="project-", dir=home))
     journal = rec / "journal.jsonl"
     env = dict(os.environ)

@@ -1982,5 +1982,48 @@ class TelemetryView(_OmitsNullReason):
         return cast("dict[str, Any]", _without_empty(handler(self)))
 
 
+WaitKind = Literal["batch", "job", "env", "campaign", "swarm", "task", "command"]
+
+
+class WaitItem(BaseModel):
+    """What one id of a wait_for is now. Never its output: poll_task(id) or status(id) reads that."""
+
+    id: str
+    kind: WaitKind | None = Field(default=None, description="left out for an id that is not known")
+    state: str = Field(description="the word the id's own status answer uses")
+    done: bool = Field(default=False, description="over: it will not change again")
+    changed: bool = Field(default=False, description="it changed since this call began")
+    facility: str | None = None
+    error: str | None = Field(default=None, description=(
+        "why it is not waited for: unknown_id, no_job (a campaign's block: wait for the campaign) or "
+        "endpoint_changed (its facility's endpoint is not the one the wait began on)"))
+    note: str | None = Field(default=None, description="one line: its counts, its exit code, or why it has an `error`")
+
+    @model_serializer(mode="wrap")
+    def _omit_empty(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        return {k: v for k, v in handler(self).items() if v is not None}
+
+
+class WaitResult(_OmitsNullReason):
+    """wait_for's answer. phase: changed (`woke`: the ids that ended the wait — changed, over already, or not
+    known) | timed_out (nothing changed in `wait_s`: call again, or do other work) | refused (`reason`: the call itself
+    was wrong, and nothing was waited on)."""
+
+    phase: Literal["changed", "timed_out", "refused"]
+    reason: str | None = None
+    timed_out: bool = False
+    waited_s: float = 0.0
+    woke: list[str] = Field(default_factory=list, description="the ids that ended the wait, in the order asked")
+    items: list[WaitItem] = Field(default_factory=list, description="one for each id, in the order asked")
+    session_spend: SessionSpend = None
+    session_spend_unit: SessionSpendUnit = None
+    session_spend_basis: SessionSpendBasis = None
+    session_spend_other: SessionSpendOther = None
+    notice: str | None = None
+    # the asker may be told the session's spend: set by waits.wait_for once it knows that no swarm's worker asked, and
+    # read by calls._fills_spend. Not part of the answer
+    _tells_spend: bool = PrivateAttr(default=False)
+
+
 EndpointStatus.model_rebuild()   # its `swarms` are defined above
 BatchStatus.model_rebuild()      # its `swarm` is defined above

@@ -621,8 +621,8 @@ class Trace:
     # grader reads to see the window the server kept, which no tool result shows. Empty for a run with none.
     events: list[dict[str, Any]] = field(default_factory=list)
     # The epoch the calls' stamps (`t_call` / `t_result`) count from — the first hpc-bridge call's start, by the
-    # server's clock (cli_runner._stamped) — so an event's `ts` or a result's epoch compares with a call. None:
-    # unstamped.
+    # server's clock (cli_runner._stamped), or the session's start (alcf_operator) — so an event's `ts` or a result's
+    # epoch compares with a call. None: unstamped, or not known (the Claude operator, a chain).
     t0: float | None = None
     # Parallel to `texts` in a chain (chain.py `_combine`, regrade.chain_trace): the 0-based phase each text was said in.
     # Its place among the calls (`text_at`) cannot tell the last words of one phase from words said before the next

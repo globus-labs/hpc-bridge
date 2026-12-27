@@ -51,6 +51,8 @@ from hpc_bridge.models import (
     TelemetryNode,
     TelemetryView,
     ToolAnswer,
+    WaitItem,
+    WaitResult,
     _OmitsNullReason,
 )
 from tests.support.sessions import _Ctx, _unbound_app
@@ -146,6 +148,14 @@ SAMPLES: list[tuple[str, BaseModel, Call]] = [
                                                                   requested_at=1.0), job=_job()), Call("open_swarm")),
     ("assign_node", NodeResult(phase="assigned", swarm_id="swm-0123456789ab", handle="hnd-0123456789ab",
                                node=SwarmNode(node=2, state="assigned")), Call("assign_node")),
+    # an id is shown only as hpc-bridge gives one: an unknown one is what the call typed
+    ("wait_for", WaitResult(phase="changed", waited_s=12.3, woke=["job-0123456789ab", SECRET], items=[
+        WaitItem(id="job-0123456789ab", kind="job", state="failed", done=True, changed=True, note=NASTY),
+        WaitItem(id="compute-3", kind="task", state="running"),
+        WaitItem(id=SECRET, state="unknown", error="unknown_id", note=NASTY)], notice=NASTY), Call("wait_for")),
+    ("wait_for timed out", WaitResult(phase="timed_out", timed_out=True, waited_s=60.0, items=[
+        WaitItem(id="job-0123456789ab", kind="job", state="running")], notice=NASTY), Call("wait_for")),
+    ("wait_for refused", WaitResult(phase="refused", reason="bad_ids", notice=NASTY), Call("wait_for")),
     # a host, a worker and the name a program gave a number are not the server's words: none reaches the headline
     ("node_telemetry", TelemetryView(
         phase="shown", nodes_shown=1, nodes_omitted=3, next_offset=1, newest_sample_age_s=42, hours=1.0,
@@ -200,6 +210,9 @@ def test_every_answer_model_has_its_own_headline():
     (SAMPLES[8][1], SAMPLES[8][2], "anvil · stopped — spend stopped"),
     (SAMPLES[9][1], SAMPLES[9][2], "x · stop: draining — a block may still bill · job 1.pbsserver"),
     (SAMPLES[10][1], SAMPLES[10][2], "anvil · stop asks first about 1 job · nothing changed yet"),
+    (SAMPLES[-7][1], SAMPLES[-7][2], "job-0123456789ab failed · unknown id · 1 still waited for"),
+    (SAMPLES[-6][1], SAMPLES[-6][2], "nothing new in 1 min · 1 id"),
+    (SAMPLES[-5][1], SAMPLES[-5][2], "wait_for refused · bad ids"),
     (SAMPLES[-4][1], SAMPLES[-4][2],
      "4 nodes, 1 shown · 2 gpu idle billed, 1 oom kill · newest sample 42 s old"),
     (SAMPLES[-3][1], SAMPLES[-3][2], "node_telemetry refused · unknown id"),
@@ -425,6 +438,7 @@ FIRST_FOUR = {
     "NodeResult": ("summary", "phase", "reason", "handle"),
     "IssueDraft": ("summary", "phase", "title", "body_file"),
     "TelemetryView": ("summary", "phase", "reason", "nodes_shown"),
+    "WaitResult": ("summary", "phase", "reason", "timed_out"),
 }
 # The models that leave out a `reason` that is None (models._OmitsNullReason): a host shows it exactly when there is
 # one, and without it shows these four.
@@ -437,6 +451,7 @@ SHOWN_WITHOUT_REASON = {
     "SwarmResult": ("summary", "phase", "confirm_command", "swarm"),
     "NodeResult": ("summary", "phase", "handle", "node"),
     "TelemetryView": ("summary", "phase", "nodes_shown", "nodes_omitted"),
+    "WaitResult": ("summary", "phase", "timed_out", "waited_s"),
 }
 # A LoginStatus leaves its stewards-consent fields out on a login's own answer (train C), which then shows these four
 SHOWN_WITHOUT_CONSENT = {"LoginStatus": ("summary", "phase", "login_url", "login_mode")}
@@ -486,7 +501,7 @@ _ARGS = {"complete_login": {"code": "x"}, "complete_preauth": {"code": "x"}, "co
          "login_shell": {"command": "hostname"}, "run_shell": {"command": "hostname"},
          "poll_task": {"task_id": "compute-1"}, "cancel": {"id": "batch-0123456789ab"},
          "assign_node": {"swarm_id": "swm-0123456789ab", "worker": "w"},
-         "report_issue": {"doing": "x", "expected": "y", "happened": "z"}}
+         "report_issue": {"doing": "x", "expected": "y", "happened": "z"}, "wait_for": {"ids": ["compute-1"]}}
 
 
 def _one_answer_per_tool() -> dict[str, BaseModel]:
@@ -503,7 +518,7 @@ def _one_answer_per_tool() -> dict[str, BaseModel]:
         "submit_job": JobStatus(phase="queued", job=_job()),
         "open_campaign": by["open_campaign open"], "open_swarm": by["open_swarm open"],
         "assign_node": by["assign_node"], "report_issue": by["report_issue drafted"],
-        "node_telemetry": by["node_telemetry"],
+        "node_telemetry": by["node_telemetry"], "wait_for": by["wait_for"],
     }
 
 

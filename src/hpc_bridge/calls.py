@@ -38,6 +38,7 @@ from .models import (
     EndpointStatus,
     JobStatus,
     ShellOutcome,
+    WaitResult,
 )
 from .notices.block import _block_left_s
 from .notices.outcomes import (
@@ -78,14 +79,16 @@ def _app_of(args: tuple[Any, ...], kwargs: dict[str, Any]) -> AppCtx | None:
 
 
 def _fills_spend(tool: Callable[_P, Awaitable[_R]]) -> Callable[_P, Awaitable[_R]]:
-    """The tool boundary of every answer that carries `session_spend` (ShellOutcome, EndpointStatus, BatchStatus): the
-    figure is filled here, from the session's ledger rows (spend_view.with_session_spend), each compute block's clock
-    put on its row first (`write_clocks`), never by the answer's builder. On the tools (core.ToolCall) and on the inner
-    `_tool(app, …)` each wraps (what tests and run_batch call); the first fill stands. The clocks of blocks let go of
-    while D9's ran on them are settled first (warmth._settle_left_behind).
+    """The tool boundary of every answer that carries `session_spend` (ShellOutcome, EndpointStatus, BatchStatus,
+    WaitResult): the figure is filled here, once the tool has answered (a wait's is that of after it), from the
+    session's ledger rows (spend_view.with_session_spend), each compute block's clock put on its row first
+    (`write_clocks`), never by the answer's builder. On the tools (core.ToolCall) and on the inner `_tool(app, …)` each
+    wraps (what tests and run_batch call); the first fill stands. The clocks of blocks let go of while D9's ran on them
+    are settled first (warmth._settle_left_behind).
     While D9's clock runs with its earlier work out, the tool's own answer — never an inner helper's, which the login
     runner and the stops read and quote (review round 5, F1) — says why the block is counted and what would end it
-    (warmth._behind_note)."""
+    (warmth._behind_note). A swarm's worker waits for its own things and is told nothing of the session's blocks: a
+    WaitResult is filled only where waits.wait_for says that its asker may be told (`_tells_spend`)."""
     @functools.wraps(tool)
     async def answered(*args: _P.args, **kwargs: _P.kwargs) -> _R:
         if (before := _app_of(args, kwargs)) is not None:
@@ -93,7 +96,10 @@ def _fills_spend(tool: Callable[_P, Awaitable[_R]]) -> Callable[_P, Awaitable[_R
         # every scheduler read or cancel that went over an SSH connection already open meanwhile — a stop's question,
         # a block's admission, an adoption — is said in this answer (jobmode.says_ssh_rides; review round 1, E)
         out = await sched_channel.says_ssh_rides(tool)(*args, **kwargs)
-        if isinstance(out, (ShellOutcome, EndpointStatus, BatchStatus)) and (app := _app_of(args, kwargs)) is not None:
+        if isinstance(out, WaitResult) and not out._tells_spend:
+            return out
+        if (isinstance(out, (ShellOutcome, EndpointStatus, BatchStatus, WaitResult))
+                and (app := _app_of(args, kwargs)) is not None):
             for on in app.views():   # the figure is the session's, every facility's blocks
                 warmth._settle_left_behind(on)
             write_clocks(app)
@@ -103,7 +109,7 @@ def _fills_spend(tool: Callable[_P, Awaitable[_R]]) -> Callable[_P, Awaitable[_R
                 if note not in (out.notice or ""):
                     out.notice = f"{out.notice} {note}" if out.notice else note
             if outer and isinstance(agent := getattr(args[0], "agent", None), Agent):
-                note_stated(app, agent, out.block)
+                note_stated(app, agent, getattr(out, "block", None))
             if outer and (woke := warmth.take_wake_note(app)) is not None:   # said once, at the head of the answer
                 out.notice = f"{woke} {out.notice}" if out.notice else woke
         return out

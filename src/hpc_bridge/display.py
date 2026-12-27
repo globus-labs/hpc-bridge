@@ -42,6 +42,7 @@ from .models import (
     ShellOutcome,
     SwarmResult,
     TelemetryView,
+    WaitResult,
 )
 
 MAX = 140          # a headline's most characters (a host's tool row is about that wide)
@@ -474,6 +475,20 @@ def _telemetry(res: TelemetryView, call: Call) -> str:
                  f"newest sample {ago(age)} old" if age is not None else "no sample")
 
 
+def _waited(res: WaitResult, call: Call) -> str:
+    """wait_for's answer: which ids ended the wait and how each is now, or that nothing changed."""
+    if res.phase == "refused":
+        return _join("wait_for refused", _reason(res.reason))
+    n = len(res.items)
+    of = f"{n} id{'s' if n != 1 else ''}"
+    if res.timed_out:
+        return _join(f"nothing new in {ago(res.waited_s)}", of)
+    woke = [i for i in res.items if i.id in res.woke]
+    said = [" ".join(p for p in (_our_id(i.id) or i.kind, _reason(i.error or i.state)) if p) for i in woke]
+    return _join(*said[:3], f"{len(said) - 3} more with news" if len(said) > 3 else None,
+                 f"{n - len(woke)} still waited for" if n > len(woke) else None)
+
+
 def _generic(result: Any, call: Call) -> str:
     """Any other answer: its tool and its status or phase (a literal); never its notice."""
     state = getattr(result, "status", None) or getattr(result, "phase", None)
@@ -496,4 +511,5 @@ _HEADLINES: tuple[tuple[type, Callable[[Any, Call], str]], ...] = (
     (NodeResult, _node),
     (IssueDraft, _issue),
     (TelemetryView, _telemetry),
+    (WaitResult, _waited),
 )
