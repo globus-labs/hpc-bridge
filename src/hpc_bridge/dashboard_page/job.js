@@ -362,13 +362,15 @@ function nodeDetail(nd, win) {
 function ownNumbers(nd) {
   const last = nd.last || {}, c = last.custom;
   const nums = c && typeof c === "object" && !Array.isArray(c) ? Object.entries(c).filter(([, v]) => Number.isFinite(v)) : [];
+  const bad = Array.isArray(last.unknown) && last.unknown.includes("custom");   // all of its file, or a part
   if (nums.length) {
     const age = last.custom_age_s;
     return el("div", {class: "kv"}, el("span", {class: "muted", text: "Its program's own numbers"
-      + (Number.isFinite(age) ? `, written ${age < 90 ? Math.round(age) + " s" : span(age)} before its last sample` : "")}),
+      + (Number.isFinite(age) ? `, written ${age < 90 ? Math.round(age) + " s" : span(age)} before its last sample` : "")
+      + (bad ? "; some of what it wrote could not be used" : "")}),
       nums.map(([k, v]) => el("span", null, k + " ", el("b", {text: String(Number.isInteger(v) ? v : Number(v.toPrecision(6)))}))));
   }
-  return Array.isArray(last.unknown) && last.unknown.includes("custom")
+  return bad
     ? el("div", {class: "kv"}, el("span", {class: "muted", text: "The file at $HPCB_METRICS_FILE could not be used in its last sample"})) : null;
 }
 

@@ -1146,7 +1146,7 @@ async def node_telemetry(
     idle (`not_sampled_why`).
 
     A program can add numbers of its own (a loss, a step, a rate): written as one flat JSON object of numbers to the
-    file that $HPCB_METRICS_FILE names in its environment, they come back as `custom`.
+    file that $HPCB_METRICS_FILE names, where that is set, they come back as `custom`.
 
     It only reads: it starts, changes and bills nothing. A worker of a swarm sees only the nodes it holds."""
     return await _heartbeat(ctx, _call(ctx).node_telemetry(id, facility, hours, detail, offset, limit),

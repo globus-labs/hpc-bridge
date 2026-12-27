@@ -1914,7 +1914,7 @@ class TelemetryNode(_OmitsEmpty):
     gpu_mem_pct: list[int | None] = Field(default_factory=list, description="each GPU's memory use")
     oom_kills: int | None = Field(default=None, description="processes its memory limit killed; left out when none")
     unread: list[str] = Field(default_factory=list, description=(
-        "the parts of the sample the node could not read; custom: its metrics file was there and could not be used"))
+        "the parts of the sample the node could not read; custom: some or all of its metrics file was no use"))
     ended: bool | None = Field(default=None, description="true: its run is over, and this is its last sample")
     custom: dict[str, float] = Field(default_factory=dict, description=(
         "the program's own numbers, from $HPCB_METRICS_FILE"))

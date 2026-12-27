@@ -245,7 +245,8 @@ def test_a_node_s_drawer_shows_its_program_s_own_numbers_as_text(tmp_path):
         const nd = DATA.holders[0].nodes[0];
         return {its: one(nd.last), proto: one(JSON.parse('{"custom": {"__proto__": 4}}')),
                 none: [{}, null, {custom: {}}, {custom: null}, {custom: "x"}, {custom: [1]}, {custom: 3}].map(one),
-                unusable: one({unknown: ["gpu", "custom"]}), other: one({unknown: ["gpu"]})};""")
+                unusable: one({unknown: ["gpu", "custom"]}), other: one({unknown: ["gpu"]}),
+                part: one({custom: {loss: 0.5}, custom_age_s: 4, unknown: ["custom"]})};""")
     text = got["its"]["text"]
     for said in ("loss 0.123457", "step 12000", "delta -3.5", "tiny 0.00012", "constructor 7", "toString 8",
                  "<img src=x onerror=alert(1)> 1", "written 2 min before its last sample"):
@@ -255,6 +256,8 @@ def test_a_node_s_drawer_shows_its_program_s_own_numbers_as_text(tmp_path):
     assert set(got["its"]["tags"]) <= {"div", "span", "b"}                            # its markup made no element
     assert "__proto__ 4" in got["proto"]["text"] and got["none"] == [None] * 7 and got["other"] is None
     assert "$HPCB_METRICS_FILE" in got["unusable"]["text"] and "not be used" in got["unusable"]["text"]
+    assert "loss 0.5" in got["part"]["text"] and "some of what it wrote could not be used" in got["part"]["text"]
+    assert "could not be used" not in text                                            # (nothing says so of a file whole)
 
 
 # ---- scale ----------------------------------------------------------------------------------------------------------
