@@ -60,7 +60,8 @@ if "-O" in argv:                       # the sign-in is open
     sys.exit()
 node = next((a.split("=", 1)[1] for a in argv if a.startswith("HostName=")), "login1.example.org")
 sys.exit(subprocess.run(["/bin/bash", "-c", argv[-1]], stdin=subprocess.DEVNULL,
-                        env={{"HOME": {home!r}, "PATH": {path!r}, "NODE": node}}).returncode)
+                        env={{"HOME": {home!r}, "PATH": {path!r}, "NODE": node,
+                             "SSH_CONNECTION": "192.0.2.9 50000 192.0.2.1 22"}}).returncode)
 """
 
 # The login node's commands. `queue` holds "<id> <state> <name>" lines, `ps-<node>` what runs on a node.
@@ -556,6 +557,16 @@ def test_an_endpoint_on_another_login_node_is_stopped_there(site):
     assert site.did == [f"gce stop {NAME}", f"gce delete {NAME} --yes"] and probe == ([], [])
     [stop] = [c for c in site.calls if "HostName=login2.example.org" in c and "HPCB_STOP" in c[-1]]
     assert "HostKeyAlias=login.example.org" in stop and stop[-2] == "made-up-crux"
+    _theirs_is_untouched(site)
+
+
+def test_a_pinned_address_the_open_sign_in_is_already_on_is_not_connected_to_again(site):
+    """It names that address, so a second connection, which the open one does not cover, would be refused there."""
+    site.go()
+    site.endpoint(pin="192.0.2.1")
+    _logs, probe = site.teardown()
+    assert site.did == [f"gce stop {NAME}", f"gce delete {NAME} --yes"] and probe == ([], [])
+    assert not [c for c in site.calls if any(a.startswith("HostName=") for a in c)]
     _theirs_is_untouched(site)
 
 
