@@ -3051,8 +3051,9 @@ def _meta(raw: Any) -> tuple[dict[str, float | int | bool], bool]:
     if not isinstance(raw, dict) or len(raw) > SERVICE_META_MAX:
         return {}, True
     kept = {k: v for k, v in raw.items()
-            if _SERVICE_NAME.fullmatch(k) and (isinstance(v, bool) or (isinstance(v, int) and abs(v) <= SERVICE_INT_MAX)
-                                               or (isinstance(v, float) and math.isfinite(v)))}
+            if isinstance(k, str) and _SERVICE_NAME.fullmatch(k) and (
+                isinstance(v, bool) or (isinstance(v, int) and abs(v) <= SERVICE_INT_MAX)
+                or (isinstance(v, float) and math.isfinite(v)))}
     return kept, len(kept) < len(raw)
 
 
@@ -3158,7 +3159,7 @@ def see_services(at: tuple[str, str], was: Seen | None) -> Seen | None:
     """One look at the services file `at` (its directory, its name), after `was`, the look before: one `stat`, and a
     read only when the file has changed since; or a while later (SERVICES_AGAIN_S) when it was no use, since a shared
     filesystem that fails for a moment leaves no mark on it. What listens is read every time. None: there is no file,
-    and never was. It may block where the filesystem does: `DropIns` bounds it."""
+    and never was, or it could not be looked at. It may block where the filesystem does: `DropIns` bounds it."""
     now = time.monotonic()
     gone = None if was is None else Seen(None, [], False, None, now)
     try:
@@ -3166,7 +3167,7 @@ def see_services(at: tuple[str, str], was: Seen | None) -> Seen | None:
     except (FileNotFoundError, NotADirectoryError):
         return gone
     except OSError:
-        return was   # not known: as it was
+        return None   # not known now
     sig = (st.st_mtime_ns, st.st_size, st.st_ino)
     if was is None or sig != was.sig or (was.unread and not was.entries and now - was.read_at >= SERVICES_AGAIN_S):
         got = read_services(*at)
@@ -3242,17 +3243,15 @@ class Advertiser:
             log.warning("its services: %s", why(exc))
 
     async def _body(self) -> dict[str, Any] | None:
-        """What there is to say now; None when its commands have never written a services file."""
+        """What there is to say now; None when its commands have never written a services file, or it cannot be looked
+        at now: never what an earlier look found, which would seem to be known still."""
         at, was = self._node.services_at, self._seen
         if at is None:
             return None
         seen: Seen | None = await self._ins.get(os.path.join(*at), lambda: see_services(at, was))
-        if seen is not None:   # (None: never a file, or a read refused or too slow: what it knew stands)
-            self._seen = seen
-        else:
-            seen = was
-        if seen is None or seen is SAID_BEFORE:   # (that one: no look could be made yet)
+        if seen is None:   # never a file, or no look could be made: what was said stands, and grows old
             return None
+        self._seen = seen
         nic = self._node.interface   # looked up only now that there is something to say, and once in a process
         fabric = _FABRIC[nic] if nic in _FABRIC else await asyncio.to_thread(this_fabric, nic)
         services = []

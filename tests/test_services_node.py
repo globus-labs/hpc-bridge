@@ -21,6 +21,7 @@ Nothing here reaches a network, an exchange or a scheduler.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import errno
 import ipaddress
 import json
@@ -477,11 +478,11 @@ def test_a_file_that_was_no_use_is_tried_again_in_a_while(tmp_path, monkeypatch)
     assert seen is not None and seen.entries == [_svc()] and not seen.unread
 
 
-def test_a_look_that_cannot_reach_the_file_changes_nothing(tmp_path, monkeypatch):
+def test_a_look_that_cannot_reach_the_file_tells_nothing(tmp_path, monkeypatch):
     at = _file(tmp_path, ONE)
     seen = cp.see_services(at, None)
     monkeypatch.setattr(cp.os, "lstat", lambda *a, **k: (_ for _ in ()).throw(OSError(errno.ESTALE, "stale")))
-    assert cp.see_services(at, seen) is seen
+    assert cp.see_services(at, seen) is None
     assert cp.see_services(at, None) is None
 
 
@@ -694,11 +695,10 @@ async def test_a_node_s_next_process_says_that_the_services_of_the_one_before_ar
     assert said.lists() == [["model"]]
 
 
-@pytest.mark.parametrize("fault", ["a filesystem that fails", "a read that takes too long"])
-async def test_a_next_process_that_cannot_look_does_not_say_they_are_gone(tmp_path, ports, monkeypatch, fault):
-    at, said, hold = _file(tmp_path, ONE), Said(), threading.Event()
-    ins = cp.DropIns()
-    ad = cp.Advertiser(FakeNode(at), ins, said=True)
+@contextlib.contextmanager
+def _no_look(monkeypatch, fault: str, ins: cp.DropIns):
+    """Within it no look at a services file gets an answer; after it each does, at once."""
+    hold = threading.Event()
     with monkeypatch.context() as m:
         if fault == "a filesystem that fails":
             m.setattr(cp.os, "lstat", lambda *a, **k: (_ for _ in ()).throw(OSError(errno.ESTALE, "stale")))
@@ -706,15 +706,41 @@ async def test_a_next_process_that_cannot_look_does_not_say_they_are_gone(tmp_pa
             m.setattr(cp, "DROP_IN_S", 0.3)
             m.setattr(cp, "see_services", lambda at, was: hold.wait() and None)
         try:
-            for _ in range(2):
-                await _look(ad, said)
+            yield
         finally:
             hold.set()
-    assert said.bodies == []
     _no_drop_in_threads()
     ins.clock = lambda: time.monotonic() + cp.DROP_IN_BACKOFF_S + 1
+
+
+FAULTS = pytest.mark.parametrize("fault", ["a filesystem that fails", "a read that takes too long"])
+
+
+@FAULTS
+async def test_a_next_process_that_cannot_look_does_not_say_they_are_gone(tmp_path, ports, monkeypatch, fault):
+    at, said, ins = _file(tmp_path, ONE), Said(), cp.DropIns()
+    ad = cp.Advertiser(FakeNode(at), ins, said=True)
+    with _no_look(monkeypatch, fault, ins):
+        for _ in range(2):
+            await _look(ad, said)
+    assert said.bodies == []
     await _look(ad, said)
     assert said.lists() == [["model"]]
+
+
+@FAULTS
+async def test_a_list_that_cannot_be_looked_at_now_is_not_said_again(tmp_path, ports, monkeypatch, fault):
+    """Said again it would have a new time, as if it were known still, and never be `stale` (services.QUIET_S)."""
+    at, said, ins, clock = _file(tmp_path, ONE), Said(), cp.DropIns(), [1000.0]
+    ad = cp.Advertiser(FakeNode(at), ins, clock=lambda: clock[0])
+    await _look(ad, said)
+    with _no_look(monkeypatch, fault, ins):
+        for _ in range(4):
+            clock[0] += cp.SERVICES_REPEAT_S
+            await _look(ad, said)
+    assert said.lists() == [["model"]]
+    await _look(ad, said)                                          # back: said again, as it is
+    assert said.lists() == [["model"]] * 2
 
 
 async def test_numbers_a_service_says_of_itself_are_told_at_a_slower_pace(tmp_path, ports):

@@ -107,7 +107,7 @@ A job's witness ([[Stewards]] §2, §3). One line of a job script hpc-bridge wri
 > [!note] What it does not see
 > - **A facility endpoint's block names none** (`Steward.services_at` is None): its commands run in Globus Compute's worker and are told no file. Nor does a submit_job job with no steward (`HPC_BRIDGE_STEWARDS=0`, or too small to carry one): its command has the file, and nobody reads it.
 > - An event has no second copy, as a `started` or an `exit` has: one lost after a push that went (its reader cut off mid-read) is made good only by the node's next change.
-> - A service that dies without removing its file stays in the list with `listening` false. While the shared filesystem hangs, and for 120 s after a read that took over 2 s, the list stands as last said.
+> - A service that dies without removing its file stays in the list with `listening` false. While the shared filesystem hangs or fails, and for 120 s after a read that took over 2 s, nothing is said: the list stands as last said, and is not said again with a new time, so where telemetry is off it is `stale` once it is 900 s old.
 > - A port says nothing of who may use it. Other users of the machine can usually reach it.
 
 ## The sampler role: a multi-node job's other nodes ([[Node telemetry]] §1c, #395)
