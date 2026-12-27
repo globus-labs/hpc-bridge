@@ -23,6 +23,7 @@ import sys
 import termios
 import time
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -284,6 +285,9 @@ def test_the_servers_environment_is_the_runs_own(site, monkeypatch, route):
     monkeypatch.delenv("SSH_AUTH_SOCK")
     del env["SSH_AUTH_SOCK"]
     assert real_facility.server_env(run) == env
+    monkeypatch.setenv("HPC_BRIDGE_STEWARDS", "1")   # the scenario's word turns them on, never the shell's
+    assert real_facility.server_env(run) == env
+    assert real_facility.server_env(replace(run, stewards=True)) == {**env, "HPC_BRIDGE_STEWARDS": "1"}
 
 
 @pytest.mark.parametrize("operator", real_facility.OPERATORS)

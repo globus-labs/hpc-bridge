@@ -391,6 +391,14 @@ def test_a_scenario_may_look_at_the_login_node_when_it_names_the_facility_target
     assert desk.run("--target", "facility:crux", "--dry-run", "a_scenario") == 0, desk.out
 
 
+@pytest.mark.parametrize("asked", [None, "0", "1"])
+def test_a_run_samples_its_nodes_only_when_the_scenario_asks(desk, asked):
+    desk.scenario("" if asked is None else f'extra_env={{"HPC_BRIDGE_STEWARDS": "{asked}", "HPC_BRIDGE_TELEMETRY": "1"}}')
+    assert desk.run("--target", "facility:crux:personal", "a_scenario") == 0, desk.out
+    env = real_facility.server_env(real_facility.FacilityRun(**desk.child["run"]))
+    assert env["HPC_BRIDGE_STEWARDS"] == ("1" if asked == "1" else "0")
+
+
 def test_a_month_with_nothing_left_is_refused(desk):
     desk.spent(19.99)
     assert desk.run("--target", "facility:crux", "--dry-run", "a_scenario") == 0

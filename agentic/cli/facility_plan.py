@@ -28,9 +28,11 @@ from live import connects, manifest, runs
 
 SETTINGS = "HPCB_FACILITY_SETTINGS"   # another settings file than live/facilities.local.yaml
 ENDPOINT_PREFIX = "hpc-bridge-eval-"
-# What a scenario may set in the server's environment here: how long an answer may take. The rest would name another
-# facility, another host, another account or another folder.
-SERVER_SETTINGS = frozenset({"HPC_BRIDGE_SYNC_WAIT_S", "HPC_BRIDGE_CANARY_TIMEOUT_S"})
+STEWARDS = "HPC_BRIDGE_STEWARDS"
+# What a scenario may set in the server's environment here: how long an answer may take, and whether the nodes are sampled
+# (off unless it asks: node samples ride the stewards). The rest would name another facility, another host, another account
+# or another folder.
+SERVER_SETTINGS = frozenset({"HPC_BRIDGE_SYNC_WAIT_S", "HPC_BRIDGE_CANARY_TIMEOUT_S", STEWARDS, "HPC_BRIDGE_TELEMETRY"})
 
 LOCAL_PYTHON = "{}.{}".format(*sys.version_info)   # hpc-bridge's server is started with this interpreter (real_facility.server_argv)
 
@@ -103,7 +105,7 @@ class Plan:
         return FacilityRun(facility=self.facility.id, route=self.route, entry=self.entry.id,
                            scheduler=self.entry.compute.scheduler, endpoint_name=self.limits.endpoint_name,
                            ssh_host=self.limits.ssh_host, control_dir=control_dir, folder=str(self.folder),
-                           note=self.note())
+                           note=self.note(), stewards=self.spec.extra_env.get(STEWARDS) == "1")
 
     def catalog(self) -> str:
         """The run's whole catalog: this one entry. hpc-bridge reads it in place of the public registry."""
