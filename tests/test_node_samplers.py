@@ -755,18 +755,24 @@ def _node_program(on, says: str, *, timeout: bool = True, tmp: Path) -> Path:
     return tmp / "bin"
 
 
-@pytest.mark.parametrize("steward", [BOX, None], ids=["a steward", "no steward"])
 @pytest.mark.parametrize("named,word", [("hsn0", "hsn0"), (None, ""), ("${HPCB_IF:-hsn0}", "")])
-def test_a_job_s_commands_are_told_the_address_other_nodes_reach_its_node_by(on, tmp_path, named, word, steward):
+def test_a_job_s_commands_are_told_the_address_other_nodes_reach_its_node_by(on, tmp_path, named, word):
     """The node program's answer, asked once, before the session's environment, with the interface the facility's entry
     names (a plain name, or none), and never waited for longer than its bound."""
     on.app.facility.profile.interface = named
-    p, _ = _run(on, steward=steward, command='echo "$HPCB_FABRIC_HOST"; env | grep -c HPCB_COUNTERPART_',
+    p, _ = _run(on, steward=BOX, command='echo "$HPCB_FABRIC_HOST"; env | grep -c HPCB_COUNTERPART_',
                 path=_node_program(on, "echo 10.4.0.9", tmp=tmp_path))
     assert p.stdout == "10.4.0.9\n0\n" and p.stderr == "", (p.stdout, p.stderr)
     nh = on.home / node_install.COUNTERPART_DIR
     assert (tmp_path / "asked").read_text() == f"{word} -I -S {nh}/counterpart.py --fabric-host\n"
     assert (tmp_path / "bound").read_text() == f"-k 1 {sched_jobs.FABRIC_ASK_S}\n"
+
+
+def test_a_job_with_no_steward_never_starts_the_node_program(on, tmp_path):
+    """Nothing reads its services file then, so no Python is started for an address: it is the node's name."""
+    p, _ = _run(on, steward=None, command='echo "$HPCB_FABRIC_HOST"', path=_node_program(on, "echo 10.4.0.9", tmp=tmp_path))
+    assert (p.returncode, p.stdout, p.stderr) == (0, f"{os.uname().nodename}\n", ""), p
+    assert not (tmp_path / "asked").exists() and not (tmp_path / "bound").exists()
 
 
 @pytest.mark.parametrize("says,there", [
@@ -775,7 +781,7 @@ def test_a_job_s_commands_are_told_the_address_other_nodes_reach_its_node_by(on,
     ids=["an older one", "out of time", "nothing", "not an address", "two", "a fault", "no timeout here"])
 def test_an_address_the_node_program_cannot_tell_costs_the_job_only_that(on, tmp_path, says, there):
     """The node's own name then, which is what a command would have used without it."""
-    p, d = _run(on, command='echo "$HPCB_FABRIC_HOST"; exit 3',
+    p, d = _run(on, steward=BOX, command='echo "$HPCB_FABRIC_HOST"; exit 3',
                 path=_node_program(on, says, timeout=there, tmp=tmp_path))
     assert (p.returncode, p.stdout, p.stderr) == (3, f"{os.uname().nodename}\n", ""), p
     assert (d / "exit_code").read_text() == "3\n"
@@ -784,5 +790,5 @@ def test_an_address_the_node_program_cannot_tell_costs_the_job_only_that(on, tmp
 def test_the_shipped_node_program_answers_its_job_script(on, tmp_path):
     path = _node_program(on, f'exec "{sys.executable}" "$@"', tmp=tmp_path)
     (on.home / node_install.COUNTERPART_DIR / "counterpart.py").write_bytes(node_install.shipped())
-    p, _ = _run(on, command='echo "$HPCB_FABRIC_HOST"', path=path)
+    p, _ = _run(on, steward=BOX, command='echo "$HPCB_FABRIC_HOST"', path=path)
     assert p.stdout.strip() == counterpart.fabric_host(None) and p.stderr == "", (p.stdout, p.stderr)

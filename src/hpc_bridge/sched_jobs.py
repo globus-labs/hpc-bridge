@@ -486,9 +486,11 @@ def job_script(app: AppCtx, *, job_id: str, envelope_id: str, spec: Spec, deadli
     (HPCB_FABRIC_HOST), the command (base64), its exit code written beside the script. A Slurm job's
     `--deadline` is DEADLINE_MARK here: the writing call says the deadline in the cluster's own local time (sbatch
     reads it so, and no TZ is forced on sbatch). `steward`: the job's mailbox when a steward was placed for it
-    (hpc_bridge.stewards) — its lines (`steward_lines`) start it beside the payload; None, and the script is exactly
-    what it was without stewards. `steward_host`: this job may carry its node's shared steward process (the footprint
-    rule, stewards.footprint_ok)."""
+    (hpc_bridge.stewards) — its lines (`steward_lines`) start it beside the payload, and the node program is asked for
+    the node's address. None: the script starts no program of hpc-bridge's. The commands are told the same names all
+    the same, HPCB_FABRIC_HOST being the node's own name, but nothing reads what they write in those files.
+    `steward_host`: this job may carry its node's shared steward process (the footprint rule,
+    stewards.footprint_ok)."""
     sched = scheduler_of(app)
     lines = job_header(app, job_id=job_id, spec=spec)
     b64 = shlex.quote(base64.b64encode(spec.command.encode()).decode())
@@ -512,16 +514,9 @@ def job_script(app: AppCtx, *, job_id: str, envelope_id: str, spec: Spec, deadli
     if samples_every_node(spec, steward, steward_host):   # a sampler on each of its nodes (#395), beside the steward
         lines += sampler_lines(job_id, str(steward), spec.walltime_s, sched=sched, nodes=spec.nodes, proxy=proxy,
                                interface=meta.interface, gpus=spec.gpus, whole_node=bool(spec.whole_node))
-    nh = f'"$HOME/{node_install.COUNTERPART_DIR}/{{}}"'
     scrub = session_shell.ENDPOINT_VENV_SCRUB.rstrip("\n").split("\n")
     lines += [
-        # asked here, before the session's env could change what the node program's Python loads; -S: it needs nothing
-        # of its venv's. `timeout` is what bounds it, so where there is none it is not asked
-        "# the address other nodes reach this one by, as the node program finds it; else this node's name",
-        f"__hpcb_fab=$({node_install.interface_word(meta.interface)} timeout -k 1 {FABRIC_ASK_S} "
-        f"{nh.format(node_install.NODE_PYTHON)} -I -S {nh.format('counterpart.py')} --fabric-host "
-        "2>/dev/null </dev/null) || __hpcb_fab=",
-        'case "$__hpcb_fab" in ""|*[!A-Za-z0-9.:_-]*) __hpcb_fab=$(uname -n);; esac',
+        *(fabric_lines(meta.interface) if steward is not None else ["__hpcb_fab=$(uname -n)"]),
         "# hpc-bridge's own endpoint venv is never the job's (session_shell.ENDPOINT_VENV_SCRUB)",
         *scrub,
         "# the session's cwd and env as they were when the job was submitted (copied beside it then, read-only)",
@@ -557,6 +552,19 @@ def job_script(app: AppCtx, *, job_id: str, envelope_id: str, spec: Spec, deadli
         'exit "$__hpcb_rc"',
     ]
     return "\n".join(lines) + "\n"
+
+
+def fabric_lines(interface: str | None) -> list[str]:
+    """The job.sh lines that ask the node program for the address other nodes reach this one by, once, for a job a
+    program of hpc-bridge's reads the services of; the node's own name where it cannot say. Run before the session's
+    env could change what the program's Python loads (-S: it needs nothing of its venv's). `timeout` is what bounds
+    it, so where there is none it is not asked."""
+    nh = f'"$HOME/{node_install.COUNTERPART_DIR}/{{}}"'
+    return ["# the address other nodes reach this one by, as the node program finds it; else this node's name",
+            f"__hpcb_fab=$({node_install.interface_word(interface)} timeout -k 1 {FABRIC_ASK_S} "
+            f"{nh.format(node_install.NODE_PYTHON)} -I -S {nh.format('counterpart.py')} --fabric-host "
+            "2>/dev/null </dev/null) || __hpcb_fab=",
+            'case "$__hpcb_fab" in ""|*[!A-Za-z0-9.:_-]*) __hpcb_fab=$(uname -n);; esac']
 
 
 FABRIC_ASK_S = 5      # the most job.sh waits for the node program to say its node's address (~0.2 s)
