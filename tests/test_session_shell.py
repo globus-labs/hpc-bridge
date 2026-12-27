@@ -7,6 +7,7 @@ import time
 
 import pytest
 
+from hpc_bridge import session_shell
 from hpc_bridge.session_shell import Session, reset_command, wrap
 from tests.support.uutils import uutils_beside_gnu
 
@@ -619,11 +620,10 @@ class _Running:
             time.sleep(0.02)
 
     def ended(self):
-        """What its shell left as its status; None: nothing. `out`: what it said, where its stdout is a pipe, read to its
-        end first: that passes a `tee`, which may still be at it when the shell has gone and must not be killed before."""
+        """What its shell left as its status; None: nothing."""
         self.sent.touch()
         try:
-            self.out, _ = self.proc.communicate(timeout=20)
+            self.proc.wait(timeout=20)
         finally:
             with contextlib.suppress(ProcessLookupError, PermissionError):
                 os.killpg(self.proc.pid, signal.SIGKILL)
@@ -723,7 +723,58 @@ def test_a_command_cut_at_its_ceiling_leaves_no_zero(tmp_path):
 def test_a_command_s_own_trap_stands(tmp_path, does, rc, says):
     r = _Running(does, tmp_path / "root", stdout=subprocess.PIPE)
     r.send("TERM")
-    assert (r.ended(), r.out) == (rc, says)
+    assert (r.ended(), r.proc.stdout.read()) == (rc, says)
+
+
+def _reads_late(bin_, monkeypatch):
+    """A `tee` that a busy machine starts late, first on PATH under both of its names."""
+    bin_.mkdir()
+    real = shutil.which("gnutee") or shutil.which("tee")
+    for name in ("tee", "gnutee"):
+        (bin_ / name).write_text(f'#!/bin/bash\n{shutil.which("sleep")} 0.4\nexec {real} "$@"\n')
+        (bin_ / name).chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_}{os.pathsep}{os.environ['PATH']}")
+
+
+@bash_only
+@pytest.mark.parametrize("does, rc, says", [
+    ("echo hi", 0, "hi\n"),
+    ("echo hi; exit 4", 4, "hi\n"),
+    ("set -e; echo hi; false; echo never", 1, "hi\n"),
+    ("set -u; f() { echo hi; exit 5; }; f", 5, "hi\n"),
+    ("true | { cat; echo hi; exit 6; }; exit $?", 6, "hi\n"),
+    ("trap 'echo tidied' EXIT; echo hi", 0, "hi\ntidied\n"),
+    ("sleep 0 & echo hi; exit 7", 7, "hi\n"),
+    ("cd /; PATH=/nowhere; echo hi; exit 8", 8, "hi\n"),
+], ids=["ends", "exits", "set -e", "in a function", "after a pipe", "a trap of its own", "a job of its own", "no PATH"])
+def test_what_a_command_said_is_all_there_when_its_shell_has_ended(tmp_path, monkeypatch, does, rc, says):
+    """Its stdout is a file that is read as soon as the shell has gone (Globus Compute's ShellFunction, a node's program):
+    until 2026-12-27 a command that called `exit` itself could be gone before the `tee` had passed anything on. It ends with
+    the `tee`, too: its limit here is a minute, which a shell that still held the pipe itself would wait out."""
+    _reads_late(tmp_path / "bin", monkeypatch)
+    limit = f"-lt {session_shell.TEE_WAIT_S * 50} "
+    text = wrap(does, Session("default", str(tmp_path)), result_key="k1")
+    assert text.count(limit) == 1
+    out, err = tmp_path / "stdout", tmp_path / "stderr"      # (never a pipe: that is read until the `tee` too has gone)
+    with open(out, "w") as fh, open(err, "w") as efh:
+        r = subprocess.run(["bash", "-c", text.replace(limit, "-lt 3000 ")], stdout=fh, stderr=efh, timeout=30)
+        said = out.read_text()
+    assert (r.returncode, said, err.read_text()) == (rc, says, "")
+    assert (tmp_path / "sessions/default/results/k1/rc").read_text() == f"{rc}\n"
+
+
+@bash_only
+@pytest.mark.parametrize("does", ["sleep 60 & echo hi", "sleep 60 & echo hi; exit 0"])
+def test_a_program_left_running_with_the_commands_output_does_not_hold_the_command(tmp_path, does):
+    """The `tee` ends only when that program does: it is waited for a little, never to its end."""
+    began = time.monotonic()
+    p = subprocess.Popen(["bash", "-c", wrap(does, Session("default", str(tmp_path)), result_key="k1")],
+                         stdout=subprocess.PIPE, text=True, start_new_session=True)
+    try:
+        assert p.wait(timeout=40) == 0 and time.monotonic() - began < 30
+        assert p.stdout.readline() == "hi\n"
+    finally:
+        os.killpg(p.pid, signal.SIGKILL)
 
 
 @bash_only

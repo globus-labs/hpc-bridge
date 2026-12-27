@@ -1240,6 +1240,8 @@ class BatchStatus(_OmitsNullFootprint):
     login_footprint: LoginFootprint | None = None
     # what programs on its nodes advertise (hpc_bridge.services). Left out when there is none.
     services: list[ServiceInfo] = Field(default_factory=list)
+    # as WaitResult's: False on an answer that shows a swarm's worker its own things and nothing of the session's
+    _tells_spend: bool = PrivateAttr(default=True)
 
 
 class BlockLeft(BaseModel):

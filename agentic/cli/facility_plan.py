@@ -287,8 +287,9 @@ def _scenario_refusals(plan: Plan) -> Iterator[str]:
     if "HPC_BRIDGE_REACH" in {*spec.extra_env, *phases_env}:
         yield (f"{spec.name} needs the batch, job, campaign or swarm tools (HPC_BRIDGE_REACH), which a run on a real "
                "facility does not have")
-    for where, names in (("extra_env", set(spec.extra_env)), ("phases", phases_env)):
-        if other := sorted(names - SERVER_SETTINGS - {"HPC_BRIDGE_REACH"}):
+    for where, names, may in (("extra_env", set(spec.extra_env), SERVER_SETTINGS),
+                              ("phases", phases_env, SERVER_SETTINGS - {STEWARDS})):   # (the whole run's: `run`)
+        if other := sorted(names - may - {"HPC_BRIDGE_REACH"}):
             yield f"{spec.name} sets {', '.join(other)} in the server's environment ({where})"
     if any(p.server != "current" for p in scripts):
         yield f"{spec.name} starts an older hpc-bridge, which would run outside the spend guard (phases)"

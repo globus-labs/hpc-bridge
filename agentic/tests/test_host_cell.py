@@ -369,6 +369,8 @@ def test_only_an_operator_known_to_act_through_hpc_bridge_alone_is_let_through(d
     ('phases=[ScriptPhase(SCRIPT, server="0.1.39"), ScriptPhase(SCRIPT)]', "would run outside the spend guard"),
     ('phases=[ScriptPhase(SCRIPT, env={"HPC_BRIDGE_USER_DIR": "/x"}), PromptPhase("go")]',
      "sets HPC_BRIDGE_USER_DIR in the server's environment (phases)"),
+    ('phases=[ScriptPhase(SCRIPT, env={"HPC_BRIDGE_STEWARDS": "1"})]',      # (extra_env's to say: it is one run's)
+     "sets HPC_BRIDGE_STEWARDS in the server's environment (phases)"),
     ('phases=[ScriptPhase(SCRIPT, env={"HPC_BRIDGE_REACH": "1"})]', "needs the batch, job, campaign or swarm tools"),
     ('operators=["claude"]', "is for the operators claude, not script"),
     ('script=None', "operator script cannot drive a_scenario"),

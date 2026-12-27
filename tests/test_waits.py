@@ -42,6 +42,7 @@ from hpc_bridge import (
     sched_jobs,
     server,
     session_shell,
+    swarm,
     swarm_nodes,
     waits,
     warmth,
@@ -52,7 +53,7 @@ from hpc_bridge.commands import LoginWorker
 from hpc_bridge.context import AppCtx
 from hpc_bridge.core import Core
 from hpc_bridge.ledger import Ledger, Owner
-from hpc_bridge.models import WaitResult
+from hpc_bridge.models import CancelResult, WaitResult
 from hpc_bridge.warmth import _shape_runtime
 from tests.support.facility_pool import POOL, _opened, _pool_runners, _rows, world
 from tests.support.node_block import node_jobs
@@ -963,9 +964,35 @@ async def test_a_swarms_worker_ends_the_node_it_holds_and_nothing_else(tmp_path,
 
     out = await _as(w.app, W1, "cancel", id=mine)                           # its own node goes back all the same…
     assert out.status in ("down", "draining") and led.swarm_handle(mine)["released_at"] is not None, out
+    unused = (await _assign(w, sid, "alice")).handle                        # (one it was given and never used, too)
+    out = await _as(w.app, W1, "cancel", id=unused)
+    assert out.status == "down" and led.swarm_handle(unused)["released_at"] is not None, out
     assert led.swarm_handle(bobs)["released_at"] is None
     out = await _as(w.app, COORD, "cancel", id=bobs)                        # …and its coordinator takes any node back
     assert out.status in ("down", "draining") and led.swarm_handle(bobs)["released_at"] is not None, out
+
+
+@needs_bash
+async def test_a_worker_ends_its_own_jobs_again_as_soon_as_it_may_start_one(tmp_path, monkeypatch):
+    """While its swarm closes it may start spend: what it starts then, it can cancel."""
+    w, sid = await _a_swarm(tmp_path, monkeypatch, agents=2)
+    handle = (await _assign(w, sid, "alice")).handle
+    await _on(w, W1, handle, "true")
+    _env, [job] = _jobs(Core(w.app), w.app.here.key)
+    asked = []
+
+    async def cancelled(_app, ident, *_a, **_kw):
+        asked.append(ident)
+        return CancelResult(id=ident, status="down")
+
+    monkeypatch.setattr(sched_jobs, "cancel", cancelled)
+    worker = Agent(id=W1, root=W1)
+    assert swarm.spend_refusal(w.app, worker) is not None
+    assert (await _as(w.app, W1, "cancel", id=job)).status == "refused" and asked == []
+    w.sched.knob(cancel_lag=30)                                             # its job is some time about ending
+    await _as(w.app, COORD, "cancel", id=sid, mode="abort")
+    assert _ledger().swarm(sid)["state"] == "closing" and swarm.spend_refusal(w.app, worker) is None
+    assert (await _as(w.app, W1, "cancel", id=job)).status == "down" and asked == [job]
 
 
 @pytest.mark.parametrize("tool", ["cancel", "status"])
@@ -998,6 +1025,7 @@ async def test_a_swarms_worker_lists_its_own_swarm_and_nothing_else(tmp_path, mo
         out = await _as(w.app, W1, "status", **args)
         assert ([e.id for e in out.entries], out.total, out.next_offset) == (shown, 1, None), (args, out)
         assert "its own swarm" in out.notice and not {job, env} & set(out.notice.split()), out
+        assert out.session_spend is None, out                               # (nor what the session's blocks have cost)
     assert looked == []
 
     out = await _as(w.app, COORD, "status")                                 # its coordinator is shown all of it

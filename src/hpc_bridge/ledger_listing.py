@@ -54,6 +54,10 @@ def _reading_stale(read_at: Any, now: float) -> str | None:
     return f"the meter last read it {_ago(age)} ago" if age > STALE_READING_S else None
 
 
+def unread(exc: LedgerError) -> BatchStatus:
+    return BatchStatus(phase="refused", reason=str(exc), notice=f"Nothing was recorded or started: {exc}")
+
+
 def listing(app: AppCtx, *, offset: int = 0, limit: int = 50, facility: str | None = None,
             active_only: bool = False, blocks: bool = True, swarms: frozenset[str] | None = None) -> BatchStatus:
     """status() with no id: every batch, Jobs-mode job, envelope, campaign and swarm (an open or closing one active,
@@ -65,7 +69,7 @@ def listing(app: AppCtx, *, offset: int = 0, limit: int = 50, facility: str | No
     try:
         led = ledger_session.ledger_of(app)
     except LedgerError as exc:
-        return BatchStatus(phase="refused", reason=str(exc), notice=f"Nothing was recorded or started: {exc}")
+        return unread(exc)
     now = time.time()
     out: list[tuple[float, LedgerEntry]] = []
     for b in led.batches():

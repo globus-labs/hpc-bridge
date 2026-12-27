@@ -332,10 +332,14 @@ async def _status(app: AppCtx, id: str | None = None, detail: str = "summary", o
         # …and, the login node up on an endpoint hpc-bridge stood up over SSH, what of hpc-bridge's runs there (one
         # read on the free login shape, reused for a minute; never brought up for it)
         # (one facility's listing: its own login node, never another's)
-        own = waits._own(app, agent)   # (a swarm's worker: its own swarm, and no look at what others left there)
+        try:
+            own = waits._own(app, agent)   # (a swarm's worker: its own swarm, and no look at what others left there)
+        except LedgerError as exc:   # (nor for one who may be a worker)
+            return ledger_listing.unread(exc)
         out = ledger_listing.listing(app, offset=offset, limit=limit, facility=facility, active_only=active_only,
                                      swarms=own.swarms if own is not None else None)
         if own is not None:
+            out._tells_spend = False
             return out
         if facility is not None:
             try:
@@ -344,9 +348,11 @@ async def _status(app: AppCtx, id: str | None = None, detail: str = "summary", o
                 return out
         return await commands._with_footprint(app, out, wait=False)
     if waits.outside(app, agent, id):   # before all else: a status reads what it answers for, and may take it over
-        return BatchStatus(phase="refused", reason="unknown_id", notice=(
+        out = BatchStatus(phase="refused", reason="unknown_id", notice=(
             "Refused, nothing was read or waited for: nothing of yours has this id. While its swarm is open, a worker "
             "has the status of its own swarm and of nothing else; ask its coordinator about the rest."))
+        out._tells_spend = False
+        return out
     # the wait comes first, on its own: what answers below may count as a call in flight, which a teardown waits for
     ended = (await waits.for_status(app, agent, id, wait_s, home=_home_of)
              if detail in work_queue.DETAILS or not str(id).startswith("batch-") else waits.Ended())
@@ -365,12 +371,15 @@ async def _status(app: AppCtx, id: str | None = None, detail: str = "summary", o
 
 
 def _not_its_to_end(app: AppCtx, agent: Agent, ident: str) -> bool:
-    """Whether a swarm's worker asks to end something else than a node it holds, by that node's handle (a command's id,
-    hnd-….n, is refused by `release`). Never so for any other agent."""
-    if waits._own(app, agent) is None:
+    """Whether a swarm's worker asks to end something else than a node of its own, by that node's handle. One given and
+    never used is nobody's yet: it is whose it was told to, as for `swarm_nodes.release`. A worker for as long as it may
+    start no spend (`swarm.spend_refusal`): what it may start, it can end. Never so for any other agent."""
+    role = swarm._role(app, agent)
+    if role is None or role[0] != "swarm_worker":
         return False
     led = ledger_session.ledger_if_any(app)
-    return led is None or not str(ident).startswith("hnd-") or not waits._is_holder(led, agent, str(ident))
+    h = led.swarm_handle(ident) if led is not None and swarm_nodes.HANDLE.match(str(ident)) else None
+    return h is None or not agent.name or h.get("agent_id") not in (None, agent.name)
 
 
 async def _cancel(app: AppCtx, id: str, mode: str = "drain", *,  # noqa: A002 - the tool's own name
