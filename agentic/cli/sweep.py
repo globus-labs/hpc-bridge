@@ -19,9 +19,9 @@ the model endpoint is healthy, and waits HPCB_ALCF_WAIT_S seconds for it to be (
 run and counts as INFRA, which says nothing about hpc-bridge. agy is no free operator: it runs the cells they do, on
 HPCB_GEMINI_MODEL (its own default when unset), and its Google account pays.
 
-Every scenario is swept but the value study's (kind "value"), which are run by hand. --tier smoke runs the few cells of SMOKE
-instead, on two clusters: the check after a change. `mep`, `pbs_mep` and `stewards_pbs_mep` run only with HPCB_MEP_EMAIL set in
-agentic/.env: their managers register a contact address.
+Every scenario is swept but those of kind "value" (the value study's and the A/B pairs' arms), which are run by hand.
+--tier smoke runs the few cells of SMOKE instead, on two clusters: the check after a change. `mep`, `pbs_mep` and
+`stewards_pbs_mep` run only with HPCB_MEP_EMAIL set in agentic/.env: their managers register a contact address.
 
 Exit code: 0 at the end, however the cells went (the summary has the verdicts), 2 for a command line it refuses, 130 after an
 interrupt. Ctrl-C (or a SIGTERM) is passed on to the suite or the cell that runs and waits for its clean-up; the cluster
@@ -101,7 +101,9 @@ SCHEDULE: dict[str, Profile] = {
             rich_gate partition_choice gpu_rule submit_policy_rejected login_pin_teardown slurm_worker_died gated_provision
             happy_path hand_batch_job ssh_account_floor"""),
         parallel=3,
-        scripted=_cells("site_backstop_grptresmins batch_gpu_rows stale_login_pin kept_entry_after_failure")),
+        scripted=_cells("""
+            site_backstop_grptresmins batch_gpu_rows stale_login_pin kept_entry_after_failure
+            service_advertise_lifecycle""")),
     "totp": Profile(agent=_cells("otp_preauth password_pusher")),
     "pbs": Profile(
         agent=_cells("happy_path gated_provision"),

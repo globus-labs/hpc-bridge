@@ -20,7 +20,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, NoReturn
 
-from . import config, ledger_session, swarm, telemetry
+from . import config, ledger_session, services, swarm, telemetry
 from .agents import Agent
 from .context import AppCtx, facility_key
 from .facility_manager import FacilityContext, UnknownFacility
@@ -118,7 +118,7 @@ async def answer(app: AppCtx, agent: Agent, *, id: str | None = None, facility: 
         look = _Look(app, led, agent, ask)
         unread = await _refreshed(app, led, look.scope())
         # what may be seen is decided again now: while it waited, a worker's node may have gone to another worker
-        return _view(led, ask, look.scope(), unread, telemetry._now(), look.named)
+        return _view(led, ask, look.scope(), unread, telemetry._now(), look.named, sampled=telemetry.on(app))
     except _Refused as exc:
         return TelemetryView(phase="refused", reason=exc.reason, notice=exc.notice)
     except (LedgerError, sqlite3.Error) as exc:
@@ -428,7 +428,7 @@ class _Row:
 
 
 def _view(led: Ledger, ask: _Ask, scope: _Scope, unread: str, now: float,
-          named: Callable[[str], frozenset[_Key]]) -> TelemetryView:
+          named: Callable[[str], frozenset[_Key]], *, sampled: bool = True) -> TelemetryView:
     start = now - ask.hours * 3600.0
     notes = [*ask.clamped, *scope.notes, unread]
     holders: list[dict[str, Any]] = []
@@ -457,7 +457,16 @@ def _view(led: Ledger, ask: _Ask, scope: _Scope, unread: str, now: float,
     whole = len(page) <= CUSTOM_WHOLE_NODES
     nodes = [_node(r.h, now, holder=names[r.holder] if len(shown) > 1 else None, most=None if whole else CUSTOM_EACH,
                    series=_full(led, scope, r.h, start, now) if ask.series else None) for r in page]
-    summaries = [_holder(holders[i], names[i], [r.h for r in rows if r.holder == i], scope, now) for i in shown]
+    said = services.known(led, now, [(holders[i]["kind"], holders[i]["ref"]) for i in shown], sampled=sampled)
+    summaries = [_holder(holders[i], names[i], [r.h for r in rows if r.holder == i], scope, now, said) for i in shown]
+    cut = {}
+    for s in summaries:
+        s.services, words = services.cut(s.services, s.id)
+        if words:
+            cut[s.id] = words
+    if cut:   # (one sentence, whatever the number of records)
+        first, *others = cut
+        notes.append(cut[first] + (f" The same goes for {services.few(others)}." if others else ""))
     if ask.offset and not page:
         notes.append(f"offset {ask.offset} is past the last of the {len(rows)} nodes.")
     if ask.series and left:
@@ -622,7 +631,8 @@ def _now_of(h: Holding) -> tuple[float | None, float | None, bool, bool]:
     return (cpu if own_cpu else last.node_cpu_pct), (mem if own_mem else last.node_mem_pct), own_cpu, own_mem
 
 
-def _holder(hd: Mapping[str, Any], name: str, nodes: Sequence[Holding], scope: _Scope, now: float) -> TelemetryHolder:
+def _holder(hd: Mapping[str, Any], name: str, nodes: Sequence[Holding], scope: _Scope, now: float,
+            said: Sequence[services.Node] = ()) -> TelemetryHolder:
     part = scope.nodes.get(str(hd["ref"]))
     live, none_yet = bool(hd["live"]), _holds_none(hd)
     reporting = [h for h in nodes if telemetry.reports(h, now)]
@@ -646,7 +656,8 @@ def _holder(hd: Mapping[str, Any], name: str, nodes: Sequence[Holding], scope: _
         flag_counts=dict(Counter(f.key for h in nodes for f in h.flags)),
         cpu_pct_mean=_pct1(sum(cpu) / len(cpu)) if cpu else None, mem_pct_max=_pct1(max(mem, default=None)),
         gpu_pct_mean=_pct1(sum(gpu) / len(gpu)) if gpu else None,
-        gpus=sum(h.points[-1].gpus for h in reporting) or None, walltime_left_s=_walltime_left(hd, now))
+        gpus=sum(h.points[-1].gpus for h in reporting) or None, walltime_left_s=_walltime_left(hd, now),
+        services=services.of_record(said, (hd["kind"], hd["ref"]), part))
     if part is not None:   # nothing of the whole job's: neither its bill nor, to a worker, which job it is
         if not worker:
             out.swarm, out.scheduler_id = hd["swarm"]["id"], _known(hd["native"])

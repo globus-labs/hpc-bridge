@@ -121,6 +121,18 @@ def proxy_word(proxy: str | None) -> str:
     return f"HPCB_COUNTERPART_PROXY={shlex.quote(proxy or '')}"
 
 
+def interface_word(interface: object) -> str:
+    """The network interface the facility's workers use, as an assignment a script puts beside `proxy_word`'s: a node
+    resolves the address other nodes reach it by from it (counterpart.fabric_host), which its commands are told as
+    HPCB_FABRIC_HOST. Each launch's own word, for the same reason: machines that share a home have different networks.
+    Only a plain interface name is one; an entry may say something else there (an expression), and then the node looks
+    for a fast network itself. Never in the script of a facility endpoint's block (`stewards.snippet`): that is part of
+    the block's configuration, and a changed one starts another billed block."""
+    from . import counterpart
+
+    return f"{counterpart.INTERFACE_VAR}={shlex.quote(counterpart.plain_interface(interface) or '')}"
+
+
 def _sha(body: bytes) -> str:
     return hashlib.sha256(body).hexdigest()
 

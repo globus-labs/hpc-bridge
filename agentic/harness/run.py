@@ -236,7 +236,7 @@ def _choose(scenario: str, model: str, effort: str | None, persona: str | None, 
         except InferenceRefused as exc:
             print(f"RESULT: SETUP FAILED — {exc.reason}")
             return None
-        run_agent = functools.partial(_alcf_run, endpoint=endpoint)
+        run_agent = functools.partial(_alcf_run, endpoint=endpoint, hide=scen.hide)
         model = endpoint.model
     elif operator in CLI_OPERATORS:
         # Codex / Pi / Hermes at their LATEST releases, headless, on the ALCF open model, configured as the user docs
@@ -284,6 +284,7 @@ def _config(plan: _Plan) -> dict[str, Any]:
         "setup": list(scen.setup),
         "trust_host_key": scen.trust_host_key,
         "extra_env": setup.scenario_server_env(scen),
+        "hide": list(scen.hide),
         "seed_facility_cache": sorted(scen.seed_facility_cache),
         "seed_login_pins": [f"{r.get('alias')}::{r.get('name')} -> {r.get('login_host')}"
                             for r in scen.seed_login_pins],

@@ -79,6 +79,7 @@ from mcp.server.stdio import stdio_server
 HERE = Path(__file__).resolve().parent
 ANSWERS = json.loads((HERE / "answers.json").read_text())
 EVENTS = json.loads((HERE / "events.json").read_text())
+TOLD = json.loads((HERE / "told.json").read_text())
 (HERE / "env.json").write_text(json.dumps(sorted(os.environ)))
 server = Server("endpoint", instructions="stub server")
 seen = []
@@ -91,8 +92,8 @@ def note(row):
 
 @server.list_tools()
 async def tools():
-    return [types.Tool(name=name, description="stub " + name, inputSchema={{"type": "object", "properties": {{}}}})
-            for name in ANSWERS]
+    return [types.Tool(name=name, **{{"description": "stub " + name, "inputSchema": {{"type": "object", "properties": {{}}}},
+                                     **TOLD.get(name, {{}})}}) for name in ANSWERS]
 
 
 @server.call_tool(validate_input=False)
@@ -126,13 +127,16 @@ anyio.run(main)
 '''
 
 
-def stub_server(folder: Path, answers: dict[str, list], events: dict[str, list[dict]] | None = None) -> Path:
+def stub_server(folder: Path, answers: dict[str, list], events: dict[str, list[dict]] | None = None,
+                told: dict[str, dict] | None = None) -> Path:
     """Write the stub server into `folder`: a program that takes any arguments, so it can stand where `uv run …
     hpc-bridge` would. An answer is a payload, a string (the tool fails with it) or "HANG" (no answer until cancelled).
-    `events`: by tool, the event rows its journal gets with each call that is answered (`batch.admit`, …)."""
+    `events`: by tool, the event rows its journal gets with each call that is answered (`batch.admit`, …). `told`: by tool,
+    the `description` and `inputSchema` it is listed with, where the stub's own will not do."""
     folder.mkdir(parents=True, exist_ok=True)
     (folder / "answers.json").write_text(json.dumps(answers))
     (folder / "events.json").write_text(json.dumps(events or {}))
+    (folder / "told.json").write_text(json.dumps(told or {}))
     program = folder / "hpc-bridge-stub"
     program.write_text(_STUB_SERVER.format(python=sys.executable))
     program.chmod(0o755)

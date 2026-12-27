@@ -378,6 +378,9 @@ def _batch(st: BatchStatus, call: Call) -> str:
     if st.kind == "list":
         n = st.total if isinstance(st.total, int) else len(st.entries)
         return f"ledger: {n} record{'s' if n != 1 else ''}"
+    if st.kind == "services" and st.phase == "listed":
+        n = st.total if isinstance(st.total, int) else len(st.services)
+        return f"{n} service{'s' if n != 1 else ''}"
     if st.kind == "campaign" and st.campaign is not None:
         return _join(_our_id(st.campaign.campaign_id), phase, _counts(st.counts))
     if st.kind == "swarm" and st.swarm is not None:

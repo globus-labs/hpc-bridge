@@ -24,7 +24,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from hpc_bridge import config, telemetry, telemetry_view
+from hpc_bridge import config, services, telemetry, telemetry_view
 from hpc_bridge.agents import IMPLICIT
 from hpc_bridge.ledger import Ledger, LedgerError, Owner
 from hpc_bridge.profile import Profile
@@ -387,6 +387,56 @@ async def test_a_job_of_one_node_whole(s):
                  "billed_basis": h["billed_basis"], "rate_per_hour": 2.0, "walltime_left_s": 5400}
     assert n == {"host": "c000", "age_s": 30, "cpu_pct": 50.0, "mem_pct": 50.0, "mem_mb": 8000.0, "gpu_pct": [91, 88],
                  "gpu_mem_pct": [75, 78], "custom": {"loss": 0.25, "step": 1200.0}, "custom_age_s": 12.0}
+
+
+async def test_a_record_s_services_up_now_are_listed_in_short(s):
+    """What a client needs to reach one; its age and the rest are status(detail="services")'s. None is said for a
+    record that has none (above: no field of it), nor once the program took its own back."""
+    _job(s)
+    agent, = _sampled(s, JOB, [BUSY])
+    before = _sent(await _ask(s, id=JOB))
+    ev = {"v": 1, "kind": "services", "agent": agent, "seq": 900, "t": T0 - 20, "record": JOB, "host": "c000",
+          "fabric_host": "10.20.0.7", "services": [{"name": "infer", "port": 8000, "protocol": "http", "ready": True,
+                                                    "listening": True, "loopback_only": False, "meta": {}}]}
+    assert services.take(s.led, "job", JOB, ev, T0 - 19)
+    out = _sent(await _ask(s, id=JOB))
+    assert out["holders"][0].pop("services") == [{"name": "infer", "host": "10.20.0.7", "port": 8000,
+                                                  "protocol": "http", "ready": True, "listening": True,
+                                                  "loopback_only": False, "node": "c000", "stale": False}]
+    assert out == before
+    assert services.take(s.led, "job", JOB, {**ev, "seq": 901, "services": []}, T0 - 9)
+    assert _sent(await _ask(s, id=JOB)) == before
+
+
+async def test_of_a_record_s_many_services_sixteen_are_listed_and_where_the_rest_are_is_said(s):
+    """A wide job can advertise eight on each of its nodes: an answer about load is not the place for them all."""
+    _job(s, nodes=3)
+    agents = _sampled(s, JOB, [BUSY, BUSY, BUSY])
+
+    def says(i, seq, count, ref=JOB):
+        assert services.take(s.led, "job", ref, {
+            "v": 1, "kind": "services", "agent": agents[i], "seq": seq, "t": T0 - 20, "record": ref, "host": f"c00{i}",
+            "node": i, **({"lead": agents[0]} if i else {}), "services": [
+                {"name": f"s{k}", "port": 8000 + k, "protocol": "http", "ready": True, "listening": True,
+                 "loopback_only": False, "meta": {}} for k in range(count)]}, T0 - 19)
+
+    says(0, 900, 8)
+    says(1, 900, 8)
+    out = await _ask(s, id=JOB)
+    assert len(out.holders[0].services) == 16 and "services" not in (out.notice or "")
+    says(2, 900, 8)
+    for ident in (JOB, None):
+        out = await _ask(s, id=ident)
+        assert len(out.holders[0].services) == services.SHOWN_MAX
+        assert out.notice.count("16 of the 24 services") == 1
+        assert f'status(detail="services", id="{JOB}")' in out.notice
+    other = _job(s, "job-ffffffffffff", nodes=3, native_id="2002")
+    agents = _sampled(s, other, [BUSY, BUSY, BUSY])
+    for i in range(3):
+        says(i, 900, 8, other)
+    out = await _ask(s)                                   # one sentence, whatever the number of records
+    assert [len(h.services) for h in out.holders] == [16, 16] and out.notice.count("16 of the 24 services") == 1
+    assert out.notice.count("The same goes for job-") == 1 and JOB in out.notice and other in out.notice
 
 
 async def test_the_bill_the_nodes_not_sampled_and_the_flags_are_the_page_s(s):

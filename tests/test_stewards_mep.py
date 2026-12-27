@@ -1030,12 +1030,17 @@ def test_a_steward_waits_for_a_usable_credential_and_never_takes_a_stale_one(tmp
     rewrites = iter([None, ("fresh-token-0123456789", time.time() + 3600)])
 
     class _Job:   # a steward whose job script lives `looks` more looks (step 6: it waits until its job ends)
+        hb_s = counterpart.HB_S
+
         def __init__(self, looks: int) -> None:
             self.looks = looks
 
         def script_alive(self) -> bool:
             self.looks -= 1
             return self.looks >= 0
+
+        def keep_state(self) -> None:
+            pass
 
     async def sleep(_s):
         nxt = next(rewrites, None)

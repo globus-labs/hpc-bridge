@@ -1103,9 +1103,10 @@ def _box_keep(app: AppCtx, led: Ledger, row: dict[str, Any], now: float,
     """What a read of the swarm's mailbox does with each message, whoever reads it (the tick's `_hear_started`, the
     telemetry pass's `read_box`): a counterpart's "started" kept on its node's row at once (`say_swarm_node`: confirmed
     later by `_adopt`); a `sample` of this swarm's job (telemetry on: `telemetry.sample_of`) collected, to be kept with
-    the read's others in one write (`_keep_samples`) — anything else dropped. Two readers of one mailbox take each
-    message once between them, and either keeps both kinds: nothing one reads is lost to the other."""
-    from . import telemetry
+    the read's others in one write (`_keep_samples`); what its programs advertise (`services.take`) kept at once,
+    whatever telemetry says — anything else dropped. Two readers of one mailbox take each message once between them,
+    and either keeps every kind: nothing one reads is lost to the other."""
+    from . import services, telemetry
 
     sid = row["id"]
 
@@ -1116,9 +1117,11 @@ def _box_keep(app: AppCtx, led: Ledger, row: dict[str, Any], now: float,
             if m.get("swarm") == sid and isinstance(m.get("node"), int) and m.get("counterpart"):
                 led.say_swarm_node(sid, m["node"], {"counterpart": str(m["counterpart"]), "host": m.get("host"),
                                                     "began": m.get("began"), "read_at": now})
-        elif (m.get("swarm") == sid and m.get("record") == row.get("job_id")
-              and (s := telemetry.sample_of(app, m)) is not None):
-            samples.append((s, _now()))
+        elif m.get("swarm") == sid and m.get("record") == row.get("job_id"):
+            if (s := telemetry.sample_of(app, m)) is not None:
+                samples.append((s, _now()))
+            elif row["job_id"] not in (None, "", "submitting"):
+                services.take(led, "job", str(row["job_id"]), m, _now())
 
     return keep
 

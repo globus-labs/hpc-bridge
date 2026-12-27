@@ -27,7 +27,8 @@ Not part of the unit tier (it needs Docker and a stack up). From the repo root:
 `--cases` (default normal,cancel,walltime,checkpoint,telemetry_off): `checkpoint` asks the job's steward for a USR1
 through the exchange, as hpc-bridge does, and checks it reached the payload (which traps it) and never the launcher, and
 that every sampler and the launcher run on after it; `telemetry_off` rewrites counterpart.json without the period and
-checks job.sh starts no sampler at all (no launcher, no step, no process). Every case also reads the user's own output
+checks the samplers start, sample nothing and wait without a connection, and that the job's other node says a service
+its job names there, and none of them is left. Every case also reads the user's own output
 files (PBS's .o/.e, Slurm's slurm-<id>.out) for any line of hpc-bridge's. `--control` (Slurm): one more job whose
 sampler line has `--overlap` taken out — its user step must NOT start at once, which shows the at-once check can fail.
 Exit status 0 only when every check held; a JSON summary is the last line.
@@ -394,34 +395,60 @@ class Cell:
 
 
 def telemetry_off(cell: Cell) -> dict:
-    """counterpart.json with no period (telemetry off): job.sh starts no sampler at all — no launcher, no step, no
-    process on any node — and the job runs and ends as without them (review round 1, C2)."""
+    """counterpart.json with no period (telemetry off): a sampler on each node all the same, for it is also what says
+    the services its job names there. None samples; the other node's waits without a connection until its services file
+    is there, and then says it, with that node's own address; none is left once the job ended."""
     cell.telemetry(False)
     job_id = f"job-{uuid.uuid4().hex[:12]}"
+    d = f"{CELL}/jobs/{job_id}"
     log(f"{cell.sched} · telemetry off: {job_id}")
+    cell.read()   # what an earlier case left in the mailbox
     native = cell.submit(job_id, cell.script(job_id, 'for i in $(seq 600); do [ -e "$__hpcb_dir/go" ] && exit 0; '
                                                      'sleep 1; done; exit 3', 600))
     r: dict = {"case": "telemetry off", "scheduler": cell.sched, "job": job_id, "native": native, "checks": {}}
     try:
         cell.wait("the job to run", lambda: cell.running(cell.state(native)), 240)
-        time.sleep(25)
-        r["seen"] = {n: cell.samplers(n) + cell.launchers(n) for n in cell.nodes}
-        r["checks"]["no sampler nor launcher on any node"] = not any(r["seen"].values())
-        r["checks"]["no samplers.pid beside job.sh"] = cell.sh(
-            f"[ -e {CELL}/jobs/{job_id}/samplers.pid ] && echo yes || echo no", check=False).strip() == "no"
-        if cell.sched == "slurm":
-            r["steps"] = cell.sh(f"squeue -h -s -j {native} -o '%i %j' || true", check=False).strip()
-            r["checks"]["no hpcb-samplers step"] = "hpcb-samplers" not in r["steps"]
-        cell.sh(f"touch {CELL}/jobs/{job_id}/go")
+        cell.wait("a sampler on each node", lambda: all(cell.samplers(n) for n in cell.nodes), 180)
+        r["checks"]["a sampler on every node"] = True
+        lead, lead_host = cell.wait("the steward and the idle sampler on its node",
+                                    lambda: (lambda a, h: (a, h) if a and h else None)(*cell.lead(job_id)), 240)
+        other = next(n for n in cell.nodes if n != lead_host)
+        time.sleep(45)   # past a period of the other cases' samples (30 s)
+        got = cell.read()
+        r["checks"]["no node samples"] = not any(e.get("kind") == "sample" and e.get("record") == job_id for e in got)
+        r["waiting"] = cell.sh(f"cat {d}/sampler.{other}.log", check=False).strip()[-300:]
+        r["checks"]["the other node's sampler waits, unconnected"] = (
+            "waits until its job names a service" in r["waiting"] and "samples its node" not in r["waiting"])
+        cell.put(f"{d}/services/{other}.json", json.dumps([{"name": "store", "port": 9, "ready": False}]), "600")
+
+        def said() -> dict | None:
+            got.extend(cell.read())
+            return next((e for e in got if e.get("kind") == "services" and e.get("host") == other
+                         and e.get("lead") == lead and e.get("record") == job_id), None)
+
+        r["services"] = cell.wait(f"the services of {other}", said, 120, every=2.0)
+        r["checks"]["the other node says the service named there"] = [
+            (s["name"], s["port"], s["ready"], s["listening"]) for s in r["services"]["services"]] == [
+            ("store", 9, False, False)]
+        cell.sh(f"touch {d}/go")
         r["end"] = cell.wait("the job to end", lambda: (lambda s: s if cell.ended(s) else None)(cell.state(native)),
                              600, every=2.0)
-        r["checks"]["the job ended normally"] = r["end"] in ("F", "COMPLETED")
+        # (its command's own exit code: a scheduler's word for a job that ends, PBS's E then F, does not say how it did)
+        r["exit_code"] = cell.sh(f"cat {d}/exit_code", check=False).strip()
+        r["checks"]["the job ended normally"] = r["exit_code"] == "0"
+        cell.wait("no sampler nor launcher left on any node",
+                  lambda: not any(cell.samplers(n) + cell.launchers(n) for n in cell.nodes), 30)
+        r["checks"]["no sampler (nor its launcher) left on any node once the job ended"] = True
+        time.sleep(3)   # the job's output files, copied back at its end
+        r["user_output_ours"] = cell.ours_in(cell.user_output(job_id))
+        r["checks"]["nothing of hpc-bridge's in the user's own output"] = not r["user_output_ours"]
     except Exception as exc:  # noqa: BLE001 - said in the summary
         r["error"] = str(exc)[:1500]
+        cell.sh(f"{'qdel -W force' if cell.sched == 'pbs' else 'scancel'} {native} || true", check=False)
     finally:
         cell.telemetry(True)
     r["ok"] = bool(r["checks"]) and all(r["checks"].values()) and "error" not in r
-    log(f"  {'OK' if r['ok'] else 'FAILED'}: " + json.dumps({k: r.get(k) for k in ("checks", "steps", "error")}))
+    log(f"  {'OK' if r['ok'] else 'FAILED'}: " + json.dumps({k: r.get(k) for k in ("checks", "waiting", "error")}))
     cell.results.append(r)
     return r
 

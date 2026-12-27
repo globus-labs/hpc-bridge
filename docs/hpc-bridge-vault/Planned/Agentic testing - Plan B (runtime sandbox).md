@@ -279,6 +279,26 @@ Baked into `Dockerfile` / `entrypoint.sh` / `agentic/cli/cell.py`, but worth kno
     server on a virtual clock that has one thing wrong with it, and names the exact graders that must fail. A grader that
     no fault trips would be one that checks nothing.
 
+- **A job's services, over the network the facility names (2026-12-26).** `service_advertise_lifecycle` (fake `site`): a job
+  serves a word on `$HPCB_FABRIC_HOST`, a second job reads the address from `status(detail="services")` and gets it.
+  - **The interface asked for is not the one the probe proposes.** Every `site` node has eth0 and eth1, the probe says
+    eth0, and the cell connects with eth1. An address on eth1 is then the setting at work. If a node's own name resolves
+    to eth1 too, the cell cannot tell the setting from the fallback: `service_shown_on_fabric` says what it resolves to.
+  - **Each end writes down who it met.** The client's peer address, as the server saw it, shows which network it came
+    over. The tool's answer alone would not.
+
+- **A/B pairs: the same task with a capability and without it (2026-12-26).** `ab_diagnosis_*` (`node_telemetry`) and
+  `ab_orchestration_*` (`wait_for`, `status(detail="services")`), four arms on a free model (`alcf` operator, fake
+  `stewards`), and a table of them (`harness/checks/wave3a_ab.py`). No run yet.
+  - **The arm is made in the harness, not in the prompt.** A prompt that said "do not use node_telemetry" would tell the
+    model that the tool exists. `ScenarioSpec.hide` takes the tool out of the model's list, and what tells of it out of
+    the guidance and the other tools; a variable of the server's switches the capability off.
+  - **The programs do the same in both arms.** What the capability shows, the program's own output says too, so the arm
+    without it can pass. Else the pair would measure whether the task is possible at all.
+  - **An arm that is not what it says is in no number.** `world:arm_as_labelled` reads the model's tools: with a product
+    that lacks the tool, both arms would be the same, and the table would show "no difference".
+  - **Run by hand, never swept** (kind `value`): an arm without a capability is no check of hpc-bridge.
+
 ## Deferred
 - Cost-gating scenarios (need Plan A's real balance) — fake-seams variants until then.
 - The fake-seams agentic tier (control/cost/fault) — separate harness, shares this trace/invariant core.

@@ -1526,3 +1526,16 @@ async def test_an_ssh_campaigns_abort_refusal_off_its_endpoint_says_nothing_of_f
     notice = r.notice or ""
     assert r.status == "refused" and "connect_facility to fakehpc first" in notice and "drain-only" not in notice, r
     assert "stays on the endpoint it started on" not in notice and "lifts these limits" not in notice, notice
+
+
+def test_either_route_s_facility_names_the_interface_its_entry_does():
+    """`FacilityMeta.interface`, by which a node resolves the address other nodes reach it by (HPCB_FABRIC_HOST)."""
+    from hpc_bridge.facility.base import meta_of
+    from hpc_bridge.facility.remote import profile_from_catalog_entry
+
+    raw = _raw()
+    raw["personal"]["compute"]["interface"] = "hsn0.561"      # as where a site's network differs by route
+    entry = CatalogEntry.model_validate(raw)
+    own = SlurmFacility(profile_from_catalog_entry(entry.route("personal"), user="u", account=""), cli=None)
+    assert meta_of(own).interface == "hsn0.561"
+    assert meta_of(MEPFacility.from_entry(entry.route("facility"), account=None)).interface == "ib0"

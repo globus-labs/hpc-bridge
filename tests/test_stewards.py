@@ -604,8 +604,8 @@ async def test_with_stewards_off_job_sh_has_no_steward_line_and_no_row(tmp_path,
 
 
 async def test_job_sh_with_a_steward_is_the_same_script_plus_exactly_its_lines(tmp_path, monkeypatch, no_login):
-    """R3: the flag-on script, its steward lines taken out, is byte for byte the flag-off script (the same job id and
-    spec): stewards change nothing else."""
+    """R3: the flag-on script, its steward lines and its question of the node's address taken out, is byte for byte the
+    flag-off script (the same job id and spec): stewards change nothing else."""
     w = _world(tmp_path, on=True)
     spec = sched_jobs.spec_of(w.app, command="sleep 30; exit 3", session_id="default", account=None, partition="main",
                               nodes=None, cores=None, memory_gb=None, gpus=None, whole_node=None, walltime="00:05:00",
@@ -617,9 +617,9 @@ async def test_job_sh_with_a_steward_is_the_same_script_plus_exactly_its_lines(t
     with_sw = sched_jobs.job_script(w.app, **kw, steward=box)
     first, start, wait = sched_jobs.steward_lines("job-0123456789ab", box, spec.walltime_s,
                                                   whole_node=bool(spec.whole_node), proxy=None)
-    added = [first, *start, *wait]
+    added = [first, *start, *sched_jobs.fabric_lines(None), *wait]
     assert [ln for ln in with_sw.split("\n") if ln not in added] == off.split("\n")
-    assert len(with_sw.split("\n")) == len(off.split("\n")) + len(added) == len(off.split("\n")) + 7
+    assert len(with_sw.split("\n")) == len(off.split("\n")) + len(added) == len(off.split("\n")) + 10
     lines = with_sw.split("\n")
     directives = [i for i, ln in enumerate(lines) if ln.startswith("#SBATCH")]
     assert lines.index(first) == directives[-1] + 1                          # first after the directives
@@ -634,7 +634,7 @@ async def test_job_sh_with_a_steward_is_the_same_script_plus_exactly_its_lines(t
     # a whole-node job (this partition's): its attach says so in its environment, so its sampler counts the node's
     # GPUs as its own (#395); never a flag, which an older node program would refuse
     assert spec.whole_node
-    assert f"""{sched_jobs.WHOLE_NODE_VAR}=1 HPCB_COUNTERPART_PROXY='' "$__hpcb_nh/node-python\"""" in keeper
+    assert f"""{sched_jobs.WHOLE_NODE_VAR}=1 HPCB_COUNTERPART_PROXY='' HPCB_COUNTERPART_IFACE='' "$__hpcb_nh/node-python\"""" in keeper
     from hpc_bridge import counterpart
 
     assert sched_jobs.WHOLE_NODE_VAR == counterpart.WHOLE_NODE_VAR and "--whole-node" not in keeper
@@ -687,6 +687,7 @@ _STUB = r"""#!/bin/sh
 # never ends (an exchange down this run: it keeps trying); `hang` and `noreg` give up after 60 s, so a test that dies
 # early leaves no process behind. It runs under the keeper, whose TERM is ignored (it may serve other jobs): a SIGTERM
 # to the job reaches it as job.sh's marker, steward.term, as it reaches the real node process
+case "$*" in *--fabric-host) exit 2;; esac                # job.sh's question of the node's address: an older build's answer
 dir=""; prev=""
 for a in "$@"; do [ "$prev" = "--dir" ] && dir="$a"; prev="$a"; done
 printf '%s\n' "$*" >> "$HOME/steward.argv"

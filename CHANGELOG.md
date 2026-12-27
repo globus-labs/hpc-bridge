@@ -62,6 +62,28 @@ installed plugin only when that version changes); git tags mark releases.
   the sample says that `custom` could not be read. A filesystem that hangs costs only these numbers.
 - **A session no longer carries one job's `HPCB_METRICS_*`, `HPCB_SERVICES_*` or `HPCB_FABRIC_HOST` into the next.**
 
+### Services your jobs run
+
+- **A job can say where its server listens, so that another job can use it.** It writes a small JSON list (a name, a port, and
+  up to 8 numbers of its own) to the file `$HPCB_SERVICES_FILE` names. `status(detail="services")` then shows your agent each
+  service's address and port, whether it is ready, whether anything listens there, and the walltime its job has left.
+  Job, swarm and `node_telemetry` answers and the node page show a short list. hpc-bridge never connects to the service, and
+  opens nothing: where an SSH connection to the facility is already open, the answer gives a `forward` command for you to run.
+- **`$HPCB_FABRIC_HOST` is the address other nodes reach the job's node at**, on the facility's fast network where hpc-bridge
+  knows its interface. A server can bind to it.
+- **Where it works:** `submit_job` jobs, and the commands of swarms, campaigns and blocks on your own endpoint. A block on a
+  facility's endpoint has none. In a `submit_job` job the steward reads the file, so where there is no steward the answer says
+  that nothing reads it, and why. It works with `HPC_BRIDGE_TELEMETRY=0` too.
+- **What a list may do to your job:** nothing. The file is read and never run, on threads of its own. A list that keeps
+  changing is sent at most once every 30 s after five quick changes, and an unchanged one every 5 minutes, so that a lost
+  message hides no service for good. A node that has gone quiet is marked `stale`.
+- **A worker of a swarm sees only its own swarm's services.**
+- **The node samplers of a multi-node job now start with telemetry off as well.** They take no samples then and connect to
+  nothing until the job names a service on their node.
+- **A node sampler whose credential is refused waits for a newer one and goes on**, as stewards and a swarm's nodes do. It used
+  to stop until its job ended.
+- `ledger.db` has one more table, `node_service`.
+
 ### For people who work on hpc-bridge
 
 - **Two test runs at once never share a state dir**, even when the shell sets `HPC_BRIDGE_STATE_DIR`: each run makes its own
@@ -71,6 +93,10 @@ installed plugin only when that version changes); git tags mark releases.
   file of its own (good, malformed, a link, a FIFO).
 - **Two new scripted scenarios for waiting**: `wait_for_heterogeneous` waits for a job, a batch and a command at once,
   and `wait_for_federated` waits over two facilities (it needs `HPCB_MEP_EMAIL`).
+- **A new scripted scenario, `service_advertise_lifecycle`** (the `site` profile): a server in one job, a client in another.
+- **A scenario can hide a capability from the model** (`ScenarioSpec.hide`). Two pairs of scenarios use it to compare the
+  same task with a tool and without: `ab_diagnosis_with` and `_without` (`node_telemetry`), and `ab_orchestration_with` and
+  `_without` (`wait_for` and services). `python -m agentic.harness.checks.wave3a_ab` prints the table.
 - **The server's batch events reach a run's trace under the `alcf` operator too**, so `batch_fanout_collect` is graded on them.
 - **A test's name no longer quotes the time of day**, which could stop a parallel run with "Different tests were collected".
 - **The live tier's scenarios are in eight folders by domain**, `agentic/scenarios/<domain>/<name>.py`: `core`, `spend`,

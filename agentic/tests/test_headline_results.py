@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from agentic.harness.checks.invariants import is_mcp_name, result_json
+from agentic.harness.checks.invariants import _listed_facilities, is_mcp_name, result_json
 from agentic.harness.operators import cli_runner, script_runner, trace_adapter
 from agentic.harness.world import postchecks
 
@@ -33,6 +33,21 @@ def test_result_json_reads_past_the_headline_and_still_reads_plain_json():
         result_json("just words")
     with pytest.raises(ValueError):
         result_json("a headline\nand no JSON after it")
+
+
+def test_a_list_answer_is_read_whole_not_as_text():
+    """`list_facilities`: a headline, then a text block of JSON for each item (what an MCP host joins for its model)."""
+    items = [{"id": "anvil", "routes": [{"route": "facility"}]}, {"id": "globus-labs", "routes": []}]
+    blocks = [{"type": "text", "text": "2 facilities: anvil, globus-labs"},
+              *({"type": "text", "text": json.dumps(i, indent=2)} for i in items)]
+    assert result_json("\n".join(b["text"] for b in blocks)) == items
+    assert trace_adapter._result_to_dict(blocks, mcp=True) == {"value": items}
+    use = types.SimpleNamespace(name="mcp__endpoint__list_facilities", input={}, id="t1")
+    res = types.SimpleNamespace(tool_use_id="t1", content="\n".join(b["text"] for b in blocks))   # as `alcf` keeps it
+    trace = trace_adapter.build_trace([types.SimpleNamespace(content=[use]), types.SimpleNamespace(content=[res])])
+    assert [f["id"] for f in _listed_facilities(trace)] == ["anvil", "globus-labs"]
+    with pytest.raises(ValueError):
+        result_json("2 facilities\n{}\nand words after it")
 
 
 def test_every_reader_reads_a_one_block_answer_that_opens_with_its_summary():

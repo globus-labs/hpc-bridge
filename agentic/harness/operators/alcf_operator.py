@@ -21,7 +21,7 @@ import sys
 import time
 import uuid
 from collections import Counter
-from collections.abc import Coroutine
+from collections.abc import Coroutine, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, TypeVar
@@ -47,6 +47,7 @@ from agentic.harness.operators.cli_runner import (
     _server_env_names,
     record_dir,
 )
+from agentic.harness.operators.hidden import tools_without, without
 from agentic.harness.operators.human_sim import HumanSim
 from agentic.harness.operators.prompt import system_prompt
 from agentic.harness.operators.result import RunResult
@@ -221,12 +222,17 @@ class _Conversation:
         self._usage: Counter[str] = Counter()
         self._stop_reason: str | None = None
 
-    async def open(self, server: Any) -> None:
-        """Take the server's tools: they are the model's."""
+    async def open(self, server: Any, hide: Sequence[str] = ()) -> dict[str, list[str]]:
+        """Take the server's tools: they are the model's, but for what `hide` names. Returns the tools kept from it, and the
+        passages left out of what the others say."""
         self._server = server
-        self._tools = [{"type": "function", "function": {"name": t.name, "description": t.description or "",
-                                                         "parameters": t.inputSchema}}
-                       for t in (await server.list_tools()).tools] + self._tools
+        tools: list[dict[str, Any]] = [
+            {"type": "function", "function": {"name": t.name, "description": t.description or "", "parameters": t.inputSchema}}
+            for t in (await server.list_tools()).tools]
+        shown, left_out = tools_without(tools, hide)
+        kept = {t["function"]["name"] for t in shown}
+        self._tools = shown + self._tools
+        return {"tools": [name for t in tools if (name := t["function"]["name"]) not in kept], "left_out": left_out}
 
     @property
     def tools(self) -> list[str]:
@@ -401,10 +407,12 @@ async def run_scenario(prompt: str, *, repo_root: Path, model: str = "", effort:
                        persona: str | None = None, user_goal: str = "", ablate_skill: bool = False, max_turns: int = 40,
                        extra_env: dict[str, str] | None = None, midrun_hooks: list[dict[str, Any]] | None = None,
                        hook_runner: HookRunner | None = None, user_between_turns: bool = False,
-                       endpoint: Endpoint | None = None, server_cmd: list[str] | None = None) -> RunResult:
+                       endpoint: Endpoint | None = None, server_cmd: list[str] | None = None,
+                       hide: Sequence[str] = ()) -> RunResult:
     """Drive the scenario with `endpoint`'s model (the environment's, unless one is given) against a fresh hpc-bridge
     server. `max_turns` bounds the model's replies to one message of the user. `effort` means nothing here (run.py
-    passes every operator the same arguments). `server_cmd`: another server than this checkout's."""
+    passes every operator the same arguments). `server_cmd`: another server than this checkout's. `hide`: what the model is
+    not told of (hidden.py); the record's first message says what that took away."""
     endpoint = endpoint or endpoint_from_env()
     if model:
         endpoint = replace(endpoint, model=model)
@@ -424,23 +432,29 @@ async def run_scenario(prompt: str, *, repo_root: Path, model: str = "", effort:
     user = UserSide(human, midrun_hooks, hook_runner)
     system = system_prompt(repo_root, human is not None, include_skill=not ablate_skill, between_turns=user_between_turns,
                            reach=overrides.get("HPC_BRIDGE_REACH") == "1")
+    system, left_out = without(system, hide)
     talk = _Conversation(endpoint, system, user, max_turns)
     init: dict[str, Any] = {"session_id": talk.session_id, "model": endpoint.model, "tools": [],
                             "started_at": talk.started_at}
+    if hide:
+        init["hidden"] = {"names": list(hide), "tools": [], "left_out": left_out}
     await talk.take(SystemMessage("init", init))
-    print(f"  → {OPERATOR}: {endpoint.model}, with hpc-bridge's tools only", flush=True)
+    print(f"  → {OPERATOR}: {endpoint.model}, with hpc-bridge's tools only"
+          + (f"; hidden from the model: {', '.join(hide)}" if hide else ""), flush=True)
 
     server = HostedSession(lambda: stdio_session(cmd, server_env, str(repo_root)))
     final: Any = None
     try:
         async with asyncio.timeout(RUN_TIMEOUT_S) as limit:
             try:
-                await talk.open(await server.session())
+                taken = await talk.open(await server.session(), hide)
             except Exception as exc:  # noqa: BLE001 - hpc-bridge's own failure: graded (infra.py knows the words)
                 final = talk.end("error_no_server",
                                  f"failed to start the MCP server hpc-bridge: {type(exc).__name__}: {exc}")
             else:
                 init["tools"] = talk.tools   # (infra.py knows by them a call that came out as text)
+                if hide:
+                    init["hidden"].update(tools=taken["tools"], left_out=left_out + taken["left_out"])
                 final = await _converse(talk, prompt)
     except Exception as exc:  # noqa: BLE001 - the trace so far is still graded and kept
         final = (talk.end("error_time_limit", f"The run reached its time limit: {RUN_TIMEOUT_S:.0f} s "

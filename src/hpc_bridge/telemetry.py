@@ -91,9 +91,7 @@ def _now() -> float:
 
 
 def _bounded(v: Any, hi: float) -> float | None:
-    if isinstance(v, bool) or not isinstance(v, int | float) or not math.isfinite(v) or v < 0:
-        return None
-    return float(min(v, hi))
+    return float(min(v, hi)) if _real(v) and v >= 0 else None
 
 
 def clean_metrics(raw: Any) -> tuple[dict[str, float], bool]:
@@ -191,6 +189,17 @@ def keep(app: AppCtx, led: Ledger, kind: str, ref: str, ev: Any, at: float) -> b
 
 # ---- the reads -----------------------------------------------------------------------------------------------------
 
+def _prune_services(led: Ledger, now: float | None) -> None:
+    """The services of nodes whose record is over dropped as their samples are (`Ledger.prune_services`: KEEP_S, and
+    ledger.SERVICES_MAX rows in all). One row a node program: one short transaction. Never raises."""
+    from .ledger import SERVICES_MAX
+
+    try:
+        led.prune_services((_now() if now is None else now) - KEEP_S, most=SERVICES_MAX)
+    except Exception:  # noqa: BLE001 - pruned at the next occasion
+        pass
+
+
 def _prune_chunk(led: Ledger, now: float | None) -> int:
     """ONE bounded prune transaction (`Ledger.prune_samples_chunk`: at most PRUNE_CHUNK rows): how many; 0 on any
     error (pruned at the next occasion)."""
@@ -207,7 +216,8 @@ def prune(led: Ledger, now: float | None = None) -> int:
     """Samples read more than KEEP_S ago dropped, and the oldest past ledger.SAMPLES_MAX rows (the table's bound,
     whatever the number of stewards) — in transactions of at most PRUNE_CHUNK rows each, so the ledger's write lock is
     never held long by it. The dashboard command's (its own process, no event loop); the server prunes with
-    `prune_async`. No VACUUM (ledger.SAMPLES_MAX says why). How many; never raises."""
+    `prune_async`. No VACUUM (ledger.SAMPLES_MAX says why). How many; never raises. The nodes' services with them."""
+    _prune_services(led, now)
     total = 0
     while (n := _prune_chunk(led, now)) > 0:
         total += n
@@ -217,6 +227,7 @@ def prune(led: Ledger, now: float | None = None) -> int:
 async def prune_async(led: Ledger, now: float | None = None) -> int:
     """`prune` for the server's event loop: the same bounded transactions, the loop free between each (the review's
     round 2: one transaction over 300,000 expired rows held the loop, and the ledger's write lock, ~3 s). How many."""
+    _prune_services(led, now)
     total = 0
     while (n := _prune_chunk(led, now)) > 0:
         total += n
@@ -227,7 +238,7 @@ async def prune_async(led: Ledger, now: float | None = None) -> int:
 async def housekeep(app: AppCtx) -> None:
     """`prune_async`, at most every PRUNE_EVERY_S in this process — ONLY from the telemetry loop's own task (never at
     a placement, under app.lock, nor on the bind's path), which runs with telemetry on, or with it off while the ledger
-    still keeps samples (they expire on a timer either way). Never raises."""
+    still keeps samples or services (they expire on a timer either way). Never raises."""
     from . import stewards
 
     loc = stewards.local(app)
@@ -324,11 +335,12 @@ class _Box:
 def _reads(app: AppCtx, led: Ledger, waiting: set[_Key]) -> dict[_Key, _Box]:
     """Every mailbox this process may read now: its live records' (`_to_read`, through stewards.read_how), the swarms'
     it owns (`_swarms_to_read`: their counterparts' samples, through swarm_nodes.read_box, keyed ("swarm", its id)) and
-    the node jobs' (`_node_jobs_to_read`, through node_job.read_box); those that wait after failures go in `waiting`."""
+    the node jobs' (`_node_jobs_to_read`, through node_job.read_box); those that wait after failures go in `waiting`.
+    With stewards off the last two only: a server that starts none reads none."""
     from . import node_job, stewards, swarm_nodes
 
     out: dict[_Key, _Box] = {}
-    for b in _to_read(app, led, waiting):
+    for b in (_to_read(app, led, waiting) if app.stewards else []):
         key = (str(b["kind"]), str(b["ref"]))
         out[key] = _Box(functools.partial(stewards.read_how, app, *key), b.get("read_at"))
     for r in _swarms_to_read(app, led, waiting):
@@ -438,22 +450,28 @@ async def read_once(app: AppCtx, *, budget_s: float = READ_BUDGET_S) -> int:
 
 
 async def refresh(app: AppCtx, led: Ledger, only: Collection[_Key] | None = None) -> int:
-    """Newer samples for an agent's look at its nodes: the mailboxes of `only` (None: every one `read_once` reads) read
-    now, REFRESH_S in all, and how many of them were not (their reads failed or wait after failures, or took longer:
-    0, all are fresh). What it does not do again: a mailbox read within FRESH_S is not read, and one that is being read
-    — by the minute's pass, or for another call — is waited for, never read twice. The reads run as a task of the
-    server's own, with the time a pass gives them: the wait ends at REFRESH_S and they go on. (One cut short loses what
-    the exchange has already sent it, a job's `exit` among it.) So a caller cancelled here ends neither them nor
-    another caller's wait, and each mailbox is released when its read ends, however it ends. It reads the exchange and
-    writes the ledger, as every read does; never under app.lock. Raises only where the ledger cannot be read."""
+    """Newer samples for an agent's look at its nodes (`read_now`), with telemetry on: nothing is read for them with it
+    off. How many mailboxes were not read."""
+    return await read_now(app, led, only) if on(app) else 0
+
+
+async def read_now(app: AppCtx, led: Ledger, only: Collection[_Key] | None = None, *,
+                   fresh_s: float | None = None) -> int:
+    """The mailboxes of `only` (None: every one `read_once` reads) read now, whatever telemetry says (what a node
+    advertises comes with it off too), REFRESH_S in all, and how many of them were not (their reads failed or wait
+    after failures, or took longer: 0, all are fresh). What it does not do again: a mailbox read within `fresh_s`
+    (None: FRESH_S) is not read, and one that is being read — by the minute's pass, or for another call — is waited
+    for, never read twice. The reads run as a task of the server's own, with the time a pass gives them: the wait ends
+    at REFRESH_S and they go on. (One cut short loses what the exchange has already sent it, a job's `exit` among it.)
+    So a caller cancelled here ends neither them nor another caller's wait, and each mailbox is released when its read
+    ends, however it ends. It reads the exchange and writes the ledger, as every read does; never under app.lock.
+    Raises only where the ledger cannot be read."""
     from . import sched_channel, stewards
 
-    if not on(app):
-        return 0
     waiting: set[_Key] = set()
-    now = _now()
+    now, fresh = _now(), FRESH_S if fresh_s is None else fresh_s
     want = {k: b for k, b in _reads(app, led, waiting).items()
-            if (only is None or k in only) and not (b.read_at is not None and 0 <= now - float(b.read_at) < FRESH_S)}
+            if (only is None or k in only) and not (b.read_at is not None and 0 <= now - float(b.read_at) < fresh)}
     late = sum(1 for k in waiting if only is None or k in only)
     reading = stewards.local(app).reading
     asked = [reading[k] for k in want if k in reading]
@@ -476,9 +494,9 @@ def ensure_reads(app: AppCtx) -> None:
     bind; a task scheduled, never awaited, so safe under app.lock): every READ_EVERY_S, `read_once` (telemetry on; when
     its bound endpoints have live records) and `housekeep` (the prune, on its own hourly timer whatever is live). With
     telemetry on it lives with the process (with nothing live a pass is one ledger query); with it off it runs only
-    while the ledger still keeps samples — so they expire — and ends once none is left. `batch_autoloop` off (tests
-    drive `read_once` and `housekeep` themselves): never started. It reads the exchange only: it never reaches a block.
-    Cancelled at the server's shutdown (core.Core.close)."""
+    while the ledger still keeps samples or services — so they expire — and ends once none is left. `batch_autoloop`
+    off (tests drive `read_once` and `housekeep` themselves): never started. It reads the exchange only: it never
+    reaches a block. Cancelled at the server's shutdown (core.Core.close)."""
     from . import stewards
 
     if not app.batch_autoloop:
@@ -486,7 +504,8 @@ def ensure_reads(app: AppCtx) -> None:
     if not on(app):
         try:
             led = ledger_session.ledger_if_any(app)
-            if led is None or not led.has_samples():   # one indexed row looked up: nothing to expire, no loop
+            # one row of each looked up: nothing to expire, no loop
+            if led is None or not (led.has_samples() or led.has_services()):
                 return
         except Exception:  # noqa: BLE001 - a ledger that cannot be read here: nothing to prune from it
             return
@@ -502,8 +521,8 @@ def ensure_reads(app: AppCtx) -> None:
                 await housekeep(app)
                 if not on(app):
                     led = ledger_session.ledger_if_any(app)
-                    if led is None or not led.has_samples():
-                        return   # telemetry off and every sample gone: nothing left to do
+                    if led is None or not (led.has_samples() or led.has_services()):
+                        return   # telemetry off, every sample and service gone: nothing left to do
             except Exception:  # noqa: BLE001 - a failed pass is the next one's
                 pass
             if stewards.cancel_requested():   # a cancel Python 3.11's wait_for swallowed: stop, never wait again
@@ -1130,23 +1149,31 @@ def _swarm_holdings(led: Ledger, now: float, since: float,
     return out
 
 
-def _node_job_holdings(led: Ledger, now: float, since: float,
-                       by_agent: Mapping[tuple[str, str, str], list[dict[str, Any]]],
-                       only: Collection[tuple[str, str]] | None = None) -> list[Holding]:
-    """The nodes of the blocks that are node jobs: one `Holding` per node whose node program sampled in the window (its
-    samples are kept under the name its job carries: node_job.hear), on the record that stands for the block on the
-    page — a session's own block record, the newest where a later server went on with the block, or its campaign's. One
-    none of whose nodes sampled has no `Holding`: the page says so of its record (`_record`'s `unheard`). Reads the
-    ledger only."""
+def node_job_records(led: Ledger, since: float) -> dict[str, tuple[str, str, dict[str, Any]]]:
+    """The blocks that are node jobs and were open since `since`, by the name each job carries (node_job.origin_of: what
+    its node programs' events are kept under): the kind and the ref of the record that stands for the block — a
+    session's own block record, the newest where a later server went on with the block, or its campaign's — and the
+    job's row."""
     from . import node_job
 
-    blocks: dict[str, tuple[str, str, dict[str, Any]]] = {}   # by the name each job carries
+    blocks: dict[str, tuple[str, str, dict[str, Any]]] = {}
     for b in led.open_blocks(since=since):   # (oldest first)
         if b.get("row") and (j := led.job(str(b["row"]))) is not None:
             blocks[node_job.origin_of(j)] = ("block", f"{b['endpoint_id']}/{b['request']}", j)
     for m in led.campaigns():
         if m.get("untied") and (m.get("closed_at") is None or float(m["closed_at"]) >= since):
             blocks |= {node_job.origin_of(j): ("campaign", str(m["id"]), j) for j in led.campaign_blocks(str(m["id"]))}
+    return blocks
+
+
+def _node_job_holdings(led: Ledger, now: float, since: float,
+                       by_agent: Mapping[tuple[str, str, str], list[dict[str, Any]]],
+                       only: Collection[tuple[str, str]] | None = None) -> list[Holding]:
+    """The nodes of the blocks that are node jobs: one `Holding` per node whose node program sampled in the window (its
+    samples are kept under the name its job carries: node_job.hear), on the record that stands for the block on the
+    page (`node_job_records`). One none of whose nodes sampled has no `Holding`: the page says so of its record
+    (`_record`'s `unheard`). Reads the ledger only."""
+    blocks = node_job_records(led, since)
     records: dict[tuple[str, str], dict[str, Any]] = {}
     out: list[Holding] = []
     for (kept, name, agent), samples in by_agent.items():
@@ -1416,11 +1443,7 @@ def by_holder(led: Ledger, now: float, *, hours: float, start: float,
                     rate_words=str(rec["rate_words"]), nodes=rec["nodes"], facts=rec)
         hd = holders[(kind, ref)] = holder(h)
         hd["live"] = bool(rec["live"])   # (not live: past its walltime bound, `unconfirmed`)
-        box = led.steward_box(kind, ref)
-        hd["why"] = hd["unheard"] or (
-                     "no steward heard yet" if box is not None and box.get("mailbox") else
-                     f"no steward: {_NO_STEWARD.get(str(box.get('why_none')), str(box.get('why_none')))}"
-                     if box is not None and box.get("why_none") else "no steward was placed for it")
+        hd["why"] = hd["unheard"] or no_steward(led.steward_box(kind, ref))
     out = []
     for hd in holders.values():
         sampled_now = hd["swarm"] is not None or (hd["kind"], hd["ref"]) in sampling
@@ -1460,16 +1483,24 @@ def timeline(led: Ledger, now: float, *, minutes: int = 180) -> dict[str, Any]:
     node (`_node_series`; a swarm's with their `idx`, `worker` and `nodeState`) over the last `minutes`, the last minute
     now. Bounded: `minutes` columns a node (the ledger keeps at most SAMPLES_KEPT samples a steward). Silence is a gap,
     never a value; the page derives the flags minute by minute with telemetry's rules (`flags_of`'s thresholds, passed
-    here). Reads the ledger only."""
+    here). A holder whose nodes advertise services has them too (`services`, hpc_bridge.services: the first SHOWN_MAX,
+    and `servicesTotal` where there are more). Reads the ledger only."""
+    from . import services
+
     T = max(15, int(minutes))
     # the last column holds the last whole minute and the one now running (a sample in it is clamped there): a minute
     # not over yet is never shown as one with no sample
     now_min = math.floor(now / 60.0) * 60.0 - 60.0
     start = now_min - (T - 1) * 60.0
     out = by_holder(led, now, hours=T / 60.0, start=start)
+    said = services.known(led, now)
     seen: dict[str, int] = {}
     for hd in out:
         hd["nodes"] = [nd for nd in (_node_series(h, start, T) for h in hd.pop("holdings")) if nd is not None]
+        if up := services.of_record(said, (hd["kind"], hd["ref"])):
+            hd["services"] = [s.model_dump() for s in up[:services.SHOWN_MAX]]
+            if len(up) > services.SHOWN_MAX:
+                hd["servicesTotal"] = len(up)
         sid = _short(hd["kind"], hd["ref"])   # a short id for the page, unique
         seen[sid] = seen.get(sid, 0) + 1
         hd["id"] = sid if seen[sid] == 1 else f"{sid}~{seen[sid]}"
@@ -1487,6 +1518,7 @@ SAMPLERS_SILENT = ("no sample from their node samplers (none yet, or none can ru
 # why a record has no steward (steward_box.why_none), in the page's words
 _NO_STEWARD = {"unreachable": "its facility's compute nodes cannot reach the exchange",
                "small": "too small to carry one (the footprint rule)",
+               "small_install": "too small to install the node program there",
                "no_exchange_consent": "no exchange token here (the optional consent for it was not given)",
                "token_short": "the exchange token would not last its walltime",
                "installing": "the node program was still being installed", "install_failed": "the install failed",
@@ -1495,3 +1527,11 @@ _NO_STEWARD = {"unreachable": "its facility's compute nodes cannot reach the exc
                "array": "an array job placed before stewards served one"}
 # a row written before #399 says `consent` for what is now `no_exchange_consent`: the same words, never the raw key
 _NO_STEWARD["consent"] = _NO_STEWARD["no_exchange_consent"]
+
+
+def no_steward(box: Mapping[str, Any] | None) -> str:
+    """Why no steward is heard of a record, by its steward_box row (None: it has none)."""
+    if box is None or not (box.get("mailbox") or box.get("why_none")):
+        return "no steward was placed for it"
+    why = str(box.get("why_none"))
+    return "no steward heard yet" if box.get("mailbox") else f"no steward: {_NO_STEWARD.get(why, why)}"

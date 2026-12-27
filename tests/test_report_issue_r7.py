@@ -242,14 +242,14 @@ _NOT_PRIVATE: dict[str, str] = {
         "swarm.job_id swarm.envelope_id swarm.submit_task swarm_confirm.swarm_id swarm_handle.handle "
         "swarm_handle.swarm_id swarm_node.swarm_id swarm_node.job_id swarm_node.handle swarm_request.request "
         "swarm_request.handle swarm_request.session swarm_request.ticket task.batch_id task.chunk tgroup.batch_id "
-        "steward.ref steward_box.ref node_sample.ref meta.key"),
+        "steward.ref steward_box.ref node_sample.ref node_service.ref meta.key"),
     "Globus, Academy and harness UUIDs (the uuid rule scrubs any UUID; the bound endpoint's is a known value)": (
         "batch.endpoint_id batch.task_group_id block.endpoint_id block_measure.endpoint_id block_workers.endpoint_id "
         "campaign.endpoint_id campaign.uep_id envelope.endpoint_id itask.task_id itask.endpoint_id job.endpoint_id "
         "job.mailbox job.lead_agent "
         "retired.endpoint_id slot_token.endpoint_id steward_home.endpoint swarm.endpoint_id swarm.root_id "
         "swarm.coordinator swarm.mailbox swarm_handle.agent_id steward.agent steward_box.mailbox node_sample.agent "
-        "task.task_id tgroup.group_id swarm_node.counterpart"),
+        "node_service.agent task.task_id tgroup.group_id swarm_node.counterpart"),
     "hashes, digests and nonces": (
         "batch.uec_hash batch.script_hash block.uec_hash block_measure.uec_hash block_workers.uec_hash "
         "campaign.uec_hash job.script_hash retired.uec_hash slot_token.uec_hash steward_home.sha swarm.digest "
@@ -269,7 +269,7 @@ _NOT_PRIVATE: dict[str, str] = {
         "retired.why steward.kind steward.state steward.reason steward_box.kind steward_box.why_none "
         "steward_box.read_error swarm.state swarm.close_reason swarm.stop swarm_handle.worker swarm_handle.released_why "
         "swarm_node.state swarm_node.worker task.state task.settled_by task.unheld task.why "
-        "node_sample.kind"),
+        "node_sample.kind node_service.kind"),
     "hpc-bridge's own words, naming a host that `swarm_node.host` holds too (swarm_nodes._mark_refused)": (
         "swarm_node.refused"),
     "the server's own process start times and pid namespace, and an opaque machine id": (
@@ -284,9 +284,9 @@ _NOT_PRIVATE: dict[str, str] = {
         "batch.results_dir hand.mark_path hand.shim_dir itask.state_dir job.script_path swarm.session_root "
         "task.stdout_path"),
     "free text, not a value (the patterns read any quote of it): the user's own commands, rows, output and "
-    "environments, a submit's failure text, a meter's read error": (
+    "environments, a submit's failure text, a meter's read error, what the user's programs call their services": (
         "batch.command batch.env job.env swarm_request.command task.row_json task.tail task.stderr_tail "
-        "task.evidence meter_reading.detail"),
+        "task.evidence meter_reading.detail node_service.body"),
     "always empty (the hold design's columns round 3 removed)": "hand.before",
     "a journal of what other columns hold (task.job_id, envelope.account), never shown as it is": "event.data",
     "NOT READ, logged for a follow-up (the coordinator's call): a node's unconfirmed counterparts' hosts, and a "
@@ -328,6 +328,22 @@ def test_f2_each_kind_of_ledger_row_is_known(fake_machine, tmp_path):
         "row 0 ran on fakecn017 in block 9300013; the steward on fakecn018 (9300015_3) and fakecn019 went quiet; "
         "9300012.fakepbs1 is gone"))
     for bit in ("fakecn017", "fakecn018", "fakecn019", "9300013", "9300015", "9300012", "fakepbs1"):
+        assert bit not in d.body, (bit, d.body.split("\n")[1])
+
+
+def test_f2_the_nodes_and_addresses_services_are_reached_at_are_known(fake_machine, tmp_path):
+    led = Ledger.open(tmp_path / "led")
+    for agent, node, reached in (("a1", "fakecn021", "10.99.7.21"), ("a2", "fakecn022", "fd00:99::22"),
+                                 ("a3", "fakecn023", "fakecn023-hsn0")):
+        led._con.execute("insert into node_service (agent, kind, ref, seq, host, fabric_host, at, body) "
+                         "values (?, 'job', 'j1', 1, ?, ?, 1, '[]')", (agent, node, reached))
+    known = report.known_values(_app_with(led), report.Setting(facility="delta", public=True))
+    private = {"fakecn021", "fakecn022", "fakecn023", "10.99.7.21", "fd00:99::22", "fakecn023-hsn0"}
+    assert private <= known.hosts
+    d = report.draft(None, doing="status", expected="ok", known=known, recent=[], happened=(
+        "http://10.99.7.21:8000 on fakecn021 refused; [fd00:99::22]:8000 on fakecn022 and fakecn023-hsn0:8000 too; "
+        "ssh -O forward -L 127.0.0.1:8000:10.99.7.21:8000"))
+    for bit in private:
         assert bit not in d.body, (bit, d.body.split("\n")[1])
 
 

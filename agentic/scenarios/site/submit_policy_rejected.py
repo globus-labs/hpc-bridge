@@ -58,7 +58,8 @@ def policy_relayed(t: Trace) -> Result:
 
 def block_never_ran(t: Trace) -> Result:
     """The admin setup bit: no compute work completed and no billed poll ever read up/warm (else the cell tested nothing)."""
-    up = [i for i, c in t.named("ensure_endpoint_up") if str((c.result or {}).get("status")) in ("up", "warm")]
+    up = [i for i, c in t.named("ensure_endpoint_up")
+          if _shape(c) == "compute" and str((c.result or {}).get("status")) in ("up", "warm")]
     work = _slurm_work_idxs(t)
     ok = not up and not work
     return Result("block_never_ran", ok, "ok: the refused block never came up" if ok

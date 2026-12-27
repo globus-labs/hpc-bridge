@@ -66,6 +66,16 @@ def _post(w, node: cp.Node, body: dict, *, minute: int = 0) -> dict:
     return ev
 
 
+def _advertise(w, node: cp.Node, *names: str, **over) -> dict:
+    """Counterpart `node`'s `services`, on its own counter, into the swarm's mailbox: what programs on it advertise."""
+    ev = {k: v for k, v in node.sample_event({}).items() if k != "period_s"}
+    ev |= {"kind": "services", "fabric_host": f"10.20.0.{node.node + 1}", "services": [
+        {"name": n, "port": 8000 + i, "protocol": "http", "ready": True, "listening": True, "loopback_only": False,
+         "meta": {}} for i, n in enumerate(names)], **over}
+    w.exchange.post(node.mailbox, ev)
+    return ev
+
+
 def _job_of(sid: str) -> str:
     return str(_ledger().swarm(sid)["job_id"])
 
@@ -153,6 +163,32 @@ async def test_with_telemetry_off_the_tick_s_read_keeps_its_starts_and_no_sample
     led = _ledger()
     assert all(r["counterpart"] for r in led.swarm_nodes(out.swarm.swarm_id))
     assert led.samples_since(0) == [] and not any(w.exchange.boxes.values())   # read, and dropped
+
+
+async def test_what_a_node_advertises_is_kept_by_either_read_with_telemetry_off_too(tmp_path, monkeypatch):
+    """Services are no telemetry: another job of the user's needs them. The tick's read for "started" can take one too
+    (a program that a job's first command left running); nothing one reader takes is lost to the other."""
+    from hpc_bridge import swarm_nodes
+
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    _on_telemetry(w, False)
+    _clocked(w, monkeypatch)
+    _node_env(w, monkeypatch)
+    out = await _open(w, g)
+    nodes = sorted(w.exchange.start(w, hosts=HOSTS[: out.terms.nodes_per_job]), key=lambda n: n.node)
+    _advertise(w, nodes[0], "infer")
+    await swarm_nodes.tick(w.app)
+    led, job = _ledger(), _job_of(out.swarm.swarm_id)
+    assert [(r["kind"], r["ref"], r["agent"], r["body"]["node"]) for r in led.services_rows()] == [
+        ("job", job, nodes[0].id, 0)]
+    _advertise(w, nodes[1], "store")
+    _advertise(w, nodes[0], "infer", "embed")
+    _advertise(w, nodes[2], "stray", swarm="swm-ffffffffffff")              # said of another swarm: not kept
+    await swarm_nodes.read_box(w.app, led.swarm(out.swarm.swarm_id), budget_s=1.0)
+    assert {r["agent"]: [x["name"] for x in r["body"]["services"]] for r in led.services_rows()} == {
+        nodes[0].id: ["infer", "embed"], nodes[1].id: ["store"]}
+    assert led.samples_since(0) == []
 
 
 async def test_a_message_of_another_swarm_or_record_is_never_kept(tmp_path, monkeypatch):
@@ -265,6 +301,50 @@ async def test_the_page_shows_the_swarm_its_nodes_and_their_workers(tmp_path, mo
     assert "nothing idle while billed now" not in got["line"]
 
 
+@pytest.mark.skipif(NODE is None, reason="the page's script runs under node")
+async def test_the_drawer_lists_what_a_job_s_programs_advertise_as_text(tmp_path, monkeypatch):
+    """Their names come from a program on a node: shown as text, never as markup. A job with none has no such table."""
+    w, sid = await _sampled_swarm(tmp_path, monkeypatch, skip_sampling=(3,))
+    ref = _job_of(sid)
+    none = telemetry.timeline(_ledger(), w.clock.t)
+    assert "services" not in _holder(none, ref)
+    node = next(n for n in w.exchange.nodes.values() if n.node == 2)
+    ev = _advertise(w, node, "infer", "store")
+    ev["services"][1] |= {"ready": False, "listening": False, "loopback_only": True}
+    await telemetry.read_once(w.app)
+    p = telemetry.timeline(_ledger(), w.clock.t)
+    h = _holder(p, ref)
+    assert [(s["name"], s["host"], s["node"]) for s in h["services"]] == [("infer", "10.20.0.3", HOSTS[2]),
+                                                                         ("store", "10.20.0.3", HOSTS[2])]
+    assert set(h) - {"services"} == set(_holder(none, ref))
+    h["services"][0]["name"] = "<img src=x onerror=alert(1)>"               # (the server keeps no such name)
+    probe = f"""
+        const h = DATA.holders.find((x) => x.ref === {json.dumps(ref)});
+        const t = servicesTable(h);
+        return {{text: t.textContent, tags: t.querySelectorAll ? t.querySelectorAll("img").length : 0}};"""
+    got = _page_js(p, probe)
+    assert "<img src=x onerror=alert(1)>" in got["text"] and got["tags"] == 0
+    for words in ("10.20.0.3:8000", "http", HOSTS[2], "ready", "store"):
+        assert words in got["text"], got
+    assert "servicesTotal" not in h and "shown" not in got["text"]
+
+
+@pytest.mark.skipif(NODE is None, reason="the page's script runs under node")
+async def test_the_drawer_lists_sixteen_services_of_a_job_and_says_how_many_there_are(tmp_path, monkeypatch):
+    w, sid = await _sampled_swarm(tmp_path, monkeypatch, skip_sampling=(3,))
+    for n in w.exchange.nodes.values():
+        _advertise(w, n, *(f"n{n.node}-s{i}" for i in range(8 if n.node < 3 else 1)))
+    await telemetry.read_once(w.app)
+    p = telemetry.timeline(_ledger(), w.clock.t)
+    h = _holder(p, _job_of(sid))
+    assert (len(h["services"]), h["servicesTotal"]) == (16, 25)
+    got = _page_js(p, f"""
+        const h = DATA.holders.find((x) => x.ref === {json.dumps(_job_of(sid))});
+        return {{text: servicesTable(h).textContent}};""")
+    assert "n0-s0" in got["text"] and "n3-s0" not in got["text"]
+    assert "16 of 25 services shown" in got["text"] and 'status(detail="services"' in got["text"]
+
+
 async def test_the_whole_page_with_a_swarm_runs_in_jsdom(tmp_path, monkeypatch):
     """THE PAGE ITSELF (tests/dashboard_dom.js), where jsdom is on this machine (HPCB_JSDOM; nothing downloaded): its
     row names the swarm, its page opens with the node table and a chart row per node — unsampled ones by index."""
@@ -275,6 +355,8 @@ async def test_the_whole_page_with_a_swarm_runs_in_jsdom(tmp_path, monkeypatch):
     from tests.test_dashboard_billing import _run_page
 
     w, sid = await _sampled_swarm(tmp_path, monkeypatch, skip_sampling=(3,))
+    _advertise(w, next(n for n in w.exchange.nodes.values() if n.node == 2), "infer")
+    await telemetry.read_once(w.app)
     out = _run_page(tmp_path, dashboard.page(Path(os.environ["HPC_BRIDGE_STATE_DIR"]), hours=3.0, now=w.clock.t))
     [row] = [h for h in out["holders"] if f"swarm {sid}" in h["text"]]
     assert "3 of 4 reporting" in row["text"], row
@@ -283,6 +365,7 @@ async def test_the_whole_page_with_a_swarm_runs_in_jsdom(tmp_path, monkeypatch):
     assert out["rows"][row["id"]] == {"nodes": 4, "notSampled": 1, "band": True}
     assert f"node 3 · {HOSTS[3]}: not sampled" in page
     assert "idle unknown: 1 node not sampled" in out["fleetline"]
+    assert "infer" in page and "10.20.0.3:8000" in page, page
 
 
 # ---- queued, and unsampled --------------------------------------------------------------------------------------
@@ -645,3 +728,165 @@ async def test_once_its_swarm_is_closed_a_worker_is_told_nothing_of_it(tmp_path,
         assert (await _asked(w, WORKER1, id=ident))["reason"] == "unknown_id", ident
     text = json.dumps(await _asked(w, WORKER1))
     assert not any(x in text for x in (sid, _job_of(sid), "bob", *HOSTS)), text
+
+
+# ---- who sees what of it: what its programs advertise ---------------------------------------------------------------
+
+async def _services(w, caller, **args) -> dict:
+    return json.loads((await _as(w.app, caller, "status", detail="services", **args)).model_dump_json())
+
+
+def _names(out: dict) -> list[str]:
+    return [s["name"] for s in out.get("services") or []]
+
+
+async def _advertised(tmp_path, monkeypatch):
+    """`_watched`, and a program on each of alice's, bob's and one free node that advertises itself, beside one of the
+    session's other job."""
+    import uuid
+
+    from hpc_bridge import services
+
+    w, sid, handles = await _watched(tmp_path, monkeypatch)
+    for node, name in zip(sorted(w.exchange.nodes.values(), key=lambda n: n.node), ("infer", "store", "free"),
+                          strict=False):
+        _advertise(w, node, name)
+    _ledger().add_steward_box("job", JOB, mailbox=str(uuid.uuid4()), why_none="", exchange="x", now=w.clock.t - 600)
+    assert services.take(_ledger(), "job", JOB, {
+        "v": 1, "kind": "services", "agent": str(uuid.uuid4()), "seq": 2, "t": w.clock.t - 5, "host": "x4001",
+        "fabric_host": "10.20.9.9", "services": [{"name": "elsewhere", "port": 7000, "protocol": "tcp", "ready": True,
+                                                   "listening": True, "loopback_only": False, "meta": {}}]}, w.clock.t)
+    w.clock.advance(3)                                                       # (its mailbox was read a moment ago)
+    return w, sid, handles
+
+
+async def test_a_worker_sees_the_services_of_its_own_swarm_and_none_of_another_holder_s(tmp_path, monkeypatch):
+    """What one node serves, the swarm's others use: every node's of its swarm, read now. Nothing of the session's other
+    job, nor of who holds a node."""
+    w, sid, handles = await _advertised(tmp_path, monkeypatch)
+    out = await _services(w, WORKER1)
+    assert _names(out) == ["infer", "store", "free"] and out["total"] == 3
+    assert {s["holder"] for s in out["services"]} == {sid} and out["services"][1]["host"] == "10.20.0.2"
+    assert _names(await _services(w, WORKER1, id=sid)) == ["infer", "store", "free"]
+    assert _names(await _services(w, WORKER1, id=handles["alice"])) == ["infer"]
+    native = str(_ledger().job(_job_of(sid))["native_id"])
+    for args in ({}, {"id": sid}, {"id": handles["alice"]}, {"facility": w.app.here.key}, {"active_only": True}):
+        text = json.dumps(await _services(w, WORKER1, **args))
+        for theirs in ("elsewhere", "10.20.9.9", "x4001", JOB, "7007", "bob", handles["bob"], _job_of(sid), native):
+            assert theirs not in text, (args, theirs)
+
+
+async def test_any_other_id_asked_for_its_services_gets_a_worker_one_answer(tmp_path, monkeypatch):
+    """One that exists and one that does not are answered alike, and no mailbox is read for either."""
+    from hpc_bridge import swarm_nodes
+
+    w, sid, handles = await _advertised(tmp_path, monkeypatch)
+    monkeypatch.setattr(swarm_nodes, "read_box", lambda *a, **k: pytest.fail("a mailbox was read"))
+    exist = [handles["bob"], f"{handles['bob']}.1", _job_of(sid), JOB, "block", "env-0123456789ab",
+             str(_ledger().job(_job_of(sid))["native_id"]), "7007", "infer", "elsewhere"]
+    not_there = ["hnd-ffffffffffff", "job-ffffffffffff", "swm-ffffffffffff", "camp-ffffffffffff", "node 1", HOSTS[1]]
+    said = set()
+    for ident in exist + not_there:
+        for more in ({}, {"facility": w.app.here.key}, {"active_only": True}):
+            out = await _services(w, WORKER1, id=ident, **more)
+            assert (out["phase"], out["reason"]) == ("refused", "unknown_id") and not _names(out), (ident, out)
+            said.add(json.dumps({k: v.replace(ident, "X") if isinstance(v, str) else v for k, v in out.items()
+                                 if k != "session_spend"}))                 # (the session's own, by the clock)
+    assert len(said) == 1, said
+
+
+async def test_a_worker_s_own_swarm_answer_and_telemetry_name_only_its_node_s(tmp_path, monkeypatch):
+    """The compact lists say what the answer they stand in is about: a worker's node_telemetry, the node it holds."""
+    w, sid, _handles = await _advertised(tmp_path, monkeypatch)
+    before = json.loads((await _as(w.app, COORD, "status", id=sid)).model_dump_json())
+    assert _names(before) == []                                              # (nothing read yet, and it reads nothing)
+    assert _names(await _services(w, COORD, id=sid)) == ["infer", "store", "free"]
+    [h] = (await _asked(w, WORKER1))["holders"]
+    assert _names(h) == ["infer"]
+    [h] = (await _asked(w, W2))["holders"]
+    assert _names(h) == ["store"]
+    [h] = (await _asked(w, COORD, id=sid))["holders"]
+    assert _names(h) == ["infer", "store", "free"]
+    after = json.loads((await _as(w.app, COORD, "status", id=sid)).model_dump_json())
+    assert _names(after) == ["infer", "store", "free"] and "holder" not in after["services"][0]
+    theirs = json.loads((await _as(w.app, WORKER1, "status", id=sid)).model_dump_json())
+    assert "elsewhere" not in json.dumps(theirs)
+
+
+async def test_an_agent_that_holds_no_node_of_a_swarm_learns_of_no_service_on_it(tmp_path, monkeypatch):
+    """While a swarm is open every agent of this server but its coordinator is held to a worker's rules, one of another
+    conversation too: that makes it no part of the swarm."""
+    w, sid, handles = await _advertised(tmp_path, monkeypatch)
+    hidden = ("infer", "store", "10.20.0.", sid, _job_of(sid), "alice", "bob", *HOSTS, *handles.values())
+    for caller in (W3_OTHER, None):
+        out = await _services(w, caller)
+        assert not any(x in json.dumps(out) for x in hidden), (caller, out)
+        made_up = await _services(w, caller, id="swm-ffffffffffff")
+        theirs = await _services(w, caller, id=sid)
+        assert theirs["reason"] == made_up["reason"] == "unknown_id"
+        assert theirs["notice"].replace(sid, "X") == made_up["notice"].replace("swm-ffffffffffff", "X")
+        for ident in (handles["bob"], _job_of(sid)):
+            assert (await _services(w, caller, id=ident))["reason"] == "unknown_id"
+    assert "You hold no node now." in (await _services(w, W3_OTHER))["notice"]
+
+
+async def test_its_coordinator_sees_every_service_and_its_end_ends_them(tmp_path, monkeypatch):
+    w, sid, handles = await _advertised(tmp_path, monkeypatch)
+    out = await _services(w, COORD)
+    assert {s["name"]: s["holder"] for s in out["services"]} == {"infer": sid, "store": sid, "free": sid,
+                                                                 "elsewhere": JOB}
+    assert all(s["walltime_left_s"] > 0 and not s["stale"] for s in out["services"] if s["holder"] == sid)
+    assert _names(await _services(w, COORD, id=handles["bob"])) == ["store"]
+    _ledger().update_swarm(sid, state="closed")
+    assert _names(await _services(w, COORD)) == ["elsewhere"]
+    ended = await _services(w, COORD, id=sid)
+    assert [(s["name"], s["ended"]) for s in ended["services"]] == [("infer", True), ("store", True), ("free", True)]
+    assert _names(await _services(w, COORD, id=sid, active_only=True)) == []
+
+
+async def test_a_worker_whose_swarm_closes_while_the_mailbox_is_read_is_shown_none(tmp_path, monkeypatch):
+    w, sid, _ = await _advertised(tmp_path, monkeypatch)
+
+    async def closed(app, led, only=None, *, fresh_s=None):
+        led.update_swarm(sid, state="closed")
+        return 0
+
+    assert _names(await _services(w, WORKER1)) == ["infer", "store", "free"]
+    monkeypatch.setattr(telemetry, "read_now", closed)
+    out = await _services(w, WORKER1)
+    assert not any(x in json.dumps(out) for x in ("infer", "store", "10.20.0.", sid, _job_of(sid), "bob", *HOSTS)), out
+
+
+async def test_a_service_said_by_an_agent_that_is_no_node_s_counterpart_is_never_shown(tmp_path, monkeypatch):
+    """A command of a worker's can post into the swarm's mailbox too: only the program the swarm took for a node says
+    what is on it."""
+    import uuid
+
+    w, _sid = await _swarm(tmp_path, monkeypatch)
+    monkeypatch.setattr(telemetry, "_now", w.clock)
+    n = next(iter(w.exchange.nodes.values()))
+    _advertise(w, n, "forged", agent=str(uuid.uuid4()))
+    assert _names(await _services(w, COORD)) == []
+    _advertise(w, n, "real")
+    w.clock.advance(3)
+    assert _names(await _services(w, COORD)) == ["real"]
+
+
+async def test_with_telemetry_and_stewards_off_a_swarm_s_services_are_there(tmp_path, monkeypatch):
+    from hpc_bridge import config
+
+    w, sid = await _swarm(tmp_path, monkeypatch)
+    monkeypatch.setattr(telemetry, "_now", w.clock)
+    _on_telemetry(w, False)
+    node = next(n for n in w.exchange.nodes.values() if n.node == 1)
+    _advertise(w, node, "infer")
+    out = await _services(w, COORD)
+    assert _names(out) == ["infer"] and out["notice"].count(config.STEWARDS_ARE_OFF_WORDS) == 1
+    out = await _services(w, COORD, id=sid)
+    assert _names(out) == ["infer"] and config.STEWARDS_ARE_OFF_WORDS not in (out.get("notice") or "")
+    assert out["services"][0]["stale"] is False
+    w.clock.advance(1800)                                      # its mailbox is read now, and says nothing newer: a node
+    assert (await _services(w, COORD, id=sid))["services"][0]["stale"] is True      # says its list again every 300 s
+    _advertise(w, node, "infer")
+    w.clock.advance(3)
+    assert (await _services(w, COORD, id=sid))["services"][0]["stale"] is False

@@ -72,8 +72,10 @@ does not use it for your commands.
   with the job. Each samples its node as the steward samples its own and sends the same `sample`, naming the job's
   steward; it answers its status and nothing else, and writes only to its own log beside the job's script, never to
   your job's output. A checkpoint signal reaches your command, never them. A job too small to carry the steward's
-  process gets none, and with telemetry off none starts. On Slurm they are a step of your job (`sacct` lists it as
-  `hpcb-samplers`, step 0). Each ends with your job, at the latest two minutes past its walltime.
+  process gets none. With telemetry off they take no samples: each waits, without connecting to anything, until your
+  job names a [service](#services-your-job-runs) on its node, and then sends only that. On Slurm they are a step of
+  your job (`sacct` lists it as `hpcb-samplers`, step 0). Each ends with your job, at the latest two minutes past its
+  walltime.
 - It ends when its job ends, at the latest at the walltime. It never starts, holds or extends a job or a block.
 - It has no shell and runs nothing of yours. hpc-bridge can ask it three things: its status, to send its job a
   checkpoint signal, and to cancel its own job (what a stop already does through the scheduler).
@@ -118,6 +120,11 @@ the job has ended.
 | `unknown` | which parts could not be read: `node`, `cgroup`, `gpu`, `custom` (your job's own file is there, and some or all of it could not be used), `sample` |
 | `period_s` | how often it samples, in seconds |
 
+- **When your job names services** ([below](#services-your-job-runs)), a `services` message each time the list
+  changes, and the same list again every 5 minutes: for each service the name, port, protocol, readiness and numbers
+  your job wrote, and whether anything listens on the port; and the address other nodes reach that node at. It goes
+  with node telemetry off, too.
+
 **A swarm's nodes** (with `HPC_BRIDGE_REACH=1`, a swarm runs a small program on every node of its job, the node's
 shell for the agent that holds it): with node telemetry it sends the same `sample` of its node once a minute, into the
 swarm's own mailbox on the exchange, with two keys more — `swarm` (the swarm's id) and `node` (the node's index in the
@@ -135,8 +142,9 @@ memory and GPUs, linked there to your Globus identity. hpc-bridge reads it into 
 the node-health page.
 
 **What a steward never sends** (a block on your own endpoint carries your commands and output, as said above): no file contents, no command output, no credentials. No file path, user name, command line or
-environment variable is ever sent either. The one exception is the file made for it: the names and numbers your job
-writes to its `$HPCB_METRICS_FILE`, so put nothing private in a name.
+environment variable is ever sent either. The one exception is the two files made for it: the names and numbers your job
+writes to its `$HPCB_METRICS_FILE`, and the services it names in its `$HPCB_SERVICES_FILE`, so put nothing private in
+a name.
 
 ### Your job's own numbers
 
@@ -165,6 +173,42 @@ echo '{"loss": 0.42, "step": 1200}' > "$HPCB_METRICS_FILE.tmp" && mv "$HPCB_METR
   job run again under the same id, or a loop that has stopped, left behind.
 - hpc-bridge sets both variables for each job and node. A session keeps neither, and setting them yourself does not
   move where the node looks.
+
+### Services your job runs
+
+A job that serves something, a model or a database say, can tell hpc-bridge its port, so that your agent can point a
+client in another job at it. It writes a JSON list to the file `$HPCB_SERVICES_FILE` names:
+
+```bash
+echo '[{"name": "llm", "port": 8000, "protocol": "http", "ready": true, "meta": {"slots": 32}}]' \
+  > "$HPCB_SERVICES_FILE.tmp" && mv "$HPCB_SERVICES_FILE.tmp" "$HPCB_SERVICES_FILE"
+```
+
+The program hpc-bridge runs on that node (your job's steward, or a block's own) looks at the file every few seconds.
+When it changed, it sends the list with two things it adds: the address other nodes reach this node at, and whether
+something listens on the port. It never connects to your service to find out. It sends the same list again every 5
+minutes, in case a message was lost. Of a list that keeps changing, the first five changes are sent as they come, then
+at most one message every 30 seconds, with the list as it is then.
+
+- **What it may hold:** at most 8 services, 4 KB in all. Each has a `name` (up to 48 letters, digits, `_`, `.` or `-`)
+  and a `port`. `protocol` is `tcp`, `http` or `grpc` (`tcp` unless you say). `ready` is false while a server still
+  loads, and true unless you say. `meta` holds at most 8 numbers or booleans of your own, sent at most every 30
+  seconds when nothing else changed. An entry that is not one, or that names a host, is left out. The file must be a
+  plain file of your own, not a link.
+- **Keep it true:** write it again when something changes, and remove it when the server stops. A server that died
+  without doing so is listed as not listening.
+- **Bind the server to `$HPCB_FABRIC_HOST`,** this node's address on the network other nodes use, or to every
+  interface. One that listens on `127.0.0.1` alone is said to be so: no other node reaches it.
+- **Other users of the machine can usually reach the port too.** Have the server ask for a key or a password when its
+  data or its compute is not for them.
+- **Where it is set:** where `$HPCB_METRICS_FILE` is, and one file a node in the same way. A block on a facility's own
+  endpoint has none. A `submit_job` job always has the file, but only a job with a steward has anyone to read it: in
+  one without, `$HPCB_FABRIC_HOST` is just the node's name.
+- **Several nodes:** `srun` and `mpiexec` hand every rank the first node's file and the first node's address. In a
+  `submit_job` job, a server on another node writes `$HPCB_SERVICES_DIR/$(uname -n).json` (in an array,
+  `$(uname -n).<task index>.json`) and does not use `$HPCB_FABRIC_HOST`: it listens on every interface, and that node
+  adds its own address to the list. On a swarm, a block or a campaign, a node's file is
+  `$HPCB_SERVICES_DIR/node<its index>.json`.
 
 ## The node-health page
 
@@ -227,8 +271,8 @@ whether or not a steward reports. A facility that would rather have none can ask
 
 | Setting | Effect |
 |---|---|
-| `HPC_BRIDGE_STEWARDS=0` | no stewards, so no node telemetry either; the consent for the exchange is asked only for a compute block or a campaign on your own endpoint |
-| `HPC_BRIDGE_TELEMETRY=0` | stewards still run and report their events; no node samples |
+| `HPC_BRIDGE_STEWARDS=0` | no stewards, so no node telemetry either, and no services from `submit_job` jobs (swarms, and blocks and campaigns on your own endpoint, still say theirs); the consent for the exchange is asked only for a compute block or a campaign on your own endpoint |
+| `HPC_BRIDGE_TELEMETRY=0` | stewards still run and report their events, and the services your jobs name; no node samples |
 
 `false`, `no` and `off` work as well as `0`. Set it where every hpc-bridge server you run starts — the `env` block of
 Claude Code's `settings.json`, or your other MCP host's settings for the server ([Other MCP hosts](other-hosts.md));
