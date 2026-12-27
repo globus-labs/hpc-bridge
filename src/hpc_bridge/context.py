@@ -481,7 +481,8 @@ class LeftBlock:
     job: str | None              # its scheduler job id (from our own check's HPCB_JOB); None: unknown here
     until: float | None          # the latest it can bill to (see `bound`); None: unknown
     left_at: float               # when it was left
-    how: str                     # what left it: "stop" | "detach" | "reconnect" | "switch"
+    # what left it: "stop" | "detach" | "reconnect" | "switch" | "check" (one only a check nobody waited for saw)
+    how: str
     # "check": no block seen, only a check of ours still queued; "held": no block seen, and the last check's submit may
     # have queued a job (#212: `held` says why)
     kind: Literal["block", "check", "held"] = "block"

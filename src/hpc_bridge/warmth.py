@@ -778,13 +778,15 @@ async def _confirm_worker(app: AppCtx, shape: str, *, force: bool) -> BlockState
         # its submit may have queued a job the confirmation still stands for (#212): no canary and no runner rebuild —
         # the user endpoint gave our check up, so another check would start it again and submit another job
         return "provisioning"
+    watch = WATCH.get()
+    if watch is not None and not watch.holds(app, shape):
+        raise WatchMoved   # (bring_up._ensure_up_steps checked it under this lock: defensive)
+    if watch is None and await _settle_unread(app, shape, rt, force=force):
+        return "provisioning"   # the block the yes was for came up and is gone: asked again, with no check sent
     # A block confirmed warm and not since found gone. Its identity (`rt.block`) survives a failed dispatch,
     # a runner rebuild and a check that failed with an error, which void warm_confirmed_at, so the next answer is
     # compared against it. Only a reap, or a partition or account switch (a different block), clears it.
     was_warm = rt.block.since is not None
-    watch = WATCH.get()
-    if watch is not None and not watch.holds(app, shape):
-        raise WatchMoved   # (bring_up._ensure_up_steps checked it under this lock: defensive)
     runner = _runner_for(app, shape)   # (under a watch, the runner it watched: never a rebuild)
     now = time.monotonic()
     # A task still running on this block IS liveness — the worker is demonstrably executing our work.
@@ -801,8 +803,7 @@ async def _confirm_worker(app: AppCtx, shape: str, *, force: bool) -> BlockState
             _void_warm(rt)
             return "provisioning"
         rt.handles_unproven = False
-    on_block = any(_same_block(rt, h.block) for _, h in _live_task_handles(app, shape))
-    if on_block or rt.block.waiting or rt.block.rows:
+    if _ours_on_block(app, shape, rt):
         rt.block.warm_confirmed_at = now
         rt.block.cold_since = None
         return "warm"
@@ -823,14 +824,8 @@ async def _confirm_worker(app: AppCtx, shape: str, *, force: bool) -> BlockState
     else:
         result = await runner.canary(timeout=timeout)
     rt.last_canary = result  # keep failures too: the error text is the diagnosis the caller needs
-    if result.ok and result.worker_user:  # the account the work runs as (a facility's identity mapping): for squeue -u
-        app.worker_user = result.worker_user
-    if result.ok:  # its job is up: the first proof dates it (for its walltime), on whatever terms it is met again
-        _saw_job(app, result.worker_job, _first_proof_at(result, now))
-        # a ghost no more (a reattach's verdict: a slow cold start, or a manager the bring-up started again under the
-        # same id) — a later connect may reuse it over the web again (review round 2, 2026-10-31)
-        if app.state.endpoint_id is not None:
-            app.ghost_endpoints.discard(app.state.endpoint_id)
+    if result.ok:
+        _heard_from(app, result, now)
     # A canary can land on any of the shape's blocks; only with one block at most (max_blocks 1: every template and
     # registry entry we know, and a facility template's own default when its schema drops the key) does a different
     # scheduler job mean the confirmed block was replaced.
@@ -863,12 +858,15 @@ async def _confirm_worker(app: AppCtx, shape: str, *, force: bool) -> BlockState
         rt.block.cold_since = None  # warm by any route: a later cold start of this block must not inherit a stale clock
         if rt.block.since is not None and rt.block.job is None and result.worker_job:
             _learn_block_job(app, rt, result.worker_job, rt.block.since)
+        if rt.block.since is not None and rt.block.job is not None:
+            _take_left(app, rt, rt.block.job)   # up, so no entry names it as left (`_settle_unread` made one)
         return "warm"
     if was_warm and result.error == "timeout" and _billable(rt) and rt.spend_confirmed:
         # A block we had confirmed warm, with no task of ours on it, no longer answers: cancelled, preempted or
         # failed before its idle window or walltime ran out. The check itself was a task, so the endpoint may
         # already be asking for a new block — say so, and ask before any work runs on it.
-        _mark_reaped(app, rt, f"the previous block did not answer a check within {timeout:g} s — most "
+        name = f"the previous block (job {rt.block.job})" if rt.block.job else "the previous block"
+        _mark_reaped(app, rt, f"{name} did not answer a check within {timeout:g} s — most "
                      "likely cancelled, preempted or failed. That check may already have asked the facility for a "
                      f"new block: {_kicked_release_note(app)}", _release_bound(app, shape, rt), kicked=True)
     # A check that failed with an ERROR (a task that failed with its worker, a refused or broken submit, a transient
@@ -900,6 +898,99 @@ async def _confirm_worker(app: AppCtx, shape: str, *, force: bool) -> BlockState
         # (inside the grace after a repair restarted the endpoint's user endpoints, a conflict is that start in
         # progress, not a streak: c08, 2026-10-31, read "NO LONGER transient" twelve seconds after the repair)
     return "provisioning"
+
+def _ours_on_block(app: AppCtx, shape: str, rt: ShapeRuntime) -> bool:
+    """Work of ours is on this very block: a command still running, a call inside its sync-wait, a batch row."""
+    return bool(rt.block.waiting or rt.block.rows
+                or any(_same_block(rt, h.block) for _, h in _live_task_handles(app, shape)))
+
+def _heard_from(app: AppCtx, answer: CanaryResult, now: float) -> None:
+    """A worker answered a check: the account the work runs as (a facility's identity mapping: for squeue -u), and its
+    job, dated by its first proof (for its walltime, on whatever terms it is met again)."""
+    if answer.worker_user:
+        app.worker_user = answer.worker_user
+    _saw_job(app, answer.worker_job, min(now, answer.answered_at or now))
+    # a ghost no more (a reattach's verdict: a slow cold start, or a manager the bring-up started again under the
+    # same id) — a later connect may reuse it over the web again (review round 2, 2026-10-31)
+    if app.state.endpoint_id is not None:
+        app.ghost_endpoints.discard(app.state.endpoint_id)
+
+async def _settle_unread(app: AppCtx, shape: str, rt: ShapeRuntime, *, force: bool) -> bool:
+    """A check of this billed block that a worker answered while no call was waiting, read too late to say that the
+    block is up now (`GlobusRunner.stale_answer`). It says that a block came up on the user's yes, and billed. So it is
+    read before a new check is sent in its place, and its block is the confirmed one from here on: its job, its age, and
+    its clock from that answer (`_adopt`). Then it goes as for any confirmed block with nothing on it:
+
+    - By the clock it is gone (`_reap_presumed`): it is counted to the latest it could have lived, and the user is asked
+      again, by its job. True, and no check is sent: a check is a task, which would start another block on a yes that
+      this one used up.
+    - It may still be up: False. The check goes out. The same job's answer confirms it; another job's, or none, finds it
+      gone (`_confirm_worker`).
+
+    A block confirmed before it, of another job, went first: both are counted, and the user is asked. An answer from a
+    stretch of its job that is counted already (`AppCtx.billed_to`) is no news. The block stays named for a later stop
+    until a check confirms it (`_name_unread`).
+
+    Until 2026-12-26 the new check's answer, or its silence, replaced the old one unread: a facility endpoint's block
+    that came and went between two calls billed the allocation, and was in no answer and no figure."""
+    runner: Any = rt.runner
+    read = getattr(runner, "stale_answer", None)
+    if (not callable(read) or not _billable(rt) or not rt.spend_confirmed or rt.block.driver is not None
+            or runner.endpoint_id != app.state.endpoint_id or _ours_on_block(app, shape, rt)
+            or (not force and rt.block.warm_confirmed_at is not None
+                and time.monotonic() - rt.block.warm_confirmed_at < CANARY_TTL_S)):
+        return False   # nothing of a billed block to read, or no check would be sent now
+    answer = await read(any_age=rt.runner_stale and not _on_runner(app, shape, rt))   # (that one is about to be closed)
+    if answer is None or answer.answered_at is None:
+        return False
+    job, at, now = answer.worker_job, answer.answered_at, time.monotonic()
+    counted = app.billed_to.get((app.state.endpoint_id, job)) if job is not None else None
+    if counted is not None and at <= counted:
+        return False
+    rt.last_canary = answer
+    _heard_from(app, answer, now)
+    seen = (f"{f'block job {job}' if job else 'a block of ours (its job id was not read)'} came up while no call was "
+            f"waiting and answered a check ~{max(1, int((now - at) / 60))} min ago")
+    if rt.block.since is None:
+        _adopt(app, rt, answer)
+        _name_unread(app, rt, job, at)
+        return _reap_presumed(app, shape, rt, said=f"{seen}, and nothing has run on it since")
+    if job is None or rt.block.job is None or job == rt.block.job or not _single_block(rt):
+        rt.block.last_proof_at = max(at, rt.block.last_proof_at or at)   # the block it was: up then too
+        if rt.block.job is None and job:
+            _learn_block_job(app, rt, job, rt.block.since)
+        return _reap_presumed(app, shape, rt)
+    # another job's: the confirmed block went before it, and the endpoint started this one for work sent after
+    gone = f"the previous block (job {rt.block.job}) is gone, and after it {seen}"
+    _mark_reaped(app, rt, f"{gone}. The facility started it for work sent after the old block went. Nothing more runs "
+                 f"on job {job} until the user confirms; {_kicked_release_note(app)}", _release_bound(app, shape, rt),
+                 kicked=True)
+    idle, wall = _idle_window(app), _parse_hhmmss(rt.user_endpoint_config.get("walltime"))
+    if (idle and now - at >= idle + _IDLE_GRACE_S) or (wall and now - at >= wall):   # and gone since, by the clock
+        _adopt(app, rt, answer)
+        _mark_reaped(app, rt, f"{gone}, which has ended too (nothing ran on it); session_spend counts both",
+                     _release_bound(app, shape, rt))
+    _name_unread(app, rt, job, at)
+    return True
+
+def _name_unread(app: AppCtx, rt: ShapeRuntime, job: str | None, at: float) -> None:
+    """A block that only a check nobody waited for saw (`_settle_unread`) stays named (`AppCtx.left_blocks`), whatever
+    becomes of the next check: a stop or a reconnect says it. Confirmed by a check, its entry goes (`_take_left`)."""
+    uec = rt.user_endpoint_config
+    idle, wall = _idle_window(app), _parse_hhmmss(uec.get("walltime"))
+    ends = [t for t in (at + idle + _RELEASE_BOUND_S if idle else None, _bill_end(at, wall) if wall else None)
+            if t is not None]
+    _remember_left(app, LeftBlock(
+        endpoint_id=app.state.endpoint_id, job=job, until=min(ends) if ends else None, left_at=at, how="check",
+        bound="idle" if idle else ("walltime" if wall else None), ends_by=at + wall if wall else None,
+        partition=uec.get("partition"), account=uec.get("account"), multi=not _single_block(rt), steward=_key_box(uec)))
+
+def _adopt(app: AppCtx, rt: ShapeRuntime, answer: CanaryResult) -> None:
+    """The block that gave `answer` is this shape's confirmed one: up at that answer, billing since (`_date_block`)."""
+    rt.block.answer, rt.block.warm_confirmed_at = answer, answer.answered_at
+    clock_was_off = rt.warm_since is None
+    _settle_billing(rt, app, "warm")
+    _date_block(app, rt, clock_was_off=clock_was_off)
 
 def _retain_inflight(app: AppCtx, rt: ShapeRuntime | None) -> None:
     """A compute runtime dropped while a dispatch is still inside its sync-wait on it: that command is on the endpoint,
@@ -1077,6 +1168,9 @@ def _mark_reaped(app: AppCtx, rt: ShapeRuntime, why: str, released_at: float | N
     lived, not now), forget its warmth, and require a fresh acknowledgement for the next block. `kicked`: the reap
     was found by a check that may already have asked for a new block."""
     _bank_warm_interval(rt, app, until=released_at)
+    if rt.block.job is not None and rt.block.clock_stopped_at is not None:   # an answer of it from before says no more
+        key = (app.state.endpoint_id, rt.block.job)
+        app.billed_to[key] = max(rt.block.clock_stopped_at, app.billed_to.get(key, rt.block.clock_stopped_at))
     end_block(rt, app, "gone")
     rt.block = Block()   # with no cold clock of its own yet: never the gone block's
     rt.spend_confirmed = False
@@ -1176,15 +1270,23 @@ def _check_reaped(app: AppCtx, shape: str, rt: ShapeRuntime) -> None:
             if (ended := rt.block.driver.gone()) is not None:
                 _mark_reaped(app, rt, ended.why, ended.at)
             return
-        idle_gone = _presumed_idle_released(app, shape, rt)
-        gone = idle_gone or _presumed_past_walltime(app, shape, rt)
-        if gone is not None:
-            if idle_gone is not None:  # it may still be up: remember which block it was, its age, and its latest end
-                # ...and where the reap below stops its spend clock, so the same block can resume it from there
-                billed = (min(time.monotonic(), idle_gone[1]) if rt.warm_since is not None
-                          else rt.block.clock_stopped_at)  # (already stopped there, by a failure)
-                rt.presumed = Presumed(rt.block.since, rt.block.job, until=idle_gone[1], billed_until=billed)
-            _mark_reaped(app, rt, *gone)
+        _reap_presumed(app, shape, rt)
+
+def _reap_presumed(app: AppCtx, shape: str, rt: ShapeRuntime, said: str = "") -> bool:
+    """The clock says that the shape's confirmed block is gone (`_presumed_idle_released`, `_presumed_past_walltime`):
+    record the reap, `said` before its reason. False: it does not."""
+    idle_gone = _presumed_idle_released(app, shape, rt)
+    gone = idle_gone or _presumed_past_walltime(app, shape, rt)
+    if gone is None:
+        return False
+    if idle_gone is not None:  # it may still be up: remember which block it was, its age, and its latest end
+        # ...and where the reap below stops its spend clock, so the same block can resume it from there
+        billed = (min(time.monotonic(), idle_gone[1]) if rt.warm_since is not None
+                  else rt.block.clock_stopped_at)  # (already stopped there, by a failure)
+        rt.presumed = Presumed(rt.block.since, rt.block.job, until=idle_gone[1], billed_until=billed)
+    why, until = gone
+    _mark_reaped(app, rt, f"{said}: {why}; session_spend counts it" if said else why, until)
+    return True
 
 def _forget_presumed(rt: ShapeRuntime) -> None:
     rt.presumed = Presumed()
@@ -1199,12 +1301,6 @@ def _learn_block_job(app: AppCtx, rt: ShapeRuntime, job: str, since: float) -> N
 # How many jobs `AppCtx.job_seen_since` remembers: far more than one session meets. The oldest go first, never the job
 # of a shape's confirmed or presumed block.
 _JOBS_SEEN_MAX = 256
-
-def _first_proof_at(answer: CanaryResult, now: float) -> float:
-    """The earliest a check's answer proves its job was up, never later than `now`: when the worker answered (an
-    answer read from the runner's cache can predate the call reading it), or an earlier answer of the same job that the
-    runner set aside unread as stale (`up_since`)."""
-    return min([now, *(t for t in (answer.answered_at, answer.up_since) if t)])
 
 # How long before its answer arrives a check may have read the block's end (runner._CANARY_CMD): it reads its own clock
 # in whole seconds (1 s), then its scheduler and GPU reads run, capped together at CANARY_READS_S (plus a KILL's
@@ -1310,6 +1406,40 @@ async def _require_login(app: AppCtx) -> None:
     tests): no gating. The callers answer it with the login's link (server `_ensure_up_once`, `_ready_session`)."""
     if app.login_flow is not None and await asyncio.to_thread(app.login_flow.login_required):
         raise LoginNeededError(NO_LOGIN)
+
+
+def _date_block(app: AppCtx, rt: ShapeRuntime, *, clock_was_off: bool) -> None:
+    """A block first confirmed: its age (for its walltime), its job, and its clock's start, from its own answer.
+    `clock_was_off`: no clock ran before this confirmation started one (D9's does: `_billed_behind`)."""
+    # its own answer only: the runtime's last check may be another block's (one a reap or a refusal found gone)
+    answer = rt.block.answer
+    job = answer.worker_job if answer is not None else None
+    now = time.monotonic()  # dated by its answer: a cached one may be older than this call
+    answered = min(now, answer.answered_at) if answer is not None and answer.answered_at else now
+    since = _answering_block_since(app, rt, job, answered)   # a requeue is judged by THIS answer's own time
+    # A job that started after the user's yes started when the scheduler says, where the check read it: its bill
+    # and its age count from there (the billed sweeps of 2026-12-12: from the first answer, every personal route's
+    # meter read under its bill by the block's start-up). A job up before the yes (`_started_since_the_yes`), or
+    # one whose start was not read, counts from this answer, as before.
+    began = _scheduler_start(answer, rt.user_endpoint_config) if answer is not None else None
+    if began is not None and not _started_since_the_yes(rt, began, now):
+        began = None
+    if clock_was_off and rt.warm_since is not None:
+        # the bill starts at the block's earliest proof, not at this call that read it (the modelling review of
+        # 2026-12, M2 C3): this answer's own time, which can be from long before (`_settle_unread`)
+        rt.warm_since = min(rt.warm_since, answered if began is None else min(answered, began))
+    if (rt.presumed.since is not None and since == rt.presumed.since
+            and rt.presumed.billed_until is not None):
+        rt.warm_since = rt.presumed.billed_until  # the presumed block lived on: its spend clock continues
+    if began is not None and began < since:
+        # its walltime ends where the scheduler's does, so a bank to it never counts past the walltime; a job met
+        # again later keeps this age
+        since = began
+        if job is not None:
+            app.job_seen_since[(app.state.endpoint_id, job)] = began
+    _take_left(app, rt, job)  # names only: a block a facility stop left is this one, or gone (#178)
+    rt.block.since, rt.block.job, rt.block.scheduler_start = since, job, began
+    earlier.record_up(app, rt, job, since)  # its job on the record: a later server checks it with the scheduler
 
 
 async def _provision(
@@ -1525,39 +1655,7 @@ async def _provision(
         # runs on from then, never from the confirmation a second time
         rt.warm_since = rt.block.behind_from = min(rt.warm_since, rt.confirmed_at)
     if block == "warm" and rt.block.since is None:  # a block first confirmed warm: its age (for its walltime) and job
-        # its own answer only: the runtime's last check may be another block's (one a reap or a refusal found gone)
-        answer = rt.block.answer
-        job = answer.worker_job if answer is not None else None
-        now = time.monotonic()  # dated by its answer: a cached one may be older than this call
-        answered = min(now, answer.answered_at) if answer is not None and answer.answered_at else now
-        since = _answering_block_since(app, rt, job, answered)   # a requeue is judged by THIS answer's own time
-        # A job that started after the user's yes started when the scheduler says, where the check read it: its bill
-        # and its age count from there (the billed sweeps of 2026-12-12: from the first answer, every personal route's
-        # meter read under its bill by the block's start-up). A job up before the yes (`_started_since_the_yes`), or
-        # one whose start was not read, counts from this answer, as before.
-        began = _scheduler_start(answer, rt.user_endpoint_config) if answer is not None else None
-        if began is not None and not _started_since_the_yes(rt, began, now):
-            began = None
-        if clock_was_off and rt.warm_since is not None:
-            # the bill starts at the block's earliest proof, not at this call that read it (the modelling review of
-            # 2026-12, M2 C3): this answer's own time (a cached one is up to the runner's freshness window old), or an
-            # earlier answer of the same job set aside as stale — never one from before the block started (a requeue
-            # since: review round 1, the old run's stamp had dated the requeued run past its walltime at once)
-            up = answer.up_since if answer is not None else None
-            first = up if up is not None and up >= since else answered
-            rt.warm_since = min(rt.warm_since, first if began is None else min(first, began))
-        if (rt.presumed.since is not None and since == rt.presumed.since
-                and rt.presumed.billed_until is not None):
-            rt.warm_since = rt.presumed.billed_until  # the presumed block lived on: its spend clock continues
-        if began is not None and began < since:
-            # its walltime ends where the scheduler's does, so a bank to it never counts past the walltime; a job met
-            # again later keeps this age
-            since = began
-            if job is not None:
-                app.job_seen_since[(app.state.endpoint_id, job)] = began
-        _take_left(app, rt, job)  # names only: a block a facility stop left is this one, or gone (#178)
-        rt.block.since, rt.block.job, rt.block.scheduler_start = since, job, began
-        earlier.record_up(app, rt, job, since)  # its job on the record: a later server checks it with the scheduler
+        _date_block(app, rt, clock_was_off=clock_was_off)
     if block == "warm":
         _forget_presumed(rt)
         from . import stewards

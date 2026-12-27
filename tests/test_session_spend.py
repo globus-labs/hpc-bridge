@@ -24,7 +24,7 @@ from pathlib import Path
 import pytest
 
 from hpc_bridge import core, cost, server, spend_view, warmth
-from hpc_bridge.context import AppCtx, ShapeRuntime
+from hpc_bridge.context import AppCtx
 from hpc_bridge.models import BatchStatus, EndpointStatus, ShellOutcome
 from hpc_bridge.profile import Profile
 from hpc_bridge.runner import CanaryResult, GlobusRunner
@@ -434,9 +434,10 @@ def _canary_out(job: str) -> str:
     return f"HPCB_CANARY\n3.13.12 0.3.9 b001\nHPCB_JOB {job}\n"
 
 
-async def _confirmed_after_a_stale_answer(monkeypatch, stale_job: str, fresh_job: str) -> ShapeRuntime:
+async def _confirmed_after_a_stale_answer(monkeypatch, stale_job: str, fresh_job: str):
     """A confirmed block whose first check timed out; its block then answered it 100 s before the next call, which
-    finds that answer stale (past the runner's 30 s freshness), asks again and is answered by `fresh_job`."""
+    finds that answer stale (past the runner's 30 s freshness), asks again and is answered by `fresh_job`. The app, its
+    compute shape and that next call's answer."""
     pytest.importorskip("globus_compute_sdk")
     from tests.test_runner import _CanaryFuture, _QueueExecutor, _ShellRes
 
@@ -457,24 +458,25 @@ async def _confirmed_after_a_stale_answer(monkeypatch, stale_job: str, fresh_job
     queued.resolve(_ShellRes(_canary_out(stale_job)))             # the block came up and answered the queued check…
     rt = app.shapes["compute"]
     rt.runner._canary_done_at = time.monotonic() - 100            # …100 s ago, while nobody was calling
-    assert (await _ensure_endpoint_up(app)).status == "up"
+    nxt = await _ensure_endpoint_up(app)
     assert len(compute.submitted) == 2                            # that answer was stale: the block was asked again
-    return rt
+    return app, rt, nxt
 
 
-async def test_c3_an_answer_set_aside_as_stale_still_dates_the_bill(monkeypatch):
-    rt = await _confirmed_after_a_stale_answer(monkeypatch, "112", "112")
+async def test_c3_an_answer_read_too_late_still_dates_the_bill(monkeypatch):
+    app, rt, nxt = await _confirmed_after_a_stale_answer(monkeypatch, "112", "112")
+    assert nxt.status == "up" and app.left_blocks == []           # up: asked of nobody, and no block is named as left
     assert time.monotonic() - rt.warm_since >= 99.0               # billed from the first answer (it said from now)
     assert rt.block.since == pytest.approx(rt.warm_since) and rt.block.job == "112"
 
 
-async def test_c3_a_stale_answer_of_another_job_does_not_date_this_block(monkeypatch):
-    began = time.monotonic()
-    rt = await _confirmed_after_a_stale_answer(monkeypatch, "111", "112")
-    assert rt.last_canary is not None and rt.last_canary.up_since is None   # job 111's answer is about job 111
-    # dated inside the call, never from the stale answer 100 s before it (a bound of 5 s of wall since was the clock's
-    # to break on a loaded machine)
-    assert rt.warm_since is not None and rt.warm_since >= began and rt.block.job == "112"
+async def test_c3_the_block_of_a_stale_answer_is_counted_when_another_job_answers_next(monkeypatch):
+    """Job 111 answered 100 s ago with nobody waiting, and job 112 answers the check sent now: 111 billed, and was in no
+    figure and no answer, while 112 ran on a yes that 111 had used up."""
+    app, rt, nxt = await _confirmed_after_a_stale_answer(monkeypatch, "111", "112")
+    assert nxt.status == "needs_confirmation" and "job 111" in nxt.notice and "job 112" in nxt.notice
+    assert 100.0 <= cost._total_session_spend(app) * 3600 < 130.0      # 111, from its answer to the call that found it gone
+    assert rt.block.since is None and rt.warm_since is None and not rt.spend_confirmed   # 112 waits for the user
 
 
 async def test_c3_an_answer_from_before_a_requeue_does_not_hide_it(monkeypatch):
@@ -521,24 +523,6 @@ async def test_c3_an_answer_from_before_a_requeue_does_not_hide_it(monkeypatch):
     assert cost._total_session_spend(app) - spent < 0.01         # (it billed the presumed-released gap again)
     nxt = await _ensure_endpoint_up(app)
     assert nxt.status == "up" and rt.warm_since is not None      # the live requeued run is billed
-
-
-async def test_c3_a_set_aside_answer_dates_only_the_check_asked_right_after_it(monkeypatch):
-    """Review round 1 (probe_setaside): the answer set aside as stale outlived the checks after it that timed out, so
-    an answer an hour later (3 timeouts) was dated from it. It dates only the check sent in the same call."""
-    pytest.importorskip("globus_compute_sdk")
-    from tests.test_runner import _CanaryFuture, _QueueExecutor, _ShellRes
-
-    stale = _CanaryFuture(result=_ShellRes(_canary_out("112")))
-    later = _CanaryFuture(pending=True)
-    r = GlobusRunner("eid", executor_factory=lambda: _QueueExecutor(later))
-    r.executor()
-    r._canary_fut, r._canary_done_at = stale, time.monotonic() - 3600   # an hour-old unread answer of job 112
-    for _ in range(3):
-        assert (await r.canary(timeout=0.05)).error == "timeout"       # the check asked after it stays queued
-    later.resolve(_ShellRes(_canary_out("112")))
-    got = await r.canary(timeout=0.05)
-    assert got.ok and got.worker_job == "112" and got.up_since is None   # it said up since an hour ago
 
 
 # ---- the bill starts at the job's start, where the check read it (the billed sweeps of 2026-12-12) --------------------

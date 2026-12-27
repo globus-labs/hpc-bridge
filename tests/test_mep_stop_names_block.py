@@ -14,14 +14,15 @@ import time
 
 import pytest
 
-from hpc_bridge import binding, server, warmth
+from hpc_bridge import binding, ledger_session, server, warmth
+from hpc_bridge import runner as runner_mod
 from hpc_bridge.context import Block, LeftBlock
 from hpc_bridge.facility.mep import MEPFacility
 from hpc_bridge.notices import phrases
 from hpc_bridge.notices.block import _allocating_notice
 from hpc_bridge.notices.stop import _CHECKS_NAMED
 from hpc_bridge.profile import Profile
-from hpc_bridge.runner import CanaryResult
+from hpc_bridge.runner import STREAM_UNKNOWN, CanaryResult, GlobusRunner
 from hpc_bridge.server import (
     AppCtx,
     ShapeRuntime,
@@ -34,6 +35,7 @@ from hpc_bridge.warmth import _IDLE_GRACE_S, _RELEASE_BOUND_S, _last_activity
 from tests.fakes import MEP_UUID, FakeCatalog, FakeFacility, fake_mep_entry
 from tests.support.runners import _FakeRunner, _Res
 from tests.test_mep_server import _Status
+from tests.test_result_stream_recovery import _DeadStream, _Service
 
 IDLE = 600
 
@@ -1038,3 +1040,182 @@ async def test_a_block_up_before_the_yes_is_not_dated_from_its_jobs_start(monkey
     assert up.status == "up" and rt.warm_since == clock[0] and rt.block.scheduler_start is None
     assert _billed_s(app) < 2.0, _billed_s(app)
     assert "session_spend counts this block from its worker's first answer" in up.notice
+
+
+# --- a block that answered a check while no call was waiting (0.2.0: in no answer, no figure) -------------------------
+# The check of the call that started it timed out; its block (job 111) came up, answered it, and had gone, or been
+# replaced, by the next call. The answer was then dropped unread on four paths: the next check answered by another job,
+# or by nobody; read from the service by task id, too late; out past the runner's longest wait and never looked up.
+
+def _out(job: str) -> _Res:
+    return _Res(0, f"HPCB_CANARY\n3.12.3 0.3.9 c1\nHPCB_JOB {job}\n", "")
+
+
+async def _asked_for_a_block(monkeypatch):
+    """A facility endpoint's block confirmed, its first check timed out: the app, its compute shape, the service that
+    holds the task's answers, and the Executors its real runner made (their streams bring only what a test says)."""
+    pytest.importorskip("globus_compute_sdk")
+    monkeypatch.setattr(warmth, "canary_timeout_s", lambda: 0.05)
+    svc, made = _Service(), []
+    app, _fake = await _attached(monkeypatch)
+    app.charge_factor = 1.0
+
+    def factory(eid, user_endpoint_config=None, walltime=None, timeout=120.0, **_kw):
+        def ex():
+            made.append(_DeadStream(svc))
+            return made[-1]
+        return GlobusRunner(eid, executor_factory=ex, timeout=0.05, walltime=walltime,
+                            user_endpoint_config=user_endpoint_config)
+
+    app.runner_factory = factory
+    assert (await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)).status == "provisioning"
+    return app, app.shapes["compute"], svc, made
+
+
+def _sent(made) -> int:
+    return sum(len(ex.sent) for ex in made)
+
+
+def _passed(rt: ShapeRuntime, s: float) -> None:
+    """`s` seconds since the yes and its check, with no call made."""
+    rt.confirmed_at -= s
+    rt.confirmed_wall -= s
+    rt.runner._canary_submitted_at -= s
+    rt.runner._canary_sent_wall -= s
+    rt.runner._canary_sent_mono -= s
+
+
+def _answered(rt: ShapeRuntime, made, job: str, ago: float) -> None:
+    """The result stream brought the check's answer `ago` seconds ago, by a worker of `job`."""
+    made[-1].sent[-1].set_result(_out(job))
+    rt.runner._canary_done_at = time.monotonic() - ago
+
+
+GONE_S = IDLE + _RELEASE_BOUND_S   # a block that answered once and got no work bills this long, at most
+
+
+@pytest.mark.parametrize("path", ["stream", "service", "past_the_longest_wait", "runner_replaced"])
+async def test_a_block_that_came_and_went_between_two_calls_is_counted_named_and_asked_about(monkeypatch, path):
+    app, rt, svc, made = await _asked_for_a_block(monkeypatch)
+    ago = 900.0 if path != "past_the_longest_wait" else GONE_S + 5
+    _passed(rt, ago + 60)
+    if path in ("service", "past_the_longest_wait"):   # the stream never brought it: the service has it
+        svc.done(made[-1].sent[-1].task_id, _out("111"), ago=ago)
+    else:
+        _answered(rt, made, "111", ago)
+    rt.runner_stale = path == "runner_replaced"
+    res = await _ensure_endpoint_up(app, shape="compute")
+    assert res.status == "needs_confirmation" and "job 111" in res.notice and "session_spend counts it" in res.notice
+    assert _sent(made) == 1                              # no second check: it would start a block nobody confirmed
+    assert res.block_state == "cold" and not rt.spend_confirmed and rt.block == Block()
+    assert _billed_s(app) == pytest.approx(GONE_S, abs=1) and app.billed_block_seen and len(app.billed_on) == 1
+    assert app.billed_to[(MEP_UUID, "111")] - rt.last_canary.answered_at == pytest.approx(GONE_S, abs=0.01)
+    assert [(b.job, b.how, b.partition) for b in app.left_blocks] == [("111", "check", "main")]
+    [row] = [j for j in ledger_session.ledger_of(app).jobs() if j["source"] == "pool_block"]   # …on the record too
+    assert row["state"] == "ended" and row["clock_h"] == pytest.approx(GONE_S / 3600, abs=1e-3), row
+    again = await _ensure_endpoint_up(app, shape="compute")
+    assert again.status == "needs_confirmation" and _sent(made) == 1
+    stop = await _stop_endpoint(app)                     # …and a stop names it once, and counts it no further
+    assert stop.block_job_id == "111" and stop.notice.lower().count("scheduler job 111") == 1, stop.notice
+    assert _billed_s(app) == pytest.approx(GONE_S, abs=1)
+
+
+async def test_the_next_yes_after_such_a_block_starts_one_block(monkeypatch):
+    app, rt, _, made = await _asked_for_a_block(monkeypatch)
+    _passed(rt, 960)
+    _answered(rt, made, "111", 900)
+    assert (await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)).status == "needs_confirmation"
+    assert (await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)).status == "provisioning"
+    assert _sent(made) == 2
+    _answered(rt, made, "112", 0)
+    up = await _ensure_endpoint_up(app, shape="compute")
+    assert up.status == "up" and rt.block.job == "112" and app.left_blocks == []
+    assert _billed_s(app) == pytest.approx(GONE_S, abs=5)
+
+
+@pytest.mark.parametrize("next_job", ["112", None])
+async def test_a_block_still_in_its_idle_window_is_asked_and_counted_when_it_does_not_answer(monkeypatch, next_job):
+    """Its answer is 100 s old: it is most likely up, so the check goes out. Another job answers it, or nothing does."""
+    app, rt, svc, made = await _asked_for_a_block(monkeypatch)
+    _passed(rt, 160)
+    _answered(rt, made, "111", 100)
+    if next_job is not None:
+        svc.answer_all = _out(next_job)
+    res = await _ensure_endpoint_up(app, shape="compute")
+    assert res.status == "needs_confirmation" and "job 111" in res.notice and _sent(made) == 2
+    assert (next_job is None) or f"job {next_job}" in res.notice
+    assert 100 <= _billed_s(app) < 130                   # 111, from its answer to the check that found it gone
+    stop = await _stop_endpoint(app)
+    assert "scheduler job 111" in stop.notice.lower()
+    assert stop.block_job_id == (next_job or "111")
+
+
+async def test_a_block_still_up_goes_on_with_nothing_asked(monkeypatch):
+    app, rt, svc, made = await _asked_for_a_block(monkeypatch)
+    _passed(rt, 160)
+    _answered(rt, made, "111", 100)
+    svc.answer_all = _out("111")
+    up = await _ensure_endpoint_up(app, shape="compute")
+    assert up.status == "up" and rt.block.job == "111" and app.left_blocks == []
+    assert 100 <= _billed_s(app) < 130                   # billed from its first answer
+
+
+async def test_an_old_answer_found_after_the_calls_own_wait_is_kept_for_the_next_reader(monkeypatch):
+    """The call's first look by task id fails, the one after its wait finds an answer 900 s old: not known whether the
+    block is up — and the answer stays, for a stop at once or for the next call."""
+    app, rt, svc, made = await _asked_for_a_block(monkeypatch)
+    _passed(rt, 960)
+    tid, reads = made[-1].sent[-1].task_id, []
+    svc.done(tid, _out("111"), ago=900)
+    table = svc.get_task_batch
+
+    def once_down(ids):
+        reads.append(ids)
+        if len(reads) == 1:
+            raise ConnectionError("network unreachable")
+        return table(ids)
+
+    svc.get_task_batch = once_down
+    monkeypatch.setattr(runner_mod, "LOOK_EVERY_S", 0.0)
+    monkeypatch.setattr(runner_mod, "_CANARY_MAX_WAIT_S", 3600.0)
+    res = await _ensure_endpoint_up(app, shape="compute")
+    assert res.status == "provisioning" and rt.last_canary.error == STREAM_UNKNOWN and len(reads) == 2
+    assert not rt.runner.canary_pending and rt.runner.canary_answer().worker_job == "111"
+    stop = await _stop_endpoint(app)
+    assert stop.block_job_id == "111" and _billed_s(app) == pytest.approx(GONE_S, abs=1)
+
+
+async def test_a_waits_look_leaves_an_old_answer_for_the_next_call(monkeypatch):
+    _, rt, svc, _ = await _asked_for_a_block(monkeypatch)
+    _passed(rt, 100)
+    check = rt.runner.pending_check()
+    svc.done(check.task_id, _out("111"), ago=40)
+    rt.runner._looked.clear()                            # (the wait looks again after a while)
+    assert (await rt.runner.look_check(check)).state == "success"
+    got = rt.runner.read_check(check)
+    assert got is not None and got.error == STREAM_UNKNOWN      # too old to say that the block is up
+    assert (await rt.runner.stale_answer()).worker_job == "111"
+
+
+@pytest.mark.parametrize("ago", [100, 900])
+async def test_a_confirmed_block_replaced_with_nobody_waiting_leaves_both_counted(monkeypatch, ago):
+    """Job 100 was confirmed up; a check of it was lost by the result stream and answered by job 111, read `ago` s late:
+    100 is gone, and 111 is either still up (named, waiting for the user) or gone too."""
+    app, rt, _, made = await _asked_for_a_block(monkeypatch)
+    _answered(rt, made, "100", 0)
+    assert (await _ensure_endpoint_up(app, shape="compute")).status == "up"
+    _age(rt, 200)
+    made[-1].submit(None)
+    rt.runner._canary_fut = made[-1].sent[-1]           # …the check the stream lost, its answer in since
+    _answered(rt, made, "111", ago)
+    if ago == 900:
+        _age(rt, 800)
+        rt.block.last_proof_at = time.monotonic() - 300   # (a command's: the clock presumes nothing about 100)
+    before = _billed_s(app)
+    res = await _ensure_endpoint_up(app, shape="compute")
+    assert res.status == "needs_confirmation" and "job 100" in res.notice and "job 111" in res.notice
+    assert _sent(made) == 2 and rt.block == Block()
+    assert _billed_s(app) == pytest.approx(before + (GONE_S if ago == 900 else 0), abs=2)
+    stop = await _stop_endpoint(app)
+    assert stop.block_job_id == "111"
+    assert _billed_s(app) == pytest.approx(before + GONE_S, abs=2)
