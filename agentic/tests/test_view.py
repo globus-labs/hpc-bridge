@@ -7,19 +7,25 @@ import re
 import shutil
 import subprocess
 import threading
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from http.client import HTTPConnection
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from agentic import __main__ as commands
 from agentic.cli import view as cli
 from agentic.view import extract, render
+from agentic.view.tracks import Life
 from hpc_bridge import dashboard
+from live import status
 
 START = 1_800_000_000
 ASSETS = Path(render.__file__).parent / "assets"
+needs_node = pytest.mark.skipif(shutil.which("node") is None, reason="needs node to read the scripts")
 
 
 class Bundle:
@@ -74,6 +80,17 @@ def tracks(run: dict, kind: str) -> list[dict]:
 
 def spans(track: dict) -> list[tuple]:
     return [(s["state"], s["t0"], s["t1"]) for s in track["stretches"]]
+
+
+NO_CANVAS = "const document = {createElement: () => ({getContext: () => ({})})};"   # timeline.js takes one to measure its labels with
+
+
+def js(expression: str, name: str, given: str = NO_CANVAS) -> Any:
+    """What `expression` is with that script's functions at hand, by node: `given` stands in for what they use of a browser."""
+    done = subprocess.run(["node", "-e", f"{given}\n{(ASSETS / name).read_text()}\nconsole.log(JSON.stringify({expression}))"],
+                          capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0, done.stderr
+    return json.loads(done.stdout)
 
 
 # ---- what a run used -------------------------------------------------------------------------------------------------
@@ -168,6 +185,37 @@ def test_a_blocks_bar_begins_and_ends_when_the_clusters_own_log_says(tmp_path: P
     unsure.call("stop_endpoint", {"facility": "north"}, {"status": "draining", "block_state": "cold"}, 58, 70)
     r = log(unsure)
     assert r["compute"]["state"] == "draining" and tracks(r, "block")[0]["end"] is None   # the log does not settle a stop
+
+
+@pytest.mark.parametrize(("given", "t", "then"), [
+    ([("queued", 10, 30), ("draining", 30, None)], 25, [("queued", 10, 25), ("running", 25, 30), ("draining", 30, None)]),   # asked to stop before an answer said it was up
+    ([("queued", 10, 30), ("draining", 30, 50), ("running", 50, None)], 25, [("queued", 10, 25), ("running", 25, 30), ("draining", 30, 50), ("running", 50, None)]),
+    ([("queued", 10, 30), ("running", 30, None)], 25, [("queued", 10, 25), ("running", 25, None)]),
+    ([("queued", 10, 30), ("running", 30, None)], 10, [("running", 10, None)]),            # it never waited
+    ([("queued", 10, None)], 25, [("queued", 10, 25), ("running", 25, None)]),             # no answer ever said so
+    ([("queued", 10, 40)], 25, [("queued", 10, 25), ("running", 25, 40)]),                 # it was over by the next answer
+    ([("running", 30, 40), ("draining", 40, None)], 25, [("running", 25, 40), ("draining", 40, None)]),
+    ([("queued", 10, 30), ("draining", 30, None)], 35, [("queued", 10, 30), ("draining", 30, None)]),   # it may be up while it stops: nothing new
+    ([("draining", 10, None)], 5, [("draining", 10, None)]),
+    ([("running", 10, 20), ("draining", 20, None)], 25, [("running", 10, 20), ("draining", 20, None)]),
+    ([("running", 10, 20), ("queued", 40, None)], 30, [("running", 10, 20), ("queued", 40, None)]),   # known to have been up: a later wait is another
+])
+def test_a_wait_ends_when_it_is_known_to_be_up_and_a_stop_is_kept(given: list, t: float, then: list) -> None:
+    life = Life("block", "north", "north", stretches=[{"state": state, "t0": t0, "t1": t1, "words": "", "call": 0} for state, t0, t1 in given])
+    life.was_up(t)
+    assert spans({"stretches": life.stretches}) == then
+
+
+def test_a_stop_asked_for_before_any_answer_said_the_block_was_up_stays_unconfirmed(tmp_path: Path) -> None:
+    b = Bundle(tmp_path)
+    b.call("ensure_endpoint_up", {"facility": "north", "confirm_spend": True}, {"status": "provisioning", "block_state": "provisioning"}, 10, 15)
+    b.call("stop_endpoint", {"facility": "north"}, {"status": "draining", "session_spend": 0.1, "session_spend_unit": "node-hours"}, 30, 35)
+    b.say("Done.", 50)
+    path = b.write()
+    (path / "endpoint-logs.txt").write_text(json.dumps({"node": 0, "host": "n1", "began": START + 25}) + "\n")
+    r = extract.run(path)
+    assert spans(tracks(r, "block")[0]) == [("queued", 10, 25), ("running", 25, 30), ("draining", 30, 50)]
+    assert r["compute"]["label"] == "1 block · stop not confirmed" and (r["spend"]["at_most"], r["spend"]["at_least"]) == (True, False)
 
 
 def test_a_block_nothing_stopped_is_left_up(tmp_path: Path) -> None:
@@ -330,6 +378,48 @@ def test_a_bundle_that_cannot_be_read_is_listed_with_its_verdict(tmp_path: Path)
     assert r["compute"]["label"] == "Not known"   # not "No compute"
 
 
+@pytest.mark.parametrize("text", [b'{"result": "OK", "conf', b"", b"[1, 2]", b"null", b"\xff\xfe{"], ids=["cut", "empty", "a list", "null", "not UTF-8"])
+def test_a_record_that_cannot_be_read_costs_its_own_run_alone(tmp_path: Path, text: bytes) -> None:
+    good, cut, named = Bundle(tmp_path, "good", 1).write(), Bundle(tmp_path, "cut", 2).write(), Bundle(tmp_path, "x", 3)
+    named.path = tmp_path / "zz-an-old-name"   # its time is in its record alone
+    for path in (cut, named.write()):
+        (path / "record.json").write_bytes(text)
+    page = extract.payload(tmp_path, tmp_path)
+    assert [r["id"] for r in page["runs"]] == [cut.name, good.name, named.path.name] and page["stored"] == 3
+    unread, fine, old = page["runs"]
+    assert "record.json" in unread["unread"] and unread["verdict"] == "NOT RECORDED" and fine["unread"] is None
+    assert (unread["at"], old["at"], unread["operator"], unread["spend"], unread["compute"]["label"]) == (START + 2, None, None, None, "Not known")   # nothing is guessed
+    assert extract.chosen(tmp_path, ["*-cut"])[0] == [cut] and cut.name in render.render(page)
+    assert "FileNotFoundError" in extract.run(tmp_path / "removed since it was listed")["unread"]
+
+
+def test_a_record_with_a_part_of_another_shape_is_still_listed(tmp_path: Path) -> None:
+    for n, (key, value) in enumerate([("config", "text"), ("config", [1]), ("grading", {"a": 1}), ("grading", ["text", None]), ("server", "text"), ("events", 5)]):
+        b = Bundle(tmp_path, "odd", n)
+        path = b.write()
+        (path / "record.json").write_text(json.dumps({**b.record, key: value}))
+    page = extract.payload(tmp_path, tmp_path)
+    assert len(page["runs"]) == 6 and all(r["verdict"] == "OK" for r in page["runs"]) and render.render(page)
+
+
+@pytest.mark.parametrize("odd", ["NaN", "Infinity", "-Infinity", "1e999", "1" + "0" * 400, '"cut \\ud83d"'], ids=["nan", "inf", "-inf", "1e999", "10^400", "half a character"])
+def test_what_no_page_can_hold_is_left_out_of_it(tmp_path: Path, odd: str) -> None:
+    """JSON has no NaN, though Python writes one, and half of an emoji cannot be written to a file."""
+    b = Bundle(tmp_path)
+    block_up(b)   # it is read to the end, all the same
+    b.call("status", {"n": "ODD"}, {"session_spend": "ODD", "session_spend_unit": "SU", "deep": [{"x": "ODD"}]}, 31, 32)
+    b.call("run_batch", {"facility": "north", "command": "x"}, {"batch_id": "b-1", "phase": "done", "tasks": 1, "results": [
+        {"index": 0, "state": "done", "started_at": START + 33, "wall_s": "ODD", "peak_rss_mb": "ODD"}]}, 33, 40)
+    b.check("a_check", True, value="ODD")
+    path = b.write()
+    for name in ("record.json", "messages.jsonl"):
+        file = path / name
+        # an answer is JSON inside JSON: its own quotes are written \\"
+        file.write_text(file.read_text().replace('\\"ODD\\"', odd.replace("\\", "\\\\").replace('"', '\\"')).replace('"ODD"', odd))
+    page = extract.payload(tmp_path, tmp_path)
+    assert page["runs"][0]["unread"] is None and render.render(page).encode()
+
+
 def test_a_long_answer_is_cut_and_the_cut_is_said(tmp_path: Path) -> None:
     b = Bundle(tmp_path)
     b.call("status", {}, {"notice": "x" * (extract.LONGEST + 5)}, 1, 2)
@@ -370,20 +460,76 @@ def test_a_proofs_block_ended_where_the_schedulers_bill_was_read(evidence: dict,
     assert extract.facility(status)["routes"]["facility"]["runs"]["billed"] is billed
 
 
+def status_branch(repo: Path, **files: str | bytes) -> None:
+    """A repo whose `facility-status` branch, as fetched, has these files; `main` is what is checked out."""
+    if not repo.exists():
+        repo.mkdir()
+        git(repo, "init", "-q")
+        git(repo, "commit", "-q", "--allow-empty", "-m", "first")
+    git(repo, "checkout", "-q", "-b", extract.STATUS_BRANCH)
+    (repo / "facilities").mkdir()
+    for name, text in files.items():
+        (repo / "facilities" / f"{name}.json").write_bytes(text if isinstance(text, bytes) else text.encode())
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "status")
+    git(repo, "update-ref", f"refs/remotes/origin/{extract.STATUS_BRANCH}", "HEAD")
+    git(repo, "checkout", "-q", "main")
+
+
+def test_a_facilitys_file_that_cannot_be_read_costs_that_facility_alone(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    status_branch(repo, north=json.dumps(STATUS), cut=json.dumps(STATUS)[:40], empty="", listed="[1]", bytes=b"\xff\xfe{")
+    unread = "but for bytes.json, cut.json, empty.json, listed.json, which could not be read"
+    found, source = extract.facilities(repo)
+    assert [f["id"] for f in found] == ["north"] and source == f"origin/{extract.STATUS_BRANCH}, {unread}"
+    git(repo, "worktree", "add", "-q", str(tmp_path / "status"), extract.STATUS_BRANCH)
+    found, source = extract.facilities(repo)
+    assert [f["id"] for f in found] == ["north"] and source == f"the {extract.STATUS_BRANCH} worktree, {unread}"
+    (tmp_path / "status" / "facilities" / "gone.json").symlink_to(tmp_path / "nowhere")   # listed, and gone by the time it is read
+    assert "gone.json" in extract.facilities(repo)[1]
+
+
+@pytest.mark.parametrize("odd", [None, 5, "text", [1], {"a": 1}, {"personal": 5}, {"personal": {"runs": "text"}}, {"personal": {"runs": {"result": "pass", "evidence": "text", "skipped": "text", "spend": "0.1"}}}])
+@pytest.mark.parametrize("key", ["order", "levels", "routes", "needs", "id", "name"])
+def test_a_facility_with_a_part_of_another_shape_is_still_shown(tmp_path: Path, key: str, odd: object) -> None:
+    repo = tmp_path / "repo"
+    status_branch(repo, north=json.dumps(STATUS), odd=json.dumps({**STATUS, "id": "odd", key: odd}))
+    found, _ = extract.facilities(repo)
+    assert len(found) == 2 and all(isinstance(f["routes"], dict) and isinstance(f["needs"], dict) for f in found)
+    assert all(c is None or (isinstance(c["evidence"], dict) and (c["skipped"] is None or isinstance(c["skipped"], dict))) for f in found for r in f["routes"].values() for c in r.values())
+
+
+# what overview.js uses of a browser, for its words alone: an element is the text in it
+AS_TEXT = """
+const el = (tag, attrs, ...kids) => kids.flat(9).filter((k) => k != null && k !== false && k !== "").join(" "), chip = (kind, words) => kind + ":" + words, icon = () => "";
+const own = (o, k) => k in o, plural = (n, one, many) => n + " " + (n === 1 ? one : many || one + "s"), ago = (t) => "at " + t, hash = () => "", NONE = "-", S = {};
+"""
+
+
+@needs_node
+def test_the_page_knows_every_result_that_live_publishes() -> None:
+    cells = {result: js(f"proofCell({{result: {json.dumps(result)}}})", "overview.js", AS_TEXT) for result in status.RESULTS if result != "skipped"}   # a skip is a note on the last result
+    assert {k: v.strip() for k, v in cells.items()} == {"pass": "ok:Passed", "failed": "failed:Failed"}
+
+
+@needs_node
+def test_the_facilities_line_counts_failures_and_reads_times_as_numbers_and_shows_a_level_it_has_no_name_for() -> None:
+    def proof(result: str, at: int) -> dict:
+        return {"result": result, "at": at}
+
+    north = {"id": "north", "name": "North", "needs": {}, "routes": {"personal": {"connects": proof("pass", 900), "runs": proof("failed", 1000), "soak": proof("pass", 20000)}}}
+    data = {"facilities": [north], "facilitySource": "x", "runs": []}
+    said = js("matrix()", "overview.js", f"{AS_TEXT} const DATA = {json.dumps(data)};")
+    assert "0 of 1 route passed “runs a command” · 1 failed · last tried at 20000 to at 900" in said and "soak" in said
+
+
 def test_the_facilities_are_read_from_the_branch_and_then_from_its_worktree(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
     git(repo, "init", "-q")
     git(repo, "commit", "-q", "--allow-empty", "-m", "first")
     assert extract.facilities(repo) == ([], None)   # never fetched: nothing, and no error
-    git(repo, "checkout", "-q", "-b", extract.STATUS_BRANCH)
-    (repo / "facilities").mkdir()
-    (repo / "facilities" / "north.json").write_text(json.dumps(STATUS))
-    (repo / "facilities" / "south.json").write_text(json.dumps({"id": "south", "order": 1, "levels": ["connects"], "routes": {"facility": {}}}))
-    git(repo, "add", "-A")
-    git(repo, "commit", "-q", "-m", "status")
-    git(repo, "update-ref", f"refs/remotes/origin/{extract.STATUS_BRANCH}", "HEAD")
-    git(repo, "checkout", "-q", "main")
+    status_branch(repo, north=json.dumps(STATUS), south=json.dumps({"id": "south", "order": 1, "levels": ["connects"], "routes": {"facility": {}}}))
     found, source = extract.facilities(repo)
     assert [f["id"] for f in found] == ["south", "north"] and source == f"origin/{extract.STATUS_BRANCH}"
     assert found[0]["routes"]["facility"]["connects"] is None   # never tried, which is not a failure
@@ -402,13 +548,19 @@ HOSTILE = "</script><script>alert(1)</script><img src=x onerror=alert(2)> & \u20
 
 
 def test_what_an_agent_wrote_cannot_end_the_data_or_become_a_tag(tmp_path: Path) -> None:
-    b = Bundle(tmp_path, prompt=HOSTILE)
+    b = Bundle(tmp_path / "runs", prompt=HOSTILE, scenario=HOSTILE, target=f"facility:{HOSTILE}:personal")
     b.say(HOSTILE, 1)
+    b.check(HOSTILE, False, HOSTILE)
     b.write()
-    page = render.render(extract.payload(tmp_path, tmp_path))
+    status_branch(tmp_path / "repo", north=json.dumps({"id": HOSTILE, "name": HOSTILE, "org": HOSTILE, "levels": [HOSTILE], "needs": {HOSTILE: HOSTILE}, "routes": {
+        HOSTILE: {HOSTILE: {"result": HOSTILE, "reason": HOSTILE, "version": HOSTILE, "evidence": {"unit": HOSTILE, "scheduler": HOSTILE}, "skipped": {"reason": HOSTILE}}}}}))
+    page = render.render(extract.payload(tmp_path / "runs", tmp_path / "repo"))
     assert page.count("<script") == page.count("</script>") == 2 and "<img" not in page and "\u2028" not in page
     data = json.loads(re.search(r'id="view-data">(.*?)</script>', page, re.S).group(1))
-    assert data["runs"][0]["prompt"] == HOSTILE and data["runs"][0]["texts"][0]["text"] == HOSTILE
+    [run], [facility] = data["runs"], data["facilities"]
+    assert {run["prompt"], run["scenario"], run["facility"], run["texts"][0]["text"], run["checks"][0]["name"], run["checks"][0]["detail"]} == {HOSTILE}
+    cell = facility["routes"][HOSTILE][HOSTILE]
+    assert {facility["id"], facility["name"], facility["needs"][HOSTILE], cell["result"], cell["reason"], cell["unit"], cell["skipped"]["reason"]} == {HOSTILE}
 
 
 def test_the_data_is_escaped_as_the_product_dashboard_escapes_its_own() -> None:
@@ -442,7 +594,28 @@ def test_no_text_is_smaller_than_12px() -> None:
     assert len(sizes) > 20 and min(sizes) >= 12
 
 
-@pytest.mark.skipif(shutil.which("node") is None, reason="needs node to read the scripts")
+@needs_node
+def test_folded_waits_never_take_more_than_half_of_the_timeline() -> None:
+    """A run has had 23 waits. Each folded one takes the same room, and in a narrow pane all of them would take more than there
+    is: time then ran backwards."""
+    waits = [[100 * k + 10, 100 * k + 40 + k] for k in range(19)]   # the later, the longer
+    widths = [50, 59, 60, 119, 120, 300, 477, 570, 571, 1100, 1700]
+    scales = js(f"{widths}.map((w) => scaleOf(0, 1900, w, {waits}))", "timeline.js")
+    ends = js(f"{widths}.map((w) => {{ const s = scaleOf(0, 1900, w, {waits}); return [s.x(0), s.x(1900), s.t(0), s.t(w)]; }})", "timeline.js")
+    for width, scale, (x0, x1, t0, t1) in zip(widths, scales, ends, strict=True):
+        gaps, places = [p for p in scale["pieces"] if p.get("gap")], [x for p in scale["pieces"] for x in (p["x0"], p["x1"])]
+        assert scale["per"] > 0 and places == sorted(places), width
+        assert (x0, x1, t0, t1) == (0, pytest.approx(width), 0, pytest.approx(1900)), width
+        assert len(gaps) == min(19, int(width / 2 / 30)) and [[p["t0"], p["t1"]] for p in gaps] == waits[19 - len(gaps):], width   # the longest, in order
+    assert not js("scaleOf(10, 40, 600, [[10, 40]]).pieces.filter((p) => p.gap)", "timeline.js")   # the wait is all there is to see
+
+
+@needs_node
+def test_a_phase_that_a_script_made_is_one_whatever_the_script_drove() -> None:
+    assert js("['script', 'script@previous', 'claude', 'a-script', '', null].map(scripted)", "timeline.js") == [True, True, False, False, False, False]
+
+
+@needs_node
 def test_no_script_hides_a_name_that_all_of_them_share() -> None:
     """The four scripts are one scope: a local `place` once hid the function that says where a run was, and every row of
     the table said a number instead."""
@@ -485,14 +658,15 @@ def test_serve_and_out_are_not_taken_together(tmp_path: Path) -> None:
     assert stop.value.code == 2
 
 
-def test_the_server_answers_this_machine_by_its_own_name_only() -> None:
-    made: list[int] = []
-    httpd = render.server(lambda: made.append(1) or f"<p>load {len(made)}</p>", 0)
+@contextmanager
+def served(page: Callable[[], str]) -> Iterator[Callable[..., tuple[int, str, dict[str, str]]]]:
+    """A server of `page`, as what asks it for a path under a host's name: the status, the body and the headers."""
+    httpd = render.server(page, 0)
     assert httpd.server_address[0] == "127.0.0.1"
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)
     thread.start()
 
-    def get(host: str, path: str = "/") -> tuple[int, str]:
+    def get(host: str = "localhost", path: str = "/") -> tuple[int, str, dict[str, str]]:
         c = HTTPConnection("127.0.0.1", httpd.server_address[1], timeout=10)
         try:
             c.putrequest("GET", path, skip_host=True)
@@ -500,17 +674,44 @@ def test_the_server_answers_this_machine_by_its_own_name_only() -> None:
                 c.putheader("Host", host)
             c.endheaders()
             answer = c.getresponse()
-            return answer.status, answer.read().decode()
+            return answer.status, answer.read().decode(), dict(answer.getheaders())
         finally:
             c.close()
 
     try:
+        yield get
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join(timeout=10)
+
+
+def test_a_load_that_fails_says_so_and_the_next_one_is_made_again(capfd: pytest.CaptureFixture) -> None:
+    loads: list[Exception | str] = [ValueError("in /home/someone/<b>runs</b>"), "cut \ud83d", "<p>fine</p>"]
+
+    def page() -> str:
+        now = loads.pop(0)
+        if isinstance(now, Exception):
+            raise now
+        return now
+
+    with served(page) as get:
+        for name in ("ValueError", "UnicodeEncodeError"):   # it could not be made; made, it could not be sent
+            code, body, headers = get()
+            assert (code, headers["Cache-Control"], headers["Content-Type"]) == (500, "no-store", "text/html; charset=utf-8")
+            assert name in body and "Traceback" not in body and "someone" not in body and not re.search(r"https?://| src=|<link|<script", body)
+        assert get()[:2] == (200, "<p>fine</p>")
+    assert "Traceback" not in capfd.readouterr().err
+
+
+def test_the_server_answers_this_machine_by_its_own_name_only() -> None:
+    made: list[int] = []
+    with served(lambda: made.append(1) or f"<p>load {len(made)}</p>") as ask:
+        def get(*a: str) -> tuple[int, str]:
+            return ask(*a)[:2]
+
         assert get("127.0.0.1:1234") == (200, "<p>load 1</p>") and get("LOCALHOST") == (200, "<p>load 2</p>")   # read again at each load
         for other in ("evil.example", "evil.example:8766", "127.0.0.1.evil.example", "", "0.0.0.0", "[::1]"):
             status, body = get(other)
             assert status == 403 and "load" not in body, other
         assert get("localhost", "/record.json")[0] == 404 and len(made) == 2
-    finally:
-        httpd.shutdown()
-        httpd.server_close()
-        thread.join(timeout=10)

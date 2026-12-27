@@ -81,9 +81,10 @@ table.t .pair .ico{margin-right:4px}
 table.t .pair .clip{flex:0 1 auto;min-width:0}
 table.t .pair .clip+span{flex:0 0 auto}
 table.t tr.click{cursor:pointer}
-table.t tr.click:hover{background:var(--wash)}
-table.t a.run{color:var(--text-primary);font-weight:600;text-decoration:none}
-table.t tr.click:hover a.run{text-decoration:underline}
+table.t tr.click:hover,table.t tr.on{background:var(--wash)}
+table.t tr.click a{color:var(--text-primary);text-decoration:none}
+table.t a.run,table.t tr.on a{font-weight:600}
+table.t tr.click:hover a{text-decoration:underline}
 .runs{table-layout:fixed;min-width:1080px}
 .runs td{overflow:hidden;text-overflow:ellipsis}
 .runs td .clip{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}

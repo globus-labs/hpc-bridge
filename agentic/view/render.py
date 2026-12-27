@@ -40,6 +40,13 @@ def render(payload: dict[str, Any]) -> str:
             f'<script>\n(function () {{\n"use strict";\n{scripts}\n}})();\n</script>\n</body></html>\n')
 
 
+def failure(exc: Exception) -> str:
+    """The page in place of one that could not be made. It names the kind of error alone: its words may hold a path."""
+    return ('<!DOCTYPE html>\n<html lang="en"><head><meta charset="utf-8"><title>hpc-bridge · test runs</title></head>\n'
+            f"<body><h1>The page could not be made</h1><p>Reading the runs ended in {type(exc).__name__}. Load it again: each load reads "
+            "them anew. If it stays, <code>python -m agentic view</code> shows the whole error.</p></body></html>\n")
+
+
 def _host_name(header: str | None) -> str:
     """The name a Host header gives, in lower case, without its port; "" when there is none."""
     host = (header or "").strip().lower()
@@ -48,7 +55,8 @@ def _host_name(header: str | None) -> str:
 
 
 def server(page: Callable[[], str], port: int) -> ThreadingHTTPServer:
-    """A server on 127.0.0.1 alone whose `/` is `page()`, made again at each load. It answers a request whose Host header
+    """A server on 127.0.0.1 alone whose `/` is `page()`, made again at each load; a load that fails is a 500 that says so,
+    and the server goes on. It answers a request whose Host header
     names this machine by its loopback name, and gives any other 403: a web site whose own name was made to point at
     127.0.0.1 (DNS rebinding) cannot read the runs. The caller runs it (`serve_forever`)."""
     class Handler(BaseHTTPRequestHandler):
@@ -59,8 +67,11 @@ def server(page: Callable[[], str], port: int) -> ThreadingHTTPServer:
             if self.path.split("?", 1)[0] not in ("/", "/index.html"):
                 self.send_error(404)
                 return
-            body = page().encode()
-            self.send_response(200)
+            try:
+                code, body = 200, page().encode()
+            except Exception as exc:  # noqa: BLE001 - whatever this load met, the next may not
+                code, body = 500, failure(exc).encode()
+            self.send_response(code)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")

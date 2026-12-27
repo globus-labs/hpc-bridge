@@ -16,6 +16,7 @@ Every kind of resource is a `Life`, a list of stretches in one of these states:
 """
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from typing import Any
@@ -28,6 +29,14 @@ _JOB_RUNNING = frozenset({"RUNNING", "COMPLETING", "R", "E", "CG"})
 _NODE = {"starting": "queued", "free": "idle", "assigned": "running", "draining": "draining", "lost": "lost", "refused": "lost"}
 REPLACED = "replaced"   # how a block ended that nothing says the end of: by the time another was there
 _OWN_TRACK = frozenset({"pool_block", "campaign", "swarm"})   # a job of these sources is drawn with what it belongs to
+
+
+def number(x: Any) -> float | None:
+    """`x` as a number; None for anything else, NaN and infinity among them."""
+    try:
+        return float(x) if isinstance(x, int | float) and not isinstance(x, bool) and math.isfinite(x) else None
+    except OverflowError:   # a whole number too large for a float
+        return None
 
 
 def shape(call: ToolCall) -> str:
@@ -68,18 +77,20 @@ class Life:
             self.end = how
 
     def was_up(self, t: float) -> None:
-        """It was up at `t`, though the answers said so later, or never."""
-        first = next((k for k, s in enumerate(self.stretches) if s["state"] == "running"), len(self.stretches))
-        before = [s for s in self.stretches[:first] if s["t0"] is not None and s["t0"] < t]
-        if first < len(self.stretches):
-            if (self.stretches[first]["t0"] or 0.0) <= t:
-                return
-            self.stretches[first]["t0"] = t
-        elif before:
-            self.stretches.append({**before[-1], "state": "running", "t0": t})
-        if before:
-            before[-1]["t1"] = t
-        self.stretches = before + self.stretches[first:]
+        """It was up at `t`, though the answers said so later, or never: it waited until then and no longer. Only that wait
+        changes: a stop that was asked for is kept, whatever it came to."""
+        k = next((k for k, s in enumerate(self.stretches) if s["t1"] is None or s["t1"] > t), None)   # the stretch `t` is in, or the first after it
+        if k is None or any(s["state"] == "running" and (s["t0"] or 0.0) <= t for s in self.stretches):
+            return
+        s, after = self.stretches[k], self.stretches[k + 1:]
+        if s["state"] == "running":
+            s["t0"] = t
+        if s["state"] != "queued":
+            return
+        up = after.pop(0) if after and after[0]["state"] == "running" else {**s, "state": "running"}
+        up["t0"] = t
+        waited = [{**s, "t1": t}] if (s["t0"] or 0.0) < t else []
+        self.stretches[k:] = [*waited, up, *after]
 
     def learn(self, **facts: Any) -> None:
         self.facts.update({k: v for k, v in facts.items() if v not in (None, "", [], {})})
@@ -240,9 +251,9 @@ class Used:
             self._pooled.add(str(r["batch_id"]))   # its campaign's blocks: drawn as the campaign
         for row in r.get("results") or []:
             if isinstance(row, dict) and isinstance(row.get("index"), int):
-                t0, wall = self.clock(row.get("started_at")), row.get("wall_s")
+                t0, wall = self.clock(row.get("started_at")), number(row.get("wall_s"))
                 known = {k: row[k] for k in ("index", "state", "host", "job_id", "exit_code", "wall_s", "peak_rss_mb") if row.get(k) is not None}
-                life.rows[row["index"]] = {**known, "t0": t0, "t1": None if t0 is None or wall is None else round(t0 + float(wall), 3)}
+                life.rows[row["index"]] = {**known, "t0": t0, "t1": None if t0 is None or wall is None else round(t0 + wall, 3)}
         if phase in ("done", "cancelled"):
             life.finish(c.t_result, phase)
 

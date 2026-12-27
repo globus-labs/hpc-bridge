@@ -219,12 +219,14 @@ python -m agentic view 1800000000 --open     # one run: its id, the start of it,
 python -m agentic view --serve               # on 127.0.0.1, read again at each load
 ```
 The first view is a table of the runs, with a filter for each of facility, target, route, operator, model, scenario and
-verdict; what `live/` last proved of each facility is folded away above it. A run opens as a timeline (each login node,
+verdict; what `live/` last proved of each facility is folded away above it, and a click on a route there leaves its runs
+in the table. A run opens as a timeline (each login node,
 block, command, batch, job and swarm: waiting, running, or stopping with no word yet that it stopped) beside its story,
 which starts with the checks that failed and puts each at the step it names. Drag over the timeline to see a part of it.
 
 Everything on the page is read from the bundles, through the readers `regrade` uses, and from the `facility-status`
-branch as last fetched; what a bundle does not say, the page says is not recorded. It starts no run and asks nothing of a
+branch as last fetched; what a bundle does not say, the page says is not recorded, and a bundle that cannot be read is
+listed and says why. It starts no run and asks nothing of a
 facility. The file loads nothing, so it can be moved, but it holds what the runs hold (account names, job ids, paths):
 keep it to yourself. After a change to the page, look at it with `python agentic/tests/verify_view_visual.py <page>`.
 

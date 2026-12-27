@@ -22,7 +22,7 @@ from typing import Any
 from agentic.harness import regrade
 from agentic.harness.checks.invariants import NOT_MADE, ToolCall, Trace, _billed_start_idxs, is_mcp_name
 from agentic.harness.operators.trace_adapter import insert_interjections
-from agentic.view.tracks import Used, shape
+from agentic.view.tracks import Used, number, shape
 
 NEWEST = 100         # runs on the page when the command names none
 LONGEST = 8000       # characters kept of one text of a call's answer: the rest stays in the bundle
@@ -39,8 +39,20 @@ _CANCELLED = re.compile(r"JOB (\S+) ON (\S+) CANCELLED AT (\d{4}-\d\d-\d\dT\d\d:
 
 # ---- small readers ---------------------------------------------------------------------------------------------------
 
-def _number(x: Any) -> float | None:
-    return float(x) if isinstance(x, int | float) and not isinstance(x, bool) else None
+def _object(x: Any) -> dict[str, Any]:
+    return x if isinstance(x, dict) else {}
+
+
+def _writable(x: Any) -> Any:
+    """`x` without what no page can hold: JSON has no NaN or infinity, though Python reads and writes them, and half of a
+    character that was cut in two cannot be written to a file."""
+    if isinstance(x, str):
+        return x if x.isascii() else x.encode("utf-8", "replace").decode("utf-8")
+    if isinstance(x, float):
+        return x if math.isfinite(x) else None
+    if isinstance(x, dict):
+        return {_writable(k): _writable(v) for k, v in x.items()}
+    return [_writable(v) for v in x] if isinstance(x, list) else x
 
 
 def _epoch(x: Any) -> float | None:
@@ -105,7 +117,7 @@ class Session:
         chain = bool(self.segments and self.segments[0][0])
         self.trace: Trace = regrade.chain_trace(self.rows) if chain else regrade.bundle_trace(bundle)
         server = rec.get("server") or {}
-        self.started = [_number(p.get("started_at")) for p in server.get("processes") or []]
+        self.started = [number(p.get("started_at")) for p in server.get("processes") or []]
         self.epoch = self.started[0] if self.started else self._journal_start(self.segments[0][1]) if self.segments else None
         self.starts = self._phase_starts()
         for c in self.trace.calls:
@@ -113,7 +125,7 @@ class Session:
             c.t_call = None if c.t_call is None else round(c.t_call + shift, 3)
             c.t_result = None if c.t_result is None else round(c.t_result + shift, 3)
         self.text_t = self._text_times()
-        ended = _number(server.get("run_ended_at"))
+        ended = number(server.get("run_ended_at"))
         stamps = [t for c in self.trace.calls for t in (c.t_call, c.t_result) if t is not None] + [t for t in self.text_t if t is not None]
         self.timed = any(c.t_call is not None for c in self.trace.calls)
         if ended is not None and self.epoch is not None and stamps:
@@ -121,14 +133,14 @@ class Session:
         self.wall = max(stamps) if stamps else None
 
     def clock(self, epoch: Any) -> float | None:
-        at = _number(epoch)
+        at = number(epoch)
         return None if at is None or self.epoch is None else round(at - self.epoch, 3)
 
     @staticmethod
     def _journal_start(rows: list[Any]) -> float | None:
         """When the first hpc-bridge call of these rows started, by the server's clock: what a CLI's stamps count from."""
         return min((t for m in rows if isinstance(m, dict) and isinstance(m.get("journal"), dict) and "tool" in m["journal"]
-                    if (t := _number(m["journal"].get("ts"))) is not None), default=None)
+                    if (t := number(m["journal"].get("ts"))) is not None), default=None)
 
     def _phase_starts(self) -> list[float]:
         """Where each phase's own stamps begin. An agent's session starts with its MCP server; a CLI's or a script's stamps
@@ -154,7 +166,7 @@ class Session:
                     phase, session = (phase + 1, now) if now != session else (phase, session)
                 if isinstance(m, dict) and m.get("__type__") == "AssistantMessage":
                     mine = k if marker else max(0, min(phase, len(self.starts) - 1))
-                    at = _number(m.get("__t__"))
+                    at = number(m.get("__t__"))
                     said.setdefault(mine, []).extend(None if at is None else round(at + self.starts[mine], 3)
                                                      for b in _blocks(m) if b.get("__type__") == "TextBlock" and str(b.get("text") or "").strip())
         phases, texts = self.trace.text_phase, self.trace.texts
@@ -324,18 +336,18 @@ def _spend(trace: Trace, left: str) -> dict[str, Any] | None:
     can be; what was left up goes on billing, so it is the least. A 0 of either says nothing."""
     for c in reversed(trace.calls):
         r = c.result or {}
-        amount, unit, basis = _number(r.get("session_spend")), r.get("session_spend_unit"), r.get("session_spend_basis")
+        amount, unit, basis = number(r.get("session_spend")), r.get("session_spend_unit"), r.get("session_spend_basis")
         swarm, envelope = r.get("swarm"), r.get("envelope")
-        if isinstance(swarm, dict) and _number(swarm.get("billed_node_hours")) is not None:
-            amount, unit, basis = _number(swarm["billed_node_hours"]), "node-hours", swarm.get("billed_basis")
-        elif not amount and isinstance(envelope, dict) and envelope.get("state") not in (None, "proposed") and _number(envelope.get("spent")):
-            amount, unit, basis = _number(envelope["spent"]), envelope.get("unit"), None
+        if isinstance(swarm, dict) and number(swarm.get("billed_node_hours")) is not None:
+            amount, unit, basis = number(swarm["billed_node_hours"]), "node-hours", swarm.get("billed_basis")
+        elif not amount and isinstance(envelope, dict) and envelope.get("state") not in (None, "proposed") and number(envelope.get("spent")):
+            amount, unit, basis = number(envelope["spent"]), envelope.get("unit"), None
         if amount is None or not (amount or unit):
             continue
         if not amount and left in ("draining", "left"):
             return None
         others = r.get("session_spend_other")   # what it billed in other units
-        other = {str(k): v for k, x in others.items() if (v := _number(x))} if isinstance(others, dict) else {}
+        other = {str(k): v for k, x in others.items() if (v := number(x))} if isinstance(others, dict) else {}
         return {"amount": amount, "unit": unit, "other": other, "basis": basis, "at_most": left == "draining", "at_least": left == "left"}
     return None
 
@@ -361,7 +373,7 @@ def _tokens(rec: dict[str, Any], rows: Iterable[Any]) -> dict[str, int]:
     """Tokens in and out: a bundle's `final` has the last turn's alone, so every turn's result is counted."""
     turns = [m["usage"] for m in rows if isinstance(m, dict) and m.get("__type__") == "ResultMessage" and isinstance(m.get("usage"), dict)]
     turns = turns or [u for u in [(rec.get("final") or {}).get("usage")] if isinstance(u, dict)]
-    return {k: sum(int(_number(u.get(f"{k}_tokens")) or 0) for u in turns) for k in ("input", "output")}
+    return {k: sum(int(number(u.get(f"{k}_tokens")) or 0) for u in turns) for k in ("input", "output")}
 
 
 def _looked_after(rec: dict[str, Any]) -> bool | None:
@@ -373,33 +385,48 @@ def _looked_after(rec: dict[str, Any]) -> bool | None:
     return bool(row.get("ok"))
 
 
+def _record(bundle: Path) -> dict[str, Any]:
+    """The bundle's record.json, with a heading and graded rows of the shape they should have; it raises OSError or
+    ValueError where the file is not there, was cut short, or is no JSON object."""
+    rec = json.loads((bundle / "record.json").read_text())
+    if not isinstance(rec, dict):
+        raise ValueError("it is not a JSON object")
+    graded = rec.get("grading")
+    return {**rec, "config": _object(rec.get("config")), "grading": [g for g in graded if isinstance(g, dict)] if isinstance(graded, list) else []}
+
+
 def _heading(bundle: Path, rec: dict[str, Any]) -> dict[str, Any]:
-    """What the ledger says of a run, whether or not its trace can be read."""
+    """What the ledger says of a run, whether or not its trace can be read. A record that names no operator is an old one,
+    from when there was one alone."""
     cfg = rec.get("config") or {}
     return {"id": bundle.name, "scenario": cfg.get("scenario") or bundle.name, "what": cfg.get("summary"),
-            "operator": cfg.get("operator") or "claude", "model": cfg.get("model"), "persona": cfg.get("persona"),
-            "scheduler": cfg.get("scheduler"), "commit": cfg.get("git_sha"), "at": _began(bundle),
+            "operator": cfg.get("operator") or ("claude" if rec else None), "model": cfg.get("model"), "persona": cfg.get("persona"),
+            "scheduler": cfg.get("scheduler"), "commit": cfg.get("git_sha"), "at": _began(bundle) or None,
             "verdict": rec.get("result") or "NOT RECORDED", "why": rec.get("infra_reason") or rec.get("setup_failure"),
             "prompt": cfg.get("prompt"), "goal": cfg.get("user_goal")}
 
 
 def run(bundle: Path) -> dict[str, Any]:
-    """One run, as the page reads it. A bundle whose trace cannot be read keeps its heading and says why (`unread`)."""
-    rec: dict[str, Any] = json.loads((bundle / "record.json").read_text())
-    unread = None
+    """One run, as the page reads it. A bundle that cannot be read is listed all the same and says why (`unread`): with its
+    heading and its checks where its record can be read, else by its name alone."""
+    rec: dict[str, Any] = {}
     try:
+        rec = _record(bundle)
         if not (bundle / "messages.jsonl").exists():
             unread = "The bundle has no messages.jsonl."
         elif not regrade.has_reader(bundle):
             unread = "Its operator is retired, and nothing reads its messages any more."
         else:
-            return {**_heading(bundle, rec), **_told(bundle, rec), "unread": None}
+            told: dict[str, Any] = _writable({**_heading(bundle, rec), **_told(bundle, rec), "unread": None})
+            return told
     except Exception as exc:  # noqa: BLE001 - what a model wrote and no reader foresaw: the other runs are still shown
-        unread = f"Its messages could not be read ({type(exc).__name__}: {exc})."
+        unread = f"Its {'messages' if rec else 'record.json'} could not be read ({type(exc).__name__}: {exc})."
     empty = Trace([])
-    return {**_heading(bundle, rec), **_where(rec.get("config") or {}, empty), "unread": unread, "timed": False, "wall": None, "phases": [],
-            "calls": [], "texts": [], "dialogue": [], "order": [], "hooks": [], "marks": [], "tracks": [], "compute": {"state": "unknown", "label": "Not known"},
-            "spend": None, "tokens": _tokens(rec, []), "checks": _checks(rec, empty)}
+    listed: dict[str, Any] = _writable({
+        **_heading(bundle, rec), **_where(rec.get("config") or {}, empty), "unread": unread, "timed": False, "wall": None, "phases": [],
+        "calls": [], "texts": [], "dialogue": [], "order": [], "hooks": [], "marks": [], "tracks": [], "compute": {"state": "unknown", "label": "Not known"},
+        "spend": None, "tokens": _tokens(rec, []), "checks": _checks(rec, empty)})
+    return listed
 
 
 def _told(bundle: Path, rec: dict[str, Any]) -> dict[str, Any]:
@@ -446,9 +473,14 @@ def _told(bundle: Path, rec: dict[str, Any]) -> dict[str, Any]:
 # ---- which runs ------------------------------------------------------------------------------------------------------
 
 def _began(bundle: Path) -> float:
-    """When the run began, or as near as its bundle says: its id starts with the epoch, but for an old run given a name."""
-    prefix = re.match(r"\d{10}(?=-)", bundle.name)
-    return float(prefix.group()) if prefix else _epoch(json.loads((bundle / "record.json").read_text()).get("written_at")) or 0.0
+    """When the run began, or as near as its bundle says: its id starts with the epoch, but for an old run given a name.
+    0 where neither says."""
+    if prefix := re.match(r"\d{10}(?=-)", bundle.name):
+        return float(prefix.group())
+    try:
+        return _epoch(_record(bundle).get("written_at")) or 0.0
+    except (OSError, ValueError):
+        return 0.0
 
 
 def _newest_first(bundles: Iterable[Path]) -> list[Path]:
@@ -460,10 +492,10 @@ def stored(runs_dir: Path) -> list[Path]:
     return _newest_first(d for d in runs_dir.iterdir() if (d / "record.json").is_file()) if runs_dir.is_dir() else []
 
 
-def chosen(runs_dir: Path, asked: Sequence[str]) -> tuple[list[Path], list[str]]:
+def chosen(runs_dir: Path, asked: Sequence[str], have: list[Path] | None = None) -> tuple[list[Path], list[str]]:
     """The bundles `asked` names, newest first, and the words that name none. A word is a bundle's folder, or an id, the
-    start of one, or a pattern (`'*spend_refusal'`)."""
-    have = stored(runs_dir)
+    start of one, or a pattern (`'*spend_refusal'`). `have`: what `stored` said, where the caller asked it already."""
+    have = stored(runs_dir) if have is None else have
     found: dict[str, Path] = {}
     missing = []
     for word in asked:
@@ -485,19 +517,21 @@ def _git(repo: Path, *args: str) -> str | None:
     return done.stdout if done.returncode == 0 else None
 
 
-def _status_files(repo: Path) -> tuple[list[str], str | None]:
-    """The branch's facility files, and where they were read: the live runner's own worktree of it where this checkout has
-    one (it is the first to know), else the branch as last fetched. Neither: nothing."""
+def _status_files(repo: Path) -> tuple[dict[str, Callable[[], str]], str | None]:
+    """The branch's facility files by name, each as what reads it, and where they are: the live runner's own worktree of it
+    where this checkout has one (it is the first to know), else the branch as last fetched. Neither: nothing."""
     for part in (_git(repo, "worktree", "list", "--porcelain") or "").split("\n\n"):
         lines = part.splitlines()
         if f"branch refs/heads/{STATUS_BRANCH}" in lines:
             files = sorted((Path(lines[0].removeprefix("worktree ")) / "facilities").glob("*.json"))
             if files:
-                return [f.read_text() for f in files], f"the {STATUS_BRANCH} worktree"
+                return {f.name: f.read_text for f in files}, f"the {STATUS_BRANCH} worktree"
     ref = f"origin/{STATUS_BRANCH}"
     names = (_git(repo, "ls-tree", "-r", "--name-only", ref, "facilities/") or "").splitlines()
-    texts = [_git(repo, "show", f"{ref}:{name}") for name in names if name.endswith(".json")]
-    return [t for t in texts if t], ref if names else None
+
+    def fetched(name: str) -> Callable[[], str]:
+        return lambda: _git(repo, "show", f"{ref}:{name}") or ""
+    return {Path(n).name: fetched(n) for n in names if n.endswith(".json")}, ref if names else None
 
 
 def _cell(proof: Any) -> dict[str, Any] | None:
@@ -506,25 +540,39 @@ def _cell(proof: Any) -> dict[str, Any] | None:
     where it could not, the spend is the worst case."""
     if not isinstance(proof, dict) or not proof:
         return None
-    evidence, skipped = proof.get("evidence") or {}, proof.get("skipped") or None
+    evidence, skipped = _object(proof.get("evidence")), _object(proof.get("skipped"))
     return {"result": proof.get("result"), "at": _epoch(proof.get("sweep") or proof.get("date")), "version": proof.get("version"),
-            "commit": proof.get("commit"), "reason": proof.get("reason"), "spend": _number(proof.get("spend")), "unit": evidence.get("unit"),
+            "commit": proof.get("commit"), "reason": proof.get("reason"), "spend": number(proof.get("spend")), "unit": evidence.get("unit"),
             "release": evidence.get("release"), "billed": isinstance(evidence.get("reconciled"), bool), "evidence": evidence,
-            "skipped": skipped and {"at": _epoch(skipped.get("sweep") or skipped.get("date")), "reason": skipped.get("reason")}}
+            "skipped": {"at": _epoch(skipped.get("sweep") or skipped.get("date")), "reason": skipped.get("reason")} if skipped else None}
 
 
 def facility(status: dict[str, Any]) -> dict[str, Any]:
-    levels = [str(x) for x in status.get("levels") or []]
-    routes = {str(route): {level: _cell((proofs or {}).get(level)) for level in levels} for route, proofs in (status.get("routes") or {}).items()}
+    stated = status.get("levels")
+    levels = [str(x) for x in stated] if isinstance(stated, list) else []
+    routes = {str(route): {level: _cell(_object(proofs).get(level)) for level in levels} for route, proofs in _object(status.get("routes")).items()}
     schedulers = [c["evidence"]["scheduler"] for r in routes.values() for c in r.values() if c and c["evidence"].get("scheduler")]
     return {"id": status.get("id"), "name": status.get("name") or status.get("id"), "org": status.get("org"),
-            "scheduler": schedulers[0] if schedulers else None, "needs": status.get("needs") or {}, "levels": levels, "routes": routes}
+            "scheduler": schedulers[0] if schedulers else None, "needs": _object(status.get("needs")), "levels": levels, "routes": routes}
 
 
 def facilities(repo: Path) -> tuple[list[dict[str, Any]], str | None]:
-    texts, source = _status_files(repo)
-    raw = [x for x in map(json.loads, texts) if isinstance(x, dict)]
-    return [facility(x) for x in sorted(raw, key=lambda x: (x.get("order") or 0, str(x.get("id"))))], source
+    """Every facility in the order its file asks for, and where they were read. A file that cannot be read costs its own
+    facility alone, and is named there."""
+    files, source = _status_files(repo)
+    found, unread = [], []
+    for name, read in files.items():
+        try:
+            status = json.loads(read())
+        except (OSError, ValueError):
+            status = None
+        if isinstance(status, dict):
+            found.append(status)
+        else:
+            unread.append(name)
+    if unread:
+        source = f"{source}, but for {', '.join(unread)}, which could not be read"
+    return [_writable(facility(x)) for x in sorted(found, key=lambda x: (number(x.get("order")) or 0.0, str(x.get("id"))))], source
 
 
 # ---- the page's data -------------------------------------------------------------------------------------------------
@@ -537,8 +585,9 @@ def short(path: Path) -> str:
 
 def payload(runs_dir: Path, repo: Path, asked: Sequence[str] = ()) -> dict[str, Any]:
     """Everything the page shows. `asked` as in `chosen`; none: the newest runs."""
-    bundles = chosen(runs_dir, asked)[0] if asked else stored(runs_dir)[:NEWEST]
+    have = stored(runs_dir)
+    bundles = chosen(runs_dir, asked, have)[0] if asked else have[:NEWEST]
     status, source = facilities(repo)
     return {"made": time.time(), "commit": (_git(repo, "rev-parse", "--short", "HEAD") or "").strip() or None, "runsDir": short(runs_dir),
-            "stored": len(stored(runs_dir)), "asked": bool(asked), "facilities": status, "facilitySource": source,
+            "stored": len(have), "asked": bool(asked), "facilities": status, "facilitySource": source,
             "runs": [run(d) for d in bundles]}

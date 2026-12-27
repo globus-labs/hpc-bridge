@@ -10,7 +10,7 @@ then through the same page used, each in two window sizes and both themes, and t
   1. no text is smaller than 11.5px as drawn, and none of the story's own under 13px
   2. each of the timeline's drawings is at 1:1 with the window's pixels
   3. nothing is wider than the window; no two labels or controls overlap; no label leaves its bar, and none beside a bar
-     lies on another; cut text has its title
+     lies on another; cut text has its title; folded waits leave the timeline half of its width at least
   4. text has WCAG AA contrast (4.5:1, large 3:1), and the timeline's marks 3:1
   5. in a 1280x800 window a run that used no compute gives its timeline 64px at most, and any other run its story 35%
   6. the page logs no error and asks the network for nothing
@@ -103,10 +103,13 @@ AUDIT = r"""
   for (const s of drawings) { const m = s.getScreenCTM(); if (Math.abs(m.a - 1) > 0.02 || Math.abs(m.d - 1) > 0.02 || Math.abs(m.b) + Math.abs(m.c) > 0.001) say("a drawing is at " + m.a.toFixed(3) + " by " + m.d.toFixed(3)); }
   if (want.timeline && drawings.length < 2) say("the timeline is not drawn");
 
-  /* 3: width, overlaps, cut text */
+  /* 3: width, overlaps, cut text, folded waits */
   const root = document.documentElement;
   if (root.scrollWidth > innerWidth) say("the page is " + root.scrollWidth + "px wide in a window of " + innerWidth);
   if (want.run && root.scrollHeight > innerHeight + 1) say("a run's page is " + root.scrollHeight + "px tall in a window of " + innerHeight);
+  const plot = document.querySelector(".plot"), folds = [...document.querySelectorAll(".plot .gap")].map((e) => e.getBoundingClientRect());
+  if (want.folds && !folds.length) say("no wait is folded");
+  if (folds.length && folds.reduce((n, r) => n + r.width, 0) > plot.clientWidth / 2) say(folds.length + " folded waits take more than half of a timeline " + plot.clientWidth + "px wide");
   const overlaps = (what, list) => {
     const boxes = list.filter(visible).map((e) => [e, e.getBoundingClientRect()]).filter(([, r]) => r.width && r.height);
     for (let i = 0; i < boxes.length; i++) for (let j = i + 1; j < boxes.length; j++) {
@@ -270,6 +273,16 @@ class Chrome:
         shutil.rmtree(self.profile, ignore_errors=True)
 
 
+# A click on one route of the facilities: the list stays open, that row is marked, and it is not chosen before it is asked for.
+CHOOSE = """(async () => {
+  const frame = () => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))), marked = () => [...document.querySelectorAll(".matrix tbody tr")].findIndex((e) => e.matches(".on"));
+  if (marked() !== -1) throw new Error("a route is marked before one is chosen");
+  document.querySelector(".matrix summary").click(); await frame();
+  document.querySelectorAll(".matrix tbody tr")[NTH].click(); await frame();
+  if (!document.querySelector(".matrix").open || marked() !== NTH) throw new Error("the route that was chosen is not marked, or the facilities closed");
+})()"""
+
+
 def words(r: dict[str, Any]) -> list[str]:
     """What the page must say of a run wherever it names it, in the table and on the run's own page."""
     spend, none = r["spend"], r["compute"]["state"] == "none"
@@ -282,10 +295,17 @@ def words(r: dict[str, Any]) -> list[str]:
     return [w for w in said if w]
 
 
+def waits(r: dict[str, Any]) -> int:
+    """About how many waits the page can fold in a run: how often no call began or ended for some while."""
+    times = sorted(t for c in r["calls"] for t in (c["t0"], c["t1"]) if t is not None)
+    return sum(b - a > 20 for a, b in itertools.pairwise(times))
+
+
 def states(data: dict[str, Any]) -> list[dict[str, Any]]:
-    """The five states every change is judged on, then the same page used: the facilities folded, a pane beside the other,
-    waits folded, a zoom, a failure picked, the timeline of a run with no compute shown, and where the page has one, a run
-    whose compute was left up, one whose stop was not confirmed, and one with its reasons listed. A scenario's run is its newest that failed, else its newest."""
+    """The five states every change is judged on, then the same page used: the facilities folded, one of their routes
+    chosen, a pane beside the other, waits folded, the run with the most of them folded in a narrow pane, a zoom, a failure
+    picked, the timeline of a run with no compute shown, and where the page has one, a run whose compute was left up, one
+    whose stop was not confirmed, and one with its reasons listed. A scenario's run is its newest that failed, else its newest."""
     def of(scenario: str) -> dict[str, Any]:
         runs = [r for r in data["runs"] if r["scenario"] == scenario and r["timed"]]
         if not runs:
@@ -302,6 +322,10 @@ def states(data: dict[str, Any]) -> list[dict[str, Any]]:
     wall = of("stop_while_running")["wall"]
     left = {state: next((r for r in data["runs"] if r["timed"] and r["compute"]["state"] == state), None) for state in ("left", "draining")}
     rows = [words(r) + [c["name"] for c in r["checks"] if c["tier"] == "failed"][:1] for r in data["runs"]]
+    routes = [(f["id"], route) for f in data["facilities"] for route in f["routes"]]
+    here = [(r["facility"], r["route"]) for r in data["runs"]]
+    chosen = max(routes, key=here.count, default=None)   # the route with the most runs on the page: maybe none
+    waited = max((r for r in data["runs"] if r["timed"] and r["compute"]["state"] != "none"), key=waits)
     return [{"name": "overview", "hash": "", "before": "document.querySelector('.matrix').open = true", "run": False, "rows": rows},
             *[run(s, s) for s in RUNS], {"name": "used-ledger", "hash": "", "run": False, "rows": rows},
             *[{"name": f"used-{state}", "hash": f"#run={r['id']}", "run": True, "flat": False, "timeline": True, "side": False, "words": words(r)} for state, r in left.items() if r],
@@ -309,7 +333,12 @@ def states(data: dict[str, Any]) -> list[dict[str, Any]]:
                "before": "document.querySelector('.verdicts [aria-expanded]').click()"}
               for r in data["runs"] if r["timed"] and r["compute"]["state"] != "none" and sum(c["tier"] == "failed" for c in r["checks"]) > 2][:1],
             run("used-side-by-side", "partition_choice", f"&side=1&step={step}"), run("used-failure-picked", "partition_choice", f"&step={step}"),
-            run("used-waits-folded", "stop_while_running", "&waits=1"), run("used-zoomed", "batch_sized_by_user", "&t0=60&t1=125"),
+            run("used-waits-folded", "stop_while_running", "&waits=1", folds=True),
+            {"name": "used-many-folded", "hash": f"#run={waited['id']}&side=1&waits=1", "run": True, "flat": False, "timeline": True, "side": True, "words": words(waited),
+             "folds": waits(waited) > 0, "before": "document.querySelector('.work').style.setProperty('--part', '480px')"},
+            *([{"name": "used-facility-chosen", "hash": "", "run": False, "rows": [row for row, at in zip(rows, here, strict=True) if at == chosen],
+                "before": CHOOSE.replace("NTH", str(routes.index(chosen)))}] if chosen else []),
+            run("used-zoomed", "batch_sized_by_user", "&t0=60&t1=125"),
             run("used-zoomed-in-a-wait", "stop_while_running", f"&t0={wall * 0.3:.0f}&t1={wall * 0.5:.0f}&waits=1"),
             run("used-no-compute-shown", NO_COMPUTE, "&tl=1"),
             run("used-all-open", "partition_choice", before="for (const d of document.querySelectorAll('.story details')) d.open = true")]

@@ -91,7 +91,7 @@ function story(r) {
   const phaseUpTo = (k) => {
     while (phase < k && phase + 1 < r.phases.length) {
       const p = r.phases[++phase];
-      const node = el("li", {class: "sep"}, "Phase " + (p.phase + 1) + (p.operator === "script" ? ", made by the test's script" : p.operator ? ", driven by " + p.operator : ""));
+      const node = el("li", {class: "sep"}, "Phase " + (p.phase + 1) + (scripted(p.operator) ? ", made by the test's script" : p.operator ? ", driven by " + p.operator : ""));
       parts.push({steps: [], node});
       list.append(node);
       if (p.prompt) step("p" + (p.phase + 1), p.t, null, ["The task"], el("div", {class: "bubble"}, prose(p.prompt)));

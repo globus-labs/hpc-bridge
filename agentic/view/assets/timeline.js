@@ -31,9 +31,11 @@ function waits(r) {
   return times.slice(1).map((t, i) => [times[i] + 2, t - 2]).filter(([a, b]) => b - a > LONG_WAIT - 4);
 }
 /* Time to pixels, over [a, b]: straight, but for each folded wait. One that reaches out of [a, b] is not folded: who zooms
-   into a wait wants to see it. */
+   into a wait wants to see it. A folded wait takes the same room however long it was, and a run has had 23, so only
+   the longest are folded where all of them would leave less than half of the width to the rest. */
 function scaleOf(a, b, width, folded) {
-  const gaps = folded.filter(([g0, g1]) => g0 >= a && g1 <= b);
+  const most = Math.floor(width * 0.5 / BREAK), within = folded.filter(([g0, g1]) => g0 >= a && g1 <= b && g1 - g0 < b - a);
+  const gaps = within.sort((p, q) => q[1] - q[0] - (p[1] - p[0])).slice(0, most).sort((p, q) => p[0] - q[0]);
   const kept = b - a - gaps.reduce((n, [g0, g1]) => n + g1 - g0, 0), per = (width - gaps.length * BREAK) / kept;
   const pieces = [];
   let t = a, x = 0;
@@ -138,6 +140,9 @@ function callNames(c, checked) {
   return [c.command ? name + ": " + firstLine(c.command) : null, name, short === name ? null : less, checked ? "call " + c.i : null];
 }
 
+/* Whether the test's script made a phase's calls: "script", or the script with a part of its own ("script@previous"). */
+function scripted(operator) { return String(operator || "").startsWith("script"); }
+
 function rowsOf(r) {
   const checked = (k) => r.checks.some((g) => g.tier === "failed" && g.calls[0] === k);
   const calls = r.calls.filter((c) => c.t0 != null && c.kind !== "said").map((c) => ({t0: c.t0, t1: c.t1 == null ? c.t0 : c.t1, cls: c.outcome === "failed" ? "call bad" : c.outcome === "not made" ? "call unmade" : "call", step: "c" + c.i,
@@ -155,8 +160,8 @@ function rowsOf(r) {
     if (there) { there.lines.push("also " + g.name); if (g.tier === there.tier) there.n++; }
     else trouble.push({t: r.calls[k].t0, end: r.calls[k].t1, step: "c" + k, tier: g.tier, n: 1, title: g.name + (g.tier === "failed" ? " failed here" : " is flagged here"), lines: [broken(g.detail)]});
   }
-  const scripted = r.calls.filter((c) => r.phases.length && r.phases[c.phase] && r.phases[c.phase].operator === "script").length, unmade = r.calls.filter((c) => c.outcome === "not made").length;
-  const rows = [{name: said.length ? "Agent and user" : "Agent", sub: [plural(r.calls.length - unmade, "call"), scripted && scripted < r.calls.length && scripted + " by the script", unmade && unmade + " not made", said.length && plural(said.length, "answer")].filter(Boolean).join(", "),
+  const byScript = r.calls.filter((c) => r.phases[c.phase] && scripted(r.phases[c.phase].operator)).length, unmade = r.calls.filter((c) => c.outcome === "not made").length;
+  const rows = [{name: said.length ? "Agent and user" : "Agent", sub: [plural(r.calls.length - unmade, "call"), byScript && byScript < r.calls.length && byScript + " by the script", unmade && unmade + " not made", said.length && plural(said.length, "answer")].filter(Boolean).join(", "),
     title: "Every call the agent made" + (said.length ? "; a diamond is where the user answered" : ""), items: calls, said, trouble, lanes: lanes(calls)}];
 
   const commands = r.tracks.filter((x) => x.kind === "command" && x.stretches.length);
@@ -342,7 +347,7 @@ function timeline(r) {
     zoomNote.replaceChildren(...(z ? [clock(z[0]) + " to " + clock(z[1]) + " ", el("button", {class: "linkbtn", type: "button", onclick: () => zoom(null, null)}, "Show all")] : ["Drag across the timeline to zoom in"]));
     rows.forEach((w, i) => labels.children[i].classList.toggle("away", !!z && ![...w.items, ...(w.count ? w.count.steps : [])].some((it) => seen(it.t0, it.t1)) && !(w.marks || []).some((m) => seen(m.t, m.t))));
     const inView = quiet.filter(([g0, g1]) => g0 >= a && g1 <= b).length;
-    if (foldBox) { foldBox.lastChild.textContent = "Fold waits (" + (z && !inView ? "none here" : inView) + ")"; foldBox.firstChild.disabled = !inView; }
+    if (foldBox) { foldBox.lastChild.textContent = "Fold waits (" + (z && !inView ? "none here" : folds.length && folds.length < inView ? "the " + folds.length + " longest of " + inView : inView) + ")"; foldBox.firstChild.disabled = !inView; }
     key.replaceChildren(legend(rows, seen));
     ring();
   }
