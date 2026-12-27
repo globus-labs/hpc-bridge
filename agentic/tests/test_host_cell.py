@@ -4,6 +4,7 @@ are the test's own, `ssh` is a stub that writes down how it was called, and the 
 from __future__ import annotations
 
 import importlib
+import itertools
 import json
 import os
 import re
@@ -710,7 +711,7 @@ def test_the_whole_cap_is_booked_before_anything_starts_and_a_run_that_bought_no
     ("facility", _APPROVED + _job(None), None),                          # the run kept no record of what it was told
     ("facility", _APPROVED + _answers(_final("4242.made-up")), None),    # approved, and hpc-bridge kept no record
     ("facility", _APPROVED + _RELEASED + _RAISED, None),                 # said not to have started, then to cost more
-    ("facility", _APPROVED, None)])
+    ("facility", _APPROVED, None)], ids=map(str, itertools.count()))   # (numbers: the texts quote the time of day)
 def test_what_the_run_cost_is_written_or_its_whole_cap_stays(desk, route, does, spend):
     (desk.tmp / "ssh.answer").write_text(_qstat("00:06:00"))
     desk.child_does = does + "sys.exit(1)\n"
