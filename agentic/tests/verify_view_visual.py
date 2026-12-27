@@ -275,9 +275,10 @@ def words(r: dict[str, Any]) -> list[str]:
     spend, none = r["spend"], r["compute"]["state"] == "none"
     amount = "none" if none else "not stated"
     if spend and (spend["amount"] or not none):
-        amount = f"{float('%.3g' % (spend['amount'] or 0)):.10f}".rstrip("0").rstrip(".")   # three figures, as the page rounds
+        amount = f"{float(format(spend['amount'], '.3g')):.10f}".rstrip("0").rstrip(".")   # three figures, as the page rounds
     said = [r["scenario"], {"OK": "Passed", "FAILED": "Failed"}.get(r["verdict"]), r["facility"], r["route"] and f"{r['route']} route", r["operator"],
-            *r["compute"]["label"].split(" · "), amount, "at most" if spend and spend["at_most"] else None]
+            *r["compute"]["label"].split(" · "), amount, *((spend["unit"], *spend["other"]) if spend and amount != "none" else ()),
+            "at most" if spend and spend["at_most"] else "at least" if spend and spend["at_least"] else None]
     return [w for w in said if w]
 
 

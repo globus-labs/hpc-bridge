@@ -369,7 +369,7 @@ class Used:
         after the run and found nothing left (None: it did not look)."""
         billed = [x for x in self.lives if x.kind in ("block", "job", "campaign", "swarm")]
         if not billed:
-            return {"state": "none", "label": "No compute"}
+            return {"state": "none", "label": "No compute", "lost": 0}
         counts = []
         for kind, many in (("block", "blocks"), ("job", "jobs"), ("campaign", "campaigns"), ("swarm", "swarms")):
             if n := sum(x.kind == kind for x in billed):
@@ -391,4 +391,4 @@ class Used:
             state, how = "stopped", "stopped" if any(x.kind == "block" for x in billed) else "ended"
         if lost := sum(any(s["state"] == "lost" for s in node.stretches) for node in nodes):
             how += f", {lost} {'node' if lost == 1 else 'nodes'} lost"
-        return {"state": state, "label": f"{', '.join(counts)} · {how}"}
+        return {"state": state, "label": f"{', '.join(counts)} · {how}", "lost": lost}

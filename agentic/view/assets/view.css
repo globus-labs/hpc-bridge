@@ -101,7 +101,7 @@ body.on-run .runpage{flex:1;min-height:0;display:flex;flex-direction:column}
 .verdicts.open{max-height:38vh}
 .verdicts .lab{font-size:13px;font-weight:600;margin-right:4px}
 .check{display:inline-flex;align-items:center;gap:8px;padding:3px 8px}
-.check .muted{font-size:12.5px}
+.check .to{font-size:12.5px;color:var(--link)}
 .check[aria-pressed="true"]{border-color:var(--series-1)}
 .reasons{flex:1 0 100%;display:grid;grid-template-columns:fit-content(45%) minmax(0,1fr);gap:4px 12px;list-style:none;margin:0;padding:0;font-size:13px}
 .reasons li{display:grid;grid-template-columns:subgrid;grid-column:1/-1;align-items:start;justify-items:start}
@@ -140,6 +140,7 @@ body.on-run .runpage{flex:1;min-height:0;display:flex;flex-direction:column}
 .track .name{display:flex;align-items:center;gap:5px;font-size:13px;font-weight:600;white-space:nowrap}
 .track .name span{overflow:hidden;text-overflow:ellipsis}
 .track .sub{display:block;font-size:12.5px;color:var(--text-secondary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.track.away .sub::after{content:" · none here"}
 .track.child{padding-left:14px}
 .track.child .name{font-weight:400}
 .plot{position:relative;touch-action:pan-y;cursor:crosshair;user-select:none;-webkit-user-select:none}
@@ -154,14 +155,12 @@ body.on-run .runpage{flex:1;min-height:0;display:flex;flex-direction:column}
 .bar.running{fill:var(--bill);stroke:var(--bill)}
 .bar.work{fill:var(--work);stroke:var(--work-line)}
 .bar.free{fill:var(--free);stroke:var(--free-line)}
-.bar.idle{fill:var(--free);stroke:var(--bill)}
 .bar.call{fill:var(--surface-1);stroke:var(--control)}
 .bar.bad{stroke:var(--failure);stroke-width:2}
 .bar.draining,.bar.lost{fill:url(#hatch);stroke:var(--free-line)}
 .bar.count{stroke:none}
 .bar.count.queued{stroke:var(--work-line)}
 .bar.count.work{stroke:var(--work-line)}
-.bar.count.idle{stroke:var(--bill)}
 .bar.count.lost,.bar.count.draining{stroke:var(--free-line)}
 .bar.unmade{stroke-dasharray:3 2}
 .ring{fill:none;stroke:var(--series-1);stroke-width:2;pointer-events:none}
@@ -191,7 +190,7 @@ body.on-run .runpage{flex:1;min-height:0;display:flex;flex-direction:column}
 
 /* the story */
 .pane.story{overflow-y:auto;background:var(--page)}
-.steps{list-style:none;margin:0;padding:8px 20px 32px;max-width:1160px;--line:76ch}   /* --line: as long as a line of prose gets */
+.steps{list-style:none;margin:0;padding:8px 20px 32px;max-width:1160px;--line:620px}   /* --line: as long as a line of prose gets, in 14px and in 13px alike */
 .step{display:grid;grid-template-columns:64px minmax(0,1fr);gap:0 14px;padding:7px 12px 7px 4px;border-radius:8px;border:1px solid transparent}
 .step+.step{margin-top:2px}
 .step.hot{background:var(--wash)}

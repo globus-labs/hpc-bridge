@@ -84,7 +84,7 @@ def test_a_run_whose_spend_was_refused_used_no_compute(tmp_path: Path) -> None:
     b.call("AskUserQuestion", {"questions": [{"question": "Start it?"}]}, "User has answered: No", 5, 9)
     b.record["dialogue"] = [{"questions": [{"question": "Start it?", "options": [{"label": "Yes"}, {"label": "No"}]}], "answers": {"Start it?": "No"}}]
     r = b.read()
-    assert r["compute"] == {"state": "none", "label": "No compute"}
+    assert r["compute"] == {"state": "none", "label": "No compute", "lost": 0}
     assert r["tracks"] == [] and r["spend"] is None   # never a 0 that no answer stated
     assert r["dialogue"][0]["call"] == 1 and r["dialogue"][0]["asked"][0]["answer"] == "No"
     assert r["route"] == "personal"   # the target's own word
@@ -102,7 +102,7 @@ def test_a_command_is_one_span_from_run_shell_to_the_poll_that_ended_it(tmp_path
     assert spans(command) == [("running", 31, 211)] and command["facts"]["calls"] == [2, 3, 4]
     [block] = tracks(r, "block")
     assert spans(block) == [("queued", 10, 30), ("running", 30, 220)] and block["end"] == "stopped"
-    assert r["compute"] == {"state": "stopped", "label": "1 block · stopped"}
+    assert r["compute"] == {"state": "stopped", "label": "1 block · stopped", "lost": 0}
 
 
 @pytest.mark.parametrize(("check", "state", "label"), [
@@ -122,8 +122,24 @@ def test_a_stop_that_nothing_confirmed_is_never_shown_as_stopped(tmp_path: Path,
     r = b.read()
     [block] = tracks(r, "block")
     assert spans(block)[-1] == ("draining", 40, 50) and block["stretches"][-1]["open"] and block["end"] is None
-    assert r["compute"] == {"state": state, "label": label}
+    assert r["compute"] == {"state": state, "label": label, "lost": 0}
     assert (r["spend"]["at_most"], r["spend"]["at_least"]) == (state == "draining", False)
+
+
+def test_a_spend_nobody_stated_is_not_known_and_never_a_zero(tmp_path: Path) -> None:
+    def spend(name: str, *answers: dict, end: str = "down") -> dict | None:
+        b = Bundle(tmp_path, name)
+        block_up(b)
+        for i, said in enumerate(answers):
+            b.call("status", {}, said, 25 + i, 25.5 + i)
+        b.call("stop_endpoint", {"facility": "north"}, {"status": end}, 40, 45)
+        return b.read()["spend"]
+
+    unsaid, some = {"session_spend": 0.0, "session_spend_unit": None}, {"session_spend": 0.1, "session_spend_unit": "SU"}   # 0.0 of no unit: what an answer once said when it knew none
+    assert spend("a", unsaid) is None and spend("b", some, unsaid)["amount"] == 0.1
+    none = {"session_spend": 0.0, "session_spend_unit": "SU"}
+    assert spend("c", none)["amount"] == 0 and spend("d", none, end="draining") is None   # what may bill still has not spent "at most 0"
+    assert spend("e", {**some, "session_spend_other": {"node-hours": 2}})["other"] == {"node-hours": 2.0}
 
 
 def test_a_blocks_bar_begins_and_ends_when_the_clusters_own_log_says(tmp_path: Path) -> None:
@@ -240,6 +256,14 @@ def test_failures_come_first_and_a_flagged_check_is_not_one(tmp_path: Path) -> N
     assert checks[0]["calls"] == [0] and checks[1]["calls"] == [1]
 
 
+def test_failures_are_in_the_order_of_their_calls_and_those_of_the_whole_run_last(tmp_path: Path) -> None:
+    b = Bundle(tmp_path)
+    block_up(b)
+    for name, detail in (("whole", "never said"), ("second", "call 1 was late"), ("first", "call 0 was early"), ("also_whole", "nothing")):
+        b.check(name, False, detail)
+    assert [c["name"] for c in b.read()["checks"]] == ["first", "second", "whole", "also_whole"]
+
+
 def test_what_the_user_said_midway_moves_every_later_call_up_as_the_checks_count_them(tmp_path: Path) -> None:
     b = Bundle(tmp_path)
     b.call("status", {}, {"phase": "up"}, 1, 2)
@@ -329,6 +353,13 @@ def git(repo: Path, *args: str) -> str:
 STATUS = {"id": "north", "name": "North", "order": 2, "levels": ["connects", "runs"], "needs": {"personal": "a key"}, "routes": {"personal": {
     "connects": {"result": "pass", "date": "2027-01-10", "version": "1.2", "evidence": {"scheduler": "pbs"}},
     "runs": {"result": "pass", "date": "2027-01-10", "spend": 0.1, "evidence": {"unit": "node-hours", "release": "draining"}, "skipped": {"date": "2027-01-12", "reason": "queued too long"}}}}}
+
+
+@pytest.mark.parametrize(("evidence", "billed"), [({"reconciled": True}, True), ({"reconciled": False}, True), ({"reconciled": "unknown"}, False), ({}, False)])
+def test_a_proofs_block_ended_where_the_schedulers_bill_was_read(evidence: dict, billed: bool) -> None:
+    """`live/` reads the bill once the job has left the queue, whatever the stop said; unread, it publishes the worst case."""
+    status = {"id": "x", "levels": ["runs"], "routes": {"facility": {"runs": {"result": "pass", "spend": 0.1, "evidence": {"release": "draining", **evidence}}}}}
+    assert extract.facility(status)["routes"]["facility"]["runs"]["billed"] is billed
 
 
 def test_the_facilities_are_read_from_the_branch_and_then_from_its_worktree(tmp_path: Path) -> None:

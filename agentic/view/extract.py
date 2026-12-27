@@ -9,6 +9,7 @@ Times are seconds since the run began: since its agent's session or its MCP serv
 from __future__ import annotations
 
 import json
+import math
 import re
 import subprocess
 import time
@@ -280,7 +281,8 @@ def named_calls(detail: str, n: int) -> list[int]:
 
 
 def _checks(rec: dict[str, Any], trace: Trace) -> list[dict[str, Any]]:
-    """The run's graded rows, failures first: `failed` decided the verdict, `flagged` is reported only."""
+    """The run's graded rows, failures first, each in the order of the calls they are about and then those of the whole run:
+    `failed` decided the verdict, `flagged` is reported only."""
     gates = {*(rec.get("gating") or []), *(rec.get("failed") or [])}
     starts = _billed_start_idxs(trace)
     out = []
@@ -293,7 +295,11 @@ def _checks(rec: dict[str, Any], trace: Trace) -> list[dict[str, Any]]:
             calls = starts[:1]
         out.append({"name": name, "tier": tier, "detail": _clip(detail), "calls": [] if name.startswith("world:") else calls})
     order = ("failed", "flagged", "skipped", "passed")
-    return sorted(out, key=lambda g: order.index(str(g["tier"])))
+
+    def place(g: dict[str, Any]) -> tuple[int, float]:
+        named = g["calls"][0] if g["calls"] else math.inf
+        return order.index(str(g["tier"])), named if g["tier"] in ("failed", "flagged") else 0
+    return sorted(out, key=place)
 
 
 # ---- the run ---------------------------------------------------------------------------------------------------------
@@ -313,8 +319,9 @@ def _where(cfg: dict[str, Any], trace: Trace) -> dict[str, str | None]:
 
 
 def _spend(trace: Trace, left: str) -> dict[str, Any] | None:
-    """The session's spend as last stated. None: no answer stated one. A block whose stop was not confirmed is booked at its
-    whole cap, so the figure is the most it can be; one that was left up goes on billing, so it is the least."""
+    """The session's spend as last stated. None: no answer stated one, and a 0 that names no unit states none (it was the
+    answers' default once). Compute whose stop was not confirmed is counted to its latest end, so the figure is the most it
+    can be; what was left up goes on billing, so it is the least. A 0 of either says nothing."""
     for c in reversed(trace.calls):
         r = c.result or {}
         amount, unit, basis = _number(r.get("session_spend")), r.get("session_spend_unit"), r.get("session_spend_basis")
@@ -323,8 +330,13 @@ def _spend(trace: Trace, left: str) -> dict[str, Any] | None:
             amount, unit, basis = _number(swarm["billed_node_hours"]), "node-hours", swarm.get("billed_basis")
         elif not amount and isinstance(envelope, dict) and envelope.get("state") not in (None, "proposed") and _number(envelope.get("spent")):
             amount, unit, basis = _number(envelope["spent"]), envelope.get("unit"), None
-        if amount is not None:
-            return {"amount": amount, "unit": unit, "basis": basis, "at_most": left == "draining", "at_least": left == "left"}
+        if amount is None or not (amount or unit):
+            continue
+        if not amount and left in ("draining", "left"):
+            return None
+        others = r.get("session_spend_other")   # what it billed in other units
+        other = {str(k): v for k, x in others.items() if (v := _number(x))} if isinstance(others, dict) else {}
+        return {"amount": amount, "unit": unit, "other": other, "basis": basis, "at_most": left == "draining", "at_least": left == "left"}
     return None
 
 
@@ -489,13 +501,15 @@ def _status_files(repo: Path) -> tuple[list[str], str | None]:
 
 
 def _cell(proof: Any) -> dict[str, Any] | None:
-    """One level of one route, as `live/` last left it. None: never tried. `skipped`: a later sweep passed it over."""
+    """One level of one route, as `live/` last left it. None: never tried. `skipped`: a later sweep passed it over. `billed`:
+    the spend is the scheduler's own bill, which `live/` reads once the job has left the queue, whatever its stop said;
+    where it could not, the spend is the worst case."""
     if not isinstance(proof, dict) or not proof:
         return None
     evidence, skipped = proof.get("evidence") or {}, proof.get("skipped") or None
     return {"result": proof.get("result"), "at": _epoch(proof.get("sweep") or proof.get("date")), "version": proof.get("version"),
             "commit": proof.get("commit"), "reason": proof.get("reason"), "spend": _number(proof.get("spend")), "unit": evidence.get("unit"),
-            "release": evidence.get("release"), "evidence": evidence,
+            "release": evidence.get("release"), "billed": isinstance(evidence.get("reconciled"), bool), "evidence": evidence,
             "skipped": skipped and {"at": _epoch(skipped.get("sweep") or skipped.get("date")), "reason": skipped.get("reason")}}
 
 

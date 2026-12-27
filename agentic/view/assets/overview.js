@@ -3,14 +3,16 @@
 /* ---------- the facilities ---------- */
 const LEVELS = {connects: "Connects", runs: "Runs a command", full: "Full set"};
 
+/* Its stop was not confirmed, and no bill was read since, which only a job that is over has. */
+function unended(p) { return p.release === "draining" && !p.billed; }
 function proofCell(p) {
   if (!p) return el("td", {class: "nw"}, chip("none", "Not tried"));
   const later = p.skipped && String(p.skipped.reason || "").replace(/^\w+: /, "");   // "runs: not configured": the column says the level
   const [kind, words] = p.result === "pass" ? ["ok", "Passed"] : p.result === "fail" ? ["failed", "Failed"] : ["none", String(p.result)];
-  const cost = p.spend ? Number(p.spend.toPrecision(3)) + (p.unit ? " " + p.unit : "") : null;
+  const cost = p.spend ? (p.billed ? "" : "at most ") + Number(p.spend.toPrecision(3)) + (p.unit ? " " + p.unit : "") : null;
   return el("td", {title: [p.reason, p.commit && "commit " + p.commit].filter(Boolean).join(" · ")}, chip(kind, words),
     el("span", {class: "sub nw"}, [p.at && ago(p.at), p.version, cost].filter(Boolean).join(" · ")),
-    p.release === "draining" ? el("span", {class: "sub nw"}, icon("risk"), " its stop was not confirmed") : null,
+    unended(p) ? el("span", {class: "sub nw"}, icon("risk"), " its stop was not confirmed") : null,
     p.skipped ? el("span", {class: "sub"}, "tried again " + (p.skipped.at ? ago(p.skipped.at) : "since") + ", and skipped" + (later ? ": " + later : "")) : null);
 }
 function matrix() {
@@ -20,11 +22,11 @@ function matrix() {
   const routes = all.flatMap((f) => Object.entries(f.routes).map(([name, proofs]) => ({f, name, proofs})));
   const proofs = routes.flatMap((r) => levels.map((l) => r.proofs[l]).filter(Boolean));
   const failed = proofs.filter((p) => p.result === "fail").length, at = proofs.map((p) => p.at).filter(Boolean).sort();
-  const newest = at.length && ago(at[at.length - 1]), oldest = at.length && ago(at[0]), unsure = proofs.filter((p) => p.release === "draining").length;
+  const newest = at.length && ago(at[at.length - 1]), oldest = at.length && ago(at[0]), unsure = proofs.filter(unended).length;
   const top = levels[levels.length - 1];
-  const reached = top ? routes.filter((r) => r.proofs[top] && r.proofs[top].result === "pass").length : 0;
+  const reached = top ? routes.filter((r) => r.proofs[top] && r.proofs[top].result === "pass").length : 0, untried = routes.filter((r) => !levels.some((l) => r.proofs[l])).length;
   const line = [plural(all.length, "facility", "facilities"), top && reached + " of " + plural(routes.length, "route") + " passed “" + LEVELS[top].toLowerCase() + "”",
-    failed ? failed + " failed" : "none failed", newest && "last tried " + (newest === oldest ? newest : newest.replace(/ ago$/, "") + " to " + oldest)].filter(Boolean).join(" · ");
+    failed ? failed + " failed" : "none failed", untried && untried + " not tried", newest && "last tried " + (newest === oldest ? newest : newest.replace(/ ago$/, "") + " to " + oldest)].filter(Boolean).join(" · ");
   return el("details", {class: "matrix"}, el("summary", null, el("b", null, "Facilities, live "), el("span", {class: "muted"}, line),
       unsure ? el("span", {class: "after"}, icon("risk"), " " + plural(unsure, "stop") + " not confirmed") : null),
     el("div", {class: "tablebox"}, el("table", {class: "t"},
@@ -56,16 +58,17 @@ function filters(shown) {
     el("span", {class: "count meta"}, shown.length === DATA.runs.length ? plural(shown.length, "run") : shown.length + " of " + plural(DATA.runs.length, "run")));
 }
 
+/* Why, in a line: [words, what follows them however short the room, an icon before them]. */
 function why(r) {
   const bad = r.checks.filter((c) => c.tier === "failed");
   if (bad.length) return [bad[0].name, bad.length > 1 ? " and " + (bad.length - 1) + " more" : null];
   if (r.why) return [r.why];
   const flagged = r.checks.filter((c) => c.tier === "flagged").length;
-  return flagged ? [flagged + " flagged"] : null;
+  return flagged ? [flagged + " flagged", null, icon("risk")] : null;
 }
-const MAY_BILL = new Set(["draining", "left"]);   // how a run's compute was left, where it may bill still
+function worrying(r) { return ["draining", "left"].includes(r.compute.state) || r.compute.lost; }   // it may bill still, or nodes of it were lost
 const SHOWN_FIRST = ["FAILED", "SETUP FAILED", "INFRA", "RATE_LIMITED", "INTERRUPTED", "NOT RECORDED"];
-const COLUMNS = [["Run", "20%"], ["Verdict", "18%"], ["Where", "13%"], ["Operator", "17%"], ["Compute", "14%"], ["Spend", "10%", "r"], ["Took", "8%", "r"]];
+const COLUMNS = [["Run", "20%"], ["Verdict", "18%"], ["Facility and route", "13%"], ["Operator and model", "17%"], ["Compute", "14%"], ["Spend", "10%", "r"], ["Took", "8%", "r"]];
 
 function ledger(rows) {
   const byVerdict = S.sort === "verdict";
@@ -79,11 +82,11 @@ function ledger(rows) {
     el("tbody", null, sorted.map((r) => {
       const [kind, words] = verdict(r.verdict), open = {run: r.id}, said = why(r), [used, left] = r.compute.label.split(" · "), [amount, unit] = spend(r);
       return el("tr", {class: "click", onclick: (e) => { if (!e.target.closest("a")) go(open); }},
-        el("td", null, el("a", {class: "run clip", href: hash(open), title: r.what}, r.scenario), line(when(r.at), "sub")),
-        el("td", null, chip(kind, words), said ? el("span", {class: "sub pair"}, line(said[0]), said[1] ? el("span", null, said[1]) : null) : null),
+        el("td", null, el("a", {class: "run clip", href: hash(open), title: r.what}, r.scenario), line(when(r.at, "2-digit"), "sub")),
+        el("td", null, chip(kind, words), said ? el("span", {class: "sub pair"}, said[2] ? [said[2], " "] : null, line(said[0]), said[1] ? el("span", null, said[1]) : null) : null),
         el("td", null, line(place(r)), line(r.route ? r.route + " route" : NONE, "sub")),
         el("td", null, line(r.operator), model(r) || r.persona ? line([model(r), r.persona].filter(Boolean).join(" · "), "sub") : null),
-        el("td", null, line(used), left ? el("span", {class: "sub clip", title: left}, MAY_BILL.has(r.compute.state) ? [icon("risk"), " "] : null, left) : null),
+        el("td", null, line(used), left ? el("span", {class: "sub clip", title: left}, worrying(r) ? [icon("risk"), " "] : null, left) : null),
         el("td", {class: "r num"}, line(amount, unit ? null : "muted"), unit ? line(unit, "sub") : null),
         el("td", {class: "r num nw"}, r.wall == null ? NONE : span(r.wall)));
     }))), sorted.length ? null : el("p", {class: "empty muted"}, DATA.runs.length ? "No run matches these filters." : "No run is stored in " + DATA.runsDir + "."));

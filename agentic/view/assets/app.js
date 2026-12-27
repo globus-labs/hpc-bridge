@@ -50,17 +50,20 @@ function span(s) {
   if (s < 600) return Math.floor(Math.round(s) / 60) + " min" + (Math.round(s) % 60 ? " " + Math.round(s) % 60 + " s" : "");
   return m < 60 ? m + " min" : Math.floor(m / 60) + " h " + m % 60 + " min";
 }
-function when(epoch) {
-  return epoch == null ? NONE : new Date(epoch * 1000).toLocaleString([], {day: "numeric", month: "short", hour: "2-digit", minute: "2-digit", hourCycle: "h23"});
+function when(epoch, second) {
+  return epoch == null ? NONE : new Date(epoch * 1000).toLocaleString([], {day: "numeric", month: "short", hour: "2-digit", minute: "2-digit", second, hourCycle: "h23"});
 }
 function ago(epoch) {
   const h = (Date.now() / 1000 - epoch) / 3600;
   return h < 1 ? "within the hour" : h < 48 ? Math.round(h) + " h ago" : Math.round(h / 24) + " days ago";
 }
-/* What a run spent, as its answers state it: [amount, unit]. One that used no compute spent none, stated or not. */
+/* What a run spent, as its answers state it: [amount, unit], the unit with what it billed in others. One that used no
+   compute spent none, stated or not. */
 function spend(r) {
   if (r.compute.state === "none" && !(r.spend && r.spend.amount)) return ["none", null];
-  return r.spend ? [(r.spend.at_most ? "at most " : r.spend.at_least ? "at least " : "") + Number((r.spend.amount || 0).toPrecision(3)), r.spend.unit] : ["not stated", null];
+  if (!r.spend) return ["not stated", null];
+  const n = (x) => Number(x.toPrecision(3)), other = Object.entries(r.spend.other).map(([unit, x]) => n(x) + " " + unit);
+  return [(r.spend.at_most ? "at most " : r.spend.at_least ? "at least " : "") + n(r.spend.amount), [r.spend.unit, ...other].join(" and ")];
 }
 function place(r) { return (r.target && r.facility && r.target.startsWith(r.facility) ? r.target : r.facility) || NONE; }   // "fake · site" says both
 function model(r) { return r.model && r.model !== r.operator ? r.model.split("/").pop() : null; }
@@ -138,7 +141,8 @@ function zoomed() {
 function facts(r) {
   const cells = [["Where", [place(r), r.route && r.route + " route"].filter(Boolean).join(", ")],
     ["Operator", [r.operator, model(r), r.persona].filter(Boolean).join(" · ")], ["Took", r.wall == null ? "not timed" : span(r.wall)],
-    ["Compute", MAY_BILL.has(r.compute.state) ? [icon("risk"), " " + r.compute.label] : r.compute.label], ["Spend", spend(r).filter(Boolean).join(" ")]];
+    ["Compute", [worrying(r) ? [icon("risk"), " "] : null, r.compute.label]],
+    ["Spend", spend(r).filter(Boolean).join(" ") + (r.spend && r.spend.at_most ? ", counted to its latest end" : "")]];
   const passed = r.checks.filter((c) => c.tier === "passed").length;
   return el("dl", {class: "facts"}, cells.map(([k, v]) => el("div", null, el("dt", null, k), el("dd", null, v || NONE))),
     el("div", null, passed ? el("button", {class: "linkbtn", type: "button", onclick: () => OPEN_RUN.story.passed()}, plural(passed, "check") + " passed")
@@ -151,7 +155,7 @@ function failures(r) {
   if (!all.length && !r.why) return null;
   const stepOf = (c) => (c.calls.length ? "c" + c.calls[0] : "end");
   const jump = (c) => el("button", {class: "btn check", type: "button", title: c.detail, "data-step": stepOf(c), "aria-pressed": "false", onclick: () => pick(stepOf(c))},
-    chip(c.tier === "failed" ? "failed" : "risk", c.name), el("span", {class: "muted"}, c.calls.length ? "call " + c.calls[0] : "whole run"));
+    chip(c.tier === "failed" ? "failed" : "risk", c.name), el("span", {class: "to"}, c.calls.length ? "call " + c.calls[0] : "whole run"));
   const label = (n, words) => (n ? el("span", {class: "lab"}, plural(n, "check") + words) : null), stated = r.why ? [icon("risk"), el("span", {class: "why", title: r.why}, r.why)] : null;
   const box = el("div", {class: "verdicts"}), toggle = (open) => el("button", {class: "linkbtn", type: "button", "aria-expanded": String(open), onclick: () => fill(!open)}, open ? "Hide the reasons" : "Show the reasons");
   const fill = (open) => {

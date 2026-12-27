@@ -12,6 +12,13 @@ const RULER = document.createElement("canvas").getContext("2d");
 /* As wide as the SVG draws it: view.css gives .plot's text this same font, and no fixed-width digits, which a canvas has not. */
 function textWidth(text) { RULER.font = '12.5px system-ui, -apple-system, "Segoe UI", sans-serif'; return RULER.measureText(text).width; }
 
+/* As much of the text as the room takes, where that is enough to know it by. */
+function cutTo(text, room) {
+  let n = text.length;
+  while (n > 11 && textWidth(text.slice(0, n) + "…") > room) n--;
+  return n > 11 ? text.slice(0, n).trimEnd() + "…" : null;
+}
+
 /* ---------- the time axis ---------- */
 /* The run's quiet spells: nothing began, ended or changed for longer than LONG_WAIT. A little of each side stays. */
 function waits(r) {
@@ -72,14 +79,14 @@ const STATE_WORDS = {
   batch: {queued: "waiting for a block", running: "running", draining: "stop not confirmed"},
   campaign: {queued: "no block yet", running: "running", draining: "draining"},
   swarm: {queued: "queued", running: "up", draining: "closing"},
-  node: {queued: "starting", running: "at work", idle: "no worker", draining: "draining", lost: "lost"},
+  node: {queued: "not up yet", running: "at work", idle: "no worker", draining: "draining", lost: "lost"},
 };
 const NAMES = {login: "Login node", block: "Compute block", job: "Job", batch: "Batch", campaign: "Campaign", swarm: "Swarm", node: "Node"};
 
 function lifeBars(x) {
   return x.stretches.map((s) => {
     const words = STATE_WORDS[x.kind][s.state], long = span(s.t1 - s.t0), named = x.kind === "node" && s.state === "running" ? s.words || words : words;
-    const cls = x.kind === "login" && s.state === "running" ? "free" : (x.kind === "batch" || x.kind === "node") && s.state === "running" ? "work" : s.state;
+    const cls = x.kind === "login" && s.state === "running" ? "free" : (x.kind === "batch" || x.kind === "node") && s.state === "running" ? "work" : s.state === "idle" ? "running" : s.state;
     const ended = s === x.stretches[x.stretches.length - 1] && x.end && x.end !== "replaced" ? named + ", " + long + ", then " + x.end : null;
     const still = s.open && s.state === "running" ? "still " + named + ", " + long : null;
     return {t0: s.t0, t1: s.t1, open: s.open, cls, lane: 0, step: "c" + s.call, long, tail: ended && "then " + x.end, labels: [s.open ? named + ", " + long + ", to the end of the run" : ended, x.kind === "login" ? null : still, named + ", " + long, named],
@@ -110,7 +117,7 @@ function lifeRow(r, x) {
   return {name: trackName(x), sub, icon: left && left[0], child: x.kind === "node", title: [trackName(x), sub, ...more].filter(Boolean).join("\n"), items: lifeBars(x), lanes: 1};
 }
 /* Many things at once, as how many were in each state over the time, in this order from the bottom. */
-const STACK = [["running", "work"], ["work", "work"], ["idle", "idle"], ["draining", "draining"], ["lost", "lost"], ["queued", "queued"]];   // a state, and how it is drawn
+const STACK = [["running", "work"], ["work", "work"], ["idle", "running"], ["draining", "draining"], ["lost", "lost"], ["queued", "queued"]];   // a state, and how it is drawn
 function countRow(name, sub, lists) {
   const at = [...new Set(lists.flatMap((l) => l.flatMap((s) => [s.t0, s.t1])))].sort((a, b) => a - b);
   const steps = at.slice(1).map((t1, i) => {
@@ -123,17 +130,18 @@ function countRow(name, sub, lists) {
   return {name, sub: (lost ? lost + " lost · " : "") + sub, subIcon: lost ? "risk" : null, child: true, title: name + "\n" + sub, count: {steps, most}, items: [], lanes: 2, height: 88};
 }
 
-/* A call's name, whole and then as short as still says which it is: "connect_facility", "connect…". */
-function callNames(c) {
+/* A call's name, whole and then as short as still says which it is: "connect_facility", "connect…". One a check failed
+   at has its number too, which is what the check is listed with. */
+function callNames(c, checked) {
   const name = c.kind === "ask" ? "asks the user" : c.name, short = name.split(/[_ ]/)[0], less = c.kind === "ask" ? short : short + "…";
   if (c.outcome === "failed") return [name + ", failed", less + " failed", "failed"];
-  return [c.command ? name + ": " + firstLine(c.command) : null, name, short === name ? null : less];
+  return [c.command ? name + ": " + firstLine(c.command) : null, name, short === name ? null : less, checked ? "call " + c.i : null];
 }
 
 function rowsOf(r) {
   const checked = (k) => r.checks.some((g) => g.tier === "failed" && g.calls[0] === k);
   const calls = r.calls.filter((c) => c.t0 != null && c.kind !== "said").map((c) => ({t0: c.t0, t1: c.t1 == null ? c.t0 : c.t1, cls: c.outcome === "failed" ? "call bad" : c.outcome === "not made" ? "call unmade" : "call", step: "c" + c.i,
-    first: checked(c.i) ? 0 : c.outcome === "failed" ? 1 : 2, labels: callNames(c), title: "Call " + c.i + ": " + c.name + (c.outcome === "failed" ? ", failed" : ""),
+    first: checked(c.i) ? 0 : c.outcome === "failed" ? 1 : 2, labels: callNames(c, checked(c.i)), title: "Call " + c.i + ": " + c.name + (c.outcome === "failed" ? ", failed" : ""),
     lines: [c.t1 == null ? "at " + clock(c.t0) + ", never answered" : clock(c.t0) + " to " + clock(c.t1) + " (" + span(c.t1 - c.t0) + ")", c.command ? firstLine(c.command) : null, c.summary]}));
   const said = [];
   for (const d of r.dialogue) {
@@ -152,7 +160,7 @@ function rowsOf(r) {
     title: "Every call the agent made" + (said.length ? "; a diamond is where the user answered" : ""), items: calls, said, trouble, lanes: lanes(calls)}];
 
   const commands = r.tracks.filter((x) => x.kind === "command" && x.stretches.length);
-  const works = commands.map((x) => ({t0: x.stretches[0].t0, t1: x.stretches[0].t1, open: !x.end, cls: "work", step: "c" + x.facts.calls[0], labels: [firstLine(x.facts.command), firstLine(x.facts.command).split(" ")[0] + " …"],
+  const works = commands.map((x) => ({t0: x.stretches[0].t0, t1: x.stretches[0].t1, open: !x.end, cls: "work", step: "c" + x.facts.calls[0], labels: [firstLine(x.facts.command), (room) => cutTo(firstLine(x.facts.command), room), firstLine(x.facts.command).split(" ")[0] + " …"],
     title: firstLine(x.facts.command) || "A command", lines: [clock(x.stretches[0].t0) + " to " + (x.end ? clock(x.stretches[0].t1) : "the end of the run, not collected") + " (" + span(x.stretches[0].t1 - x.stretches[0].t0) + ")",
       x.facts.on ? "on " + x.facts.on : null, x.facts.exit_code == null ? null : "exit " + x.facts.exit_code, x.facts.calls.length > 1 ? "run_shell, then " + plural(x.facts.calls.length - 1, "poll_task call") : null]}));
   const failed = commands.filter((x) => x.facts.exit_code).length;
@@ -176,13 +184,13 @@ function rowsOf(r) {
   });
   if (last < 0 && works.length) rows.push(work);
   if (r.marks.length) rows.push({name: "Cluster's own log", sub: plural(r.marks.length, "entry", "entries"), title: "What the scheduler and the nodes wrote themselves", items: [], lanes: 1,
-    marks: r.marks.map((m, i) => ({t: m.t, step: "m" + i, title: m.what, labels: [m.what, m.what.split(" on ")[0], m.what.split(" on ")[0].replace(/ .* /, " ")], lines: ["at " + clock(m.t)]}))});
+    marks: r.marks.map((m, i) => ({t: m.t, step: "m" + i, title: m.what, labels: [m.what, m.what.split(" on ")[0], m.job ? "Job cancelled" : "Program started"], lines: ["at " + clock(m.t)]}))});
   for (const row of rows) { row.top = row.said && row.said.length + row.trouble.length ? 20 : 8; row.height = row.height || row.top + row.lanes * LANE + 4; }
   return rows;
 }
 
 /* ---------- the legend: what is on the screen, and nothing else ---------- */
-const LEGEND = [["call", "call"], ["call bad", "failed call"], ["call unmade", "call not made"], ["queued", "queued or starting"], ["running", "up: it bills"], ["idle", "no worker: it bills"], ["work", "command, task or worker"], ["free", "login node: free"],
+const LEGEND = [["call", "call"], ["call bad", "failed call"], ["call unmade", "call not made"], ["queued", "queued or starting"], ["running", "up: it bills"], ["work", "command, task or worker"], ["free", "login node: free"],
   ["draining", "stop not confirmed"], ["lost", "lost"]];
 function legend(rows, seen) {
   const at = (m) => seen(m.t, m.end == null ? m.t : m.end);
@@ -252,19 +260,20 @@ function timeline(r) {
         if (Math.min(p.x0, x1) - from > best[1] - best[0]) best = [from, Math.min(p.x0, x1)];
         from = Math.max(from, p.x1);
       }
-      const text = texts.find((s) => s && best[1] - best[0] >= textWidth(s) + 14);
+      const room = best[1] - best[0] - 14, text = texts.map((s) => (typeof s === "function" ? s(room) : s)).find((s) => s && room >= textWidth(s));
       if (text) words.push(sv("text", {class: cls === "running" ? "on-bill" : null, x: best[0] + 7, y: y + 4.5, "data-bar": bar, "pointer-events": "none"}, text));
       return text;
     };
     /* what found no room in its bar goes after it, up to the next thing in its lane, or before it where only that is free.
-       Those that matter most choose first. */
+       Those that matter most choose first. It keeps three times as far from the next thing as from its own. */
     const beside = (left, taken) => {
       taken.push(...r.phases.slice(1).map((p) => [scale.x(p.t) - 1, scale.x(p.t) + 1]));
-      const free = (x0, x1) => x0 >= 0 && x1 <= width && !taken.some((q) => x0 < q[1] && q[0] < x1) && !folds.some((p) => x0 < p.x1 && p.x0 < x1);
-      for (const it of left.sort((p, q) => p.first - q.first || p.x0 - q.x0)) for (const text of it.texts.filter(Boolean)) {
-        const w = textWidth(text), at = free(it.x1 + 0.5, it.x1 + w + 16) ? it.x1 + 7 : !it.after && free(it.x0 - w - 20, it.x0 - 0.5) ? it.x0 - w - 7 : null;
+      const free = (x0, x1) => !taken.some((q) => x0 < q[1] && q[0] < x1) && !folds.some((p) => x0 < p.x1 && p.x0 < x1);
+      for (const it of left.sort((p, q) => p.first - q.first || p.x0 - q.x0)) for (const text of it.texts.filter((s) => s && typeof s === "string")) {
+        const w = textWidth(text), right = it.x1 + 7, left = it.x0 - 7 - w;
+        const at = right + w <= width && free(it.x1 + 0.5, right + w + 21) ? right : !it.after && left >= 0 && free(left - 21, it.x0 - 0.5) ? left : null;
         if (at == null) continue;
-        taken.push([at - 7, at + w + 7]);
+        taken.push([at, at + w]);
         words.push(sv("text", {x: at, y: it.y + 4.5, "data-beside": it.bar, "pointer-events": "none"}, text));
         break;
       }
@@ -330,7 +339,8 @@ function timeline(r) {
       sv("defs", null, sv("pattern", {id: "hatch", width: 7, height: 7, patternUnits: "userSpaceOnUse", patternTransform: "rotate(45)"},
         sv("rect", {class: "hatch-bg", width: 7, height: 7}), sv("line", {class: "hatch-line", x1: 0, x2: 0, y1: 0, y2: 7}))), under, bars, over, words, cross));
     const z = zoomed();
-    zoomNote.replaceChildren(...(z ? [clock(z[0]) + " to " + clock(z[1]) + " ", el("button", {class: "linkbtn", type: "button", onclick: () => zoom(null, null)}, "Show all")] : ["Drag across it to zoom in"]));
+    zoomNote.replaceChildren(...(z ? [clock(z[0]) + " to " + clock(z[1]) + " ", el("button", {class: "linkbtn", type: "button", onclick: () => zoom(null, null)}, "Show all")] : ["Drag across the timeline to zoom in"]));
+    rows.forEach((w, i) => labels.children[i].classList.toggle("away", !!z && ![...w.items, ...(w.count ? w.count.steps : [])].some((it) => seen(it.t0, it.t1)) && !(w.marks || []).some((m) => seen(m.t, m.t))));
     const inView = quiet.filter(([g0, g1]) => g0 >= a && g1 <= b).length;
     if (foldBox) { foldBox.lastChild.textContent = "Fold waits (" + (z && !inView ? "none here" : inView) + ")"; foldBox.firstChild.disabled = !inView; }
     key.replaceChildren(legend(rows, seen));
