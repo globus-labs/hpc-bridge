@@ -72,6 +72,9 @@ class Block:
     # The block's last proof of life when something voided warm_confirmed_at (a failed dispatch or check, a runner
     # rebuild) without finding it gone: the idle clock and the billing bound keep counting from it (warmth._void_warm).
     last_proof_at: float | None = None
+    # When this block answered a check that no call was waiting for (warmth._settle_unread), until a call's own check
+    # finds it up: it bills from there, and is named if it goes meanwhile, but one slow check does not say it is gone.
+    unread: float | None = None
     # Where the spend clock stopped while the block kept its identity (not found gone): a terminal verdict, a failed
     # check with no idle window to bound a hold, the manager offline, an orphaned task, a runner rebuild, an error. If
     # that block answers again, its clock resumes from here, so the gap is billed (cost._bank_warm_interval records it;
@@ -306,6 +309,8 @@ class ShapeRuntime:
     block_epoch: int = 0
     # A block an idle presumption may have left still up (`Presumed`).
     presumed: Presumed = field(default_factory=Presumed)
+    # What the next answer says of a block that came and went before the yes, seen by no call (warmth._settle_unread).
+    ran_unread: str = ""
     # Synchronous dispatches in flight on this shape (run_shell / reset_session inside their sync-wait). They hold
     # no poll handle, yet they ARE the worker's work: a canary queued behind one is not evidence the block is gone.
     inflight: int = 0
@@ -481,7 +486,8 @@ class LeftBlock:
     job: str | None              # its scheduler job id (from our own check's HPCB_JOB); None: unknown here
     until: float | None          # the latest it can bill to (see `bound`); None: unknown
     left_at: float               # when it was left
-    how: str                     # what left it: "stop" | "detach" | "reconnect" | "switch"
+    # what left it: "stop" | "detach" | "reconnect" | "switch" | "check" (one only a check nobody waited for saw)
+    how: str
     # "check": no block seen, only a check of ours still queued; "held": no block seen, and the last check's submit may
     # have queued a job (#212: `held` says why)
     kind: Literal["block", "check", "held"] = "block"

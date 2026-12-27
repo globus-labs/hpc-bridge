@@ -42,3 +42,19 @@ def test_a_run_leaves_the_state_dir_it_was_given(tier, tmp_path):
     (given / "kept").write_text("the caller's own")
     assert _run(tier, tmp_path / "t", "-n", "2", state=given) == []
     assert (given / "kept").read_text() == "the caller's own"
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("workers", ["0", "2"])
+@pytest.mark.parametrize("tier", sorted(QUICK))
+def test_two_runs_given_one_state_dir_never_share_it(tier, workers, tmp_path):
+    """A shell that exports HPC_BRIDGE_STATE_DIR gives it to every run it starts: each keeps to a dir of its own in it,
+    its workers (gw0, gw1, ...) below that, so two runs at once share no file, lock or ledger."""
+    pytest.importorskip("xdist")
+    given = tmp_path / "given"                              # not made yet: the run makes it
+    for n in (1, 2):
+        assert _run(tier, tmp_path / f"t{n}", "-n", workers, state=given) == []
+        runs = sorted(given.iterdir())
+        assert len(runs) == n and all(d.name.startswith("run-") for d in runs), runs
+    if workers == "2":
+        assert all({d.name for d in run.iterdir()} == {"gw0", "gw1"} for run in runs), [list(r.iterdir()) for r in runs]

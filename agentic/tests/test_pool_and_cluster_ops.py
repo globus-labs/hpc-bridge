@@ -3,9 +3,11 @@
     python -m pytest agentic/tests/test_pool_and_cluster_ops.py -q
 """
 import json
+import os
 import shlex
 import subprocess
 import sys
+import uuid
 
 import pytest
 
@@ -442,10 +444,10 @@ def _wait_listed(proc, timeout: float = 5.0) -> None:
 
 def test_the_real_stop_guard_ignores_its_own_shell_and_finds_a_real_manager(tmp_path):
     from agentic.harness.world.cluster_ops import stop_here_cmd
-    name = "hpc-bridge-fake-1791900000-4242-77"
+    name = f"hpc-bridge-fake-1791900000-{os.getpid()}-{uuid.uuid4().hex[:8]}"   # its own in every run (as below)
     home = _real_gce_home(tmp_path)
     cmd = stop_here_cmd(name)                     # the real text: the gce finder, default `ps` listing
-    assert "globus-compute-endpoint" in cmd and '" stop hpc-bridge-fake-1791900000-4242-77' in cmd  # in its own argv
+    assert "globus-compute-endpoint" in cmd and '" stop ' + name in cmd  # in its own argv
     # a node WITHOUT the manager — the guard's own `bash -c` (and its `$(…)` subshell) carry the name and the gce
     # path in their args; they must not count
     out = _bash(cmd, env={"HOME": str(home)})
@@ -465,8 +467,9 @@ def test_the_real_stop_guard_ignores_its_own_shell_and_finds_a_real_manager(tmp_
 
 def test_the_leak_check_finds_a_real_manager_title_and_a_uep_child_but_no_lookalike(tmp_path):
     from agentic.harness.world.cluster_ops import leftover_manager_cmd
-    name = "hpc-bridge-fake-1791900000-4242-78"
-    eid = "269d2e35-5301-41ab-ba6a-c1978b1a586d"
+    # its own in every run: the check reads the whole machine's processes, another copy of this suite's included
+    eid = str(uuid.uuid4())
+    name = f"hpc-bridge-fake-1791900000-{os.getpid()}-{eid[:8]}"
     cmd = leftover_manager_cmd(name, [eid], tries=1, pause_s=0)
     lookalikes = [   # each names the endpoint in its args, none IS one
         _spawn(["bash", "-c", f"sleep 60; globus-compute-endpoint stop {name}"]),

@@ -1,4 +1,5 @@
 import concurrent.futures
+import time
 
 import pytest
 
@@ -250,6 +251,28 @@ async def test_a_stale_answer_is_replaced_and_a_failure_is_not_reused(monkeypatc
     assert res.ok is False and "Executor is shutdown" in res.error and len(ex.submitted) == 2
     monkeypatch.setattr(runner_mod, "_CANARY_FRESH_S", 30.0)
     assert (await r.canary(timeout=0.1)).ok and len(ex.submitted) == 3  # the failed one was not kept
+
+
+async def test_an_answer_too_old_for_a_check_is_handed_to_the_caller_that_asks_for_it():
+    """`stale_answer`: read once, nothing sent. One still fresh, a failure and a check still out are `canary`'s."""
+    pytest.importorskip("globus_compute_sdk")
+    first, second = _CanaryFuture(pending=True), _CanaryFuture(pending=True)
+    ex = _QueueExecutor(first, second)
+    r = GlobusRunner("eid", executor_factory=lambda: ex)
+    assert await r.stale_answer() is None                     # no check out
+    await r.canary(timeout=0.1)
+    assert await r.stale_answer() is None                     # not answered yet
+    first.resolve(_ShellRes("HPCB_CANARY\nHPCB_JOB 111\n"))
+    assert await r.stale_answer() is None and r.canary_answer().worker_job == "111"   # fresh: left where it was
+    r._canary_done_at = at = time.monotonic() - 900
+    got = await r.stale_answer()
+    assert got is not None and got.ok and (got.worker_job, got.answered_at) == ("111", at)
+    assert await r.stale_answer() is None and len(ex.submitted) == 1
+    await r.canary(timeout=0.1)
+    second.resolve(exc=RuntimeError("Identity failed to map to a local user name"))
+    r._canary_done_at = time.monotonic() - 900
+    assert await r.stale_answer(any_age=True) is None         # a failure: `canary` hands it back
+    assert "Identity failed" in (await r.canary(timeout=0.1)).error
 
 
 async def test_closing_the_runner_forgets_the_pending_canary():
