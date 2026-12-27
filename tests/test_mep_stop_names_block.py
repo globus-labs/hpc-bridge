@@ -1176,6 +1176,29 @@ async def test_a_check_from_before_the_yes_answered_after_it_and_read_after_a_sl
     assert _billed_s(app) == pytest.approx(before + GONE_S, abs=2)
 
 
+@pytest.mark.parametrize("when", ["before_the_yes", "after_the_yes"])
+async def test_a_reaped_job_that_answers_as_this_machine_sleeps_is_counted_on(monkeypatch, when):
+    """A check finds nobody 200 s after job 100 came up, so 100 is counted to then. The laptop sleeps an hour, and 100
+    answers that check 30 s in. The service dates the answer by the wall clock, an hour before what was counted, though
+    it came after: the rest of its idle window is counted, and it is named."""
+    app, rt, svc, made = await _asked_for_a_block(monkeypatch)
+    await _came_up(app, rt, made, "100")
+    _time_passes(app, 200)
+    assert (await _ensure_endpoint_up(app, shape="compute")).status == "needs_confirmation"
+    before = _billed_s(app)
+    if when == "after_the_yes":
+        assert (await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)).status == "provisioning"
+        rt.confirmed_wall -= 3600
+    rt.runner._canary_sent_wall -= 3600
+    svc.done(made[-1].sent[-1].task_id, _out("100"), ago=3570)
+    rt.runner._looked.clear()
+    res = await _ensure_endpoint_up(app, shape="compute", confirm_spend=when == "before_the_yes")
+    assert res.status == ("provisioning" if when == "before_the_yes" else "needs_confirmation")
+    assert "job 100" in res.notice and "session_spend counts it" in res.notice
+    assert _billed_s(app) == pytest.approx(before + GONE_S, abs=5)
+    assert [(b.job, b.how) for b in app.left_blocks] == [("100", "check")]
+
+
 async def test_a_block_that_lived_past_what_a_reap_counted_is_counted_on(monkeypatch):
     """Job 111, adopted from an unread answer, answers a slow check 300 s later, but only the service hears it. The clock
     takes it for gone, counted from its first answer; the next yes finds the later one, and counts the rest."""

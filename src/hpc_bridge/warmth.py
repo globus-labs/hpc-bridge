@@ -946,7 +946,7 @@ async def _settle_unread(app: AppCtx, shape: str, rt: ShapeRuntime, *, force: bo
     job, at = answer.worker_job, answer.answered_at
     _heard_from(app, answer, time.monotonic())
     if _before_the_yes(rt, answer, at):
-        if _count_unread(app, rt, job, at):
+        if _count_unread(app, rt, answer):
             rt.ran_unread = (f"{_seen_unread(job, at)}, before the user's yes to this block. session_spend counts it "
                              "as well, to the latest it can have run. ")
         return False
@@ -956,7 +956,7 @@ async def _settle_unread(app: AppCtx, shape: str, rt: ShapeRuntime, *, force: bo
         return True
     if rt.block.since is None:
         _adopt(app, rt, answer)
-        counted = app.billed_to.get((app.state.endpoint_id, job or ""))
+        counted = _counted_to(app, rt, answer)
         if counted is not None and rt.warm_since is not None:   # a stop had counted it past this answer already
             rt.warm_since = max(rt.warm_since, counted)
         rt.block.unread = at
@@ -1001,20 +1001,29 @@ def _reap_replaced(app: AppCtx, shape: str, rt: ShapeRuntime, answer: CanaryResu
     _mark_reaped(app, rt, f"the previous block (job {rt.block.job}) is gone. After it, {_seen_unread(job, at)}, and "
                  f"{what}. session_spend counts both", _release_bound(app, shape, rt, late=False), kicked=not over,
                  late=False)
-    _count_unread(app, rt, job, at)
+    _count_unread(app, rt, answer)
 
-def _count_unread(app: AppCtx, rt: ShapeRuntime, job: str | None, at: float) -> bool:
+def _counted_to(app: AppCtx, rt: ShapeRuntime, answer: CanaryResult) -> float | None:
+    """To when the job that gave this unread `answer` is counted already (`AppCtx.billed_to`), on the clock that dates
+    the answer. The service dates its own by the wall clock, which runs on while this machine sleeps, so a time noted
+    before the sleep is that much further back."""
+    counted = app.billed_to.get((app.state.endpoint_id, answer.worker_job or ""))
+    if counted is None or not answer.via_rest:
+        return counted
+    return counted - getattr(rt.runner, "slept_since_check", 0.0)
+
+def _count_unread(app: AppCtx, rt: ShapeRuntime, answer: CanaryResult) -> bool:
     """A block that only an unread answer tells of, and that no yes standing now is for: counted from that answer to
     the latest it can live with no work on it, but for what is counted already (`AppCtx.billed_to`), and named. False:
     all of it was, and nothing is new. It has no row of its own: its hours are the session's. If it answers again, its
     clock goes on from where this count ends (`ShapeRuntime.presumed`, `_date_block`)."""
-    eid = app.state.endpoint_id
-    until = _latest_end(app, rt, at) or time.monotonic()
-    start = max(at, app.billed_to.get((eid, job or ""), at))
+    eid, job, at = app.state.endpoint_id, answer.worker_job, answer.answered_at or time.monotonic()
+    until, counted = _latest_end(app, rt, at) or time.monotonic(), _counted_to(app, rt, answer)
+    start = at if counted is None else max(at, counted)
     if until - start < 1.0:
         return False
     app.released_spend += node_hours(until - start, _block_nodes(rt, app))
-    app.billed_to[(eid, job or "")] = until
+    app.billed_to[(eid, job or "")] = max(until, app.billed_to.get((eid, job or ""), until))
     app.billed_block_seen = True
     app.billed_on.add(facility_key(app))
     if rt.block.since is None:

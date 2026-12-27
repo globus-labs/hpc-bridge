@@ -1311,6 +1311,14 @@ class GlobusRunner:
         """When the last check was sent (time.monotonic)."""
         return self._canary_sent_mono
 
+    @property
+    def slept_since_check(self) -> float:
+        """How long this machine has slept since the last check was sent: what its wall clock ran on past its monotonic
+        one. An answer read from the service is dated that much too early for a time noted before the sleep."""
+        if self._canary_sent_wall is None or self._canary_sent_mono is None:
+            return 0.0
+        return max(0.0, (time.time() - self._canary_sent_wall) - (time.monotonic() - self._canary_sent_mono))
+
     def _answered_ok(self, fut: Any) -> bool:
         """A worker answered the check `fut`, not read yet: the stream brought its answer, or a look found it."""
         return id(fut) in self._rest_ok or (id(fut) not in self._rest_failed and _answered(fut))
