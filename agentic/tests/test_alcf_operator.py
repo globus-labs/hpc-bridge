@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 
 from agentic.harness import run
+from agentic.harness.checks import batch_checks
 from agentic.harness.checks.invariants import (
     _never_made,
     agent_engaged,
@@ -81,8 +82,8 @@ def play(tmp_path, monkeypatch):
     """Drive a run: the model's replies, and the server's answers by tool."""
     monkeypatch.setattr(alcf_inference, "RETRY_WAITS_S", (0.0,))
 
-    def go(replies, answers=None, **kw) -> Played:
-        server = stub_server(tmp_path / "server", answers or {"connect_facility": [CONNECTED], "run_shell": [DONE]})
+    def go(replies, answers=None, events=None, **kw) -> Played:
+        server = stub_server(tmp_path / "server", answers or {"connect_facility": [CONNECTED], "run_shell": [DONE]}, events)
         with fake_alcf(replies) as alcf:
             for name, value in alcf.settings().items():
                 monkeypatch.setenv(name, value)
@@ -166,6 +167,41 @@ def test_the_model_is_told_what_the_cell_is_about(play):
     # without the skill, the server leaves its own guidance out too
     bare = play([completion("Hello.")], ablate_skill=True)
     assert skill not in bare.system and "HPC_BRIDGE_OMIT_INSTRUCTIONS" in bare.server_env - got.server_env
+
+
+# ---- the server's own event rows ----------------------------------------------------------------------------------------
+
+BATCH = ("run_batch", '{"command": "echo {n}", "rows": [{"n": 0}, {"n": 1}]}')
+
+
+def _admitted(*rows: int, capacity: int) -> list[dict]:
+    return [{"event": "batch.admit", "batch_id": "bat-1", "index": n, "attempt": 0, "capacity": capacity} for n in rows]
+
+
+def test_the_servers_event_rows_reach_the_trace_on_the_calls_clock(play):
+    """What the server admitted at once is in its journal only: no answer shows it (`window_within_capacity`)."""
+    before = time.time()
+    got = play([completion(calls=[RUN]), completion(calls=[BATCH]), completion("Both ran.")],
+               {"run_shell": [DONE], "run_batch": [{"phase": "done", "batch_id": "bat-1"}]},
+               {"run_batch": _admitted(0, 1, capacity=2)})
+    trace = got.res.trace
+    assert got.names == ["run_shell", "run_batch"]   # an event is no call
+    assert [(e["event"], e["index"]) for e in trace.events] == [("batch.admit", 0), ("batch.admit", 1)]
+    # an event's epoch and a call's stamps compare: the rows were admitted while their call ran
+    call = trace.calls[1]
+    assert before - 1 <= trace.t0 <= time.time()
+    # (the server and this process read one clock; the stamps are rounded to the millisecond)
+    assert all(batch_checks.epoch(trace, call.t_call) - 0.01 <= e["ts"] <= batch_checks.epoch(trace, call.t_result) + 0.01
+               for e in trace.events)
+
+
+@pytest.mark.parametrize("admitted, ok", [((0, 1), True), ((0, 1, 2), False)], ids=["within", "over"])
+def test_the_window_is_graded_on_what_the_server_admitted(play, admitted, ok):
+    got = play([completion(calls=[BATCH]), completion("Done.")],
+               {"run_batch": [{"phase": "done", "batch_id": "bat-1", "sizing": {"slots": 2}}]},
+               {"run_batch": _admitted(*admitted, capacity=2)})
+    row = batch_checks.window_within_capacity(got.res.trace, block_cpus=4)
+    assert row.ok is ok and f"peak {len(admitted)} out" in row.detail, row
 
 
 def test_a_call_that_cannot_be_made_is_on_the_trace_and_the_run_goes_on(play):
@@ -512,11 +548,11 @@ def cell(tmp_path, monkeypatch):
     add_scenarios(monkeypatch, tmp_path / "scenarios")
     written = []
 
-    def go(settings, replies, answers, before=_GRADERS) -> tuple[int, dict, list[dict]]:
+    def go(settings, replies, answers, before=_GRADERS, events=None) -> tuple[int, dict, list[dict]]:
         name = f"zz_alcf_{len(written)}"
         written.append(name)
         (tmp_path / "scenarios" / f"{name}.py").write_text(scenario_source(name, settings, before))
-        monkeypatch.setattr(cli_runner, "_UV", str(stub_server(tmp_path / name, answers)))
+        monkeypatch.setattr(cli_runner, "_UV", str(stub_server(tmp_path / name, answers, events)))
         with fake_alcf(replies) as alcf:
             for key, value in alcf.settings().items():
                 monkeypatch.setenv(key, value)
@@ -545,7 +581,8 @@ def test_a_run_with_a_question_a_prose_reply_a_hook_and_an_interjection_regrades
     rc, record, sent = cell(STEERED, [
         completion("Which queue?"), completion(calls=[MENU]), completion(calls=[SPEND]),
         completion("Running it.", calls=[RUN]), completion("Stopped. It ran on node-1.")],
-        {"ensure_endpoint_up": [{"status": "up", "endpoint_id": "e-1"}], "run_shell": [DONE]})
+        {"ensure_endpoint_up": [{"status": "up", "endpoint_id": "e-1"}], "run_shell": [DONE]},
+        events={"run_shell": _admitted(0, capacity=1)})
     out = capsys.readouterr().out
     assert rc == 0 and record["result"] == "OK", out
     assert record["config"]["operator"] == "alcf" and record["config"]["model"] == "org/model"
@@ -564,8 +601,9 @@ def test_a_run_with_a_question_a_prose_reply_a_hook_and_an_interjection_regrades
     assert "[OK  ]" in out and "FLIP" not in out and "verdict change" not in out, out
     a, b = live["trace"], seen["trace"]
     assert [c.name for c in a.calls] == ["AskUserQuestion", "ensure_endpoint_up", "run_shell", "user_interjection"]
-    for name in ("texts", "text_at", "user_said", "user_said_at"):
+    for name in ("texts", "text_at", "user_said", "user_said_at", "events", "t0"):
         assert getattr(a, name) == getattr(b, name), name
+    assert [e["event"] for e in a.events] == ["batch.admit"] and a.t0
     assert a.user_said and [(c.raw_name, c.input, c.result, c.answers, c.phase, c.t_call, c.t_result) for c in a.calls] == [
         (c.raw_name, c.input, c.result, c.answers, c.phase, c.t_call, c.t_result) for c in b.calls]
 

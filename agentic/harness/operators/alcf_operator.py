@@ -6,8 +6,10 @@ it wants in the order it gave them, hand their results back, ask again. Prose wi
 user answers it (user_side.py), or the run ends when there is none.
 
 The record has the shapes of the Agent SDK's messages under the same names, so the trace, the hooks and regrade.py read
-it as they read the Claude operator's. A call that cannot be made (no such tool, arguments that are not JSON) is on the
-record with its error, the model is told, and the run goes on. Every turn ends in a ResultMessage that says how it ended.
+it as they read the Claude operator's. The server's journal adds what no answer shows, its event rows (the batches'
+admissions and settlements): they close the record, and are the trace's `events`. A call that cannot be made (no such
+tool, arguments that are not JSON) is on the record with its error, the model is told, and the run goes on. Every turn
+ends in a ResultMessage that says how it ended.
 """
 from __future__ import annotations
 
@@ -38,13 +40,20 @@ from agentic.harness.operators.alcf_inference import (
     endpoint_from_env,
     in_thread,
 )
-from agentic.harness.operators.cli_runner import TURN_TIMEOUT_S, _server_cmd, _server_env_names
+from agentic.harness.operators.cli_runner import (
+    TURN_TIMEOUT_S,
+    _journal_rows,
+    _server_cmd,
+    _server_env_names,
+    record_dir,
+)
 from agentic.harness.operators.human_sim import HumanSim
 from agentic.harness.operators.prompt import system_prompt
 from agentic.harness.operators.result import RunResult
 from agentic.harness.operators.script_runner import HostedSession, _read_timeout, stdio_session
-from agentic.harness.operators.trace_adapter import build_trace
+from agentic.harness.operators.trace_adapter import build_trace, split_journal
 from agentic.harness.operators.user_side import NOT_AVAILABLE, UserSide, show_calls
+from agentic.harness.world import real_facility
 from agentic.harness.world.midrun_hooks import HookRunner
 
 OPERATOR = "alcf"
@@ -200,7 +209,7 @@ class _Conversation:
         self.session_id = str(uuid.uuid4())
         self._server: Any = None
         self._tools: list[dict[str, Any]] = [ASK_TOOL] if user.human is not None else []
-        self._started = time.monotonic()
+        self._started, self.started_at = time.monotonic(), time.time()   # the stamps' zero, and its epoch
         self._esc = False                              # the user pressed Esc in this turn
         self._step_task: asyncio.Task[Any] | None = None   # what an Esc cancels
         self._new_turn()
@@ -403,6 +412,9 @@ async def run_scenario(prompt: str, *, repo_root: Path, model: str = "", effort:
     env = {**os.environ, **overrides}
     if ablate_skill:
         env["HPC_BRIDGE_OMIT_INSTRUCTIONS"] = "1"
+    # no jail: not the maintainer's home (script_runner)
+    journal = record_dir(OPERATOR, Path.home() if real_facility.RUN is None else real_facility.RUN.scratch) / "journal.jsonl"
+    env["HPC_BRIDGE_JOURNAL"] = str(journal)
     server_env = {k: env[k] for k in _server_env_names(env, overrides)}
     cmd = _server_cmd(str(repo_root), OPERATOR, server_cmd)
 
@@ -413,7 +425,8 @@ async def run_scenario(prompt: str, *, repo_root: Path, model: str = "", effort:
     system = system_prompt(repo_root, human is not None, include_skill=not ablate_skill, between_turns=user_between_turns,
                            reach=overrides.get("HPC_BRIDGE_REACH") == "1")
     talk = _Conversation(endpoint, system, user, max_turns)
-    init: dict[str, Any] = {"session_id": talk.session_id, "model": endpoint.model, "tools": []}
+    init: dict[str, Any] = {"session_id": talk.session_id, "model": endpoint.model, "tools": [],
+                            "started_at": talk.started_at}
     await talk.take(SystemMessage("init", init))
     print(f"  → {OPERATOR}: {endpoint.model}, with hpc-bridge's tools only", flush=True)
 
@@ -442,7 +455,11 @@ async def run_scenario(prompt: str, *, repo_root: Path, model: str = "", effort:
             print(f"  ⚠ closing the hpc-bridge server: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
     if final.is_error:
         print(f"  ⚠ the run ended: {final.result}", file=sys.stderr, flush=True)
-    return user.result(build_trace(talk.messages, arrivals=talk.arrivals), final, talk.messages, talk.arrivals)
+    trace = build_trace(talk.messages, arrivals=talk.arrivals)
+    trace.events, trace.t0 = split_journal(_journal_rows(journal))[1], talk.started_at
+    # the calls are on the record already; of the journal, only its events (trace_adapter.trace_from_rows reads them back)
+    talk.messages += [{"journal": e} for e in trace.events]
+    return user.result(trace, final, talk.messages, talk.arrivals)
 
 
 async def _converse(talk: _Conversation, prompt: str) -> Any:

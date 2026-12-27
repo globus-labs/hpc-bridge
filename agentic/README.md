@@ -266,6 +266,9 @@ free: the ALCF model plays the user too, unless `HPCB_SIM_BACKEND=claude` asks f
   of one tool result handed back to the model (the bundle keeps all of it). The last message says which one ended the run.
 - The skill is in its prompt, as for Claude; `HPCB_NO_SKILL=1` leaves it out. `HPCB_EFFORT` does nothing here.
 - `messages.jsonl` has the shapes of the Claude operator's, so every grader and `regrade.py` read it the same way.
+- The server keeps its journal here too. Its event rows (what each batch admitted and settled) are in no tool's answer:
+  they reach the trace's `events` and close `messages.jsonl`, as for the CLI and script operators, so
+  `window_within_capacity` reads the same record under each. (Not yet: the Claude operator, and a chain of any operator.)
 
 **The scripted operator (`HPCB_OPERATOR=script`, `harness/operators/script_runner.py`).** No model: the scenario's own
 `async def SCRIPT(ops)` makes the tool calls, so a cell can provoke ONE exact sequence at the moment it matters, which

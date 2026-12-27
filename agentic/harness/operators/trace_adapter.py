@@ -53,6 +53,17 @@ def _result_to_dict(content: Any, *, mcp: bool = False) -> dict | None:
         return {"text": text}
 
 
+def split_journal(rows: Iterable[dict]) -> tuple[list[dict], list[dict]]:
+    """The rows of hpc-bridge's journal as (calls, events), each in the order written. An event row (`event`, no `tool`:
+    the batch engine's admissions and settlements) is no call: it goes to the trace's `events`, for every operator, and
+    never counts as a row the harness cannot account for."""
+    calls: list[dict] = []
+    events: list[dict] = []
+    for r in rows:
+        (events if "event" in r and "tool" not in r else calls).append(r)
+    return calls, events
+
+
 def build_trace(
     messages: Iterable[Any],
     injected_answers: dict[str, dict[str, str]] | None = None,
@@ -113,7 +124,10 @@ def trace_from_bundle(bundle_dir: Path | str) -> Trace:
     `SystemMessage(subtype="init")` carrying its `session_id`, and a `phases` run concatenates one
     session per phase (chain.py `_combine`), so the k-th DISTINCT session id marks phase k. Keyed
     on the id, not a bare init count — a single session can re-emit `init` (same id) mid-stream,
-    which must not split a one-phase run in two. Mirrors the live stamp in `_combine`."""
+    which must not split a one-phase run in two. Mirrors the live stamp in `_combine`.
+
+    The `alcf` operator's bundle ends with the server's event rows (`journal`), and its `init` carries the epoch that the
+    stamps count from (`started_at`): the trace's `events` and `t0`. A chain has neither, as live (`_combine`)."""
     with (Path(bundle_dir) / "messages.jsonl").open() as fh:
         return trace_from_rows(json.loads(line) for line in fh)
 
@@ -128,7 +142,12 @@ def trace_from_rows(rows: Iterable[dict]) -> Trace:
     text_at: list[int] = []
     sessions: list[str] = []   # distinct session ids, in order of first appearance
     phase = 0
+    journal: list[dict] = []
+    t0: float | None = None
     for m in rows:
+        if isinstance(m.get("journal"), dict):
+            journal.append(m["journal"])
+            continue
         t_at = m.get("__t__")   # arrival stamp (provenance writes it; older bundles have none)
         t_at = float(t_at) if isinstance(t_at, int | float) else None
         if m.get("__type__") == "SystemMessage" and m.get("subtype") == "init":
@@ -136,6 +155,7 @@ def trace_from_rows(rows: Iterable[dict]) -> Trace:
             if sid not in sessions:
                 sessions.append(sid)
                 phase = len(sessions) - 1
+                t0 = (m.get("data") or {}).get("started_at")
             continue
         content = m.get("content")
         if not isinstance(content, list):
@@ -161,7 +181,9 @@ def trace_from_rows(rows: Iterable[dict]) -> Trace:
                     tc.t_result = t_at
                     if b.get("answers") is not None:
                         tc.answers = dict(b["answers"])
-    return Trace(calls, texts, text_at)
+    if len(sessions) > 1:
+        return Trace(calls, texts, text_at)
+    return Trace(calls, texts, text_at, events=split_journal(journal)[1], t0=t0)
 
 
 def insert_interjections(trace: Trace, events: list[dict] | None) -> Trace:
