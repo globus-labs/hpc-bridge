@@ -197,6 +197,9 @@ SERVICE_PROTOCOLS = ("tcp", "http", "grpc")
 SERVICE_KEYS = frozenset({"name", "port", "protocol", "ready", "meta"})   # all a command may say of one
 SERVICES_AGAIN_S = 30.0    # a file that was no use is read again this often, though it has not changed
 SERVICE_META_S = 30.0      # when nothing but the numbers in `meta` changed, they are said at most this often
+SERVICES_REPEAT_S = 300.0  # a list once said is said again this often, unchanged: a message can be lost after it went
+SERVICES_BURST = 5         # this many changes are said at once…
+SERVICES_PACE_S = 30.0     # …and then one for each of these: the mailbox carries the job's `exit` too
 SERVICES_FIELDS = ("fabric_host", "services", "unread")   # what a `services` event says, beside whose it is
 LISTENING = ("/proc/net/tcp", "/proc/net/tcp6")   # the kernel's sockets, the listening ones first
 # ---- the address other nodes reach this node by (`fabric_host`), which its commands are told as HPCB_FABRIC_HOST ----
@@ -1283,9 +1286,9 @@ class Steward:
     process `batch` (with its `batch_start`, so a later process given that pid is not taken for it), watched rather
     than its parent; `exclude` is its keeper (job.sh's background subshell, whose tree holds the node's process), never
     a checkpoint's target; a SIGTERM to its job reaches it through the marker job.sh's trap writes (`steward.term`);
-    and what it has said (its agent id, its last `seq`, whether `started` went, the exit-code file found at its start)
-    is kept beside job.sh (`steward.state`), so the node process that takes it over when the one serving it ends goes
-    on as the same agent, its `seq` never reused."""
+    and what it has said (its agent id, its last `seq`, whether `started` went, whether it named services, the
+    exit-code file found at its start) is kept beside job.sh (`steward.state`), so the node process that takes it over
+    when the one serving it ends goes on as the same agent, its `seq` never reused."""
 
     def __init__(self, *, mailbox: str, record: str, dir: str, walltime_s: float,  # noqa: A002
                  payload: bool = False, t0: float | None = None, hb_s: float = HB_S,
@@ -1326,6 +1329,7 @@ class Steward:
         self.by_end = False           # its own end() ran its job's cancel: the SIGTERM that follows is its own
         self.cancel: str | None = None   # what end() did: pending | sent | failed | skipped (its payload exited first)
         self.started_sent = False     # its `started` reached the exchange (an agent run again after a 403 sends none)
+        self.said_services = False    # it has said, or tried to say, services: their end is then to be said too
         self.finished = False         # its terminal event went (or could not): nothing more to say
         self.telemetry_s: float | None = None   # its samples' period (counterpart.json's: `telemetry_period`), or none
         suffix = f".{self.task}" if self.task else ""
@@ -1359,8 +1363,8 @@ class Steward:
     # ---- what the node's shared process keeps of it, beside job.sh (a later process goes on as the same agent) -----
     def _take_state(self) -> None:
         """What an earlier node process said as this agent, this run of the job (job.sh removes the file at its start):
-        its agent id, its last `seq`, whether `started` went, and the exit-code file found when it first started. None
-        there: this is its first start."""
+        its agent id, its last `seq`, whether `started` went, whether it named services, and the exit-code file found
+        when it first started. None there: this is its first start."""
         try:
             with open(self.state_path) as fh:
                 s = json.load(fh)
@@ -1371,6 +1375,7 @@ class Steward:
         self.id = s["agent"]
         self.seq = int(s.get("seq") or 0) if isinstance(s.get("seq"), int) else 0
         self.started_sent = bool(s.get("started"))
+        self.said_services = bool(s.get("services"))
         before = s.get("exit_before")
         self._exit_before = (int(before[0]), int(before[1]), int(before[2])) if isinstance(before, list) and len(
             before) == 3 else None
@@ -1379,7 +1384,7 @@ class Steward:
         """What it has said, written whole beside job.sh (the shared process only)."""
         if not self.shared or not self.id:
             return
-        body = {"agent": self.id, "seq": self.seq, "started": self.started_sent,
+        body = {"agent": self.id, "seq": self.seq, "started": self.started_sent, "services": self.said_services,
                 "exit_before": list(self._exit_before) if self._exit_before else None}
         try:
             with open(self.state_path + ".new", "w") as fh:
@@ -1479,6 +1484,7 @@ class Steward:
         with self._lock:
             if self.exited or self.reason is not None or not self.seq:
                 return None
+            self.said_services = True   # (`_event` keeps it, with the seq, before this is sent)
             return self._event("services", **{k: v for k, v in body.items() if k in SERVICES_FIELDS})
 
     def exit_event(self) -> dict[str, Any]:
@@ -3142,6 +3148,11 @@ class Seen(NamedTuple):
     read_at: float
 
 
+# what an agent that said services before this process ran it starts from, until its first look: were there no file now,
+# it is one that is gone, not one that never was (known by identity: a look that finds none is another)
+SAID_BEFORE = Seen(None, [], False, None, 0.0)
+
+
 def see_services(at: tuple[str, str], was: Seen | None) -> Seen | None:
     """One look at the services file `at` (its directory, its name), after `was`, the look before: one `stat`, and a
     read only when the file has changed since; or a while later (SERVICES_AGAIN_S) when it was no use, since a shared
@@ -3182,17 +3193,26 @@ class Advertiser:
     on at once: the look runs as a task of its own, one at a time, its file read on the services' own threads
     (`_SERVICE_INS`), so a shared filesystem that hangs costs the services and nothing else.
 
-    It says the node's whole list, and says it again only when that changed: the file, or what listens on one of its
-    ports. One that did not reach the exchange is said again at the next look, as it is by then, until one did. Numbers
-    alone (`meta`) are said at most every SERVICE_META_S, so a server that writes its queue's length each second is no
-    flood. One per node, not per run of its agent: run again after a refused credential, it knows what it has said."""
+    It says the node's whole list, and says it again when that changed (the file, or what listens on one of its ports)
+    and every SERVICES_REPEAT_S when it did not, an empty one too: a message can be lost after its push went. One that
+    did not reach the exchange is said again at the next look, as it is by then, until one did. It may have arrived all
+    the same (its answer lost), so what was said before it no longer counts as what hpc-bridge holds.
 
-    def __init__(self, node: Served, ins: DropIns | None = None,
-                 clock: Callable[[], float] = time.monotonic) -> None:
+    The mailbox carries its job's `exit` too, so nothing a command writes floods it: numbers alone (`meta`) are said at
+    most every SERVICE_META_S, and after SERVICES_BURST quick changes one push goes for each SERVICES_PACE_S, with the
+    list as it is by then.
+
+    One per node, not per run of its agent: run again after a refused credential, it knows what it has said. `said`: the
+    same agent said services before, in another process (`Steward.said_services`)."""
+
+    def __init__(self, node: Served, ins: DropIns | None = None, clock: Callable[[], float] = time.monotonic,
+                 said: bool = False) -> None:
         self._node, self._ins, self._clock = node, ins or _SERVICE_INS, clock
-        self._seen: Seen | None = None            # the last look that could be made; None: never a file
-        self._said: dict[str, Any] | None = None  # what the last push that went said…
+        self._seen: Seen | None = SAID_BEFORE if said else None   # the last look that could be made; None: never a file
+        self._said: dict[str, Any] | None = None  # what hpc-bridge was last told, as far as known; None: not known…
         self._said_at = 0.0                       # …and when
+        self._pushes = float(SERVICES_BURST)      # the pushes it may make now…
+        self._pushes_at = clock()                 # …as counted then (`_paced`)
         self._task: asyncio.Task[None] | None = None
 
     def turn(self, send: Callable[[dict[str, Any]], Awaitable[bool]]) -> None:
@@ -3211,10 +3231,12 @@ class Advertiser:
     async def _look(self, send: Callable[[dict[str, Any]], Awaitable[bool]]) -> None:
         try:
             body = await self._body()
-            if body is None or not self._news(body):
+            if body is None or not self._news(body) or not self._paced():
                 return
+            self._said = None   # not known while it is under way, nor after one that seemed to fail or was cut
             if await send(body):
                 self._said, self._said_at = body, self._clock()
+                self._pushes -= 1.0
         except Exception as exc:  # noqa: BLE001 - looked at again at the next turn: never its agent's end
             log.warning("its services: %s", why(exc))
 
@@ -3228,7 +3250,7 @@ class Advertiser:
             self._seen = seen
         else:
             seen = was
-        if seen is None:
+        if seen is None or seen is SAID_BEFORE:   # (that one: no look could be made yet)
             return None
         nic = self._node.interface   # looked up only now that there is something to say, and once in a process
         fabric = _FABRIC[nic] if nic in _FABRIC else await asyncio.to_thread(this_fabric, nic)
@@ -3239,15 +3261,25 @@ class Advertiser:
         return {"fabric_host": fabric, "services": services, **({"unread": True} if seen.unread else {})}
 
     def _news(self, body: dict[str, Any]) -> bool:
-        """`body` is to be said: not what the last one that went said, nor (for a while) that with other numbers."""
+        """`body` is to be said: not what the last one that went said, nor that with other numbers, unless that was a
+        while ago."""
         def plain(b: dict[str, Any]) -> dict[str, Any]:
             return {**b, "services": [{k: v for k, v in s.items() if k != "meta"} for s in b["services"]]}
 
         if self._said is None:
             return True
+        ago = self._clock() - self._said_at
         if body == self._said:
-            return False
-        return plain(body) != plain(self._said) or self._clock() - self._said_at >= SERVICE_META_S
+            return ago >= SERVICES_REPEAT_S
+        return plain(body) != plain(self._said) or ago >= SERVICE_META_S
+
+    def _paced(self) -> bool:
+        """It may push now: SERVICES_BURST at once, each regained SERVICES_PACE_S after it. One that failed is not
+        counted."""
+        now = self._clock()
+        self._pushes = min(float(SERVICES_BURST), self._pushes + (now - self._pushes_at) / SERVICES_PACE_S)
+        self._pushes_at = now
+        return self._pushes >= 1.0
 
 
 # ================================================================================================================
@@ -4195,7 +4227,7 @@ def steward_agent(st: Steward, watch: CredentialWatch, slot: Slot) -> Any:   # p
     shared process runs many."""
     from academy.agent import Agent, action, loop
 
-    services = Advertiser(st)
+    services = Advertiser(st, said=st.said_services)
 
     class JobSteward(Agent):
         def __init__(self) -> None:

@@ -577,14 +577,138 @@ async def test_what_could_not_be_used_is_said_without_its_text(tmp_path, ports):
 async def test_a_push_that_failed_is_made_again_at_the_next_look_until_one_went(tmp_path, ports):
     at, said = _file(tmp_path, ONE), Said(down=True)
     ad = cp.Advertiser(FakeNode(at), cp.DropIns())
-    for _ in range(3):
+    tries = cp.SERVICES_BURST + 2                                  # one that did not go counts for nothing
+    for _ in range(tries):
         await _look(ad, said)
-    assert said.lists() == [["model"]] * 3
+    assert said.lists() == [["model"]] * tries
     os.unlink(os.path.join(*at))                                   # …with what is true by then
     said.down = False
     await _look(ad, said)
     await _look(ad, said)
-    assert said.lists() == [["model"]] * 3 + [[]]
+    assert said.lists() == [["model"]] * tries + [[]]
+
+
+@pytest.mark.parametrize("how", ["its answer never came", "its agent's run ended"])
+async def test_a_push_not_known_to_have_failed_leaves_nothing_said_for_certain(tmp_path, ports, how):
+    """It may have arrived. So a node whose services are as they were before it says them again: hpc-bridge may hold
+    the ones between."""
+    at, said, going = _file(tmp_path, ONE), Said(), asyncio.Event()
+    ad = cp.Advertiser(FakeNode(at), cp.DropIns())
+
+    async def held(body: dict[str, Any]) -> bool:
+        await said(body)                                           # it reached the mailbox…
+        going.set()
+        await asyncio.sleep(3600)
+        return True
+
+    await _look(ad, said)
+    _write(at, [])
+    if how == "its answer never came":
+        said.down = True
+        await _look(ad, said)
+        said.down = False
+    else:
+        ad.turn(held)
+        await asyncio.wait_for(going.wait(), 30.0)
+        ad.stop()
+    _write(at, json.loads(ONE))
+    for _ in range(3):
+        await _look(ad, said)
+    assert said.lists() == [["model"], [], ["model"]]
+
+
+async def test_a_list_once_said_is_said_again_every_few_minutes_an_empty_one_too(tmp_path, ports):
+    """A message can be lost after its push went (hpc-bridge's read of the mailbox, cut), so none is said only once."""
+    clock = [1000.0]
+    at, said = _file(tmp_path), Said()
+    ad = cp.Advertiser(FakeNode(at), cp.DropIns(), clock=lambda: clock[0])
+
+    async def later(s: float) -> None:
+        clock[0] += s
+        await _look(ad, said)
+        await _look(ad, said)
+
+    await later(10 * cp.SERVICES_REPEAT_S)
+    assert said.bodies == []                                       # never a file: never a word
+    _write(at, json.loads(ONE))
+    await later(1)
+    await later(cp.SERVICES_REPEAT_S - 1)
+    assert said.lists() == [["model"]]
+    await later(1)
+    assert said.lists() == [["model"]] * 2 and said.bodies[0] == said.bodies[1]
+    os.unlink(os.path.join(*at))
+    await later(1)
+    await later(cp.SERVICES_REPEAT_S)
+    await later(cp.SERVICES_REPEAT_S)
+    assert said.lists() == [["model"]] * 2 + [[]] * 3
+
+
+async def test_a_service_that_changes_all_the_time_is_told_of_at_a_bounded_pace_and_as_it_is_in_the_end(tmp_path, ports):
+    """A server that flips `ready` at every look: the mailbox also carries its job's `exit`."""
+    clock = [1000.0]
+    at, said = _file(tmp_path), Said()
+    ad = cp.Advertiser(FakeNode(at), cp.DropIns(), clock=lambda: clock[0])
+
+    async def flip(ready: bool) -> None:
+        _write(at, [{"name": "model", "port": 8000, "ready": ready}])
+        await _look(ad, said)
+        clock[0] += 2.0
+
+    for i in range(cp.SERVICES_BURST):
+        await flip(bool(i % 2))
+    assert len(said.bodies) == cp.SERVICES_BURST                   # a few changes go at once
+    for i in range(60):                                            # …then one for each SERVICES_PACE_S: 2 minutes here
+        await flip(bool(i % 2))
+    assert cp.SERVICES_BURST + 3 <= len(said.bodies) <= cp.SERVICES_BURST + 5
+    for ready in (False, True):                                    # the last state is told, whichever it is
+        await flip(ready)
+        clock[0] += cp.SERVICES_PACE_S
+        await _look(ad, said)
+        assert said.bodies[-1]["services"][0]["ready"] is ready
+    clock[0] += cp.SERVICES_BURST * cp.SERVICES_PACE_S             # quiet a while: a few go at once again
+    n = len(said.bodies)
+    for i in range(cp.SERVICES_BURST):
+        await flip(bool(i % 2))
+    assert len(said.bodies) == n + cp.SERVICES_BURST
+
+
+async def test_a_node_s_next_process_says_that_the_services_of_the_one_before_are_gone(tmp_path, ports):
+    """The same agent under a new process (a shared steward's hand-over): a file that went in between is one that is
+    gone, not one that never was."""
+    at, said = _file(tmp_path), Said()
+    ad = cp.Advertiser(FakeNode(at), cp.DropIns(), said=True)
+    for _ in range(3):
+        await _look(ad, said)
+    assert said.lists() == [[]]
+    said = Said()
+    _write(at, json.loads(ONE))                                    # one still there is said, and only that
+    ad = cp.Advertiser(FakeNode(at), cp.DropIns(), said=True)
+    for _ in range(3):
+        await _look(ad, said)
+    assert said.lists() == [["model"]]
+
+
+@pytest.mark.parametrize("fault", ["a filesystem that fails", "a read that takes too long"])
+async def test_a_next_process_that_cannot_look_does_not_say_they_are_gone(tmp_path, ports, monkeypatch, fault):
+    at, said, hold = _file(tmp_path, ONE), Said(), threading.Event()
+    ins = cp.DropIns()
+    ad = cp.Advertiser(FakeNode(at), ins, said=True)
+    with monkeypatch.context() as m:
+        if fault == "a filesystem that fails":
+            m.setattr(cp.os, "lstat", lambda *a, **k: (_ for _ in ()).throw(OSError(errno.ESTALE, "stale")))
+        else:
+            m.setattr(cp, "DROP_IN_S", 0.3)
+            m.setattr(cp, "see_services", lambda at, was: hold.wait() and None)
+        try:
+            for _ in range(2):
+                await _look(ad, said)
+        finally:
+            hold.set()
+    assert said.bodies == []
+    _no_drop_in_threads()
+    ins.clock = lambda: time.monotonic() + cp.DROP_IN_BACKOFF_S + 1
+    await _look(ad, said)
+    assert said.lists() == [["model"]]
 
 
 async def test_numbers_a_service_says_of_itself_are_told_at_a_slower_pace(tmp_path, ports):
@@ -816,6 +940,24 @@ def test_a_steward_says_no_service_after_its_last_word(tmp_path, end):
         assert st.claim_ending("TERM", time.time()) is not None
     seq = st.seq
     assert st.services_event(BODY) is None and st.seq == seq
+
+
+def test_a_shared_steward_s_next_process_knows_whether_it_has_said_services(tmp_path):
+    """Kept before they are sent, as its `seq` is: a process killed in between may have said them."""
+    first = _steward(tmp_path, batch=os.getpid())
+    assert first.said_services is False
+    first.started()
+    assert first.services_event(BODY) is not None
+    second = _steward(tmp_path, batch=os.getpid())
+    assert second.said_services is True and second.seq == first.seq
+
+
+def test_one_that_said_none_says_so_too(tmp_path):
+    first = _steward(tmp_path, batch=os.getpid())
+    assert first.services_event(BODY) is None                      # before its first word: not said
+    first.started()
+    first.heartbeat()
+    assert _steward(tmp_path, batch=os.getpid()).said_services is False
 
 
 def test_a_node_sampler_s_services_event_names_its_steward(tmp_path):

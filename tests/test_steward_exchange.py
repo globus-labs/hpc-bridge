@@ -732,7 +732,8 @@ async def test_one_node_process_serves_every_jobs_steward_each_its_own_agent_and
     cancels only its own job or task. A task's exit is reported (`exit` rc 4) and its job.sh goes on at once (the
     `steward.done` marker). Then the carrying task's job ends (its process group killed, as the scheduler kills what a
     job left): the other task's keeper starts the node's next process, which takes the agents over as the SAME agents,
-    their seq going on."""
+    their seq going on. A service that task had named, and which went before the next process looked, is said to be
+    gone: the one that said it can no longer."""
     from hpc_bridge import counterpart
     from hpc_bridge.exchange import AcademyExchange
 
@@ -790,8 +791,14 @@ async def test_one_node_process_serves_every_jobs_steward_each_its_own_agent_and
         await _until(lambda: (tmp_path / "scancel.args").exists(), s=10, what="end() never ran its cancel")
         await asyncio.sleep(0.5)
         assert (tmp_path / "scancel.args").read_text() == "6000_2\n"             # its own task, nothing else
+        (db / "services").mkdir()
+        named = db / "services" / counterpart.metrics_name(os.uname().nodename, "2")
+        named.with_name("next").write_text('[{"name": "model", "port": 8000}]')
+        os.replace(named.with_name("next"), named)
+        await _gather(ex, reader, arr, got, lambda g: _named(g) == [["model"]], what="task 2's service never came")
         # the carrying task's job ends: the scheduler kills what it left (its process group: keeper, node process)
         os.killpg(a.pid, 9)
+        named.unlink()
         a.wait(timeout=10)
         await _until(lambda: (spool / "host.pid").exists() and int((spool / "host.pid").read_text().split()[0]) != host
                      and counterpart.pid_alive(int((spool / "host.pid").read_text().split()[0])), s=60,
@@ -806,6 +813,8 @@ async def test_one_node_process_serves_every_jobs_steward_each_its_own_agent_and
         await _gather(ex, reader, arr, after,
                       lambda g: any(e["agent"] == agents[".2"] and e["seq"] > kept["seq"] for e in g), s=60,
                       what="task 2's steward never went on under the next process")
+        await _gather(ex, reader, arr, after, lambda g: _named(g)[-1:] == [[]],
+                      what="its service was never said to be gone")
         # the same agent, never started again: a `started` read now is the copy of the one read before (its seq, which
         # hpc-bridge drops), never a new one
         first_start = {e["seq"] for e in got if e["agent"] == agents[".2"] and e["kind"] == "started"}
