@@ -1125,7 +1125,9 @@ async def status_tool(ctx: Context, id: str | None = None, detail: str = "summar
     kind="campaign" with `campaign` (its state, window, chunk, blocks seen, rows by state) and its `envelope`; phase
     open | needs_confirmation (paused: `reason`) | draining (aborting) | closed. A `swm-…` id (open_swarm) answers
     kind="swarm" with `swarm`: its job, each node's state and busy, held and free node-hours (a worker sees its own
-    node only)."""
+    node only). detail="services" answers kind="services" with `services`: the ports that programs on your nodes say
+    another job can use (`host`, `port`, `ready`), those up now; with an id, that one's, the ended ones too (`ended`)
+    unless `active_only`."""
     return await _heartbeat(ctx, _call(ctx).status(id, detail, offset, limit, wait_s, facility, active_only), "status")
 
 

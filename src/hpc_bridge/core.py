@@ -39,6 +39,7 @@ from . import (
     login_gate,
     sched_channel,
     sched_jobs,
+    services,
     stewards,
     stopping,
     swarm,
@@ -324,6 +325,9 @@ async def _run_batch(
 async def _status(app: AppCtx, id: str | None = None, detail: str = "summary", offset: int = 0,  # noqa: A002
                   limit: int = 50, wait_s: float = 0.0, facility: str | None = None,
                   active_only: bool = False, *, agent: Agent = IMPLICIT) -> BatchStatus:
+    if detail == "services":   # what programs on the nodes advertise: of one id, or of all this session holds
+        return await services.answer(app, agent, id, facility=facility, active_only=active_only, offset=offset,
+                                     limit=limit)
     if id is None or id == "":   # no id: the ledger's listing — a read, which starts nothing
         # …and, the login node up on an endpoint hpc-bridge stood up over SSH, what of hpc-bridge's runs there (one
         # read on the free login shape, reused for a minute; never brought up for it)
@@ -339,9 +343,9 @@ async def _status(app: AppCtx, id: str | None = None, detail: str = "summary", o
     ended = (await waits.for_status(app, agent, id, wait_s, home=_home_of)
              if detail in work_queue.DETAILS or not str(id).startswith("batch-") else waits.Ended())
     if isinstance(id, str) and id.startswith("swm-"):   # swarm phase 3: its job and its nodes
-        out = await swarm_nodes.status(app, agent, id)
+        out = services.attach(app, agent, id, await swarm_nodes.status(app, agent, id))
     elif isinstance(id, str) and id.startswith(("job-", "env-")):   # batch phase 2a: Jobs mode and the envelope
-        out = await sched_jobs.status(app, id)
+        out = services.attach(app, agent, id, await sched_jobs.status(app, id))
     elif isinstance(id, str) and id.startswith("camp-"):   # batch phase 3a: a campaign
         out = await work_queue.status_campaign(app, id, ended.busy)
     else:
@@ -734,9 +738,9 @@ class ToolCall:
     async def status(self, id: str | None = None, detail: str = "summary", offset: int = 0,  # noqa: A002
                      limit: int = 50, wait_s: float = 0.0, facility: str | None = None,
                      active_only: bool = False) -> BatchStatus:
-        try:
-            return await _status(self._on(id), id, detail, offset, limit, wait_s, facility, active_only,
-                                 agent=self.agent)
+        try:   # (detail="services": the id does not choose the facility, as in node_telemetry)
+            return await _status(self._on() if detail == "services" else self._on(id), id, detail, offset, limit,
+                                 wait_s, facility, active_only, agent=self.agent)
         except Exception as exc:  # noqa: BLE001
             reason, notice = _failure("status", exc)
             return BatchStatus(batch_id=id, phase="refused", reason=reason, notice=notice)

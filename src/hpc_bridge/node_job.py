@@ -38,6 +38,7 @@ from . import (
     row_engine,
     sched_channel,
     sched_jobs,
+    services,
     session_shell,
     stewards,
     telemetry,
@@ -301,8 +302,8 @@ async def hear(app: AppCtx, mailbox: str, *, job_id: str, keep: Callable[[Starte
     """The events waiting in the job's mailbox: each of its nodes' `started` goes to `keep`. A read takes an event off
     the exchange, so each is handed over the moment it is read, and `keep` must have it in the ledger when it returns.
     What `keep` raises comes out as it is, and that event is not on the exchange any more: `look` finds the same. Its
-    nodes' samples are kept here, however the read ended (telemetry on, else none): as those of the job named `job_id`,
-    whichever row counts it.
+    nodes' samples are kept here, however the read ended (telemetry on, else none), and what they advertise at once
+    (telemetry on or not): as those of the job named `job_id`, whichever row counts it.
 
     NoAnswer or MailboxGone where the read itself failed. An empty mailbox is no failure: nothing is kept."""
     broke: list[Exception] = []
@@ -313,8 +314,11 @@ async def hear(app: AppCtx, mailbox: str, *, job_id: str, keep: Callable[[Starte
             if ev.get("kind") == "started":
                 if ev.get("job") == job_id and (got := _started(ev)) is not None:
                     keep(got)
-            elif ev.get("record") == job_id and (sample := telemetry.sample_of(app, ev)) is not None:
-                samples.append((sample, sched_channel._now()))
+            elif ev.get("record") == job_id:
+                if (sample := telemetry.sample_of(app, ev)) is not None:
+                    samples.append((sample, sched_channel._now()))
+                else:
+                    services.take(ledger_of(app), "job", job_id, ev, sched_channel._now())
         except Exception as exc:
             broke.append(exc)
             raise

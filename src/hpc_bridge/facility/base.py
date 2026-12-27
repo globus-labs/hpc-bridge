@@ -537,6 +537,8 @@ class SshGateway(Protocol):
     @property
     def ride_master_on_node(self) -> Callable[[], Awaitable[None]] | None: ...
     @property
+    def open_master(self) -> Callable[..., Awaitable[tuple[Any, str] | None]] | None: ...
+    @property
     def over_open_master(self) -> Callable[..., Awaitable[tuple[str, int, str, str] | None]] | None: ...
     @property
     def find_online_endpoint(self) -> Callable[[str], Awaitable[str | None]] | None: ...
@@ -671,6 +673,10 @@ class _SshView:
     @property
     def ride_master_on_node(self) -> Callable[[], Awaitable[None]] | None:
         return cast("Callable[[], Awaitable[None]] | None", _callable(self._get("ride_master_on_node")))
+
+    @property
+    def open_master(self) -> Callable[..., Awaitable[tuple[Any, str] | None]] | None:
+        return cast("Callable[..., Awaitable[tuple[Any, str] | None]] | None", _callable(self._get("open_master")))
 
     @property
     def over_open_master(self) -> Callable[..., Awaitable[tuple[str, int, str, str] | None]] | None:
