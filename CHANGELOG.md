@@ -52,7 +52,9 @@ installed plugin only when that version changes); git tags mark releases.
   records, how many there are or what they cost. `cancel` gives back a node of its own (`cancel("hnd-…")`) and refuses every
   other id; before, a worker could cancel any job, batch, campaign or budget whose id it had. This holds for every agent but
   the coordinator while the swarm is open, so one that began a job before the swarm asks the coordinator to cancel it, or
-  waits until the swarm has ended.
+  waits until the swarm has ended. No status of a worker's says what the session has cost.
+- **An agent that held a node of a swarm stays its worker until the swarm has closed**, not only until it begins to close: the
+  swarm's job can take minutes to end. Until then the agent starts no spend, and ends, reads and waits for nothing but its own.
 
 ### Running commands
 

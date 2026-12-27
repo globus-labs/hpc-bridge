@@ -162,7 +162,8 @@ def listing(app: AppCtx, *, offset: int = 0, limit: int = 50, facility: str | No
             + (f"{offset + 1}–{offset + len(page)}" if page else "none") + "."
             + (f" More with status(offset={nxt})." if nxt is not None else ""))
     if swarms is not None:
-        text = (f"While a swarm is open, a worker is shown its own swarm and nothing else: {len(rows)} record(s) here"
+        text = ("Until its swarm has closed, a worker is shown its own swarm and nothing else: "
+                f"{len(rows)} record(s) here"
                 + (f" on {facility}" if facility else "") + ". Ask its coordinator about the rest.")
     if stale:
         text += (" Active but stale (nothing was changed by listing them): "

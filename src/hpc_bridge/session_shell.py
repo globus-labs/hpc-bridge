@@ -364,21 +364,23 @@ _ENV_GONE = r"""  for __hb_n in $__hb_PN; do
 # GNU's `tee` where there are two (Ubuntu from 25.10: `tee` is uutils' there, which can crash as it starts, the command
 # then dead of SIGPIPE or its output lost: row_wrapper.sh). `exec`: one process, whose pid `$!` is (`__hb_tp`).
 _RESULT_OPEN = "{ __hb_tp=$!; "
-_RESULT_TEE = ("; } > >(__hb_tee=tee; command -v gnutee >/dev/null 2>&1 && __hb_tee=gnutee; "
-               'exec "$__hb_tee" >(tail -c 4096 > @@SD@@/results/@@KEY@@/tail 2>/dev/null))')
+_RESULT_TEE = ("; } > >(__hb_tee=tee; __hb_tail=tail; command -v gnutee >/dev/null 2>&1 && __hb_tee=gnutee; "
+               "command -v gnutail >/dev/null 2>&1 && __hb_tail=gnutail; "
+               'exec "$__hb_tee" >("$__hb_tail" -c 4096 > @@SD@@/results/@@KEY@@/tail 2>/dev/null))')
 # The `tee` runs beside the shell, and whoever waits for the shell reads its stdout as soon as it has gone
 # (ShellFunction, a node's program: a file): so the shell ends once the `tee` has passed everything on. Until 2026-12-27
 # it did not wait, and about 3 in 100 of the commands that call `exit` themselves, or end under `set -e`, had no output
 # (the red test_a_command_s_own_trap_stands[exits] on main). A program left running that holds the command's stdout
 # keeps the `tee` too: at most TEE_WAIT_S. (The EXIT trap closes the shell's own stdout first: from 5.2 on, bash still
 # has the pipe there when a function called `exit`.) By `kill -0`, as bash before 4.4 cannot `wait` for it; its trace is
-# nobody's.
+# nobody's. The command may have emptied PATH or unset it, `set -u` on: the system's own `sleep`, never one from the
+# directory it is in.
 TEE_WAIT_S = 2
 _RESULT_READ = ("__hb_read() {\n"
                 "  __hb_i=0\n"
                 f"  while [ -n \"${{__hb_tp:-}}\" ] && [ \"$__hb_i\" -lt {TEE_WAIT_S * 50} ] "
                 "&& builtin kill -0 \"$__hb_tp\"; do\n"
-                "    PATH=$PATH:/usr/bin:/bin command sleep 0.02; __hb_i=$((__hb_i+1))\n"
+                "    PATH=\"/usr/bin:/bin${PATH:+:$PATH}\" command sleep 0.02; __hb_i=$((__hb_i+1))\n"
                 "  done\n"
                 "  __hb_tp=\n"
                 "}\n")

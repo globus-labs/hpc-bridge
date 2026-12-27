@@ -52,7 +52,7 @@ from hpc_bridge.agents import Agent
 from hpc_bridge.commands import LoginWorker
 from hpc_bridge.context import AppCtx
 from hpc_bridge.core import Core
-from hpc_bridge.ledger import Ledger, Owner
+from hpc_bridge.ledger import Ledger, LedgerError, Owner
 from hpc_bridge.models import CancelResult, WaitResult
 from hpc_bridge.warmth import _shape_runtime
 from tests.support.facility_pool import POOL, _opened, _pool_runners, _rows, world
@@ -973,11 +973,13 @@ async def test_a_swarms_worker_ends_the_node_it_holds_and_nothing_else(tmp_path,
 
 
 @needs_bash
-async def test_a_worker_ends_its_own_jobs_again_as_soon_as_it_may_start_one(tmp_path, monkeypatch):
-    """While its swarm closes it may start spend: what it starts then, it can cancel."""
+async def test_who_held_a_node_is_a_worker_until_its_swarm_has_closed(tmp_path, monkeypatch, rests):
+    """While its job is about ending, too, and with its node given back: it may end, start, read and wait for nothing of
+    the session's. The coordinator's own rule ends as the swarm begins to close, and one that held no node has none then."""
     w, sid = await _a_swarm(tmp_path, monkeypatch, agents=2)
     handle = (await _assign(w, sid, "alice")).handle
     await _on(w, W1, handle, "true")
+    assert (await _as(w.app, W1, "cancel", id=handle)).status == "down"
     _env, [job] = _jobs(Core(w.app), w.app.here.key)
     asked = []
 
@@ -986,13 +988,72 @@ async def test_a_worker_ends_its_own_jobs_again_as_soon_as_it_may_start_one(tmp_
         return CancelResult(id=ident, status="down")
 
     monkeypatch.setattr(sched_jobs, "cancel", cancelled)
-    worker = Agent(id=W1, root=W1)
-    assert swarm.spend_refusal(w.app, worker) is not None
-    assert (await _as(w.app, W1, "cancel", id=job)).status == "refused" and asked == []
-    w.sched.knob(cancel_lag=30)                                             # its job is some time about ending
+
+    async def answers(who):
+        """What it is told of the session's job, and of a start of its own: the reasons, None where it may."""
+        end = await _as(w.app, who, "cancel", id=job)
+        wait = await _as(w.app, who, "wait_for", ids=[job], wait_s=0)
+        return ([asked.pop() if asked else end.status, wait.items[0].error, (await _as(w.app, who, "status", id=job)).reason]
+                + [(await _as(w.app, who, tool, id=job, **more)).reason
+                   for tool, more in (("status", {"detail": "services"}), ("node_telemetry", {}))]
+                + [(swarm.spend_refusal(w.app, Agent(id=who, root=COORD)) or (None,))[0],
+                   (swarm.submit_refusal(w.app, Agent(id=who, root=COORD), "qsub") or (None,))[0]])
+
+    kept_out = ["refused", *["unknown_id"] * 4, "swarm_worker", "swarm_worker"]
+    may = [job, None, None, None, None, None, None]
+    assert await answers(W1) == kept_out == await answers(W2)
+    assert (await answers(COORD))[5:] == ["swarm_open", "swarm_open"]
+    w.sched.knob(cancel_lag=1000)                                           # its job is some time about ending
     await _as(w.app, COORD, "cancel", id=sid, mode="abort")
-    assert _ledger().swarm(sid)["state"] == "closing" and swarm.spend_refusal(w.app, worker) is None
-    assert (await _as(w.app, W1, "cancel", id=job)).status == "down" and asked == [job]
+    assert _ledger().swarm(sid)["state"] == "closing"
+    assert await answers(W1) == kept_out
+    assert await answers(COORD) == may == await answers(W2)
+    _reason, why = swarm.spend_refusal(w.app, Agent(id=W1))
+    _reason, hand = swarm.submit_refusal(w.app, Agent(id=W1), "qsub")
+    assert all(sid in said and "closed" in said and "is open" not in said for said in (why, hand)), (why, hand)
+    out = await _as(w.app, W1, "submit_job", command="hostname", confirm_spend=True)
+    assert (out.phase, out.reason) == ("refused", "swarm_worker"), out
+    with monkeypatch.context() as m:                                        # (in a server of its own, the same)
+        m.setattr("hpc_bridge.swarm._held", lambda app: {})
+        assert await answers(W1) == kept_out
+    _ledger()._con.execute("update swarm set state = 'closed' where id = ?", (sid,))
+    assert await answers(W1) == may
+
+
+@needs_bash
+async def test_no_status_tells_a_swarms_worker_what_the_session_has_cost(tmp_path, monkeypatch):
+    """Nor why its spend grows, which can name another facility: of every kind of status, and where the ledger that says
+    who is a worker cannot be read."""
+    w, sid = await _a_swarm(tmp_path, monkeypatch, agents=2)
+    handle = (await _assign(w, sid, "alice")).handle
+    await _on(w, W1, handle, "true")
+    _env, [job] = _jobs(Core(w.app), w.app.here.key)
+    monkeypatch.setattr("hpc_bridge.calls._behind_notes", lambda _app: ["A BLOCK ELSEWHERE BILLS."])
+
+    async def told(who, **args):
+        out = await _as(w.app, who, "status", **args)
+        spend, note = out.session_spend is not None, "A BLOCK ELSEWHERE BILLS." in (out.notice or "")
+        assert spend == note, (who, args, out)
+        return spend
+
+    every = [{"detail": d, **i} for d in ("summary", "services") for i in ({}, {"id": sid}, {"id": job}, {"id": "job-ffffffffffff"})]
+    for args in every:
+        assert (await told(W1, **args), await told(COORD, **args)) == (False, True), args
+
+    async def fails(*_a, **_kw):
+        raise RuntimeError("made to fail")
+
+    with monkeypatch.context() as m:
+        m.setattr("hpc_bridge.core._status", fails)
+        assert (await told(W1), await told(COORD)) == (False, True)
+    for exc in (LedgerError("made to be unreadable"), sqlite3.OperationalError("made to be unreadable")):
+        def unread(*_a, _exc=exc):
+            raise _exc
+
+        with monkeypatch.context() as m:
+            m.setattr(waits, "_own", unread)
+            for args in every:
+                assert not await told(W1, **args) and not await told(COORD, **args), args
 
 
 @pytest.mark.parametrize("tool", ["cancel", "status"])

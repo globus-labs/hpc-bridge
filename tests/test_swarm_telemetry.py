@@ -771,8 +771,8 @@ async def test_a_worker_sees_the_services_of_its_own_swarm_and_none_of_another_h
     assert _names(await _services(w, WORKER1, id=handles["alice"])) == ["infer"]
     native = str(_ledger().job(_job_of(sid))["native_id"])
     for args in ({}, {"id": sid}, {"id": handles["alice"]}, {"facility": w.app.here.key}, {"active_only": True}):
-        out = {k: v for k, v in (await _services(w, WORKER1, **args)).items()
-               if k != "session_spend"}                                       # (a figure by the clock: any digits)
+        out = await _services(w, WORKER1, **args)
+        assert out.get("session_spend") is None, (args, out)
         text = json.dumps(out)
         for theirs in ("elsewhere", "10.20.9.9", "x4001", JOB, "7007", "bob", handles["bob"], _job_of(sid), native):
             assert theirs not in text, (args, theirs)
@@ -792,8 +792,8 @@ async def test_any_other_id_asked_for_its_services_gets_a_worker_one_answer(tmp_
         for more in ({}, {"facility": w.app.here.key}, {"active_only": True}):
             out = await _services(w, WORKER1, id=ident, **more)
             assert (out["phase"], out["reason"]) == ("refused", "unknown_id") and not _names(out), (ident, out)
-            said.add(json.dumps({k: v.replace(ident, "X") if isinstance(v, str) else v for k, v in out.items()
-                                 if k != "session_spend"}))                 # (the session's own, by the clock)
+            assert out.get("session_spend") is None, (ident, out)
+            said.add(json.dumps({k: v.replace(ident, "X") if isinstance(v, str) else v for k, v in out.items()}))
     assert len(said) == 1, said
 
 

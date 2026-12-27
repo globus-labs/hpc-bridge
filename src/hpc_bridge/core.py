@@ -16,6 +16,7 @@ import asyncio
 import contextlib
 import contextvars
 import functools
+import sqlite3
 import sys
 import time
 from collections.abc import Awaitable, Callable
@@ -325,6 +326,22 @@ async def _run_batch(
 async def _status(app: AppCtx, id: str | None = None, detail: str = "summary", offset: int = 0,  # noqa: A002
                   limit: int = 50, wait_s: float = 0.0, facility: str | None = None,
                   active_only: bool = False, *, agent: Agent = IMPLICIT) -> BatchStatus:
+    out = await _status_of(app, id, detail, offset, limit, wait_s, facility, active_only, agent)
+    out._tells_spend = _may_know_the_spend(app, agent)
+    return out
+
+
+def _may_know_the_spend(app: AppCtx, agent: Agent) -> bool:
+    """Whether a status may say what the session has cost, and what still bills: not to a swarm's worker, nor where the
+    ledger, which says who is one, cannot be read."""
+    try:
+        return waits._own(app, agent) is None
+    except (LedgerError, sqlite3.Error):
+        return False
+
+
+async def _status_of(app: AppCtx, id: str | None, detail: str, offset: int, limit: int, wait_s: float,  # noqa: A002
+                     facility: str | None, active_only: bool, agent: Agent) -> BatchStatus:
     if detail == "services":   # what programs on the nodes advertise: of one id, or of all this session holds
         return await services.answer(app, agent, id, facility=facility, active_only=active_only, offset=offset,
                                      limit=limit)
@@ -339,7 +356,6 @@ async def _status(app: AppCtx, id: str | None = None, detail: str = "summary", o
         out = ledger_listing.listing(app, offset=offset, limit=limit, facility=facility, active_only=active_only,
                                      swarms=own.swarms if own is not None else None)
         if own is not None:
-            out._tells_spend = False
             return out
         if facility is not None:
             try:
@@ -348,11 +364,9 @@ async def _status(app: AppCtx, id: str | None = None, detail: str = "summary", o
                 return out
         return await commands._with_footprint(app, out, wait=False)
     if waits.outside(app, agent, id):   # before all else: a status reads what it answers for, and may take it over
-        out = BatchStatus(phase="refused", reason="unknown_id", notice=(
-            "Refused, nothing was read or waited for: nothing of yours has this id. While its swarm is open, a worker "
-            "has the status of its own swarm and of nothing else; ask its coordinator about the rest."))
-        out._tells_spend = False
-        return out
+        return BatchStatus(phase="refused", reason="unknown_id", notice=(
+            "Refused, nothing was read or waited for: nothing of yours has this id. Until its swarm has closed, a "
+            "worker has the status of its own swarm and of nothing else; ask its coordinator about the rest."))
     # the wait comes first, on its own: what answers below may count as a call in flight, which a teardown waits for
     ended = (await waits.for_status(app, agent, id, wait_s, home=_home_of)
              if detail in work_queue.DETAILS or not str(id).startswith("batch-") else waits.Ended())
@@ -372,8 +386,9 @@ async def _status(app: AppCtx, id: str | None = None, detail: str = "summary", o
 
 def _not_its_to_end(app: AppCtx, agent: Agent, ident: str) -> bool:
     """Whether a swarm's worker asks to end something else than a node of its own, by that node's handle. One given and
-    never used is nobody's yet: it is whose it was told to, as for `swarm_nodes.release`. A worker for as long as it may
-    start no spend (`swarm.spend_refusal`): what it may start, it can end. Never so for any other agent."""
+    never used is nobody's yet: it is whose it was told to, as for `swarm_nodes.release`. An agent that held a node is
+    a worker until the swarm has closed (`swarm._role`), as for its status, its waits and its spend. Never so for any
+    other agent."""
     role = swarm._role(app, agent)
     if role is None or role[0] != "swarm_worker":
         return False
@@ -386,7 +401,7 @@ async def _cancel(app: AppCtx, id: str, mode: str = "drain", *,  # noqa: A002 - 
                   agent: Agent = IMPLICIT) -> CancelResult:
     if _not_its_to_end(app, agent, id):   # before all else, and in the same words whether there is such an id or not
         return CancelResult(id=id, status="refused", notice=(
-            "Refused, nothing was ended or changed: while its swarm is open, a worker gives back the node it holds "
+            "Refused, nothing was ended or changed: until its swarm has closed, a worker gives back the node it holds "
             "(cancel(\"hnd-…\"), its own handle) and ends nothing else. Ask its coordinator about the rest."))
     if isinstance(id, str) and id.startswith("swm-"):   # its coordinator ends the swarm (and its job)
         return await swarm_nodes.cancel_swarm(app, agent, id, mode)
@@ -775,7 +790,9 @@ class ToolCall:
                                  wait_s, facility, active_only, agent=self.agent)
         except Exception as exc:  # noqa: BLE001
             reason, notice = _failure("status", exc)
-            return BatchStatus(batch_id=id, phase="refused", reason=reason, notice=notice)
+            out = BatchStatus(batch_id=id, phase="refused", reason=reason, notice=notice)
+            out._tells_spend = _may_know_the_spend(self.app, self.agent)
+            return out
 
     async def node_telemetry(self, id: str | None = None, facility: str | None = None,  # noqa: A002
                              hours: float = 1.0, detail: str = "summary", offset: int = 0,
