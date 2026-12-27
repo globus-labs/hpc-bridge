@@ -10,6 +10,8 @@
 > [!warning] A listing is a read
 > It never ticks, admits, collects or leases, so it never starts work; a record that looks abandoned is said to be, never changed.
 
+- **A swarm's worker** (`swarms`, the ones it is of: `waits._own`, from [[core]] `_status`) is shown its own swarm's entry and nothing else, and told the number of nothing else. `_status` then returns without the look at the login node (`_with_footprint`): what others left running there is not a worker's to see.
+
 ## What it doesn't do
 - Answer `status(id)` ([[work_queue]], [[sched_jobs]], [[swarm]]).
 

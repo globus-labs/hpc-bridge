@@ -332,7 +332,11 @@ async def _status(app: AppCtx, id: str | None = None, detail: str = "summary", o
         # …and, the login node up on an endpoint hpc-bridge stood up over SSH, what of hpc-bridge's runs there (one
         # read on the free login shape, reused for a minute; never brought up for it)
         # (one facility's listing: its own login node, never another's)
-        out = ledger_listing.listing(app, offset=offset, limit=limit, facility=facility, active_only=active_only)
+        own = waits._own(app, agent)   # (a swarm's worker: its own swarm, and no look at what others left there)
+        out = ledger_listing.listing(app, offset=offset, limit=limit, facility=facility, active_only=active_only,
+                                     swarms=own.swarms if own is not None else None)
+        if own is not None:
+            return out
         if facility is not None:
             try:
                 app = app.on(app.facility_manager.find(facility))
@@ -360,8 +364,21 @@ async def _status(app: AppCtx, id: str | None = None, detail: str = "summary", o
     return out
 
 
+def _not_its_to_end(app: AppCtx, agent: Agent, ident: str) -> bool:
+    """Whether a swarm's worker asks to end something else than a node it holds, by that node's handle (a command's id,
+    hnd-….n, is refused by `release`). Never so for any other agent."""
+    if waits._own(app, agent) is None:
+        return False
+    led = ledger_session.ledger_if_any(app)
+    return led is None or not str(ident).startswith("hnd-") or not waits._is_holder(led, agent, str(ident))
+
+
 async def _cancel(app: AppCtx, id: str, mode: str = "drain", *,  # noqa: A002 - the tool's own name
                   agent: Agent = IMPLICIT) -> CancelResult:
+    if _not_its_to_end(app, agent, id):   # before all else, and in the same words whether there is such an id or not
+        return CancelResult(id=id, status="refused", notice=(
+            "Refused, nothing was ended or changed: while its swarm is open, a worker gives back the node it holds "
+            "(cancel(\"hnd-…\"), its own handle) and ends nothing else. Ask its coordinator about the rest."))
     if isinstance(id, str) and id.startswith("swm-"):   # its coordinator ends the swarm (and its job)
         return await swarm_nodes.cancel_swarm(app, agent, id, mode)
     if isinstance(id, str) and id.startswith("hnd-"):   # a node given back (exactly a handle: never a task id)
@@ -742,8 +759,10 @@ class ToolCall:
     async def status(self, id: str | None = None, detail: str = "summary", offset: int = 0,  # noqa: A002
                      limit: int = 50, wait_s: float = 0.0, facility: str | None = None,
                      active_only: bool = False) -> BatchStatus:
-        try:   # (detail="services": the id does not choose the facility, as in node_telemetry)
-            return await _status(self._on() if detail == "services" else self._on(id), id, detail, offset, limit,
+        try:   # (detail="services": the id does not choose the facility, as in node_telemetry; nor does one that is
+            # none of a swarm's worker's: the answer would say that it exists, and where)
+            blind = detail == "services" or (bool(id) and waits.outside(self.app, self.agent, str(id)))
+            return await _status(self._on() if blind else self._on(id), id, detail, offset, limit,
                                  wait_s, facility, active_only, agent=self.agent)
         except Exception as exc:  # noqa: BLE001
             reason, notice = _failure("status", exc)
@@ -769,7 +788,8 @@ class ToolCall:
 
     async def cancel(self, id: str, mode: str = "drain") -> CancelResult:  # noqa: A002
         try:
-            return await _cancel(self._on(id), id, mode, agent=self.agent)
+            app = self._on() if _not_its_to_end(self.app, self.agent, id) else self._on(id)
+            return await _cancel(app, id, mode, agent=self.agent)
         except Exception as exc:  # noqa: BLE001
             return CancelResult(id=str(id), status="refused", notice=_failure("cancel", exc)[1])
 

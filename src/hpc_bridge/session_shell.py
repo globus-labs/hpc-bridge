@@ -361,7 +361,10 @@ _ENV_GONE = r"""  for __hb_n in $__hb_PN; do
 # The interactive result kept in the session dir (batch phase 1: poll_task by Globus task id, spike S2): the command's
 # stdout passes through `tee` as it always did, its last 4 kB also go to `results/<key>/tail`, and its exit status to
 # `results/<key>/rc` — readable after the service's 30-minute window and after a restart that lost the handle.
-_RESULT_TEE = ' > >(tee >(tail -c 4096 > @@SD@@/results/@@KEY@@/tail 2>/dev/null))'
+# GNU's `tee` where there are two (Ubuntu from 25.10: `tee` is uutils' there, which can crash as it starts, the command
+# then dead of SIGPIPE or its output lost: row_wrapper.sh). `exec`: one process, as before.
+_RESULT_TEE = (" > >(__hb_tee=tee; command -v gnutee >/dev/null 2>&1 && __hb_tee=gnutee; "
+               'exec "$__hb_tee" >(tail -c 4096 > @@SD@@/results/@@KEY@@/tail 2>/dev/null))')
 # An EXIT trap, so a command that calls `exit` itself (it runs in this shell) still leaves its status. In a shell that a
 # signal ends, `$?` there is the status of whatever it had run last, a 0 as a rule. So the signals a block's end sends
 # have traps of their own: TERM (`timeout`, the scheduler), HUP (the kernel's, to a command left stopped when what

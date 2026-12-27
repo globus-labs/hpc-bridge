@@ -48,6 +48,18 @@ installed plugin only when that version changes); git tags mark releases.
 - **A worker of a swarm has the status of its own swarm and of nothing else.** While a swarm is open, `status(id)` from any
   agent but its coordinator refuses another job's, batch's, campaign's, envelope's or swarm's id (`unknown_id`). It reads
   nothing of it first, and no longer takes over a batch or a campaign whose server has stopped.
+- **…and lists and ends nothing else.** `status()` with no id shows a worker its own swarm alone, not the session's other
+  records or how many there are. `cancel` gives back the node the worker holds (`cancel("hnd-…")`) and refuses every other id;
+  before, a worker could cancel any job, batch, campaign or budget whose id it had. This holds for every agent but the
+  coordinator while the swarm is open, so one that began a job before the swarm asks the coordinator to cancel it, or waits
+  until the swarm has ended.
+
+### Running commands
+
+- **Output no longer goes missing on Ubuntu 26.04.** Its own `tee` (uutils 0.10) can crash as it starts when the user has
+  about 1,000 pipes open, as on a node full of batch rows. A row or a `run_shell` command then ended with 141, or kept its exit
+  code and lost what it had printed. hpc-bridge now uses GNU's `tee` and `tail`, which Ubuntu installs beside its own. A short
+  row there can also no longer wait about 10 s for its output to be read.
 
 ### How your nodes are used
 

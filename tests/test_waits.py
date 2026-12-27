@@ -39,6 +39,7 @@ from hpc_bridge import (
     governance,
     ledger_session,
     sched_channel,
+    sched_jobs,
     server,
     session_shell,
     swarm_nodes,
@@ -932,6 +933,75 @@ async def test_a_swarms_worker_gets_the_status_of_its_own_swarm_and_of_nothing_e
     assert own.reason is None and own.swarm.swarm_id == sid and len(own.swarm.nodes) == 1, own
     for ident in (job, env, theirs, sid):                 # …and its coordinator, asked the same, is told
         assert (await _as(w.app, COORD, "status", id=ident)).reason != "unknown_id", ident
+
+
+@needs_bash
+@pytest.mark.slow
+async def test_a_swarms_worker_ends_the_node_it_holds_and_nothing_else(tmp_path, monkeypatch):
+    """One refusal for an id that exists and one that does not, for every kind, its own swarm's too: before anything is
+    written, or asked of a node or of the scheduler."""
+    w, sid = await _a_swarm(tmp_path, monkeypatch, agents=2)
+    led = _ledger()
+    mine, bobs = [(await _assign(w, sid, who)).handle for who in ("alice", "bob")]
+    for who, handle in ((W1, mine), (W2, bobs)):                            # (its first command makes the node its own)
+        await _on(w, who, handle, "true")
+    env, [job] = _jobs(Core(w.app), w.app.here.key)
+    ids = (bobs, f"{bobs}.1", sid, str(led.swarm(sid)["job_id"]), job, env, "hnd-ffffffffffff", "swm-ffffffffffff",
+           "job-ffffffffffff", "env-ffffffffffff", "batch-ffffffffffff", "camp-ffffffffffff", "compute-1", "nonsense")
+    said = set()
+    with monkeypatch.context() as m:
+        for module, name in ((swarm_nodes, "release"), (swarm_nodes, "cancel_swarm"), (sched_jobs, "cancel"),
+                             (work_queue, "cancel_campaign"), (work_queue, "cancel")):
+            m.setattr(module, name, lambda *_a, _n=name, **_kw: pytest.fail(f"{_n} was reached"))
+        for ident in ids:
+            for mode in ("drain", "abort"):
+                out = await _as(w.app, W1, "cancel", id=ident, mode=mode)
+                assert out.status == "refused", (ident, out)
+                said.add(out.model_dump_json().replace(ident, "X"))
+    assert len(said) == 1 and 'cancel(\\"hnd-' in said.pop(), said
+    assert led.swarm(sid)["state"] == "open" and led.job(job)["state"] == "queued"
+
+    out = await _as(w.app, W1, "cancel", id=mine)                           # its own node goes back all the same…
+    assert out.status in ("down", "draining") and led.swarm_handle(mine)["released_at"] is not None, out
+    assert led.swarm_handle(bobs)["released_at"] is None
+    out = await _as(w.app, COORD, "cancel", id=bobs)                        # …and its coordinator takes any node back
+    assert out.status in ("down", "draining") and led.swarm_handle(bobs)["released_at"] is not None, out
+
+
+@pytest.mark.parametrize("tool", ["cancel", "status"])
+async def test_a_swarms_worker_is_not_told_which_facility_an_id_of_anothers_is_on(tool, monkeypatch):
+    session, _bound = _facilities("alpha", "beta")
+    _env, [job] = _jobs(session, "beta")
+    asks = {named: getattr(session.call(Agent(id="conv-1"), named), tool) for named in ("alpha", "beta")}
+    assert "beta" in (await asks["alpha"](job)).notice                      # (any other agent is)
+    monkeypatch.setattr("hpc_bridge.swarm._role", lambda _app, _agent: ("swarm_worker", "swm-0123456789ab"))
+    said = {(await getattr(session.call(Agent(id="conv-1"), named), tool)(ident)).notice.replace(ident, "X")
+            for named in ("alpha", "beta") for ident in (job, "job-ffffffffffff")}
+    assert len(said) == 1 and "beta" not in said.pop(), said
+
+
+@needs_bash
+@pytest.mark.slow
+async def test_a_swarms_worker_lists_its_own_swarm_and_nothing_else(tmp_path, monkeypatch):
+    """`status()` with no id: no other record, not even how many there are, and no look at the login node."""
+    w, sid = await _a_swarm(tmp_path, monkeypatch, agents=2)
+    env, [job] = _jobs(Core(w.app), w.app.here.key)
+    looked = []
+
+    async def footprint(_app, out, **_kw):
+        looked.append(out)
+        return out
+
+    monkeypatch.setattr("hpc_bridge.commands._with_footprint", footprint)
+    here = w.app.here.key
+    for args, shown in (({}, [sid]), ({"active_only": True}, [sid]), ({"facility": here}, [sid]), ({"offset": 1}, [])):
+        out = await _as(w.app, W1, "status", **args)
+        assert ([e.id for e in out.entries], out.total, out.next_offset) == (shown, 1, None), (args, out)
+        assert "its own swarm" in out.notice and not {job, env} & set(out.notice.split()), out
+    assert looked == []
+
+    out = await _as(w.app, COORD, "status")                                 # its coordinator is shown all of it
+    assert {sid, job, env} <= {e.id for e in out.entries} and out.total > 3 and len(looked) == 1, out
 
 
 @needs_bash

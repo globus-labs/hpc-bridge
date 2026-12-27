@@ -8,6 +8,7 @@ import time
 import pytest
 
 from hpc_bridge.session_shell import Session, reset_command, wrap
+from tests.support.uutils import uutils_beside_gnu
 
 bash_only = pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash to execute the wrapper")
 
@@ -618,10 +619,11 @@ class _Running:
             time.sleep(0.02)
 
     def ended(self):
-        """What its shell left as its status; None: nothing."""
+        """What its shell left as its status; None: nothing. `out`: what it said, where its stdout is a pipe, read to its
+        end first: that passes a `tee`, which may still be at it when the shell has gone and must not be killed before."""
         self.sent.touch()
         try:
-            self.proc.wait(timeout=20)
+            self.out, _ = self.proc.communicate(timeout=20)
         finally:
             with contextlib.suppress(ProcessLookupError, PermissionError):
                 os.killpg(self.proc.pid, signal.SIGKILL)
@@ -721,7 +723,20 @@ def test_a_command_cut_at_its_ceiling_leaves_no_zero(tmp_path):
 def test_a_command_s_own_trap_stands(tmp_path, does, rc, says):
     r = _Running(does, tmp_path / "root", stdout=subprocess.PIPE)
     r.send("TERM")
-    assert (r.ended(), r.proc.stdout.read()) == (rc, says)
+    assert (r.ended(), r.out) == (rc, says)
+
+
+@bash_only
+def test_a_commands_output_does_not_go_through_ubuntus_own_tee(tmp_path, monkeypatch):
+    """Ubuntu 26.04's (uutils 0.10) can crash as it starts: the command then died of SIGPIPE, its output lost. GNU's is
+    beside it, as `gnutee`."""
+    used = uutils_beside_gnu(tmp_path / "bin", monkeypatch)
+    r = subprocess.run(["bash", "-c", wrap("echo one; sleep 0.3; echo two; (exit 3)", Session("default", str(tmp_path)),
+                                           result_key="k1")], capture_output=True, text=True, timeout=30)
+    assert (r.returncode, r.stdout) == (3, "one\ntwo\n"), r
+    kept = tmp_path / "sessions/default/results/k1"
+    assert (kept / "rc").read_text() == "3\n" and "gnutee" in used.read_text().split()
+    _Running.until(lambda: (kept / "tail").exists() and (kept / "tail").read_text() == "one\ntwo\n")
 
 
 @bash_only

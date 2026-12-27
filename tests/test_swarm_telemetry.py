@@ -771,7 +771,9 @@ async def test_a_worker_sees_the_services_of_its_own_swarm_and_none_of_another_h
     assert _names(await _services(w, WORKER1, id=handles["alice"])) == ["infer"]
     native = str(_ledger().job(_job_of(sid))["native_id"])
     for args in ({}, {"id": sid}, {"id": handles["alice"]}, {"facility": w.app.here.key}, {"active_only": True}):
-        text = json.dumps(await _services(w, WORKER1, **args))
+        out = {k: v for k, v in (await _services(w, WORKER1, **args)).items()
+               if k != "session_spend"}                                       # (a figure by the clock: any digits)
+        text = json.dumps(out)
         for theirs in ("elsewhere", "10.20.9.9", "x4001", JOB, "7007", "bob", handles["bob"], _job_of(sid), native):
             assert theirs not in text, (args, theirs)
 

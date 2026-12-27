@@ -304,19 +304,27 @@ __hb_td=$(mktemp -d "${TMPDIR:-/tmp}/hpcb.XXXXXX" 2>&1) \
 __hb_f="$__hb_td/s"
 __hb_e=$(mkfifo "$__hb_f.o" "$__hb_f.e" "$__hb_f.t" "$__hb_f.u" "$__hb_f.p" "$__hb_f.q" 2>&1) \
   || { rm -rf "$__hb_td"; __hb_nopipe "cannot make the row's output pipes in $__hb_td: $__hb_e"; }
-tail -c "$__hb_TAIL_BYTES" < "$__hb_f.t" > "$__hb_a/.stdout.tail" 3>&- 4>&- &
+# On Ubuntu from 25.10 `tee` and `tail` are uutils' (Rust), and neither can hold a row's output: its `tee` 0.10 crashes
+# as it starts where the user's open pipes just pass the kernel's limit (fs.pipe-user-pages-soft, about 1,000 pipes: a
+# node full of rows; uutils/coreutils #15709), and the row then lost its output, or died of SIGPIPE (141) on the next
+# write; its `tail` opens a FIFO again by its name, and waits for a writer that may have gone (until the readers are
+# killed, about 10 s). GNU's are always beside them there, by these names.
+__hb_tee=tee; __hb_tail=tail
+command -v gnutee > /dev/null 2>&1 && __hb_tee=gnutee
+command -v gnutail > /dev/null 2>&1 && __hb_tail=gnutail
+"$__hb_tail" -c "$__hb_TAIL_BYTES" < "$__hb_f.t" > "$__hb_a/.stdout.tail" 3>&- 4>&- &
 __hb_p1=$!
 { head -c "$__hb_CAP_BYTES" > "$__hb_a/stdout"; wc -c | tr -d ' ' > "$__hb_a/.stdout.dropped"; } \
   < "$__hb_f.p" > /dev/null 3>&- 4>&- &
 __hb_p2=$!
-tail -c "$__hb_STDERR_TAIL_BYTES" < "$__hb_f.u" > "$__hb_a/.stderr.tail" 3>&- 4>&- &
+"$__hb_tail" -c "$__hb_STDERR_TAIL_BYTES" < "$__hb_f.u" > "$__hb_a/.stderr.tail" 3>&- 4>&- &
 __hb_p3=$!
 { head -c "$__hb_CAP_BYTES" > "$__hb_a/stderr"; wc -c | tr -d ' ' > "$__hb_a/.stderr.dropped"; } \
   < "$__hb_f.q" > /dev/null 3>&- 4>&- &
 __hb_p4=$!
-tee "$__hb_f.t" < "$__hb_f.o" > "$__hb_f.p" 3>&- 4>&- &
+"$__hb_tee" "$__hb_f.t" < "$__hb_f.o" > "$__hb_f.p" 3>&- 4>&- &
 __hb_t1=$!
-tee "$__hb_f.u" < "$__hb_f.e" > "$__hb_f.q" 3>&- 4>&- &
+"$__hb_tee" "$__hb_f.u" < "$__hb_f.e" > "$__hb_f.q" 3>&- 4>&- &
 __hb_t2=$!
 times > "$__hb_a/.times0"
 # The launch's own stderr is set aside (`launch.err`), and only bash's own diagnostics there are folded into the
