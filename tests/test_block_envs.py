@@ -1118,8 +1118,9 @@ async def test_a_jobs_script_activates_its_env_after_the_sessions_and_runs_in_it
     lines = text.splitlines()
     at_session = next(i for i, ln in enumerate(lines) if "session.env" in ln)
     at_env = next(i for i, ln in enumerate(lines) if key in ln)
+    at_told = next(i for i, ln in enumerate(lines) if ln.startswith("export HPCB_METRICS_FILE="))   # hpc-bridge's word
     at_cmd = next(i for i, ln in enumerate(lines) if ln.startswith("( eval"))
-    assert at_session < at_env < at_cmd, text                               # frozen in the hashed script
+    assert at_session < at_env < at_told < at_cmd, text                     # frozen in the hashed script
     p = subprocess.run([_BASH, out.job.script_path], capture_output=True, text=True, timeout=60,
                        env={"PATH": os.environ["PATH"], "HOME": str(tmp_path / "home")})
     assert p.returncode == 0 and "SIX 1.17.0" in p.stdout, (p.stdout, p.stderr)
