@@ -61,6 +61,9 @@ installed plugin only when that version changes); git tags mark releases.
 - **The output of a command that calls `exit` itself, or stops under `set -e`, no longer goes missing.** hpc-bridge could read
   it before all of it was written, and the answer then had the exit code and no output (about 3 in 100 of them, more on a busy
   machine). It now waits for the end of the output, and at most 2 s where a program left running still holds it.
+- **A command that waits for its own background jobs no longer hangs.** With bash 5.1 or newer on the machine, `a & b & wait`
+  (a `wait` that names no job) in `run_shell` never came back: it ended when its time was up, and what it had printed was lost.
+  A `wait` for one job (`wait $!`) and batch rows were never affected.
 - **Output no longer goes missing on Ubuntu 26.04.** Its own `tee` (uutils 0.10) can crash as it starts when the user has
   about 1,000 pipes open, as on a node full of batch rows. A row or a `run_shell` command then ended with 141, or kept its exit
   code and lost what it had printed. hpc-bridge now uses GNU's `tee` and `tail`, which Ubuntu installs beside its own. A short

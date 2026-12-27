@@ -775,6 +775,58 @@ def test_what_a_command_said_is_all_there_when_its_shell_has_ended(tmp_path, mon
     assert not (tmp_path / "planted").exists()
 
 
+def _bash_has(version):
+    """Whether the `bash` a command runs under is that new, as (major, minor)."""
+    said = subprocess.run(["bash", "-c", "echo ${BASH_VERSINFO[0]} ${BASH_VERSINFO[1]}"], capture_output=True, text=True)
+    return tuple(int(n) for n in said.stdout.split()) >= version
+
+
+@bash_only
+@pytest.mark.parametrize("does, rc, says", [
+    ("sleep 0.1 & sleep 0.2 & wait; echo all", 0, "all\n"),
+    ("wait; echo none", 0, "none\n"),
+    ("for i in 1 2 3; do (sleep 0.1; echo one) & done; wait", 0, "one\none\none\n"),
+    ("(exit 3) & wait $!; echo $?; exit 4", 4, "3\n"),
+    ("(exit 3) & wait -n; echo $?", 0, "3\n"),
+    ("set -e; sleep 0.1 & wait; echo hi; false", 1, "hi\n"),
+    ("f() { sleep 0.1 & wait; echo hi; exit 5; }; f", 5, "hi\n"),
+    ("trap 'wait; echo tidied' EXIT; sleep 0.1 & echo hi", 0, "hi\ntidied\n"),
+], ids=["two jobs", "no job", "a loop's", "one by its pid", "the next to end", "set -e", "in a function", "in its own trap"])
+@pytest.mark.parametrize("tee", ["at once", "late"])
+def test_a_command_waits_for_its_own_jobs_and_not_for_the_wrapper_s(tmp_path, monkeypatch, does, rc, says, tee):
+    """From 5.1 on, bash's plain `wait` waits for process substitutions too. The wrapper's `tee` was one, and it ends when
+    the command does: `a & b & wait` hung until its time was up, and what it had said was lost (until 2026-12-27)."""
+    if "wait -n" in does and not _bash_has((4, 3)):
+        pytest.skip("this bash has no wait -n")
+    if tee == "late":
+        _reads_late(tmp_path / "bin", monkeypatch)
+    out, err = tmp_path / "stdout", tmp_path / "stderr"
+    with open(out, "w") as fh, open(err, "w") as efh:
+        p = subprocess.Popen(["bash", "-c", wrap(does, Session("default", str(tmp_path)), result_key="k1")], stdout=fh,
+                             stderr=efh, start_new_session=True)
+        try:
+            assert p.wait(timeout=20) == rc
+            said = out.read_text()
+        finally:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(p.pid, signal.SIGKILL)
+    assert (said, err.read_text()) == (says, "")
+    kept = says.replace("tidied\n", "")  # a trap of its own runs when the shell ends, past the wrapper's `tee`
+    _Running.until(lambda: (tmp_path / "sessions/default/results/k1/tail").read_text() == kept)
+
+
+@bash_only
+def test_a_command_refused_before_it_ran_waits_for_no_output(tmp_path):
+    """Its `tee` never started: a second command of a stopped key ends at once."""
+    text = wrap("echo never", Session("default", str(tmp_path)), result_key="k1", stoppable=True)
+    (tmp_path / "sessions/default/results/k1").mkdir(parents=True)
+    (tmp_path / "sessions/default/results/k1/stop").touch()
+    limit = f"-lt {session_shell.TEE_WAIT_S * 50} "
+    assert text.count(limit) == 1
+    r = subprocess.run(["bash", "-c", text.replace(limit, "-lt 3000 ")], capture_output=True, text=True, timeout=30)
+    assert (r.returncode, r.stdout) == (143, "")
+
+
 @bash_only
 @pytest.mark.parametrize("does", ["sleep 60 & echo hi", "sleep 60 & echo hi; exit 0"])
 def test_a_program_left_running_with_the_commands_output_does_not_hold_the_command(tmp_path, does):
