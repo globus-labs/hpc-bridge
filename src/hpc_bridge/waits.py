@@ -55,7 +55,7 @@ FIRST_S = 10.0       # with none: how long they are, where `wait_s` is shorter
 
 _Home = Callable[[AppCtx, str], "FacilityContext | None"]   # the facility an id is on (core._home_of)
 
-_KEPT: set[asyncio.Task[None]] = set()   # reads that outlived their wait: asyncio keeps no strong reference to a task
+_READ = "read of a wait"   # the readers' kind among the server's background work (reconciler)
 
 
 # ---- the ids ---------------------------------------------------------------------------------------------------------
@@ -514,15 +514,18 @@ def _watch_for(app: AppCtx, agent: Agent, ident: str, home: _Home, own: _Own | N
 class _Reader:
     """One thing asked elsewhere, again and again, for the ids `of`. `read` answers why it got nothing, or None. A
     read under way when the wait ends is left to finish (what it writes to the ledger is good for the next call), unless
-    `cut`: a question that itself waits."""
+    `cut`: a question that itself waits. It may so outlive its call, and runs as background work does: no call in
+    flight, and never over the user's own SSH connection, as no answer would say so."""
 
     def __init__(self, of: Iterable[_Watch], read: Callable[[], Awaitable[str | None]], every_s: Callable[[], float],
                  news: asyncio.Event, *, cut: bool = False) -> None:
         self.of = list(of)
-        self.first = False   # its first read came back
         self._read, self._every_s, self._news, self._cut = read, every_s, news, cut
         self._reading = self._stopped = False
-        self._task = asyncio.create_task(self._run())
+        app = self.of[0].app
+        self._task = app.reconciler.start_or_none(_READ, self._run(), key=self.of[0].ident,
+                                                  context=sched_channel.detached_context())
+        self.first = self._task is None   # its first read came back; or none will: the server is closing
 
     async def _run(self) -> None:
         while not self._stopped:
@@ -541,10 +544,7 @@ class _Reader:
 
     def stop(self) -> None:
         self._stopped = True
-        if self._reading and not self._cut:
-            _KEPT.add(self._task)
-            self._task.add_done_callback(_KEPT.discard)
-        else:
+        if self._task is not None and (self._cut or not self._reading):
             self._task.cancel()
 
 

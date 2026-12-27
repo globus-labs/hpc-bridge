@@ -27,7 +27,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from hpc_bridge import bring_up, governance, ledger_session, server, swarm_nodes, waits, work_queue
+from hpc_bridge import bring_up, governance, ledger_session, sched_channel, server, swarm_nodes, waits, work_queue
 from hpc_bridge.agents import Agent
 from hpc_bridge.commands import LoginWorker
 from hpc_bridge.context import AppCtx
@@ -298,7 +298,7 @@ async def test_a_wait_stopped_by_the_user_takes_nothing_and_leaves_its_read_to_f
 
     async def slow():
         await go.wait()
-        read.append(1)
+        read.append(sched_channel.SSH_RIDES.get())
 
     ticks.then["alpha"] = slow
     wait = _waiting(session.call().wait_for([task, job], 90))
@@ -306,10 +306,12 @@ async def test_a_wait_stopped_by_the_user_takes_nothing_and_leaves_its_read_to_f
     wait.cancel()
     with pytest.raises(asyncio.CancelledError):
         await wait
-    assert ticks.calls == [("alpha", (env,))] and len(waits._KEPT) == 1
+    left = session.app.reconciler.running(waits._READ)     # the server's to end, as all its background work
+    assert ticks.calls == [("alpha", (env,))] and len(left) == 1
     go.set()
-    await asyncio.wait_for(asyncio.gather(*waits._KEPT), LIMIT_S)
-    assert read == [1] and len(ticks.calls) == 1          # it finished, and asked nothing more
+    await asyncio.wait_for(asyncio.gather(*left), LIMIT_S)
+    # it finished, and asked nothing more; no answer says what it does, so it never uses the user's own SSH connection
+    assert read == [sched_channel.DETACHED] and len(ticks.calls) == 1
     runner.futures[-1].finish(_Res(0, "slept\n", ""))
     assert (await session.call().poll_task(task)).stdout == "slept\n"
 
@@ -364,8 +366,7 @@ async def test_news_in_hand_waits_for_the_first_reads_only_so_long(rests, ticks,
     ticks.then["alpha"] = asyncio.Event().wait            # never answers
     out = await _done(_waiting(session.call().wait_for([job, "compute-9"], 90)))
     assert out.woke == ["compute-9"] and out.waited_s < LIMIT_S, out
-    for t in list(waits._KEPT):
-        t.cancel()
+    await session.app.reconciler.close()
 
 
 # ---- what ends a wait, and what does not -----------------------------------------------------------------------------
@@ -637,8 +638,7 @@ async def test_a_read_that_fails_on_one_facility_neither_ends_nor_holds_up_the_o
     if how != "hangs":
         why = "OSError: the network is down" if how == "raises" else "slurmctld did not answer"
         assert f"not read just now ({why})" in _by_id(out)[job].note, out
-    for t in list(waits._KEPT):
-        t.cancel()
+    await session.app.reconciler.close()
 
 
 async def test_a_first_read_that_hangs_ends_with_the_wait(rests, ticks, monkeypatch):
@@ -649,8 +649,16 @@ async def test_a_first_read_that_hangs_ends_with_the_wait(rests, ticks, monkeypa
     ticks.then["alpha"] = asyncio.Event().wait
     out = await _done(_waiting(session.call().wait_for([job], 0)))
     assert out.timed_out and 0.2 <= out.waited_s < LIMIT_S, out
-    for t in list(waits._KEPT):
-        t.cancel()
+    await session.app.reconciler.close()
+
+
+async def test_a_wait_as_the_server_closes_answers_from_what_is_here(rests, ticks):
+    """No read is started then, so none is waited for."""
+    session, _bound = _facilities("alpha")
+    _env, [job] = _jobs(session, "alpha")
+    await session.app.reconciler.close()
+    out = await _done(_waiting(session.call().wait_for([job], 0)))
+    assert out.timed_out and out.waited_s < waits.FIRST_S and ticks.calls == [], (out, ticks.calls)
 
 
 # ---- what is asked ---------------------------------------------------------------------------------------------------
