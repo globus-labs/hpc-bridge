@@ -140,6 +140,35 @@ def test_behaviour_scheduler_vars_dropped_user_vars_persist(tmp_path):
     assert "DEMO=keep" in out2  # user var persisted
 
 
+_TOLD = {"HPCB_METRICS_DIR": "/jobs/a/metrics", "HPCB_METRICS_FILE": "/jobs/a/metrics/node0.json",
+         "HPCB_SERVICES_DIR": "/jobs/a/services", "HPCB_FABRIC_HOST": "node-a"}   # what a job or a node is told
+
+
+@bash_only
+def test_what_a_job_or_node_is_told_by_hpc_bridge_is_never_kept_even_when_a_command_sets_it(tmp_path):
+    """Its metrics file, its services, its fabric's address: the next command may run in another job or on another
+    node, where the kept ones would be a finished job's."""
+    other = {k: v.replace("a", "b") for k, v in _TOLD.items()}
+    show = 'printf "%s\\n" "$HPCB_METRICS_DIR" "$HPCB_METRICS_FILE" "$HPCB_SERVICES_DIR" "$HPCB_FABRIC_HOST"'
+    sets = "; ".join(f"export {k}=/mine/{k}" for k in _TOLD)
+    (_, kept), (told, _) = _run_session([(f"{sets}; export DEMO=keep HPCB_MY_OWN=1", _TOLD), (show, other)],
+                                        str(tmp_path))
+    assert "DEMO" in kept and "HPCB_MY_OWN" in kept                      # the user's own, whatever its prefix
+    assert not [k for k in _TOLD if k in kept], kept
+    assert told.splitlines() == list(other.values())
+
+
+def test_both_shells_keep_the_same_names_of_hpc_bridges_out_of_a_session():
+    """run_shell's wrapper and the node program's own (counterpart.Node._wrapper) write the same session's env."""
+    from hpc_bridge import counterpart, session_shell
+
+    def own(globs: str) -> list[str]:
+        return [g for g in globs.split("|") if g.startswith("HPCB_") and g != counterpart.WORK_MARKER]
+
+    assert own(session_shell._VOLATILE_NAME_GLOBS) == own(counterpart._SKIP_ENV) == [
+        "HPCB_METRICS_*", "HPCB_SERVICES_*", "HPCB_FABRIC_HOST"]
+
+
 @bash_only
 def test_behaviour_multiline_var_mutation_does_not_corrupt_env(tmp_path):
     # Regression: mutating a MULTI-LINE ambient var used to leave an orphan line that broke
@@ -423,6 +452,7 @@ _SHELL_STEPS = {
                             'pwd; printf "%s|%s\\n" "$HB_A" "$HB_B"'],
     "an ambient variable is kept only once changed": ["export HB_AMBIENT=changed; echo ok", 'echo "$HB_AMBIENT"'],
     "a scheduler's variable is never kept": ["export SLURM_JOB_ID=1; export HB_C=1", 'echo "[$HB_C]"'],
+    "nor what hpc-bridge tells a job": ["export HPCB_METRICS_FILE=/mine; export HB_D=1", 'echo "[$HB_D]"'],
     "noclobber never stops the wrapper's own writes": ["export HB_N=1; cd /", "set -C; export HB_N=2; cd /usr",
                                                        'echo "$HB_N"; pwd'],
     "a command that calls exit": ["export HB_E=before; cd /usr; echo kept", "export HB_E=lost; cd /; exit 3",
@@ -486,6 +516,7 @@ def test_a_wrapped_command_on_a_node_is_run_shells_shell(tmp_path, monkeypatch, 
         assert _kept(here) == _kept(there)
     kept = _kept(here)[".env"]
     assert "SLURM_JOB_ID" not in kept and "HB_AMBIENT=as-it-was" not in kept and "HPCB_SWARM_WORK" not in kept, kept
+    assert "HPCB_METRICS" not in kept, kept
     own = tmp_path / "job" / "node0" / "default"
     assert not (own / "cwd").exists() and not (own / "env").exists()   # no wrapper of the node's own beside it
 

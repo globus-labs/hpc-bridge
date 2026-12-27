@@ -165,7 +165,8 @@ TELEMETRY_SAMPLE_WORDS = (
     "the node's CPU count and memory size; and the utilisation and memory of the job's own GPUs, never another job's "
     "(every GPU of a node the job holds whole; elsewhere none the scheduler does not name). The node's own CPU, load "
     "and memory use go only where the job's "
-    "cgroup cannot be read. Numbers only: no path, user name, process name or command.")
+    "cgroup cannot be read. What a job writes itself to its $HPCB_METRICS_FILE goes too: at most 24 numbers, each "
+    "under the name the job gives it. Beside those names, numbers only: no path, user name, process name or command.")
 
 
 # Why the exchange's consent is asked (login_gate; vault `Planned/Stewards.md` §8, B since 2026-12-17). It is apart from
