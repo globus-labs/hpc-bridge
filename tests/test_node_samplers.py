@@ -15,7 +15,8 @@ OpenPBS is agentic/fakecluster/bin/node_samplers_cell.py):
    belong to their task (the rate's floor counts tasks, not nodes).
 4. **The shipped sampler against a real exchange** (Academy's own server on 127.0.0.1): it registers, pushes samples
    naming its steward into the job's mailbox — each one hpc-bridge keeps (`clean_sample`) and the page counts —, and
-   ends with its job (its exit code, its steward's silence); with telemetry off it ends at once, sending nothing.
+   ends with its job (its exit code, its steward's silence); with telemetry off it samples nothing, and connects
+   only once its job names a service on its node, to say that one.
 5. **job.sh tells the job's commands where to write their own numbers** (`HPCB_METRICS_FILE`, `HPCB_METRICS_DIR`): the
    file its node's samples read, one a node and an array task, whatever the session or the job's env had there.
 6. **…and where to name what they serve** (`HPCB_SERVICES_FILE`, `HPCB_SERVICES_DIR`), and the address other nodes reach
@@ -85,10 +86,10 @@ def test_a_multi_node_job_s_script_starts_its_samplers_after_its_steward_and_bef
     assert "--role sampler" in srun and f"--mailbox {BOX} --record {JOB}" in srun and "--whole-node" in srun
     assert '--lead "$(uname -n)"' in srun and srun.endswith("& __hpcb_lp=$!")   # in the background, its pid kept
     assert "ssh" not in "\n".join(added) and "nohup" not in "\n".join(added)
-    # only where the node program is installed, counterpart.json names a sampling period (telemetry on) and the
-    # installed counterpart.py has the sampler role; otherwise samplers.log says which
+    # only where the node program is installed and has the sampler role; otherwise samplers.log says which. With
+    # telemetry off they start too: they say the services the job names on its other nodes
     assert added[2] == 'if [ -z "$__hpcb_sw" ]; then __hpcb_why="the node program is not installed here"'
-    assert "grep -q '\"telemetry_s\"'" in added[3] and f"grep -q '{sched_jobs.SAMPLER_ROLE_MARK}'" in added[4]
+    assert f"grep -q '{sched_jobs.SAMPLER_ROLE_MARK}'" in added[3] and "telemetry_s" not in "\n".join(added)
     p = subprocess.run([BASH, "-n"], input=text, capture_output=True, text=True)
     assert p.returncode == 0, p.stderr
 
@@ -100,7 +101,6 @@ def test_a_job_s_monitors_go_out_as_its_own_facility_does_whichever_wrote_the_ho
     """Machines that share a home share its counterpart.json, and the last install's proxy is there (Crux and Sophia,
     live 2026-12-25). The job's own script, run: its steward's attach and its samplers, whichever launcher starts
     them, are told its own facility's way to the exchange, or that it has none."""
-    on.app.telemetry = True                                          # HPC_BRIDGE_TELEMETRY=0: no sampler starts
     on.app.facility.profile.scheduler = sched
     on.app.facility.profile.node_proxy = other                       # the last install: the other machine's
     installed = node_install.node_config(on.app, "https://exchange.example.invalid")
@@ -255,24 +255,31 @@ def test_slurm_older_than_22_05_starts_no_sampler_and_says_why(tmp_path, version
 
 @pytest.mark.parametrize("sched", ["slurm", "pbs"])
 @pytest.mark.parametrize(("case", "why"), [
-    ("telemetry_off", "telemetry is off (counterpart.json names no sampling period)"),
     ("older_program", "the node program installed here is an older one, with no sampler role"),
     ("not_installed", "the node program is not installed here"),
     ("other_machine", f"the facility home has no node program venv that runs on {node_home.ARCH}")])
 def test_job_sh_starts_no_sampler_where_none_can_run_and_says_why(tmp_path, sched, case, why):
-    """No launcher, no step, no process where telemetry is off (review round 1, C2), where the facility home's
-    counterpart.py is an older one without the sampler role — whose refusal would land in the user's .e under pbsdsh
-    (review round 2, N1) —, where the node program is not installed, or where the home's venvs are all another
-    architecture's (every node's launch would refuse, into that same .e); and samplers.log says which, as the page's
-    words for the nodes not sampled promise (round 2)."""
+    """No launcher, no step, no process where the facility home's counterpart.py is an older one without the sampler
+    role — whose refusal would land in the user's .e under pbsdsh (review round 2, N1) —, where the node program is
+    not installed, or where the home's venvs are all another architecture's (every node's launch would refuse, into
+    that same .e); and samplers.log says which, as the page's words for the nodes not sampled promise (round 2)."""
     _fake(tmp_path / "bin", "srun", tmp_path / "called")
     _fake(tmp_path / "bin", "pbsdsh", tmp_path / "called")
-    said = _launch(tmp_path, sched, [tmp_path / "bin"], telemetry=case != "telemetry_off",
-                   role=case != "older_program", installed=case != "not_installed",
+    said = _launch(tmp_path, sched, [tmp_path / "bin"], role=case != "older_program", installed=case != "not_installed",
                    arch=node_home.OTHER if case == "other_machine" else node_home.ARCH)
     assert said == f"no sampler on its other nodes: {why}\n", said
     assert not (tmp_path / "called").exists() and not (tmp_path / "job" / "samplers.pid").exists()
     assert "samplers.log beside job.sh says why" in telemetry.SAMPLERS_SILENT
+
+
+@pytest.mark.parametrize("sched", ["slurm", "pbs"])
+def test_with_telemetry_off_a_program_starts_on_each_of_its_nodes_all_the_same(tmp_path, sched):
+    """What a job serves on its other nodes is said whether or not hpc-bridge samples them (`HPC_BRIDGE_TELEMETRY=0`
+    turns off the numbers, not the services): the same launch, to the word."""
+    _fake(tmp_path / "bin", {"slurm": "srun", "pbs": "pbsdsh"}[sched], tmp_path / "called")
+    off = _launch(tmp_path, sched, [tmp_path / "bin"], telemetry=False)
+    assert off.endswith("\n".join(_cmd(tmp_path)) + "\n"), off
+    assert off == _launch(tmp_path, sched, [tmp_path / "bin"])
 
 
 def test_the_shipped_node_program_carries_the_mark_job_sh_greps_for():
@@ -582,28 +589,81 @@ async def test_the_shipped_sampler_ends_once_its_steward_has_been_silent(tmp_pat
         await _close(proc, (maker, reader), ex)
 
 
-@pytest.mark.parametrize("case", ["telemetry_off", "ends_before_its_steward_speaks"])
-async def test_the_shipped_sampler_sends_nothing_with_telemetry_off_or_before_its_steward_speaks(tmp_path, case):
+async def test_the_shipped_sampler_sends_nothing_before_its_steward_speaks(tmp_path):
     ex = TapExchange()
     url = await ex.start()
     from hpc_bridge.exchange import AcademyExchange
 
     maker, reader = AcademyExchange(url, None), AcademyExchange(url, None)
-    home, job = _home(tmp_path, url, FAST, cfg={} if case == "telemetry_off" else {"telemetry_s": 0.4})
+    home, job = _home(tmp_path, url, FAST, cfg={"telemetry_s": 0.4})
     proc = None
     try:
         box = await maker.new_mailbox("job")
         proc = _start(tmp_path, home, job, box)
-        if case == "ends_before_its_steward_speaks":
-            await asyncio.sleep(1.5)
-            assert proc.poll() is None                                      # waiting for its steward
-            (job / "exit_code").write_text("0\n")
+        await asyncio.sleep(1.5)
+        assert proc.poll() is None                                          # waiting for its steward
+        (job / "exit_code").write_text("0\n")
         await _until(lambda: proc.poll() is not None, s=20, what="it did not end")
         assert proc.returncode == 0
-        assert [e for e in await _events(ex, reader, box) if e.get("kind") == "sample"] == []
-        said = _log(job)
-        assert ("telemetry is off" if case == "telemetry_off" else "before it could sample") in said, said
+        assert await _events(ex, reader, box) == []
+        assert "before it could sample" in _log(job), _log(job)
     finally:
+        await _close(proc, (maker, reader), ex)
+
+
+@pytest.mark.slow
+async def test_with_telemetry_off_the_shipped_sampler_connects_only_to_say_a_service_and_ends_with_its_job(tmp_path):
+    """No period in counterpart.json: it waits without loading Academy or connecting, though its steward has spoken.
+    Its job names a service on its node: it says that one, beside its steward and never a sample. The service goes:
+    an empty list. Its job's command exits: nothing after, whatever the file then says."""
+    ex = TapExchange()
+    url = await ex.start()
+    from hpc_bridge.exchange import AcademyExchange
+
+    maker, reader = AcademyExchange(url, None), AcademyExchange(url, None)
+    home, job = _home(tmp_path, url, FAST)
+    proc, stop = None, asyncio.Event()
+    (job / "services").mkdir()
+    named = job / "services" / f"{os.uname().nodename}.json"
+
+    async def steward() -> None:
+        n = 1
+        while not stop.is_set():
+            _speak(job, n)
+            n += 1
+            await asyncio.sleep(0.3)
+
+    def name(what: str) -> None:
+        (job / "services" / "next").write_text(what)
+        os.replace(job / "services" / "next", named)
+
+    beat = asyncio.ensure_future(steward())
+    try:
+        box = await maker.new_mailbox("job")
+        proc = _start(tmp_path, home, job, box)
+        await _until(lambda: "telemetry is off" in _log(job), s=30, what="it never said why it waits")
+        await asyncio.sleep(1.0)
+        assert proc.poll() is None and "agent" not in _log(job) and await _events(ex, reader, box) == []
+        name(json.dumps([{"name": "store", "port": 6379, "meta": {"keys": 3}}]))
+        got: list[dict] = []
+        await _gather(ex, reader, box, got, lambda g: any(e["kind"] == "services" for e in g), s=60,
+                      what="its service never came")
+        said = got[0]
+        assert [e["kind"] for e in got] == ["services"] and (said["lead"], said["record"]) == (LEAD, JOB), got
+        assert said["host"] == os.uname().nodename and said["fabric_host"] and "unread" not in said
+        assert [(s["name"], s["port"], s["protocol"], s["meta"]) for s in said["services"]] == [
+            ("store", 6379, "tcp", {"keys": 3})]
+        name("[]")
+        await _gather(ex, reader, box, got, lambda g: len(g) > 1, what="its end never came")
+        assert [(e["kind"], e["services"]) for e in got[1:]] == [("services", [])] and got[1]["seq"] > got[0]["seq"]
+        (job / "exit_code").write_text("0\n")
+        name(json.dumps([{"name": "late", "port": 6380}]))
+        await _until(lambda: proc.poll() is not None, s=20, what="it outlived its job's exit")
+        assert proc.returncode == 0 and await _events(ex, reader, box) == []
+        assert "Traceback" not in _log(job) and (tmp_path / "launcher.log").read_text() == "", _log(job)[-3000:]
+    finally:
+        stop.set()
+        await asyncio.gather(beat, return_exceptions=True)
         await _close(proc, (maker, reader), ex)
 
 
@@ -671,6 +731,18 @@ def test_a_job_s_commands_name_their_services_where_their_node_s_program_looks_f
     node = counterpart.JobNode(**where, lead=None, task=task, env={})
     assert node.services_at == st.services_at == (str(d / "services"), os.listdir(d / "services")[0])
     assert Path(*node.services_at).read_text() == "[]\n"
+
+
+@pytest.mark.parametrize("task,left", [("", ["next"]), ("3", ["c1.13.json", "c1.json", "next"])])
+def test_what_an_earlier_run_of_a_job_said_it_runs_goes_before_its_command_starts(on, task, left):
+    """A requeued job runs in the same directory: the services its first run named are gone with it, on every node it
+    had. An array's task takes only its own, whatever the others still run."""
+    d = Path(sched_jobs.job_dir(on.app, JOB)) / "services"
+    d.mkdir(parents=True)
+    for name in ("c1.json", "c1.3.json", "c2.3.json", "c1.13.json", "next"):
+        (d / name).write_text("[]")
+    p, _ = _run(on, task=task, command='ls "$HPCB_SERVICES_DIR"')
+    assert (p.returncode, p.stdout.split(), p.stderr) == (0, left, "")
 
 
 def _node_program(on, says: str, *, timeout: bool = True, tmp: Path) -> Path:

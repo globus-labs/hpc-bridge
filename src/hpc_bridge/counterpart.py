@@ -9,6 +9,9 @@ The shared core is every role's: the exchange client (its credential, its proxy,
 call off the event loop (`serve`), and a message pushed to a mailbox (`push_event`). And the swarm role's and the
 steward's: the credential read again when it is rewritten (`CredentialWatch`, `keep_connected`), and an agent whose
 credential the exchange refuses waiting for a newer one, then run again as the same agent (`run_through_refusals`).
+In every role, with telemetry on or off, the services its job's commands say they run on this node (the file
+HPCB_SERVICES_FILE names) are looked at every few seconds and pushed to the mailbox when they change, with the address
+other nodes reach this node by and whether something listens on each port (`Advertiser`).
 
 The swarm role (swarm phase 3): the swarm's job script starts one counterpart on each of its nodes (the first one, the
 lead, in the script's foreground). It is the node's shell for the agent that holds the node: it runs the agent's
@@ -40,7 +43,8 @@ carries the numbers its job wrote to its own HPCB_METRICS_FILE (`read_metrics`, 
 
 The sampler role (#395): a multi-node job's script starts one on every node, by its scheduler's own launcher, so the
 scheduler ends it with the job; each samples its node as the steward samples its own, into the job's mailbox, naming
-the steward it stands beside (`JobNode`, `JobEnd`, `run_sampler`). The one on the steward's own node idles.
+the steward it stands beside (`JobNode`, `JobEnd`, `run_sampler`). The one on the steward's own node idles. With
+telemetry off, one waits, unconnected, until its job names a service on its node.
 
 This file is shipped as it is to the facility (hpc_bridge.node_install), uploaded by a function task, so its size is
 bounded by no shell's argument limit. It runs with its own venv's Python, the one built for its node's architecture
@@ -50,7 +54,7 @@ drive; `main()` only wires them to the exchange (JSON only: a pickled call is re
 runs off the event loop (`serve`), so a long poll never holds up a renewal. It answers calls, and pushes ONE message:
 at its start, its id, to the swarm's mailbox on the exchange (`started`), so its lease is renewed without the login
 shape — and, where counterpart.json names a period, a `sample` of its node once a period (the telemetry role's, never
-resent).
+resent), and its node's `services` when they change.
 
 Commands run under bash, as run_shell's do. On a node the job reached over ssh (a login's environment), a command
 still sees the job's own scheduler variables ($PBS_JOBID, $PBS_NODEFILE; Slurm's), from the job's `job.env`, so the
@@ -192,6 +196,8 @@ _SERVICE_NAME = re.compile(r"[A-Za-z0-9_.-]{1,48}")   # a service's name, and a 
 SERVICE_PROTOCOLS = ("tcp", "http", "grpc")
 SERVICE_KEYS = frozenset({"name", "port", "protocol", "ready", "meta"})   # all a command may say of one
 SERVICES_AGAIN_S = 30.0    # a file that was no use is read again this often, though it has not changed
+SERVICE_META_S = 30.0      # when nothing but the numbers in `meta` changed, they are said at most this often
+SERVICES_FIELDS = ("fabric_host", "services", "unread")   # what a `services` event says, beside whose it is
 LISTENING = ("/proc/net/tcp", "/proc/net/tcp6")   # the kernel's sockets, the listening ones first
 # ---- the address other nodes reach this node by (`fabric_host`), which its commands are told as HPCB_FABRIC_HOST ----
 INTERFACE_VAR = "HPCB_COUNTERPART_IFACE"   # each launch's own word: the network interface its facility's entry names
@@ -428,9 +434,10 @@ class Node:
         # shared: only the GPUs the scheduler gave the job are (`NodeSampler.job_gpus`)
         self.telemetry_s: float | None = None
         self.seq = 1
-        self._seq_lock = threading.Lock()   # the samples' seq only: never held across anything that can block
+        self._seq_lock = threading.Lock()   # the events' seq only: never held across anything that can block
         self.parent: int | None = os.getpid()
         self.whole_node = bool(whole_node)
+        self.announced = False   # its id is its agent's own (`announce`): no `services` event before that
 
     # ---- its start ------------------------------------------------------------------------------------------------
     def announce(self) -> None:
@@ -441,6 +448,7 @@ class Node:
         for at in (self.metrics_at, self.services_at):
             with contextlib.suppress(OSError):
                 make_dirs(at[0])
+        self.announced = True
         if self.started_late:
             self.stop_now()
 
@@ -454,22 +462,31 @@ class Node:
         """A `sample` of its node (the telemetry role: `NodeSampler.sample`'s numbers, only SAMPLE_FIELDS), in a
         steward's sample's shape (v1; `record` hpc-bridge's job id, `job` the scheduler's) plus the swarm and its node
         index, with the next `seq` — so hpc-bridge keeps it as a steward's (telemetry.clean_sample), keyed to the
-        swarm's job record and this node. None once it is stopping or stopped: nothing is sampled past its wind-down.
+        swarm's job record and this node. None once it is stopping or stopped: nothing is sampled past its wind-down."""
+        return self._event("sample", {k: v for k, v in body.items() if k in SAMPLE_FIELDS})
 
-        It runs ON THE EVENT LOOP (`swarm_samples`), so it never takes the Node's RLock (review round 1 of #403): an
-        action holds that lock while it writes the shared filesystem and starts a command, or kills and waits on
-        commands (`_reset`, `_stop`), and the whole loop — Academy's listener and heartbeat, the
+    def services_event(self, body: Mapping[str, Any]) -> dict[str, Any] | None:
+        """The services its commands say they run on this node (`Advertiser`'s body, only SERVICES_FIELDS), as a sample
+        is said. None before its agent has announced itself, and once it is stopping or stopped."""
+        if not self.announced:
+            return None
+        return self._event("services", {k: v for k, v in body.items() if k in SERVICES_FIELDS})
+
+    def _event(self, kind: str, body: Mapping[str, Any]) -> dict[str, Any] | None:
+        """It runs ON THE EVENT LOOP (`swarm_samples`, `Advertiser`), so it never takes the Node's RLock (review round
+        1 of #403): an action holds that lock while it writes the shared filesystem and starts a command, or kills and
+        waits on commands (`_reset`, `_stop`), and the whole loop — Academy's listener and heartbeat, the
         clock, every answer — would wait behind it. `stopped` and `winding` are read as they are (one attribute each;
-        a wind-down that lands meanwhile stops the next sample), and the seq has a lock of its own, held for the
+        a wind-down that lands meanwhile stops the next event), and the seq has a lock of its own, held for the
         increment alone."""
         if self.stopped or self.winding is not None:
             return None
         with self._seq_lock:
             self.seq += 1
             seq = self.seq
-        return {"v": 1, "kind": "sample", "agent": self.id, "seq": seq, "t": self.clock(), "record": self.job_id,
+        return {"v": 1, "kind": kind, "agent": self.id, "seq": seq, "t": self.clock(), "record": self.job_id,
                 "scheduler": self.scheduler, "job": self.native, "task": None, "host": self.host,
-                "swarm": self.swarm_id, "node": self.node, **{k: v for k, v in body.items() if k in SAMPLE_FIELDS}}
+                "swarm": self.swarm_id, "node": self.node, **body}
 
     def _record(self) -> None:
         """This counterpart's id in the job's directory (counterparts/node<i>.json): how hpc-bridge learns it. Once it
@@ -1455,6 +1472,14 @@ class Steward:
             if self.exited or self.reason is not None:
                 return None
             return self._event("sample", **{k: v for k, v in body.items() if k in SAMPLE_FIELDS})
+
+    def services_event(self, body: Mapping[str, Any]) -> dict[str, Any] | None:
+        """The services its job's command says it runs on this node (`Advertiser`'s body, only SERVICES_FIELDS). None
+        before its `started`, which is an agent's first word, and once its exit or ending is claimed."""
+        with self._lock:
+            if self.exited or self.reason is not None or not self.seq:
+                return None
+            return self._event("services", **{k: v for k, v in body.items() if k in SERVICES_FIELDS})
 
     def exit_event(self) -> dict[str, Any]:
         return self._event("exit", rc=self.rc)
@@ -2702,6 +2727,7 @@ class DropIns:
 
 
 _DROP_INS = DropIns()
+_SERVICE_INS = DropIns()   # the services files', on threads of their own: neither can hold up the other's
 
 
 def metrics_name(host: str, task: str | None) -> str:
@@ -3136,6 +3162,92 @@ def see_services(at: tuple[str, str], was: Seen | None) -> Seen | None:
             return gone
         was = Seen(sig, *got, None, now)
     return was._replace(ports=listeners() if was.entries else None)
+
+
+class Served(Protocol):
+    """What an `Advertiser` needs of whoever it speaks for (a `Steward`, a swarm's `Node`, a `JobNode`): the services
+    file its commands were told, if they were told one (the directory, the file's name), and the network interface its
+    launch named (`fabric_host`)."""
+
+    @property
+    def services_at(self) -> tuple[str, str] | None: ...
+
+    @property
+    def interface(self) -> str | None: ...
+
+
+class Advertiser:
+    """What a node says of the services its commands run on it (vault `Modules/counterpart.md`, "The services a node
+    says it runs"). Its agent's own loop asks for a look every few seconds (`turn`), with telemetry on or off, and goes
+    on at once: the look runs as a task of its own, one at a time, its file read on the services' own threads
+    (`_SERVICE_INS`), so a shared filesystem that hangs costs the services and nothing else.
+
+    It says the node's whole list, and says it again only when that changed: the file, or what listens on one of its
+    ports. One that did not reach the exchange is said again at the next look, as it is by then, until one did. Numbers
+    alone (`meta`) are said at most every SERVICE_META_S, so a server that writes its queue's length each second is no
+    flood. One per node, not per run of its agent: run again after a refused credential, it knows what it has said."""
+
+    def __init__(self, node: Served, ins: DropIns | None = None,
+                 clock: Callable[[], float] = time.monotonic) -> None:
+        self._node, self._ins, self._clock = node, ins or _SERVICE_INS, clock
+        self._seen: Seen | None = None            # the last look that could be made; None: never a file
+        self._said: dict[str, Any] | None = None  # what the last push that went said…
+        self._said_at = 0.0                       # …and when
+        self._task: asyncio.Task[None] | None = None
+
+    def turn(self, send: Callable[[dict[str, Any]], Awaitable[bool]]) -> None:
+        """A look started, unless the one before is still under way, or there is no file to look for. `send`: its
+        agent's push of such a body, False when it did not go. Never waits, never raises."""
+        if self._node.services_at is None or (self._task is not None and not self._task.done()):
+            return
+        self._task = asyncio.get_running_loop().create_task(self._look(send))
+
+    def stop(self) -> None:
+        """Its agent's run is over: the look under way is let go. What it was pushing counts as not said."""
+        task, self._task = self._task, None
+        if task is not None:
+            task.cancel()
+
+    async def _look(self, send: Callable[[dict[str, Any]], Awaitable[bool]]) -> None:
+        try:
+            body = await self._body()
+            if body is None or not self._news(body):
+                return
+            if await send(body):
+                self._said, self._said_at = body, self._clock()
+        except Exception as exc:  # noqa: BLE001 - looked at again at the next turn: never its agent's end
+            log.warning("its services: %s", why(exc))
+
+    async def _body(self) -> dict[str, Any] | None:
+        """What there is to say now; None when its commands have never written a services file."""
+        at, was = self._node.services_at, self._seen
+        if at is None:
+            return None
+        seen: Seen | None = await self._ins.get(os.path.join(*at), lambda: see_services(at, was))
+        if seen is not None:   # (None: never a file, or a read refused or too slow: what it knew stands)
+            self._seen = seen
+        else:
+            seen = was
+        if seen is None:
+            return None
+        nic = self._node.interface   # looked up only now that there is something to say, and once in a process
+        fabric = _FABRIC[nic] if nic in _FABRIC else await asyncio.to_thread(this_fabric, nic)
+        services = []
+        for entry in seen.entries:
+            listening, alone = heard(entry["port"], seen.ports, fabric)
+            services.append({**entry, "listening": listening, "loopback_only": alone})
+        return {"fabric_host": fabric, "services": services, **({"unread": True} if seen.unread else {})}
+
+    def _news(self, body: dict[str, Any]) -> bool:
+        """`body` is to be said: not what the last one that went said, nor (for a while) that with other numbers."""
+        def plain(b: dict[str, Any]) -> dict[str, Any]:
+            return {**b, "services": [{k: v for k, v in s.items() if k != "meta"} for s in b["services"]]}
+
+        if self._said is None:
+            return True
+        if body == self._said:
+            return False
+        return plain(body) != plain(self._said) or self._clock() - self._said_at >= SERVICE_META_S
 
 
 # ================================================================================================================
@@ -3758,12 +3870,15 @@ def run_agent(factory: Any, agent: Any, name: str, *, tries: int = 1) -> None:  
     asyncio.run(run())
 
 
-async def keep_connected(agent: Any, watch: CredentialWatch, shutdown: asyncio.Event) -> None:   # pragma: no cover
+async def keep_connected(agent: Any, watch: CredentialWatch, shutdown: asyncio.Event,
+                         look: Callable[[], None] = lambda: None) -> None:   # pragma: no cover
     """An agent's hold on the exchange, looked at every CRED_POLL_S until it shuts down: the credential read again
     when rewritten (`watch`; off the event loop, for the file is on a shared filesystem), and Academy's own heartbeat
-    task (`keep_heartbeat`). Never raises: a loop that did would end its agent."""
+    task (`keep_heartbeat`). At the same pace, `look`: its node's services looked at (`Advertiser.turn`), which only
+    starts that and never waits. Never raises: a loop that did would end its agent."""
     while not shutdown.is_set():
         try:
+            look()
             if await asyncio.to_thread(watch.check):
                 log.info("the credential was rewritten: read again (the next session sends it)")
             keep_heartbeat(agent.agent_exchange_client)
@@ -3856,8 +3971,11 @@ def swarm_agent(node: Node, watch: CredentialWatch) -> Any:   # pragma: no cover
     agent's id, announces it, pushes its `started` message to the swarm's mailbox, then waits for the node's end
     (`keep_time` ticks it) to shut the agent down; `keep_up` is its hold on the exchange (`keep_connected`);
     `take_samples` is the telemetry role's (`swarm_samples`: where counterpart.json names a period, a `sample` of its
-    node into the same mailbox once a period, never resent)."""
+    node into the same mailbox once a period, never resent). `keep_up` also looks at its node's services, and pushes
+    them there when they change (`Advertiser`)."""
     from academy.agent import Agent, action, loop
+
+    services = Advertiser(node)
 
     class Counterpart(Agent):
         @action
@@ -3876,7 +3994,19 @@ def swarm_agent(node: Node, watch: CredentialWatch) -> Any:   # pragma: no cover
 
         @loop
         async def keep_up(self, shutdown: asyncio.Event) -> None:
-            await keep_connected(self, watch, shutdown)
+            box = node.mailbox
+            if not box:
+                await keep_connected(self, watch, shutdown)
+                return
+
+            async def send(body: dict[str, Any]) -> bool:
+                ev = node.services_event(body)
+                return ev is not None and await push_event(self, box, ev, timeout=CALL_S)
+
+            try:
+                await keep_connected(self, watch, shutdown, lambda: services.turn(send))
+            finally:
+                services.stop()
 
         @loop
         async def until_stopped(self, shutdown: asyncio.Event) -> None:
@@ -4059,10 +4189,13 @@ def steward_agent(st: Steward, watch: CredentialWatch, slot: Slot) -> Any:   # p
     at once —, then a heartbeat every hb_s), `watch_exit` (the payload's exit code: its `exit`; in the node's shared
     process also job.sh's SIGTERM marker and the job script's end: its `ending`), `take_samples` (the telemetry role,
     where counterpart.json names a period: a `sample` once a period) and `keep_up` (the credential read again when
-    rewritten; Academy's own heartbeat task restarted when it has died, #343). Its events go one at a time,
+    rewritten; Academy's own heartbeat task restarted when it has died, #343; and its job's services on this node
+    looked at, and pushed when they change: `Advertiser`). Its events go one at a time,
     in order (`_send`). The signals reach it from its runner (`_on_signal`), never from a handler of its own: the node's
     shared process runs many."""
     from academy.agent import Agent, action, loop
+
+    services = Advertiser(st)
 
     class JobSteward(Agent):
         def __init__(self) -> None:
@@ -4230,9 +4363,19 @@ def steward_agent(st: Steward, watch: CredentialWatch, slot: Slot) -> Any:   # p
                 except Exception as exc:  # noqa: BLE001 - telemetry is never the steward's end
                     log.warning("a sample: %s", why(exc))
 
+        async def _services(self, body: dict[str, Any]) -> bool:
+            """Its job's services on this node, pushed as a heartbeat is (`_beat`): a terminal event never waits behind
+            them, and none is built after one."""
+            async with self._sending:
+                ev = st.services_event(body)
+            return ev is not None and await push_event(self, st.mailbox, ev, timeout=CALL_S)
+
         @loop
         async def keep_up(self, shutdown: asyncio.Event) -> None:
-            await keep_connected(self, watch, shutdown)
+            try:
+                await keep_connected(self, watch, shutdown, lambda: services.turn(self._services))
+            finally:
+                services.stop()
 
     JobSteward.__module__ = "hpcb_steward"   # the exchange names it hpcb_steward.JobSteward, not __main__'s
     return JobSteward
@@ -4507,7 +4650,8 @@ def run_steward(argv: list[str]) -> int:   # pragma: no cover
         hosted = cfg["exchange"] == DEFAULT_EXCHANGE_URL
         headers: dict[str, str] = {}
         watch = CredentialWatch(credential_path(), headers)
-        st = Steward(**kw, host=socket.gethostname(), early=early)
+        st = Steward(**kw, host=socket.gethostname(), early=early,
+                     interface=plain_interface(os.environ.get(INTERFACE_VAR)))
         st.timings["t_imported"] = t_imported
         st.telemetry_s = telemetry_period(cfg)
         guard_listen()
@@ -4523,9 +4667,11 @@ def run_steward(argv: list[str]) -> int:   # pragma: no cover
 # job.sh starts one on EVERY node of a multi-node job by its scheduler's own launcher
 # (hpc_bridge.sched_jobs.sampler_lines), so the scheduler ends it with the job. It samples its node as a steward does
 # (`swarm_samples` over a `JobNode`) into the job's mailbox, naming the steward it stands beside (`lead`, from
-# steward.state). With telemetry off it ends at once. The one on the steward's node, and a second one on any node,
-# idles. Its other ends (`JobEnd`): its launcher's death (PDEATHSIG), the payload's exit code, the steward's report or
-# silence, the walltime. Otherwise it idles, never gone early (a launcher may end a step when one task exits).
+# steward.state), and says the services its job names on its node (`Advertiser`). With telemetry off only those are
+# left to say, so it waits, with no connection to the exchange, until one is named there. The one on the steward's
+# node, and a second one on any node, idles. Its ends (`JobEnd`): its launcher's death (PDEATHSIG), the payload's exit
+# code, the steward's report or silence, the walltime. Otherwise it idles, never gone early (a launcher may end a step
+# when one task exits).
 
 LEAD_SILENT_S = 300.0     # its job's steward silent this long (steward.state unchanged), by this node's clock: it ends
 SAMPLER_LOOK_S = 5.0      # how often it looks at its job's end
@@ -4630,10 +4776,11 @@ class JobNode:
 
     def __init__(self, *, mailbox: str, record: str, dir: str, host: str, lead: str | None, task: str = "",  # noqa: A002
                  whole_node: bool = False, env: Mapping[str, str] | None = None,
-                 clock: Callable[[], float] = time.time) -> None:
+                 clock: Callable[[], float] = time.time, interface: str | None = None) -> None:
         self.id = ""
         self.mailbox, self.record, self.host, self.lead = mailbox, record, host, lead
         self.dir = dir   # its job's directory
+        self.interface = interface   # what its facility's workers use, as its launch says (`fabric_host`)
         self.whole_node = bool(whole_node)
         self.parent: int | None = os.getpid()
         self.telemetry_s: float | None = None
@@ -4661,14 +4808,21 @@ class JobNode:
 
     def sample_event(self, body: Mapping[str, Any]) -> dict[str, Any] | None:
         """A steward's sample's shape plus `lead`; None before it is registered or knows its steward, or once ending."""
+        return self._event("sample", {k: v for k, v in body.items() if k in SAMPLE_FIELDS})
+
+    def services_event(self, body: Mapping[str, Any]) -> dict[str, Any] | None:
+        """The services its job names on this node (`Advertiser`'s body, only SERVICES_FIELDS), as a sample is said."""
+        return self._event("services", {k: v for k, v in body.items() if k in SERVICES_FIELDS})
+
+    def _event(self, kind: str, body: Mapping[str, Any]) -> dict[str, Any] | None:
         if self.stopped or not self.id or not self.lead:
             return None
         with self._seq_lock:
             self.seq += 1
             seq = self.seq
-        return {"v": 1, "kind": "sample", "agent": self.id, "seq": seq, "t": self.clock(), "record": self.record,
+        return {"v": 1, "kind": kind, "agent": self.id, "seq": seq, "t": self.clock(), "record": self.record,
                 "scheduler": self.scheduler, "job": self.job, "task": self.task, "host": self.host, "lead": self.lead,
-                **{k: v for k, v in body.items() if k in SAMPLE_FIELDS}}
+                **body}
 
     def act(self, action: Any, args: Any) -> dict[str, Any]:
         if action == "status":
@@ -4679,8 +4833,11 @@ class JobNode:
 
 def sampler_agent(jn: JobNode, end: JobEnd, watch: CredentialWatch) -> Any:   # pragma: no cover
     """Its Academy agent: `take_samples` (`swarm_samples` into the job's mailbox) and `watch_end` (`JobEnd.why` off the
-    event loop, and the credential read again when rewritten, every SAMPLER_LOOK_S; its job ending shuts it down)."""
+    event loop, and the credential read again when rewritten, every SAMPLER_LOOK_S; its job ending shuts it down), which
+    also looks at its node's services, and pushes them when they change (`Advertiser`)."""
     from academy.agent import Agent, action, loop
+
+    services = Advertiser(jn)
 
     class JobNodeSampler(Agent):
         @action
@@ -4695,8 +4852,18 @@ def sampler_agent(jn: JobNode, end: JobEnd, watch: CredentialWatch) -> Any:   # 
             except Exception as exc:  # noqa: BLE001 - never its end
                 log.warning("its samples stop: %s", why(exc))
 
+        async def _services(self, body: dict[str, Any]) -> bool:
+            ev = jn.services_event(body)
+            return ev is not None and await push_event(self, jn.mailbox, ev, timeout=CALL_S)
+
         @loop
         async def watch_end(self, shutdown: asyncio.Event) -> None:
+            try:
+                await self._until_its_end(shutdown)
+            finally:
+                services.stop()
+
+        async def _until_its_end(self, shutdown: asyncio.Event) -> None:
             while not shutdown.is_set():
                 ending = None
                 try:
@@ -4710,6 +4877,7 @@ def sampler_agent(jn: JobNode, end: JobEnd, watch: CredentialWatch) -> Any:   # 
                     log.info("its job is ending (%s): the sampler ends", ending)
                     self.agent_shutdown()
                     return
+                services.turn(self._services)
                 try:
                     await asyncio.wait_for(shutdown.wait(), SAMPLER_LOOK_S)
                 except asyncio.TimeoutError:  # noqa: UP041 - the node's Python may be 3.10
@@ -4746,11 +4914,23 @@ def own_output(argv: list[str]) -> None:
         os.close(fd)
 
 
+def ready_before(ready: Callable[[], bool], end: JobEnd, sleep: Callable[[float], None] = time.sleep) -> bool:
+    """`ready` looked at every SAMPLER_LOOK_S until it holds. False: its job is ending first."""
+    while not ready():
+        if (w := end.why()) is not None:
+            log.info("its job is ending (%s) before it could sample: the sampler ends", w)
+            return False
+        sleep(SAMPLER_LOOK_S)
+    return True
+
+
 def run_sampler(argv: list[str]) -> int:   # pragma: no cover - runs on the facility, with academy installed
-    """The sampler role: PDEATHSIG first, its output onto its own log beside job.sh (`own_output`); telemetry off
-    (counterpart.json names no period, or none can be read): gone at once, on every node; idle on its steward's node or
-    as a second one; else it waits for its steward's id (and a usable credential on the hosted exchange) and runs as
-    `hpcb-sampler-<job>-<host>` until its job ends, idling if it cannot. Returns 0 (main()'s 1 if anything escapes)."""
+    """The sampler role: PDEATHSIG first, its output onto its own log beside job.sh (`own_output`); counterpart.json not
+    to be read: gone at once, on every node; idle on its steward's node or as a second one. With telemetry off
+    (counterpart.json names no period) it has nothing to say until its job names a service on its node, and waits for
+    that (or for telemetry turned on) before it loads Academy or connects. Then it waits for its steward's id (and a
+    usable credential on the hosted exchange) and runs as `hpcb-sampler-<job>-<host>` until its job ends, idling if it
+    cannot. Returns 0 (main()'s 1 if anything escapes)."""
     die_with_parent(orphan_exits=False)
     own_output(argv)
     kw = parse_sampler_args(argv)
@@ -4765,29 +4945,34 @@ def run_sampler(argv: list[str]) -> int:   # pragma: no cover - runs on the faci
     except (OSError, ValueError) as exc:
         log.info("counterpart.json could not be read (%s): nothing to sample, the sampler ends", type(exc).__name__)
         return 0
-    if period is None:
-        log.info("telemetry is off (counterpart.json names no period): nothing to sample, the sampler ends")
-        return 0
     end = JobEnd(kw["dir"], task, t0=kw["t0"], walltime_s=kw["walltime_s"])
     if host == kw["lead"]:
         return idle(end, "its job's steward samples this node: its job script runs here")
     if take_node(kw["dir"], host, task) is None:
         return idle(end, "another sampler of this job samples this node")
     try:
+        jn = JobNode(mailbox=kw["mailbox"], record=kw["record"], dir=kw["dir"], host=host, lead=None, task=task,
+                     whole_node=kw["whole_node"], interface=plain_interface(os.environ.get(INTERFACE_VAR)))
+        jn.telemetry_s = period
+        if period is None:
+            switch, services = telemetry_switch(period), os.path.join(*jn.services_at)
+            log.info("telemetry is off (counterpart.json names no period): this sampler waits until its job names a "
+                     "service on this node")
+            if not ready_before(lambda: os.path.lexists(services) or switch.period() is not None, end):
+                return 0
         from academy.exchange.cloud.client import DEFAULT_EXCHANGE_URL
 
         headers: dict[str, str] = {}
         watch = CredentialWatch(credential_path(), headers)
         hosted = cfg.get("exchange") == DEFAULT_EXCHANGE_URL
-        while end.lead is None or (hosted and usable_credential(watch.path) is None):
-            if (w := end.why()) is not None:
-                log.info("its job is ending (%s) before it could sample: the sampler ends", w)
-                return 0
-            time.sleep(SAMPLER_LOOK_S)
+
+        def knows() -> bool:
             watch.check()
-        jn = JobNode(mailbox=kw["mailbox"], record=kw["record"], dir=kw["dir"], host=host, lead=end.lead, task=task,
-                     whole_node=kw["whole_node"])
-        jn.telemetry_s = period
+            return end.lead is not None and not (hosted and usable_credential(watch.path) is None)
+
+        if not ready_before(knows, end):
+            return 0
+        jn.lead = end.lead
         log.info("this sampler samples its node beside its job's steward (agent %s)", end.lead)
         run_agent(steward_factory(cfg, headers), sampler_agent(jn, end, watch),
                   f"hpcb-sampler-{jn.cancel_id or kw['record']}-{host}", tries=REGISTER_TRIES)

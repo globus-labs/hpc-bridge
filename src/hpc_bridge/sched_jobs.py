@@ -502,6 +502,8 @@ def job_script(app: AppCtx, *, job_id: str, envelope_id: str, spec: Spec, deadli
         f"# hpc-bridge {job_id} (envelope {envelope_id}): frozen when it was written; its sha256 is on the ledger",
         f"__hpcb_dir={row_engine.quoted_dir(job_dir(app, job_id))}",
         '__hpcb_task="${SLURM_ARRAY_TASK_ID:-${PBS_ARRAY_INDEX:-}}"',
+        "# what an earlier run of this job said it runs (a requeue) goes before anything reads it",
+        'rm -f "$__hpcb_dir"/services/*"${__hpcb_task:+.$__hpcb_task}".json 2>/dev/null',
     ]
     if spec.array:
         lines.append(f'{row_engine.FIELD_VAR}index="$__hpcb_task"; export {row_engine.FIELD_VAR}index')
@@ -695,12 +697,13 @@ def sampler_lines(job_id: str, mailbox: str, walltime_s: float, *, sched: str, n
     Fixed per scheduler, never a registry field: the registry models a facility's scheduler, not its launchers (a
     swarm's launcher is not in it either), and the one choice within PBS is read from the node itself.
 
-    Only where the job's keeper started (the node program is installed: `__hpcb_sw`), counterpart.json names a
-    sampling period (telemetry on: the switch is the facility home's, as the stewards' is), the installed
+    Only where the job's keeper started (the node program is installed: `__hpcb_sw`), the installed
     counterpart.py has the sampler role (SAMPLER_ROLE_MARK: an older one would refuse it) and the home has a venv for
     this node's architecture (else every node's `node-python` would refuse, into the user's .e under pbsdsh);
     otherwise `samplers.log`
-    says which, as the page's words for its nodes not sampled promise (telemetry.SAMPLERS_SILENT). An earlier run's
+    says which, as the page's words for its nodes not sampled promise (telemetry.SAMPLERS_SILENT). With telemetry off
+    (counterpart.json names no sampling period) they start too, and sample nothing: each says the services the job
+    names on its node, and waits without a connection until there is one. An earlier run's
     exit code and launcher pid are removed first, so any exit code a sampler finds is this run's. The launch starts
     one on EVERY node, the job script's own included: the one there idles (the steward samples that node), so no
     launcher's rule for a task that exits early (Slurm's WaitTime, an MPI launcher's abort) touches the others. The
@@ -758,8 +761,6 @@ def sampler_lines(job_id: str, mailbox: str, walltime_s: float, *, sched: str, n
             "so the scheduler ends them with it; never resources the job's own steps need; the one on this node idles",
             'rm -f "$__hpcb_dir/exit_code$__hpcb_s" "$__hpcb_dir/samplers$__hpcb_s.pid"; __hpcb_lp=; __hpcb_why=',
             'if [ -z "$__hpcb_sw" ]; then __hpcb_why="the node program is not installed here"',
-            'elif ! grep -q \'"telemetry_s"\' "$__hpcb_nh/counterpart.json" 2>/dev/null; then '
-            '__hpcb_why="telemetry is off (counterpart.json names no sampling period)"',
             f"elif ! grep -q '{SAMPLER_ROLE_MARK}' \"$__hpcb_nh/counterpart.py\" 2>/dev/null; then "
             '__hpcb_why="the node program installed here is an older one, with no sampler role"',
             'elif [ ! -x "$__hpcb_nh/$(uname -m)/venv/bin/python" ]; then '

@@ -23,7 +23,9 @@ What they pin:
 (6) (Linux only) it dies with its job script while still connecting (PR_SET_PDEATHSIG; A2);
 (7) (review round 1) an exchange answering 502 — whose aiohttp error carries the request's headers in its repr —
     never puts the credential in the log: not at registration (its tries, its last line), not once it is up (its
-    heartbeats, Academy's, its listen stream), and not in a swarm counterpart's log either.
+    heartbeats, Academy's, its listen stream), and not in a swarm counterpart's log either;
+(8) one steward process per node for every job on it, through job.sh's own lines (step 6);
+(9) the services its job names, and a swarm node's, said in the same mailbox once a change, with telemetry off.
 """
 from __future__ import annotations
 
@@ -590,6 +592,105 @@ async def test_a_5xx_never_puts_the_credential_in_a_swarm_counterparts_log(tmp_p
         if proc is not None and proc.poll() is None:
             proc.kill()
         await runner.cleanup()
+
+
+def _named(got: list[dict]) -> list[list[str]]:
+    """The names each services event in `got` lists."""
+    return [[s["name"] for s in e["services"]] for e in got if e["kind"] == "services"]
+
+
+@pytest.mark.slow
+async def test_a_service_a_job_names_is_said_in_the_same_mailbox_with_telemetry_off(tmp_path):
+    """The shipped steward with no period in counterpart.json: what its job writes in the file job.sh names for it
+    comes as a `services` event, once a change, its seq between the heartbeats'; the port's listener is read from the
+    kernel's tables on Linux and unknown elsewhere. The payload exits: `exit` is the last word, whatever the file
+    then says."""
+    from hpc_bridge.exchange import AcademyExchange
+
+    ex = TapExchange()
+    url = await ex.start()
+    maker, reader = AcademyExchange(url, None), AcademyExchange(url, None)
+    home, job = _home(tmp_path, url, {"\nCRED_POLL_S = 2.0 ": "\nCRED_POLL_S = 0.2 "})
+    (job / "services").mkdir()
+
+    def name(*services: dict) -> None:
+        (job / "services" / "next").write_text(json.dumps(services))
+        os.replace(job / "services" / "next", job / "services" / f"{os.uname().nodename}.json")
+
+    proc = None
+    try:
+        box = await maker.new_mailbox()
+        proc = _start(tmp_path, home, job, box, SLURM_JOB)
+        agent = await _up(tmp_path, proc, job)
+        got: list[dict] = []
+        await _gather(ex, reader, box, got, lambda g: sum(e["kind"] == "heartbeat" for e in g) >= 2, what="no heartbeats")
+        assert _named(got) == []                                                 # never a file: nothing to say
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            s.listen(1)
+            port = s.getsockname()[1]
+            name({"name": "model", "port": port, "protocol": "http", "meta": {"queue": 0}})
+            await _gather(ex, reader, box, got, lambda g: _named(g) == [["model"]], what="its service never came")
+            got += await _events(ex, reader, box)
+            assert _named(got) == [["model"]]                                    # said once, not at each look
+        first = next(e for e in got if e["kind"] == "services")
+        assert set(first) == COMMON | {"fabric_host", "services"} and first["agent"] == agent, first
+        here = True if sys.platform.startswith("linux") else None
+        assert first["services"] == [{"name": "model", "port": port, "protocol": "http", "ready": True,
+                                      "listening": here, "loopback_only": bool(here), "meta": {"queue": 0}}], first
+        name({"name": "model", "port": port}, {"name": "spoof", "port": 80, "host": "login1"})
+        await _gather(ex, reader, box, got, lambda g: len(_named(g)) > 1 and "unread" in
+                      [e for e in g if e["kind"] == "services"][-1], what="its change never came")
+        assert _named(got)[-1] == ["model"]                                      # its own address is never its to say
+        (job / "exit_code").write_text("0\n")
+        name({"name": "late", "port": port})
+        await _until(lambda: proc.poll() is not None, s=15, what="it did not end after reporting the exit")
+        got += await _events(ex, reader, box)
+        seqs = [e["seq"] for e in got if e["kind"] in ("services", "heartbeat")]
+        assert len(seqs) == len(set(seqs)), seqs
+        end = next(e["seq"] for e in got if e["kind"] == "exit")
+        assert all(e["seq"] < end for e in got if e["kind"] == "services"), [(e["kind"], e["seq"]) for e in got]
+        assert [e["kind"] for e in got[-2:]] == ["exit", "exit"]
+        assert "Traceback" not in _log(tmp_path) and " WARNING " not in _log(tmp_path), _log(tmp_path)[-3000:]
+    finally:
+        await _close(proc, (maker, reader), ex)
+
+
+@pytest.mark.slow
+async def test_a_service_a_command_on_a_block_names_is_said_by_its_node(tmp_path):
+    """The shipped node program of a personal block or a swarm: a command run on it, told where to name its service and
+    which address others reach it by, is one event in the swarm's mailbox, and none comes after `end`."""
+    from hpc_bridge.exchange import AcademyExchange
+
+    ex = TapExchange()
+    url = await ex.start()
+    maker, reader = AcademyExchange(url, None), AcademyExchange(url, None)
+    home, job = _home(tmp_path, url, {"\nCRED_POLL_S = 2.0 ": "\nCRED_POLL_S = 0.2 "})
+    proc = None
+    try:
+        box = await maker.new_mailbox()
+        argv = [sys.executable, "-I", str(home / ".hpc-bridge" / "counterpart" / "counterpart.py"),
+                "--swarm", "swm-0123456789ab", "--job", "job-0123456789ab", "--node", "0", "--lead", "--dir", str(job),
+                "--dead-man-s", "600", "--deadline", str(int(time.time()) + 600), "--mailbox", box, "--native", "4242"]
+        with (tmp_path / "steward.log").open("w") as log:
+            proc = subprocess.Popen(argv, env={"HOME": str(home), "PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+                                    stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, cwd=str(job))
+        got: list[dict] = []
+        await _gather(ex, reader, box, got, lambda g: g != [], s=60, what="the node never started")
+        agent = got[0]["counterpart"]
+        name = ('echo "$HPCB_FABRIC_HOST" > told; printf \'[{"name": "store", "port": 6379}]\' > '
+                '"$HPCB_SERVICES_FILE.new" && mv "$HPCB_SERVICES_FILE.new" "$HPCB_SERVICES_FILE"')
+        await reader.call(agent, "run", {"session": "a", "command": f"cd '{job}' && {name}"}, timeout=20)
+        await _gather(ex, reader, box, got, lambda g: _named(g) == [["store"]], what="its service never came")
+        said = next(e for e in got if e["kind"] == "services")
+        assert (said["agent"], said["swarm"], said["node"], said["job"]) == (agent, "swm-0123456789ab", 0, "4242"), said
+        assert (job / "told").read_text() == said["fabric_host"] + "\n"           # the address its command was told
+        assert (await reader.call(agent, "end", {}, timeout=20)).get("ending") is True   # (the lead's to do)
+        await _until(lambda: proc.poll() is not None, s=30, what="it did not exit at end()")
+        assert _named(await _events(ex, reader, box)) == []
+        assert "store" not in _log(tmp_path) and "6379" not in _log(tmp_path), _log(tmp_path)[-3000:]
+    finally:
+        await _close(proc, (maker, reader), ex)
 
 
 # ---- (8) one shared steward process per node, through job.sh's own lines (step 6) -------------------------------------

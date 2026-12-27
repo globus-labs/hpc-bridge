@@ -19,6 +19,7 @@ Nothing here reaches a network, an exchange or a scheduler.
 """
 from __future__ import annotations
 
+import asyncio
 import errno
 import ipaddress
 import json
@@ -26,7 +27,10 @@ import os
 import socket
 import subprocess
 import sys
+import threading
+import time
 import uuid
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
@@ -479,6 +483,370 @@ def test_a_look_that_cannot_reach_the_file_changes_nothing(tmp_path, monkeypatch
     assert cp.see_services(at, seen) is seen
     assert cp.see_services(at, None) is None
 
+
+# ---- (d) what is said of them, and when ------------------------------------------------------------------------------
+
+class FakeNode:
+    """What an `Advertiser` needs of the node it speaks for: where its services file is, its network interface."""
+
+    def __init__(self, at: tuple[str, str] | None) -> None:
+        self.services_at, self.interface = at, None
+
+
+class Said:
+    """An agent's `send`: what it was given, each push failing while `down`."""
+
+    def __init__(self, down: bool = False) -> None:
+        self.down, self.bodies = down, []
+
+    async def __call__(self, body: dict[str, Any]) -> bool:
+        self.bodies.append(body)
+        return not self.down
+
+    def lists(self) -> list[list[str]]:
+        return [[s["name"] for s in b["services"]] for b in self.bodies]
+
+
+@pytest.fixture
+def ports(monkeypatch) -> dict[int, list[Any]]:
+    """The node's listening ports, as the test sets them, and its address on the fabric."""
+    held: dict[int, list[Any]] = {}
+    monkeypatch.setattr(cp, "listeners", lambda: dict(held))
+    monkeypatch.setattr(cp, "_FABRIC", {None: FABRIC})
+    return held
+
+
+async def _look(ad: cp.Advertiser, send: Callable[[dict[str, Any]], Awaitable[bool]]) -> None:
+    """One pass of its agent's loop, and the look it started, to its end."""
+    ad.turn(send)
+    if ad._task is not None:
+        await asyncio.wait_for(ad._task, 30.0)
+
+
+def _write(at: tuple[str, str], services: Any) -> None:
+    """As a careful command writes it: whole, then renamed into place (a new inode each time)."""
+    path = os.path.join(*at)
+    Path(path + ".new").write_text(json.dumps(services))
+    os.replace(path + ".new", path)
+
+
+async def test_a_node_says_its_services_once_and_again_only_when_they_change(tmp_path, ports):
+    at, said = _file(tmp_path), Said()
+    ad = cp.Advertiser(FakeNode(at), cp.DropIns())
+    await _look(ad, said)
+    assert said.bodies == []                                       # never a file: never a word
+    _write(at, [{"name": "model", "port": 8000, "meta": {"replicas": 2}}])
+    for _ in range(3):
+        await _look(ad, said)
+    entry = {**_svc(meta={"replicas": 2}), "listening": False, "loopback_only": False}
+    assert said.bodies == [{"fabric_host": FABRIC, "services": [entry]}]
+    ports[8000] = [ipaddress.ip_address("0.0.0.0")]                # it listens now: the file is the same
+    await _look(ad, said)
+    await _look(ad, said)
+    assert said.bodies[1:] == [{"fabric_host": FABRIC, "services": [{**entry, "listening": True}]}]
+    ports[8000] = [ipaddress.ip_address("127.0.0.1")]
+    await _look(ad, said)
+    assert said.bodies[2]["services"] == [{**entry, "listening": True, "loopback_only": True}]
+    os.unlink(os.path.join(*at))
+    for _ in range(3):
+        await _look(ad, said)
+    assert said.bodies[3:] == [{"fabric_host": FABRIC, "services": []}]   # the file is gone: none now, said once
+    _write(at, [{"name": "again", "port": 9000}])
+    await _look(ad, said)
+    assert said.lists()[4:] == [["again"]]
+
+
+async def test_a_file_written_again_with_the_same_services_says_nothing_new(tmp_path, ports):
+    at, said = _file(tmp_path, ONE), Said()
+    ad = cp.Advertiser(FakeNode(at), cp.DropIns())
+    for _ in range(4):                                             # a server that rewrites its file as a heartbeat
+        _write(at, json.loads(ONE))
+        await _look(ad, said)
+    assert said.lists() == [["model"]]
+
+
+async def test_what_could_not_be_used_is_said_without_its_text(tmp_path, ports):
+    at, said = _file(tmp_path, '[{"name": "m", "port": 80, "host": "elsewhere"}, {"name": "ok", "port": 81}]'), Said()
+    ad = cp.Advertiser(FakeNode(at), cp.DropIns())
+    await _look(ad, said)
+    [body] = said.bodies
+    assert body["unread"] is True and [x["name"] for x in body["services"]] == ["ok"]
+    assert body["fabric_host"] == FABRIC and "elsewhere" not in json.dumps(body)
+
+
+async def test_a_push_that_failed_is_made_again_at_the_next_look_until_one_went(tmp_path, ports):
+    at, said = _file(tmp_path, ONE), Said(down=True)
+    ad = cp.Advertiser(FakeNode(at), cp.DropIns())
+    for _ in range(3):
+        await _look(ad, said)
+    assert said.lists() == [["model"]] * 3
+    os.unlink(os.path.join(*at))                                   # …with what is true by then
+    said.down = False
+    await _look(ad, said)
+    await _look(ad, said)
+    assert said.lists() == [["model"]] * 3 + [[]]
+
+
+async def test_numbers_a_service_says_of_itself_are_told_at_a_slower_pace(tmp_path, ports):
+    """A server that writes its queue's length every second must not push an event every second from every node."""
+    clock = [1000.0]
+    at, said = _file(tmp_path), Said()
+    ad = cp.Advertiser(FakeNode(at), cp.DropIns(), clock=lambda: clock[0])
+
+    async def write(queue: int, **more: Any) -> None:
+        _write(at, [{"name": "model", "port": 8000, "meta": {"queue": queue}, **more}])
+        await _look(ad, said)
+
+    await write(1)
+    await write(2)
+    clock[0] += cp.SERVICE_META_S - 1
+    await write(3)
+    assert [b["services"][0]["meta"] for b in said.bodies] == [{"queue": 1}]
+    await write(4, ready=False)                                    # anything else goes at once, with the numbers of then
+    assert [b["services"][0]["meta"] for b in said.bodies] == [{"queue": 1}, {"queue": 4}]
+    await write(5, ready=False)
+    clock[0] += cp.SERVICE_META_S + 1
+    await _look(ad, said)                                          # the last ones, though the file is quiet by now
+    assert [b["services"][0]["meta"] for b in said.bodies][2:] == [{"queue": 5}]
+
+
+async def test_nothing_is_looked_for_where_a_job_was_told_no_file(monkeypatch):
+    monkeypatch.setattr(cp, "see_services", lambda *a: pytest.fail("it looked"))
+    ad = cp.Advertiser(FakeNode(None), cp.DropIns())
+    ad.turn(Said())
+    assert ad._task is None
+
+
+async def test_a_look_that_fails_is_logged_and_made_again(tmp_path, ports, caplog):
+    at, said = _file(tmp_path, ONE), Said()
+    ad = cp.Advertiser(FakeNode(at), cp.DropIns())
+
+    async def broken(_body: dict[str, Any]) -> bool:
+        raise ValueError("no such mailbox")
+
+    await _look(ad, broken)
+    assert "its services: ValueError" in caplog.text and "no such mailbox" not in caplog.text   # (`why`)
+    await _look(ad, said)
+    assert said.lists() == [["model"]]
+
+
+async def test_one_look_at_a_time_and_none_left_behind_by_an_agent_that_ends(tmp_path, ports):
+    at, going, said = _file(tmp_path, ONE), asyncio.Event(), Said()
+    ad = cp.Advertiser(FakeNode(at), cp.DropIns())
+
+    async def slow(_body: dict[str, Any]) -> bool:
+        going.set()
+        await asyncio.sleep(3600)                                  # an exchange that does not answer
+        return True
+
+    ad.turn(slow)
+    task = ad._task
+    await asyncio.wait_for(going.wait(), 30.0)
+    ad.turn(said)
+    assert ad._task is task and said.bodies == []                  # the one under way is not doubled
+    ad.stop()
+    assert task is not None
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await _look(ad, said)                                          # the agent run again: what never went goes
+    assert said.lists() == [["model"]]
+    ad.stop()
+
+
+async def test_the_address_is_looked_up_only_once_there_is_a_service_to_say(tmp_path, monkeypatch):
+    asked: list[Any] = []
+    monkeypatch.setattr(cp, "_FABRIC", {})
+    monkeypatch.setattr(cp, "listeners", dict)
+    monkeypatch.setattr(cp, "fabric_host", lambda nic: asked.append((nic, threading.current_thread())) or FABRIC)
+    at, said = _file(tmp_path), Said()
+    ad = cp.Advertiser(FakeNode(at), cp.DropIns())
+    await _look(ad, said)
+    assert asked == []
+    _write(at, json.loads(ONE))
+    await _look(ad, said)
+    _write(at, [])
+    await _look(ad, said)
+    assert [nic for nic, _ in asked] == [None] and asked[0][1] is not threading.main_thread()   # off the event loop
+    assert [b["fabric_host"] for b in said.bodies] == [FABRIC, FABRIC]
+
+
+# ---- (e) a filesystem that hangs ---------------------------------------------------------------------------------------
+
+def _no_drop_in_threads(s: float = 30.0) -> None:
+    """The readers' threads end once nothing waits for them."""
+    end = time.monotonic() + s
+    while any(t.name == "hpcb-drop-in" and t.is_alive() for t in threading.enumerate()):
+        assert time.monotonic() < end, "a drop-in thread is still running"
+        time.sleep(0.02)
+
+
+async def _until(pred: Callable[[], bool], s: float = 30.0) -> None:
+    end = time.monotonic() + s
+    while not pred():
+        assert time.monotonic() < end, "it never came to pass"
+        await asyncio.sleep(0.01)
+
+
+async def test_a_shared_filesystem_that_hangs_costs_the_services_only(tmp_path, ports, monkeypatch):
+    """Every look of every job of a node held in a read that never comes back: the loops that ask go on, and a metrics
+    file is read as before, for its threads are not these."""
+    monkeypatch.setattr(cp, "DROP_IN_S", 0.3)
+    hold, looks = threading.Event(), []
+    real = cp.see_services
+    monkeypatch.setattr(cp, "see_services", lambda at, was: looks.append(at) or (hold.wait() and real(at, was)))
+    ins, metrics, said = cp.DropIns(), cp.DropIns(), Said()
+    jobs = []
+    for i in range(cp.DROP_IN_THREADS + 1):
+        (tmp_path / str(i)).mkdir()
+        jobs.append(cp.Advertiser(FakeNode(_file(tmp_path / str(i), ONE)), ins))
+    try:
+        t0 = time.monotonic()
+        for ad in jobs:
+            ad.turn(said)
+        assert time.monotonic() - t0 < 0.25                        # asked, not waited for
+        for ad in jobs:
+            await asyncio.wait_for(ad._task, 30.0)
+        monkeypatch.setattr(cp, "DROP_IN_S", 60.0)
+        for ad in jobs:                                            # not tried again while that lasts: at once
+            await asyncio.wait_for(_look(ad, said), 20.0)
+        assert len(looks) == cp.DROP_IN_THREADS and said.bodies == []
+        assert await asyncio.wait_for(metrics.get("/m", lambda: "read"), 20.0) == "read"
+    finally:
+        hold.set()
+    _no_drop_in_threads()
+    ins.clock = lambda: time.monotonic() + cp.DROP_IN_BACKOFF_S + 1
+    for ad in jobs:
+        await _look(ad, said)
+    assert said.lists() == [["model"]] * len(jobs)                 # back: each says its own
+
+
+def test_the_services_have_threads_of_their_own():
+    assert cp._SERVICE_INS is not cp._DROP_INS
+    assert cp.Advertiser(FakeNode(None))._ins is cp._SERVICE_INS
+
+
+async def test_an_agent_s_hold_on_the_exchange_never_waits_for_its_services(tmp_path, ports, monkeypatch):
+    """`keep_connected` looks at the renewed secret every CRED_POLL_S whatever becomes of a look at the services."""
+    monkeypatch.setattr(cp, "CRED_POLL_S", 0.01)
+    monkeypatch.setattr(cp, "keep_heartbeat", lambda client: None)
+    monkeypatch.setattr(cp, "DROP_IN_S", 60.0)
+    hold, checks, shutdown = threading.Event(), [], asyncio.Event()
+    monkeypatch.setattr(cp, "see_services", lambda at, was: hold.wait() and None)
+
+    class Watch:
+        def check(self) -> bool:
+            checks.append(1)
+            return False
+
+    class Agent:
+        agent_exchange_client = None
+
+    ad = cp.Advertiser(FakeNode(_file(tmp_path, ONE)), cp.DropIns())
+    loop = asyncio.ensure_future(cp.keep_connected(Agent(), Watch(), shutdown, lambda: ad.turn(Said())))
+    try:
+        await _until(lambda: ad._task is not None and len(checks) > 5)
+        first = ad._task
+        await _until(lambda: len(checks) > 20)
+        assert ad._task is first and first is not None and not first.done()   # still in its one read
+    finally:
+        shutdown.set()
+        await asyncio.wait_for(loop, 30.0)
+        ad.stop()
+        hold.set()
+    _no_drop_in_threads()
+
+
+# ---- (f) the events: whose each is, and none past its end ------------------------------------------------------------
+
+BODY = {"fabric_host": FABRIC, "services": [{**_svc(), "listening": True, "loopback_only": False}]}
+SWARM = "swm-0123456789ab"
+
+
+def _swarm_node(tmp_path: Path) -> cp.Node:
+    return cp.Node(swarm_id=SWARM, job_id=JOB, node=3, dir=str(tmp_path), dead_man_s=600.0,
+                   deadline=time.time() + 3600.0, native="4242001", scheduler="slurm", host="node-07", mailbox=BOX)
+
+
+def _steward(tmp_path: Path, **kw: Any) -> cp.Steward:
+    env = {"SLURM_JOB_ID": "4242003", "SLURM_ARRAY_JOB_ID": "4242000", "SLURM_ARRAY_TASK_ID": "2"}
+    st = cp.Steward(**{"mailbox": BOX, "record": JOB, "dir": str(tmp_path), "walltime_s": 600.0, "payload": True,
+                       "env": env, "host": "node-07", "parent": os.getpid(), **kw})
+    st.id = str(uuid.uuid4())
+    return st
+
+
+def test_a_swarm_node_s_services_event(tmp_path):
+    n = _swarm_node(tmp_path)
+    assert n.services_event(BODY) is None                          # its agent's id is not its own yet
+    n.id = str(uuid.uuid4())
+    n.announce()
+    sample = n.sample_event({"load1": 1.0})
+    ev = n.services_event({**BODY, "unread": True})
+    assert sample is not None and ev is not None and ev.pop("t") > 0
+    assert ev == {"v": 1, "kind": "services", "agent": n.id, "seq": sample["seq"] + 1, "record": JOB,
+                  "scheduler": "slurm", "job": "4242001", "task": None, "host": "node-07", "swarm": SWARM, "node": 3,
+                  **BODY, "unread": True}
+    n.winding = ("idle", time.time())
+    assert n.services_event(BODY) is None
+    n = _swarm_node(tmp_path)
+    n.announce()
+    n.stop_now()
+    assert n.services_event(BODY) is None
+
+
+def test_a_steward_s_services_event(tmp_path):
+    st = _steward(tmp_path)
+    assert st.services_event(BODY) is None                         # `started` is its first word
+    seq = st.started()["seq"]
+    ev = st.services_event(BODY)
+    assert ev is not None and ev.pop("t") > 0
+    assert ev == {"v": 1, "kind": "services", "agent": st.id, "seq": seq + 1, "record": JOB, "scheduler": "slurm",
+                  "job": "4242000", "task": "2", "host": "node-07", **BODY}
+    assert st.heartbeat()["seq"] == seq + 2                        # one counter for all it says
+
+
+@pytest.mark.parametrize("end", ["exit", "ending"])
+def test_a_steward_says_no_service_after_its_last_word(tmp_path, end):
+    st = _steward(tmp_path)
+    st.started()
+    assert st.services_event(BODY) is not None
+    if end == "exit":
+        assert st.claim_exit(0)
+    else:
+        assert st.claim_ending("TERM", time.time()) is not None
+    seq = st.seq
+    assert st.services_event(BODY) is None and st.seq == seq
+
+
+def test_a_node_sampler_s_services_event_names_its_steward(tmp_path):
+    lead = str(uuid.uuid4())
+    n = cp.JobNode(mailbox=BOX, record=JOB, dir=str(tmp_path), host="node-08", lead=None, env={"PBS_JOBID": "77.pbs"})
+    assert n.services_event(BODY) is None                          # not registered
+    n.id = str(uuid.uuid4())
+    assert n.services_event(BODY) is None                          # its steward not known
+    n.lead = lead
+    ev = n.services_event(BODY)
+    assert ev is not None and ev.pop("t") > 0
+    assert ev == {"v": 1, "kind": "services", "agent": n.id, "seq": 1, "record": JOB, "scheduler": "pbs",
+                  "job": "77.pbs", "task": None, "host": "node-08", "lead": lead, **BODY}
+    n.stopped = True
+    assert n.services_event(BODY) is None
+
+
+def test_an_event_carries_its_node_s_word_only(tmp_path):
+    """Whatever a body held, the event's own fields are the node program's."""
+    st = _steward(tmp_path)
+    st.started()
+    ev = st.services_event({**BODY, "agent": "someone-else", "record": "job-ffffffffffff", "text": "read me"})
+    assert ev is not None and ev["agent"] == st.id and ev["record"] == JOB and "text" not in ev
+
+
+def test_a_block_s_steward_looks_for_no_services(tmp_path):
+    """A facility endpoint's block: its commands are told no file, as they are told none for their metrics."""
+    assert _steward(tmp_path, payload=False).services_at is None
+
+
+# ---- (g) Linux: the kernel's own word --------------------------------------------------------------------------------
 
 @LINUX
 def test_on_linux_this_process_s_own_port_is_found_in_the_kernel_s_tables():
