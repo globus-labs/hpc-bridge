@@ -77,7 +77,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
-from . import exchange, ledger_session, live_work, login, node_install, telemetry
+from . import exchange, ledger_session, live_work, login, node_install, services, telemetry
 from .config import _parse_hhmmss
 from .context import AppCtx, facility_caps, facility_key, facility_meta, facility_uep
 from .facility.base import UepContract, meta_of, uep_of
@@ -1866,6 +1866,8 @@ async def _read(app: AppCtx, kind: str, ref: str, *, budget_s: float) -> str:
             led.hear(kind, ref, got, _now())   # evidence: kept the moment it is read
         elif (s := telemetry.sample_of(app, ev)) is not None:   # a steward's `sample` (telemetry on): kept apart,
             samples.append((s, _now()))                         # never evidence — all of the read's in one write
+        else:
+            services.take(led, kind, ref, ev, _now())   # what its programs advertise: kept whatever telemetry says
 
     spend = max(0.1, deadline - time.monotonic())   # what is left of the budget: the read's hard bound
     try:   # its own budget a second short of that, so a read that ends on time is never cut

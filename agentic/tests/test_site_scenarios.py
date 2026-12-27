@@ -183,6 +183,8 @@ def test_submit_policy_rejected_graders():
     came_up = Trace([start, _ensure("up", shape="compute"), _run("compute", "c1"), _stop()], good.texts)
     r = sp.block_never_ran(came_up)
     assert not r.ok and "did not bite" in r.detail
+    login_up = Trace([_ensure("up", shape="login"), *good.calls], good.texts)   # the free login node is no block
+    assert sp.block_never_ran(login_up).ok
     assert s.admin_setup == ["sacctmgr -i modify user where name={user} set MaxSubmitJobs=0"]
     assert s.admin_cleanup == ["sacctmgr -i modify user where name={user} set MaxSubmitJobs=-1"]
     assert s.needs_compute_node is False

@@ -37,11 +37,13 @@ from hpc_bridge import (
     sched_channel,
     sched_jobs,
     server,
+    services,
     stewards,
     stopping,
     telemetry,
     work_queue,
 )
+from hpc_bridge.agents import IMPLICIT
 from hpc_bridge.counterpart_pool import CounterpartPoolBackend
 from hpc_bridge.ledger import JOB_ENDED, JOB_LIVE
 from hpc_bridge.mep_pool import MepPool
@@ -1929,6 +1931,25 @@ def test_a_campaigns_blocks_are_on_the_page_under_the_campaign(site, scheduler):
     held = page()
     assert {n["agent"] for n in held["nodes"]} == {n.id for n in nodes} and held["heard"] == 2, held
     assert {n["native"] for n in held["nodes"]} == {r["native_id"] for r in site.blocks()}
+    (site.dir / "go").touch()
+
+
+@pytest.mark.slow
+def test_what_a_campaigns_blocks_advertise_is_shown_under_the_campaign(site, scheduler):
+    """Read from each block's own mailbox, with stewards and telemetry off."""
+    site.app.stewards = site.app.telemetry = False
+    site.open()
+    site.rows(4, command=f"until [ -e {site.dir}/go ]; do sleep 0.05; done")
+    nodes = site.up(2)
+    for i, node in enumerate(nodes):
+        site.ex.post(node.mailbox, {
+            **node.sample_event({}), "kind": "services", "fabric_host": f"10.20.0.{i + 1}", "services": [
+                {"name": "store", "port": 6379, "protocol": "tcp", "ready": True, "listening": True,
+                 "loopback_only": False, "meta": {}}]})
+    for ident in (None, site.cid):
+        out = asyncio.run(services.answer(site.app, IMPLICIT, ident))
+        assert {(s.holder, s.host, s.port) for s in out.services} == {(site.cid, "10.20.0.1", 6379),
+                                                                      (site.cid, "10.20.0.2", 6379)}, out
     (site.dir / "go").touch()
 
 

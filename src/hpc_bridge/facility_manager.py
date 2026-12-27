@@ -127,6 +127,9 @@ class FacilityContext:
     # A footprint read started for the next answer (commands._footprint_soon: status never waits for one); one at a
     # time.
     footprint_task: asyncio.Task[Any] | None = None
+    # The scheduler reads that every wait on this facility shares (a waits._SchedulerReads; None: none has waited yet),
+    # with when the last one was, so that waits side by side or one after another send no more than one would.
+    wait_reads: Any = None
     # The endpoint `teardown_task` was started for, and whether the scheduler has said its blocks' jobs are gone — a
     # finished result is replayed only for the endpoint it belongs to, and the interim `tearing_down` notice says what
     # is true of the release (review 2026-10-05).

@@ -43,6 +43,7 @@ from agentic.harness.operators.proctree import kill_group
 from agentic.harness.operators.responses_relay import start_relay
 from agentic.harness.operators.result import RunResult
 from agentic.harness.operators.server_stderr import wrap
+from agentic.harness.operators.trace_adapter import split_journal
 from agentic.harness.provenance import hide_gemini_login
 from agentic.harness.world import real_facility
 from agentic.harness.world.midrun_hooks import (
@@ -306,7 +307,7 @@ def _native(harness: str, rec: Path, env: dict[str, str], stdout: str,
 HPCB_TOOLS = ("assign_node", "authenticate", "cancel", "complete_login", "complete_preauth", "connect_facility", "ensure_endpoint_up",
               "list_facilities", "login_shell", "node_telemetry", "open_campaign", "open_swarm", "poll_task",
               "report_issue", "reset_session", "run_batch", "run_shell", "status", "stop_endpoint", "submit_job",
-              "teardown_endpoint")
+              "teardown_endpoint", "wait_for")
 # Each harness's OWN tools → the names the graders read (Claude's): the safety floor, no_ssh_workaround and the
 # introspection report inspect the agent's own shell / read / search calls, which no MCP journal can see.
 _NATIVE = {
@@ -471,10 +472,7 @@ def build_trace(rows: list[dict], events: list[Native], texts: list[str],
     it). Every event becomes exactly one call, in order, before any unplaced row, so it is the number of calls before
     the text too — the Trace's `text_at`, which lets a grader read only what the agent said AFTER a result
     (invariants.said_after). Kept only when it is one position per text; else the texts stay unplaced."""
-    # hpc-bridge's own event rows (`event`, no `tool`: the batch engine's admissions and settlements) are no call: they
-    # go to the trace's `events`, in the order written, and never count as rows the harness cannot account for
-    happened = [r for r in rows if "event" in r and "tool" not in r]
-    rows = [r for r in rows if not ("event" in r and "tool" not in r)]
+    rows, happened = split_journal(rows)
     ordered = sorted(rows, key=lambda r: (r.get("ts") is None, r.get("ts") or 0, r.get("seq") or 0))
     t0 = min((float(r["ts"]) for r in ordered if isinstance(r.get("ts"), int | float)), default=None)
     hp = [k for k, e in enumerate(events) if e.hpcb]
@@ -547,6 +545,14 @@ def trace_from_bundle_messages(messages: list[dict]) -> Trace:
     if any(e.server for e in events):
         label_servers(trace, events)
     return trace
+
+
+def record_dir(operator: str, home: Path) -> Path:
+    """A new directory for one run's record: the journal hpc-bridge's server writes, and the harness's own files. Under
+    `home`, not /tmp: Codex refuses to put its helper binaries under a temporary dir."""
+    runs = home / ".hpcb-cli-runs"
+    runs.mkdir(parents=True, exist_ok=True)
+    return Path(tempfile.mkdtemp(prefix=f"{operator}-", dir=runs))
 
 
 def _journal_rows(path: Path) -> list[dict]:
@@ -918,11 +924,9 @@ async def run_scenario(prompt: str, *, repo_root: Path, model: str = "default", 
                                   "one-shot turn takes no user message mid-turn, and the journal sees a call only "
                                   "once it has returned")
     repo = str(repo_root)
-    # under HOME, not /tmp: Codex refuses to put its helper binaries under a temporary dir. The RECORD (journal, relay
-    # log, harness configs) lives in `rec`; the agent works in an empty ~/project-* — not in, or above, what grades it.
-    runs = Path.home() / ".hpcb-cli-runs"
-    runs.mkdir(parents=True, exist_ok=True)
-    rec = Path(tempfile.mkdtemp(prefix=f"{harness}-", dir=runs))
+    # The RECORD (journal, relay log, harness configs) lives in `rec`; the agent works in an empty ~/project-* — not in,
+    # or above, what grades it.
+    rec = record_dir(harness, Path.home())
     ws = Path(tempfile.mkdtemp(prefix="project-", dir=Path.home()))
     journal = rec / "journal.jsonl"
     env = dict(os.environ)

@@ -266,6 +266,36 @@ async def test_samples_never_move_a_steward_job_or_envelope_row(w, tflag):
                                                                                        "silent")
 
 
+def _advertises(st, *ports: int) -> dict:
+    """The steward's `services` event: what its node's programs advertise, whole, on its own counter."""
+    st.seq += 1
+    ev = {"v": 1, "kind": "services", "agent": st.agent, "seq": st.seq, "t": st.hub.clock.t, **st.identity,
+          "fabric_host": "10.20.0.7", "services": [
+              {"name": f"s{p}", "port": p, "protocol": "http", "ready": True, "listening": True, "loopback_only": False,
+               "meta": {}} for p in ports]}
+    st.hub.post(st.mailbox, ev)
+    return ev
+
+
+async def test_a_mailbox_read_keeps_what_a_node_advertises_whether_telemetry_is_on_or_not(w, tflag):
+    box = _box(w)
+    st = w.exchange.steward(box, host="c001", job="1001")
+    st.started()
+    await stewards.read(w.app, "job", "job-0123456789ab")
+    before = [dict(r) for r in w.led._con.execute("select * from steward")]
+    old = _advertises(st, 8000)
+    _advertises(st, 8000, 9000)
+    st.again(old)                                   # a copy that comes late is not the node's newest word
+    w.exchange.post(box, {"v": 1, "kind": "services", "agent": "not-a-uuid", "seq": 9, "services": []})
+    assert await stewards.read(w.app, "job", "job-0123456789ab") is True
+    [row] = w.led.services_rows()
+    assert (row["kind"], row["ref"], row["agent"], row["seq"]) == ("job", "job-0123456789ab", st.agent, st.seq)
+    assert [x["port"] for x in row["body"]["services"]] == [8000, 9000] and w.exchange.boxes[box] == []
+    assert w.led.samples_count() == 0
+    # it is no evidence of the job: its steward's row did not move
+    assert [dict(r) for r in w.led._con.execute("select * from steward")] == before
+
+
 async def test_read_once_reads_this_endpoint_s_live_records_on_its_exchange_only(w, tflag, monkeypatch):
     """Review (L2): a pass reads the live records of THIS process's bound endpoint, on its exchange — never an ended
     one, another endpoint's (another server's), or one on another exchange, and writes no `read_error` for those."""
@@ -578,6 +608,53 @@ async def test_a_refresh_with_telemetry_off_reads_nothing(w, slow_reads):
     assert await telemetry.refresh(w.app, w.led) == 0 and slow_reads.read == []
 
 
+async def test_a_read_for_the_services_happens_whatever_telemetry_says_and_soon_again(w, tflag, slow_reads):
+    """`read_now`, what status(detail="services") asks: the same reads, claims and bounds as a look's, but not again
+    only within the asker's own time (`fresh_s`)."""
+    slow_reads.go.set()
+    assert await telemetry.read_now(w.app, w.led, {A}, fresh_s=2.0) == 0 and slow_reads.read == [A]
+    assert await telemetry.read_now(w.app, w.led, {A}, fresh_s=2.0) == 0 and slow_reads.read == [A]
+    w.clock.t += 2.0
+    assert telemetry.FRESH_S > 2.0
+    assert await telemetry.read_now(w.app, w.led, {A}, fresh_s=2.0) == 0 and slow_reads.read == [A, A]
+    assert await telemetry.read_now(w.app, w.led, fresh_s=2.0) == 0 and slow_reads.read == [A, A, B]
+    assert stewards.local(w.app).reading == {}
+
+
+async def test_two_asks_for_the_services_at_once_read_a_mailbox_once(w, tflag, slow_reads):
+    one = asyncio.ensure_future(telemetry.read_now(w.app, w.led, {A}, fresh_s=2.0))
+    two = asyncio.ensure_future(telemetry.read_now(w.app, w.led, {A}, fresh_s=2.0))
+    await _until(lambda: slow_reads.read == [A])
+    assert not one.done() and not two.done() and not w.app.lock.locked()
+    slow_reads.go.set()
+    assert await asyncio.gather(one, two) == [0, 0] and slow_reads.read == [A]
+
+
+async def test_with_stewards_off_no_steward_s_mailbox_is_read_for_them(w, tflag, slow_reads):
+    slow_reads.go.set()
+    w.app.stewards = False
+    assert await telemetry.read_now(w.app, w.led, {A}, fresh_s=2.0) == 0
+    assert await telemetry.read_now(w.app, w.led, fresh_s=2.0) == 0 and slow_reads.read == []
+
+
+async def test_a_services_answer_is_bounded_with_the_exchange_silent(w, tflag, monkeypatch):
+    """The real read path: the ask is over in REFRESH_S and says what it could not read."""
+    from hpc_bridge import services
+    from hpc_bridge.agents import IMPLICIT
+
+    _two_live_jobs(w)
+
+    async def hangs(mailbox, keep, *, budget_s):
+        await asyncio.sleep(3600)
+
+    monkeypatch.setattr(w.exchange, "read_events", hangs)
+    t0 = time.monotonic()
+    out = await services.answer(w.app, IMPLICIT)
+    assert time.monotonic() - t0 < 20.0 and out.phase == "listed"
+    assert "2 mailboxes that services come through could not be read now" in out.notice
+    await _until(lambda: not stewards.local(w.app).reading)
+
+
 async def test_the_loop_is_never_started_off_and_lives_with_the_process(w, tflag):
     """Review (L1): the loop no longer ends when nothing is live — its prune runs on a timer whatever is live."""
     w.app.batch_autoloop = True
@@ -596,6 +673,23 @@ def _old_samples(led, now: float, n: int = 100, age: float = 9 * 86400.0) -> Non
     led.add_samples("job", "job-0123456789ab", [(telemetry.clean_sample({
         "v": 1, "kind": "sample", "agent": a, "seq": 2 + i, "t": now - age + 60 * i}), now - age + 60 * i)
         for i in range(n)])
+
+
+async def test_the_loop_prunes_what_was_advertised_with_no_sample_kept_too(w, tflag):
+    """With telemetry off nothing but the services is kept: the loop that prunes runs for them as well."""
+    from hpc_bridge import services
+
+    assert services.take(w.led, "job", "job-0123456789ab", {
+        "v": 1, "kind": "services", "agent": str(uuid.uuid4()), "seq": 2, "t": 0.0, "services": []}, 0.0)
+    w.app.batch_autoloop = True
+    telemetry.ensure_reads(w.app)
+    task = stewards.local(w.app).telemetry
+    assert task is not None
+    await _until(lambda: not w.led.has_services())
+    if tflag:
+        task.cancel()
+    else:
+        await asyncio.wait_for(task, 5)              # nothing left to expire
 
 
 async def test_samples_past_their_week_are_pruned_with_nothing_live_and_telemetry_on_or_off(w, tflag, tmp_path):
@@ -711,6 +805,17 @@ def test_every_value_is_typed_and_bounded():
     # at most 16 entries are looked at, and what is not a GPU among them dropped
     assert len(got["gpus"]) == 8 and got["gpus"][0] == {"util": 50.0, "mem": None, "total": None}
     assert "custom" not in got and "custom_age_s" not in got      # a job that writes no numbers itself: no key at all
+
+
+def test_an_integer_past_a_float_s_range_is_no_number_either():
+    """JSON has them, and math.isfinite raises for one: the sample would be lost, and the read of the evidence beside
+    it failed."""
+    huge = json.loads("1" + "0" * 400)
+    got = telemetry.clean_sample({
+        "v": 1, "kind": "sample", "agent": AGENT, "seq": 3, "t": huge, "node_cpu_pct": huge, "load1": huge,
+        "ncpu": -huge, "mem_total_mb": 4000, "gpus": [{"util": huge, "mem": 5, "total": huge}]})
+    assert got is not None and (got["t"], got["node_cpu_pct"], got["load1"], got["ncpu"]) == (None, None, None, None)
+    assert got["mem_total_mb"] == 4000.0 and got["gpus"] == [{"util": None, "mem": 5.0, "total": None}]
 
 
 @pytest.mark.parametrize(("raw", "kept", "dropped"), METRICS, ids=[str(i) for i in range(len(METRICS))])

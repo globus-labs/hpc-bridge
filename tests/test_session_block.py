@@ -43,7 +43,7 @@ def test_no_module_under_the_queue_imports_it():
         assert not _imports(name) & above, (name, _imports(name) & above)
     assert {p.stem for p in SRC.glob("*.py") if "session_block" in _imports(p.stem)} == {"backends"}
     importers = {p.stem for p in SRC.glob("*.py") if "work_queue" in _imports(p.stem)}
-    assert importers == {"core", "stopping"}
+    assert importers == {"core", "stopping", "waits"}
 
 
 def test_it_answers_everything_a_queue_asks():

@@ -135,6 +135,11 @@ def test_meta_reads_the_profile_first_and_defaults_what_is_unsaid():
     assert (bare.name, bare.scheduler, bare.account_required, bare.quick_partition, bare.endpoint_id) == (
         None, None, False, None, None)
     assert meta_of(SimpleNamespace(scheduler="pbs")).scheduler == "pbs"   # a facility endpoint's own
+    # the interface its workers bind to: the machine profile's, or a facility endpoint's own (its entry's)
+    prof = SimpleNamespace(interface="hsn0")
+    assert meta_of(SimpleNamespace(profile=prof, interface="bond0")).interface == "hsn0"
+    assert meta_of(SimpleNamespace(interface="bond0")).interface == "bond0" and bare.interface is None
+    assert meta_of(SimpleNamespace(interface=["hsn0", "hsn1"])).interface is None   # not one name: nothing to ask for
 
 
 def test_the_uep_and_ssh_views_default_what_a_facility_leaves_out():

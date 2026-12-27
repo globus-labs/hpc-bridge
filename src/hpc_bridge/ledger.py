@@ -886,6 +886,18 @@ create table if not exists node_sample (
 );
 create index if not exists node_sample_by_ref on node_sample (kind, ref, at);
 create index if not exists node_sample_by_at on node_sample (at);
+create table if not exists node_service (
+  agent text primary key,
+  kind text not null,
+  ref text not null,
+  seq integer not null,
+  host text,
+  fabric_host text,
+  t real,
+  at real not null,
+  body text not null
+);
+create index if not exists node_service_by_ref on node_service (kind, ref);
 """
 # The stewards' two tables (hpc_bridge.stewards; vault `Planned/Stewards.md` §5). Written only with stewards on; steward
 # evidence never writes a job, block, campaign or envelope row.
@@ -920,6 +932,15 @@ SAMPLES_KEPT = 1440   # a steward's newest samples kept: a day at one a minute
 # 4-GPU node — 600 nodes' 8 hours. No VACUUM: it rewrites the whole ledger (every session's) under an exclusive lock;
 # the pages a prune frees are reused by the next samples, so the file stays near its high-water mark, which this bounds.
 SAMPLES_MAX = 300_000
+# node_service (hpc_bridge.services): what the programs on a node listen on, as the node's own program last said it: one
+# row per node program (`agent`), its whole list each time, so a newer event (`seq`) replaces the row and a copy or an
+# older one changes nothing. `kind`, `ref`: the record of the mailbox it was read from, as a sample's; `host`: the
+# node's name; `fabric_host`: the address other nodes reach it at, as the node resolved it; `t`: its own clock; `at`:
+# our clock at the read that took it; `body`: JSON — `services` (services.clean_services), and `unread`, `node`, `lead`
+# where it has them. With telemetry off a mailbox is read only when someone asks, so an old row does not say that its
+# node ended: it is kept as long as its record is live and dropped with it (prune_services). It never moves a steward
+# row, its evidence, or any job, block, campaign or envelope row.
+SERVICES_MAX = 20_000   # the whole table's bound, whatever the number of nodes (at most ~6 kB a row: 8 services)
 
 # A Jobs-mode job's states (batch phase 2a). Admission holds a reservation from `reserved` on; a job the scheduler can
 # still bill is LIVE (a reserved row has not reached the scheduler yet but may at any moment; a held hand submit is ours
@@ -1285,6 +1306,17 @@ class Ledger:
         pid out for good.)"""
         return (held.host, held.pid) == (owner.host, owner.pid) or not self.holder_alive(held)
 
+    def _free(self, held: Owner, beat: float, owner: Owner, at: float) -> bool:
+        """Whether another process's lease, its last heartbeat at `beat`, may be taken over by `owner`."""
+        return at - beat > self.lease_stale_s and self._gone(held, owner)
+
+    def lease_open(self, batch_id: str, owner: Owner, *, now: float | None = None) -> bool:
+        """Whether `take_lease` would give `owner` the batch: only looked at."""
+        lease = self.holder(batch_id)
+        held = lease.holder
+        return owner.same_as(held.host, held.pid, held.started) or self._free(
+            held, lease.heartbeat, owner, time.time() if now is None else now)
+
     def take_lease(self, batch_id: str, owner: Owner, *, now: float | None = None) -> Lease:
         """Take or refresh the batch's lease: refreshed by its holder (`Owner.same_as`: a process handed the holder's
         pid is not it), the row then naming the holder's start; taken over only when the holder's heartbeat is stale
@@ -1300,8 +1332,7 @@ class Ledger:
             if owner.same_as(held.host, held.pid, held.started):
                 c.execute("update batch set heartbeat = ?, owner_start = ? where id = ?", (at, owner.started, batch_id))
                 return Lease(True, owner, at)
-            stale = at - beat > self.lease_stale_s
-            if not (stale and self._gone(held, owner)):
+            if not self._free(held, beat, owner, at):
                 return Lease(False, held, beat)
             c.execute("update batch set owner_host = ?, owner_pid = ?, owner_start = ?, heartbeat = ? where id = ?",
                       (owner.host, owner.pid, owner.started, at, batch_id))
@@ -3234,6 +3265,62 @@ class Ledger:
         """Does the ledger keep any sample (one indexed row looked up)?"""
         return self._con.execute("select 1 from node_sample limit 1").fetchone() is not None
 
+    def keep_services(self, kind: str, ref: str, ev: Mapping[str, Any], at: float) -> bool:
+        """One node program's `services` (services.clean_services's), read at `at` (our clock) from the mailbox of
+        record (`kind`, `ref`): the node's whole list, so it replaces the one before — unless its `seq` is at or below
+        that one's (a copy, or an older event read late: dropped). True when it was taken."""
+        body = {k: ev[k] for k in ("services", "unread", "node", "lead") if k in ev}
+        with self._tx(immediate=True) as c:
+            return c.execute(
+                "insert into node_service (agent, kind, ref, seq, host, fabric_host, t, at, body) values "
+                "(?,?,?,?,?,?,?,?,?) on conflict (agent) do update set seq = excluded.seq, host = excluded.host, "
+                "fabric_host = excluded.fabric_host, t = excluded.t, at = excluded.at, body = excluded.body "
+                "where excluded.seq > node_service.seq and node_service.kind = excluded.kind "
+                "and node_service.ref = excluded.ref",
+                (str(ev["agent"]), kind, ref, int(ev["seq"]), ev.get("host"), ev.get("fabric_host"), ev.get("t"), at,
+                 json.dumps(body, sort_keys=True))).rowcount == 1
+
+    def services_rows(self, only: Iterable[tuple[str, str]] | None = None) -> list[dict[str, Any]]:
+        """The `node_service` rows of these records (`only`, each a kind and ref; None: of all), each body parsed, in
+        the order they were read."""
+        if only is None:
+            return self._samples(self._con.execute("select * from node_service order by at, rowid"))
+        rows: list[sqlite3.Row] = []
+        for kind, ref in dict.fromkeys(only):
+            rows += self._con.execute("select * from node_service where kind = ? and ref = ?", (kind, ref))
+        return self._samples(sorted(rows, key=lambda r: float(r["at"])))
+
+    def last_sample(self, agent: str) -> dict[str, Any] | None:
+        """The newest sample a node program sent (one indexed row), its body parsed; None: none is kept."""
+        rows = self._samples(self._con.execute("select * from node_sample where agent = ? order by seq desc limit 1",
+                                               (agent,)))
+        return rows[0] if rows else None
+
+    def has_services(self) -> bool:
+        """Does the ledger keep any node's services (one row looked up)?"""
+        return self._con.execute("select 1 from node_service limit 1").fetchone() is not None
+
+    def prune_services(self, before: float, *, most: int | None = None) -> int:
+        """The services read before `before` (our clock) dropped where their record is over or gone, or their node
+        program said its own end — a live one's are kept however old: its mailbox may be read only when someone asks —
+        and, `most` given, the oldest past `most` rows in all (SERVICES_MAX). A node job's are kept under its name,
+        which its script's path has (node_job.origin_of). How many."""
+        live = ", ".join(repr(s) for s in JOB_LIVE)
+        with self._tx(immediate=True) as c:
+            n = int(c.execute(
+                "delete from node_service where at < ? and (exists (select 1 from steward s where "
+                "s.agent = node_service.agent and s.state != 'up') or not ("
+                f"(kind = 'job' and exists (select 1 from job j where j.state in ({live}) and (j.id = node_service.ref "
+                "or instr(coalesce(j.script_path, ''), '/' || node_service.ref || '/') > 0))) or "
+                "(kind = 'block' and exists (select 1 from block k where k.endpoint_id || '/' || k.request = "
+                "node_service.ref and k.ended_at is null)) or "
+                "(kind = 'campaign' and exists (select 1 from campaign m where m.id = node_service.ref "
+                "and m.state != 'closed'))))", (before,)).rowcount)
+            if most is not None:
+                n += int(c.execute("delete from node_service where rowid in (select rowid from node_service "
+                                   "order by at desc, rowid desc limit -1 offset ?)", (max(0, int(most)),)).rowcount)
+            return n
+
     def live_records(self) -> list[tuple[str, str]]:
         """Every record the ledger says bills now — a job `running` (not a campaign's reservation nor its blocks' rows:
         their campaign stands for them; nor a compute block's, metered `running` once its job is linked: its block
@@ -3251,7 +3338,7 @@ class Ledger:
 
     @staticmethod
     def _samples(rows: Iterable[sqlite3.Row]) -> list[dict[str, Any]]:
-        """`node_sample` rows, each body parsed."""
+        """`node_sample` or `node_service` rows, each body parsed."""
         out = []
         for r in rows:
             d = dict(r)

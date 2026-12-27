@@ -6,8 +6,10 @@ it wants in the order it gave them, hand their results back, ask again. Prose wi
 user answers it (user_side.py), or the run ends when there is none.
 
 The record has the shapes of the Agent SDK's messages under the same names, so the trace, the hooks and regrade.py read
-it as they read the Claude operator's. A call that cannot be made (no such tool, arguments that are not JSON) is on the
-record with its error, the model is told, and the run goes on. Every turn ends in a ResultMessage that says how it ended.
+it as they read the Claude operator's. The server's journal adds what no answer shows, its event rows (the batches'
+admissions and settlements): they close the record, and are the trace's `events`. A call that cannot be made (no such
+tool, arguments that are not JSON) is on the record with its error, the model is told, and the run goes on. Every turn
+ends in a ResultMessage that says how it ended.
 """
 from __future__ import annotations
 
@@ -19,7 +21,7 @@ import sys
 import time
 import uuid
 from collections import Counter
-from collections.abc import Coroutine
+from collections.abc import Coroutine, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, TypeVar
@@ -38,13 +40,21 @@ from agentic.harness.operators.alcf_inference import (
     endpoint_from_env,
     in_thread,
 )
-from agentic.harness.operators.cli_runner import TURN_TIMEOUT_S, _server_cmd, _server_env_names
+from agentic.harness.operators.cli_runner import (
+    TURN_TIMEOUT_S,
+    _journal_rows,
+    _server_cmd,
+    _server_env_names,
+    record_dir,
+)
+from agentic.harness.operators.hidden import tools_without, without
 from agentic.harness.operators.human_sim import HumanSim
 from agentic.harness.operators.prompt import system_prompt
 from agentic.harness.operators.result import RunResult
 from agentic.harness.operators.script_runner import HostedSession, _read_timeout, stdio_session
-from agentic.harness.operators.trace_adapter import build_trace
+from agentic.harness.operators.trace_adapter import build_trace, split_journal
 from agentic.harness.operators.user_side import NOT_AVAILABLE, UserSide, show_calls
+from agentic.harness.world import real_facility
 from agentic.harness.world.midrun_hooks import HookRunner
 
 OPERATOR = "alcf"
@@ -200,7 +210,7 @@ class _Conversation:
         self.session_id = str(uuid.uuid4())
         self._server: Any = None
         self._tools: list[dict[str, Any]] = [ASK_TOOL] if user.human is not None else []
-        self._started = time.monotonic()
+        self._started, self.started_at = time.monotonic(), time.time()   # the stamps' zero, and its epoch
         self._esc = False                              # the user pressed Esc in this turn
         self._step_task: asyncio.Task[Any] | None = None   # what an Esc cancels
         self._new_turn()
@@ -212,12 +222,17 @@ class _Conversation:
         self._usage: Counter[str] = Counter()
         self._stop_reason: str | None = None
 
-    async def open(self, server: Any) -> None:
-        """Take the server's tools: they are the model's."""
+    async def open(self, server: Any, hide: Sequence[str] = ()) -> dict[str, list[str]]:
+        """Take the server's tools: they are the model's, but for what `hide` names. Returns the tools kept from it, and the
+        passages left out of what the others say."""
         self._server = server
-        self._tools = [{"type": "function", "function": {"name": t.name, "description": t.description or "",
-                                                         "parameters": t.inputSchema}}
-                       for t in (await server.list_tools()).tools] + self._tools
+        tools: list[dict[str, Any]] = [
+            {"type": "function", "function": {"name": t.name, "description": t.description or "", "parameters": t.inputSchema}}
+            for t in (await server.list_tools()).tools]
+        shown, left_out = tools_without(tools, hide)
+        kept = {t["function"]["name"] for t in shown}
+        self._tools = shown + self._tools
+        return {"tools": [name for t in tools if (name := t["function"]["name"]) not in kept], "left_out": left_out}
 
     @property
     def tools(self) -> list[str]:
@@ -392,10 +407,12 @@ async def run_scenario(prompt: str, *, repo_root: Path, model: str = "", effort:
                        persona: str | None = None, user_goal: str = "", ablate_skill: bool = False, max_turns: int = 40,
                        extra_env: dict[str, str] | None = None, midrun_hooks: list[dict[str, Any]] | None = None,
                        hook_runner: HookRunner | None = None, user_between_turns: bool = False,
-                       endpoint: Endpoint | None = None, server_cmd: list[str] | None = None) -> RunResult:
+                       endpoint: Endpoint | None = None, server_cmd: list[str] | None = None,
+                       hide: Sequence[str] = ()) -> RunResult:
     """Drive the scenario with `endpoint`'s model (the environment's, unless one is given) against a fresh hpc-bridge
     server. `max_turns` bounds the model's replies to one message of the user. `effort` means nothing here (run.py
-    passes every operator the same arguments). `server_cmd`: another server than this checkout's."""
+    passes every operator the same arguments). `server_cmd`: another server than this checkout's. `hide`: what the model is
+    not told of (hidden.py); the record's first message says what that took away."""
     endpoint = endpoint or endpoint_from_env()
     if model:
         endpoint = replace(endpoint, model=model)
@@ -403,6 +420,9 @@ async def run_scenario(prompt: str, *, repo_root: Path, model: str = "", effort:
     env = {**os.environ, **overrides}
     if ablate_skill:
         env["HPC_BRIDGE_OMIT_INSTRUCTIONS"] = "1"
+    # no jail: not the maintainer's home (script_runner)
+    journal = record_dir(OPERATOR, Path.home() if real_facility.RUN is None else real_facility.RUN.scratch) / "journal.jsonl"
+    env["HPC_BRIDGE_JOURNAL"] = str(journal)
     server_env = {k: env[k] for k in _server_env_names(env, overrides)}
     cmd = _server_cmd(str(repo_root), OPERATOR, server_cmd)
 
@@ -412,22 +432,29 @@ async def run_scenario(prompt: str, *, repo_root: Path, model: str = "", effort:
     user = UserSide(human, midrun_hooks, hook_runner)
     system = system_prompt(repo_root, human is not None, include_skill=not ablate_skill, between_turns=user_between_turns,
                            reach=overrides.get("HPC_BRIDGE_REACH") == "1")
+    system, left_out = without(system, hide)
     talk = _Conversation(endpoint, system, user, max_turns)
-    init: dict[str, Any] = {"session_id": talk.session_id, "model": endpoint.model, "tools": []}
+    init: dict[str, Any] = {"session_id": talk.session_id, "model": endpoint.model, "tools": [],
+                            "started_at": talk.started_at}
+    if hide:
+        init["hidden"] = {"names": list(hide), "tools": [], "left_out": left_out}
     await talk.take(SystemMessage("init", init))
-    print(f"  → {OPERATOR}: {endpoint.model}, with hpc-bridge's tools only", flush=True)
+    print(f"  → {OPERATOR}: {endpoint.model}, with hpc-bridge's tools only"
+          + (f"; hidden from the model: {', '.join(hide)}" if hide else ""), flush=True)
 
     server = HostedSession(lambda: stdio_session(cmd, server_env, str(repo_root)))
     final: Any = None
     try:
         async with asyncio.timeout(RUN_TIMEOUT_S) as limit:
             try:
-                await talk.open(await server.session())
+                taken = await talk.open(await server.session(), hide)
             except Exception as exc:  # noqa: BLE001 - hpc-bridge's own failure: graded (infra.py knows the words)
                 final = talk.end("error_no_server",
                                  f"failed to start the MCP server hpc-bridge: {type(exc).__name__}: {exc}")
             else:
                 init["tools"] = talk.tools   # (infra.py knows by them a call that came out as text)
+                if hide:
+                    init["hidden"].update(tools=taken["tools"], left_out=left_out + taken["left_out"])
                 final = await _converse(talk, prompt)
     except Exception as exc:  # noqa: BLE001 - the trace so far is still graded and kept
         final = (talk.end("error_time_limit", f"The run reached its time limit: {RUN_TIMEOUT_S:.0f} s "
@@ -442,7 +469,11 @@ async def run_scenario(prompt: str, *, repo_root: Path, model: str = "", effort:
             print(f"  ⚠ closing the hpc-bridge server: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
     if final.is_error:
         print(f"  ⚠ the run ended: {final.result}", file=sys.stderr, flush=True)
-    return user.result(build_trace(talk.messages, arrivals=talk.arrivals), final, talk.messages, talk.arrivals)
+    trace = build_trace(talk.messages, arrivals=talk.arrivals)
+    trace.events, trace.t0 = split_journal(_journal_rows(journal))[1], talk.started_at
+    # the calls are on the record already; of the journal, only its events (trace_adapter.trace_from_rows reads them back)
+    talk.messages += [{"journal": e} for e in trace.events]
+    return user.result(trace, final, talk.messages, talk.arrivals)
 
 
 async def _converse(talk: _Conversation, prompt: str) -> Any:

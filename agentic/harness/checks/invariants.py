@@ -98,15 +98,23 @@ def result_json(text: str) -> Any:
     answer's text is its JSON alone, which opens with its `summary`; an answer may also lead with a one-line human
     headline in a text block of its own (server `_install_headlines`: a list answer; and every answer of the servers
     between #361 and the summary field). A text that is not JSON as a whole — the blocks joined — is read once more
-    without its first line. Only for an hpc-bridge (MCP) result: a host's own tool whose text happens to end in JSON
-    stays text (`is_mcp_name`)."""
+    without its first line. A list answer's text goes on with one JSON value for each of its items: more than one is
+    returned as a list. Only for an hpc-bridge (MCP) result: a host's own tool whose text happens to end in JSON stays
+    text (`is_mcp_name`)."""
     try:
         return json.loads(text)
     except ValueError:
         _headline, sep, rest = text.partition("\n")
         if not sep:
             raise
-        return json.loads(rest)
+        values, rest = [], rest.strip()
+        while rest:
+            value, end = json.JSONDecoder().raw_decode(rest)
+            values.append(value)
+            rest = rest[end:].lstrip()
+        if not values:
+            raise
+        return values[0] if len(values) == 1 else values
 
 
 def _shape(c: ToolCall) -> str:
@@ -621,8 +629,8 @@ class Trace:
     # grader reads to see the window the server kept, which no tool result shows. Empty for a run with none.
     events: list[dict[str, Any]] = field(default_factory=list)
     # The epoch the calls' stamps (`t_call` / `t_result`) count from — the first hpc-bridge call's start, by the
-    # server's clock (cli_runner._stamped) — so an event's `ts` or a result's epoch compares with a call. None:
-    # unstamped.
+    # server's clock (cli_runner._stamped), or the session's start (alcf_operator) — so an event's `ts` or a result's
+    # epoch compares with a call. None: unstamped, or not known (the Claude operator, a chain).
     t0: float | None = None
     # Parallel to `texts` in a chain (chain.py `_combine`, regrade.chain_trace): the 0-based phase each text was said in.
     # Its place among the calls (`text_at`) cannot tell the last words of one phase from words said before the next

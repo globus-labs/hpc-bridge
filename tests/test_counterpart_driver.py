@@ -5605,6 +5605,31 @@ async def test_a_block_that_released_itself_bills_nothing_on_the_page(sampling):
     assert (held["live"], held["phase"], held["outcome"], len(held["nodes"])) == (False, "ended", "done", 1), held
 
 
+def _advertises(w, node, *names) -> None:
+    """What the block's node says is advertised there now, waiting in its job's mailbox."""
+    w.exchange.post(node.mailbox, {
+        **node.sample_event({}), "kind": "services", "fabric_host": f"10.20.0.{node.node + 1}", "services": [
+            {"name": name, "port": 8000 + i, "protocol": "http", "ready": True, "listening": True,
+             "loopback_only": False, "meta": {}} for i, name in enumerate(names)]})
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("on", [True, False], ids=["stewards", "no stewards"])
+async def test_what_a_blocks_programs_advertise_is_shown_until_the_block_ends(w, on):
+    """Through the block's own mailbox: no steward and no telemetry is needed for it."""
+    w.app.stewards, w.app.telemetry = on, False
+    await _up(w)
+    node, = w.exchange.nodes.values()
+    _advertises(w, node, "infer")
+    said, = (await core._status(w.app, detail="services")).services
+    assert (said.name, said.host, said.port, said.holder, said.node) == ("infer", "10.20.0.1", 8000, "block", node.host)
+    assert not said.stale and not said.ended and said.walltime_left_s > 0, said
+    await stopping._stop_endpoint(w.app)
+    assert (await core._status(w.app, detail="services")).services == []
+    said, = (await core._status(w.app, "block", detail="services")).services
+    assert (said.name, said.ended) == ("infer", True)
+
+
 @pytest.mark.slow
 async def test_with_telemetry_off_no_sample_of_a_block_is_kept(w):
     w.app.stewards, w.app.telemetry = True, False

@@ -149,6 +149,9 @@ class MEPFacility:
         # hpc_bridge.stewards.
         self.node_exchange: str | None = None
         self.node_proxy: str | None = None
+        # The interface its workers bind to (catalog `Compute.interface`), which its jobs' nodes are told too
+        # (`FacilityMeta.interface`). The endpoint's own option of that name is in the user options, as before.
+        self.interface: str | None = None
         # Whether its compute blocks ask their partition's block memory (`with_block_memory`, D1 of PR #383): only with
         # stewards on — the binding sets it from the server's flag (stewards.bind_facility).
         self.block_memory = False
@@ -335,6 +338,7 @@ class MEPFacility:
         fac.verification = getattr(entry, "verification", None)
         fac.node_exchange = getattr(c, "node_exchange", None)
         fac.node_proxy = getattr(c, "node_proxy", None)
+        fac.interface = getattr(c, "interface", None)
         return fac
 
     def _pinned_gce_version(self) -> str | None:

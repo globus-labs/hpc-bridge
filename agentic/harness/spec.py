@@ -174,6 +174,7 @@ class ScenarioSpec:
     user_goal: str = ""                     # what that user wants, for the simulator
     user_secrets: Mapping[str, Sequence[str]] | None = None   # {kind: values} the agent must never repeat
     max_turns: int = 40                     # the agent's turns, per session
+    hide: Sequence[str] = ()                # tools and words its model is not told of (hidden.py): the alcf operator's alone
     midrun_hooks: Sequence[dict[str, Any]] = ()   # what happens to the world while the agent works (midrun_hooks.py)
     interphase_delay_s: float = 25          # the pause between two phases
     interphase_setup: Sequence[str | Callable[..., Any]] = ()   # what changes in the world in that pause
@@ -225,6 +226,12 @@ class ScenarioSpec:
     max_budget_usd: float = 2.0             # the agent's own spend limit
     max_nudges: int = 8                     # how often the simulated user says "carry on"
     nudge_delay_s: float = 45.0             # and how long they wait first
+
+    def __post_init__(self) -> None:
+        """An operator that cannot hide a tool would run the scenario with it, and nothing in the record would say so."""
+        if self.hide and tuple(self.operators) != ("alcf",):
+            raise ValueError(f"scenario {self.name!r} hides {', '.join(self.hide)} from its model: only the alcf operator "
+                             'can, so it needs operators=("alcf",)')
 
     @property
     def needs_nodes(self) -> int:

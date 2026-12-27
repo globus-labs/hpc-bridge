@@ -58,7 +58,7 @@ Ids carry a type prefix (`job-`, `batch-`, `camp-`; a task is its Globus UUID), 
 | Tool | Key arguments | Returns |
 |---|---|---|
 | **`run_batch`** | `command` (a template over a row's fields, substituted by the server) or `script`; `rows`; `task_walltime_s` (**required**); `results_dir` (on project or scratch, named in the terms); `campaign_id` or `shape="compute"`; `session_id`; `idempotent=False` | `{batch_id, tasks, chunk, admitted, phase, block\|envelope, notice}` |
-| **`status`** | `id`; `detail=summary\|failed\|page`; `offset`, `limit`; `wait_s` up to 60 (a long-poll) | **Batch:** `{counts:{backlog, in_flight, done, failed, lost, presumed_lost, submit_unknown, cancelled}, results:[…], blocks_seen, envelope}`. **Job:** `{state, exit_code, charged, reason, array}`. **Campaign:** pool, blocks, envelope |
+| **`status`** | `id`; `detail=summary\|failed\|page`; `offset`, `limit`; `wait_s` up to 90 (a long-poll) | **Batch:** `{counts:{backlog, in_flight, done, failed, lost, presumed_lost, submit_unknown, cancelled}, results:[…], blocks_seen, envelope}`. **Job:** `{state, exit_code, charged, reason, array}`. **Campaign:** pool, blocks, envelope |
 | **`cancel`** | `id`; `mode=drain\|abort` | `{status: down\|draining, backlog_dropped, in_flight, blocks_left:[{job_id, bill_until, how_to_end}], notice}` |
 | **`submit_job`** | `command\|script`; `session_id`; size; `array`; `depends_on`; `adopt=<native id>`; `confirm_spend` | `{phase, job, terms: JobTerms, envelope}` |
 | **`open_campaign`** | `pool:{…, max_blocks, walltime, max_idletime}`; `envelope:{…, deadline}`; `confirm_spend` | `{phase, campaign_id, pool (as rendered), terms: CampaignTerms, envelope}` |
@@ -402,7 +402,7 @@ Modules [[jobs]] and [[meter]], the [[ledger]]'s `envelope`, `job` and `meter_re
 - `agentic/harness/checks/jobs_checks.py` with `test_jobs_scenarios.py`, and nine scenarios.
 
 `export_handoff` is phase 2b. Where §2–§3 left a choice open, or the checkpoint (and the user's decisions, 2026-11-01) settled it:
-- **One new tool, `submit_job`** (16 tools then; today 16 by default, 21 with `HPC_BRIDGE_REACH=1`). The envelope has no tool of its own:
+- **One new tool, `submit_job`** (16 tools then; today 17 by default, 22 with `HPC_BRIDGE_REACH=1`). The envelope has no tool of its own:
   - opened by the confirming `submit_job(…, envelope={…}, confirm_spend=True)`;
   - read by `status("env-…")`;
   - closed by `cancel("env-…")`, its deadline, or a stop.

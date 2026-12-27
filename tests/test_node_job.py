@@ -195,7 +195,7 @@ def test_a_node_jobs_program_is_told_what_kind_of_job_it_is_in(tmp_path):
     text = node_job.script(app, _job(spec=_spec(nodes=2, walltime_s=1799.5), deadline_at=2e9, idle_s=300,
                                      lead_only=True, whole_node=False, results_in_scratch=True))
     (cmd,) = re.findall(r'^__hpcb_cmd="(.*)"$', text, re.M)
-    kw = counterpart.parse_args([*cmd.replace("'", "").replace("$__hpcb_job", "77").split()[4:], "--node", "0"])
+    kw = counterpart.parse_args([*cmd.replace("'", "").replace("$__hpcb_job", "77").split()[5:], "--node", "0"])
     assert (kw["swarm_id"], kw["job_id"], kw["mailbox"], kw["native"]) == (HOLDER, JOB, BOX, "77")
     assert (kw["dead_man_s"], kw["deadline"]) == (1800, 2e9)          # its lease: the walltime, whole
     assert (kw["idle_s"], kw["lead_only"], kw["whole_node"], kw["scratch"]) == (300, True, False, "$__hpcb_scratch")
@@ -382,6 +382,16 @@ async def test_a_job_goes_out_as_its_own_facility_does_whichever_wrote_the_home_
     assert got.stdout.strip() == (own or ""), got.stderr
 
 
+async def test_every_node_of_a_job_is_told_the_interface_its_facility_s_workers_use(w):
+    """What it resolves HPCB_FABRIC_HOST by (counterpart.fabric_host): its script's word at each launch, as the way to
+    the exchange is, never the shared home's counterpart.json."""
+    w.app.facility.profile.interface = "hsn0.561"
+    native, _box = await _submitted(w, spec=_spec(nodes=2), lead_only=True)
+    w.exchange.start(w, hosts=HOSTS[:2], native=native)
+    assert (w.home / "counterparts.iface").read_text().splitlines() == ["hsn0.561"] * 2
+    assert "hsn0" not in json.dumps(node_install.node_config(w.app, w.exchange.url))
+
+
 async def test_a_job_nothing_runs_in_ends_and_says_so(pbs, monkeypatch):
     monkeypatch.setattr(counterpart, "exit_within", lambda s: None)   # (they end this process, and the job)
     monkeypatch.setattr(counterpart, "cancel_if_left", lambda *a: None)
@@ -442,6 +452,22 @@ async def test_the_samples_a_read_takes_are_kept_whatever_became_of_the_rest(pbs
     kept = ledger_of(pbs.app).samples_since(0)
     assert [(s["kind"], s["ref"], s["agent"], s["seq"]) for s in kept] == (
         [("job", JOB, agent, 2), ("job", JOB, agent, 4)] if on else [])
+
+
+@pytest.mark.parametrize("on", [True, False], ids=["telemetry", "no telemetry"])
+async def test_what_the_node_advertises_is_kept_by_the_read_that_takes_it_telemetry_or_not(pbs, on):
+    """A read takes it off the exchange, as a sample. Only this job's."""
+    pbs.app.stewards, pbs.app.telemetry = True, on
+    box, agent = pbs.exchange.new_mailbox("job"), str(uuid.uuid4())
+    for seq, job, port in ((2, JOB, 8000), (3, JOB, 8001), (4, "job-ffffffffffff", 8002)):
+        pbs.exchange.post(box, {"v": 1, "kind": "services", "agent": agent, "seq": seq, "t": 5.0, "record": job,
+                                "host": HOSTS[0], "node": 0, "fabric_host": "10.20.0.7", "services": [
+                                    {"name": "infer", "port": port, "protocol": "http", "ready": True,
+                                     "listening": True, "loopback_only": False, "meta": {}}]})
+    await node_job.hear(pbs.app, box, job_id=JOB, keep=lambda _got: None)
+    row, = ledger_of(pbs.app).services_rows()
+    assert (row["kind"], row["ref"], row["agent"], row["seq"], row["fabric_host"]) == ("job", JOB, agent, 3, "10.20.0.7")
+    assert [s["port"] for s in row["body"]["services"]] == [8001]
 
 
 async def test_a_start_that_could_not_be_kept_is_the_callers_error(pbs):

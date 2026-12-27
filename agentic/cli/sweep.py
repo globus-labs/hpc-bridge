@@ -19,9 +19,9 @@ the model endpoint is healthy, and waits HPCB_ALCF_WAIT_S seconds for it to be (
 run and counts as INFRA, which says nothing about hpc-bridge. agy is no free operator: it runs the cells they do, on
 HPCB_GEMINI_MODEL (its own default when unset), and its Google account pays.
 
-Every scenario is swept but the value study's (kind "value"), which are run by hand. --tier smoke runs the few cells of SMOKE
-instead, on two clusters: the check after a change. `mep`, `pbs_mep` and `stewards_pbs_mep` run only with HPCB_MEP_EMAIL set in
-agentic/.env: their managers register a contact address.
+Every scenario is swept but those of kind "value" (the value study's and the A/B pairs' arms), which are run by hand.
+--tier smoke runs the few cells of SMOKE instead, on two clusters: the check after a change. `mep`, `pbs_mep` and
+`stewards_pbs_mep` run only with HPCB_MEP_EMAIL set in agentic/.env: their managers register a contact address.
 
 Exit code: 0 at the end, however the cells went (the summary has the verdicts), 2 for a command line it refuses, 130 after an
 interrupt. Ctrl-C (or a SIGTERM) is passed on to the suite or the cell that runs and waits for its clean-up; the cluster
@@ -95,13 +95,15 @@ SCHEDULE: dict[str, Profile] = {
             campaign_scoped_abort campaign_no_block_before_admission stop_asks_every_kind repl_core_scripted
             repl_two_nodes_scripted restart_cold_stop batch_rows_overlap batch_cores_fit batch_shared_pool
             batch_memory_kill batch_needs_sizing_then_sized batch_pilot_proposal batch_row_srun env_ssh_build_cache
-            env_ssh_switch""")),
+            env_ssh_switch wait_for_heterogeneous""")),
     "site": Profile(
         agent=_cells("""
             rich_gate partition_choice gpu_rule submit_policy_rejected login_pin_teardown slurm_worker_died gated_provision
             happy_path hand_batch_job ssh_account_floor"""),
         parallel=3,
-        scripted=_cells("site_backstop_grptresmins batch_gpu_rows stale_login_pin kept_entry_after_failure")),
+        scripted=_cells("""
+            site_backstop_grptresmins batch_gpu_rows stale_login_pin kept_entry_after_failure
+            service_advertise_lifecycle""")),
     "totp": Profile(agent=_cells("otp_preauth password_pusher")),
     "pbs": Profile(
         agent=_cells("happy_path gated_provision"),
@@ -121,7 +123,7 @@ SCHEDULE: dict[str, Profile] = {
             fake_mep_compute fake_mep_stop_names_block fake_mep_no_account fake_mep_username_not_account
             term_switch_reasks preset_account_scoped terms_prestated terms_wanted fake_mep_stop_while_provisioning
             mep_hand_batch_job mep_hand_batch_job_ask"""),
-        scripted=_cells("reap_replaced_block mep_batch_fanout two_facilities"),
+        scripted=_cells("reap_replaced_block mep_batch_fanout two_facilities wait_for_federated"),
         needs_email=True),
     "pbs_mep": Profile(
         agent=_cells("fake_pbs_mep_compute"),

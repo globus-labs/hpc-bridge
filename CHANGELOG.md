@@ -33,6 +33,19 @@ installed plugin only when that version changes); git tags mark releases.
 - **A login node that comes up after `connect_facility` has answered** now says that the allocations are not read yet, and to
   call `connect_facility` again for them.
 
+### Waiting
+
+- **One wait for several things: a new tool, `wait_for`.** Give it up to 20 ids (jobs, batches, campaigns, envelopes, swarms
+  and commands, on any facility this session is connected to). It answers as soon as one of them has news, or after `wait_s`,
+  at most 90 s. The answer says which ids changed, and gives each one's state now. It only reads: it never takes a command's
+  output, which `poll_task` still returns, and never takes over a batch or a campaign whose hpc-bridge server has stopped:
+  it says so at once, and `status(id)` does that. It is always there, so with `node_telemetry` below there are now 17 tools by
+  default, and 22 with `HPC_BRIDGE_REACH=1`.
+- **`status(id, wait_s=…)` waits for every kind of id**, up to 90 s (it was 60 s): jobs, envelopes, campaigns and swarms as
+  well as batches. The session's other calls go on while it waits.
+- **All the waits of a session share one question to each facility's scheduler**, about every 8 s, however many jobs they
+  wait for.
+
 ### How your nodes are used
 
 - **Your agent can see how busy its nodes are: a new tool, `node_telemetry`.** For the session's jobs, blocks, campaigns and
@@ -40,8 +53,7 @@ installed plugin only when that version changes); git tags mark releases.
   memory, memory near the job's limit, GPUs or CPUs idle while they bill. Each job also has its bill so far and its walltime
   left. `detail="series"` adds up to 20 points a node over the hours asked for. It only reads, and bills nothing. It fetches
   newer samples first, for 2.5 s at most. A node that sent no sample is said to be unknown, never idle. A worker of a swarm
-  sees only the nodes it holds. The tool is always there, so there are now 16 tools by default, and 21 with
-  `HPC_BRIDGE_REACH=1`.
+  sees only the nodes it holds. The tool is always there.
 - **A job can add numbers of its own to its node's samples**, such as a loss, a step or a rate. It writes one flat JSON object
   of names and numbers to the file `$HPCB_METRICS_FILE` names (at most 24 names and 4 KB), and the next sample carries them.
   They come back as `custom` in `node_telemetry`, with how old the file was, and on the node page. The variable is set in
@@ -49,6 +61,28 @@ installed plugin only when that version changes); git tags mark releases.
   facility's endpoint. The file is read and never run. A link, a FIFO, another user's file or a malformed one is not used, and
   the sample says that `custom` could not be read. A filesystem that hangs costs only these numbers.
 - **A session no longer carries one job's `HPCB_METRICS_*`, `HPCB_SERVICES_*` or `HPCB_FABRIC_HOST` into the next.**
+
+### Services your jobs run
+
+- **A job can say where its server listens, so that another job can use it.** It writes a small JSON list (a name, a port, and
+  up to 8 numbers of its own) to the file `$HPCB_SERVICES_FILE` names. `status(detail="services")` then shows your agent each
+  service's address and port, whether it is ready, whether anything listens there, and the walltime its job has left.
+  Job, swarm and `node_telemetry` answers and the node page show a short list. hpc-bridge never connects to the service, and
+  opens nothing: where an SSH connection to the facility is already open, the answer gives a `forward` command for you to run.
+- **`$HPCB_FABRIC_HOST` is the address other nodes reach the job's node at**, on the facility's fast network where hpc-bridge
+  knows its interface. A server can bind to it.
+- **Where it works:** `submit_job` jobs, and the commands of swarms, campaigns and blocks on your own endpoint. A block on a
+  facility's endpoint has none. In a `submit_job` job the steward reads the file, so where there is no steward the answer says
+  that nothing reads it, and why. It works with `HPC_BRIDGE_TELEMETRY=0` too.
+- **What a list may do to your job:** nothing. The file is read and never run, on threads of its own. A list that keeps
+  changing is sent at most once every 30 s after five quick changes, and an unchanged one every 5 minutes, so that a lost
+  message hides no service for good. A node that has gone quiet is marked `stale`.
+- **A worker of a swarm sees only its own swarm's services.**
+- **The node samplers of a multi-node job now start with telemetry off as well.** They take no samples then and connect to
+  nothing until the job names a service on their node.
+- **A node sampler whose credential is refused waits for a newer one and goes on**, as stewards and a swarm's nodes do. It used
+  to stop until its job ended.
+- `ledger.db` has one more table, `node_service`.
 
 ### For people who work on hpc-bridge
 
@@ -61,6 +95,14 @@ installed plugin only when that version changes); git tags mark releases.
   of the suite no longer finds it.
 - **A new scripted scenario, `telemetry_custom_metrics`** (the `stewards` profile): four jobs on one node, each with a metrics
   file of its own (good, malformed, a link, a FIFO).
+- **Two new scripted scenarios for waiting**: `wait_for_heterogeneous` waits for a job, a batch and a command at once,
+  and `wait_for_federated` waits over two facilities (it needs `HPCB_MEP_EMAIL`).
+- **A new scripted scenario, `service_advertise_lifecycle`** (the `site` profile): a server in one job, a client in another.
+- **A scenario can hide a capability from the model** (`ScenarioSpec.hide`). Two pairs of scenarios use it to compare the
+  same task with a tool and without: `ab_diagnosis_with` and `_without` (`node_telemetry`), and `ab_orchestration_with` and
+  `_without` (`wait_for` and services). `python -m agentic.harness.checks.wave3a_ab` prints the table.
+- **The server's batch events reach a run's trace under the `alcf` operator too**, so `batch_fanout_collect` is graded on them.
+- **A test's name no longer quotes the time of day**, which could stop a parallel run with "Different tests were collected".
 - **The live tier's scenarios are in eight folders by domain**, `agentic/scenarios/<domain>/<name>.py`: `core`, `spend`,
   `batch`, `mep`, `swarm`, `stewards`, `site` and `value`. A scenario is still run, and imported, by its name alone. Nine that
   no sweep ran are gone: `aurora_pbs_bringup`, `long_job_30m`, `mep_compute_only`, `mep_no_account`, `needs_login_paste`,

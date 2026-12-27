@@ -709,7 +709,8 @@ class _OmitsNullFootprint(ToolAnswer):
     def _omit_null_footprint(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
         out = handler(self)
         if isinstance(out, dict):
-            out = {k: v for k, v in out.items() if not (k in _OMITTED_WHEN_NULL and k != "reason" and v is None)}
+            out = {k: v for k, v in out.items() if not (
+                (k in _OMITTED_WHEN_NULL and k != "reason" and v is None) or (k == "services" and not v))}
         return cast("dict[str, Any]", out)
 
 
@@ -1134,6 +1135,49 @@ class LedgerEntry(BaseModel):
     env: str | None = None   # block environments: the env a batch or job runs in, in a few words
 
 
+def _without_empty(out: Any) -> Any:
+    """A serialized answer without its fields that say nothing (None, "", an empty list or dict); a 0 and a False stay,
+    and so does `summary`, which every answer has."""
+    return {k: v for k, v in out.items() if k == "summary" or v not in (None, "", [], {})} \
+        if isinstance(out, dict) else out
+
+
+class _OmitsEmpty(BaseModel):
+    """A part of an answer sent once per node or record, so what it does not know is left out."""
+
+    @model_serializer(mode="wrap")
+    def _omit_empty(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        return cast("dict[str, Any]", _without_empty(handler(self)))
+
+
+class ServiceInfo(_OmitsEmpty):
+    """A service that a program on a node advertises (it wrote the name and the port there; the node program checked
+    whether something listens). In another record's own answer `facility`, `holder` and the times are left out."""
+
+    name: str
+    host: str | None = Field(default=None, description="where other nodes reach it: that node's own address; left "
+                                                       "out when not known")
+    port: int
+    protocol: Literal["tcp", "http", "grpc"]
+    ready: bool = Field(description="its program says it is ready")
+    listening: bool | None = Field(default=None, description=(
+        "something listens on the port there; left out when the node could not tell"))
+    loopback_only: bool = Field(description="it listens on 127.0.0.1 alone: no other node can reach it")
+    meta: dict[str, bool | int | float] = Field(default_factory=dict, description="numbers its program gave with it")
+    facility: str | None = None
+    holder: str | None = Field(default=None, description="the job, swarm, campaign or block it runs in, as `id` takes "
+                                                         "it")
+    node: str | None = None
+    walltime_left_s: int | None = Field(default=None, description="what is left of its job's walltime")
+    age_s: int | None = Field(default=None, description="how long ago the node said so: every 5 minutes, and "
+                                                       "on a change")
+    stale: bool = Field(default=False, description=(
+        "the node went quiet, or its mailbox could not be read lately: it may be gone"))
+    ended: bool | None = Field(default=None, description="its job or block is over: nothing is there now")
+    forward: str | None = Field(default=None, description=(
+        "a line for the user to run on their own machine, to reach it there; never run by hpc-bridge"))
+
+
 class BatchStatus(_OmitsNullFootprint):
     """run_batch's and status's answer.
 
@@ -1146,10 +1190,12 @@ class BatchStatus(_OmitsNullFootprint):
     status() answers every kind of id in this one model (`kind`): a batch (`batch-…`, the fields above), a job
     (`job-…`: `job`, `envelope`; phase queued | running | done | failed | cancelled | ended) or an envelope (`env-…`:
     `envelope`; phase open | exhausted | draining | closed). With no id it lists the ledger (`kind` list, phase listed:
-    `entries`, `total`, `next_offset`)."""
+    `entries`, `total`, `next_offset`), and with detail="services" what the programs on its nodes advertise (`kind`
+    services, phase listed: `services`, `total`, `next_offset`; a job's and a swarm's own answer has its `services`
+    too, where it has any: 16 at most, and the notice says how many there are)."""
 
     phase: BatchPhase
-    kind: Literal["batch", "job", "envelope", "list", "campaign", "swarm"] = "batch"
+    kind: Literal["batch", "job", "envelope", "list", "campaign", "swarm", "services"] = "batch"
     tasks: int = 0
     batch_id: str | None = None   # (after the fields a person reads first: ToolAnswer)
     chunk: int = 1
@@ -1192,6 +1238,8 @@ class BatchStatus(_OmitsNullFootprint):
     # status() with no id, on an endpoint hpc-bridge stood up over SSH whose login node is up: hpc-bridge's own
     # processes there, from one read (LoginFootprint; reused for a minute). Left out when None.
     login_footprint: LoginFootprint | None = None
+    # what programs on its nodes advertise (hpc_bridge.services). Left out when there is none.
+    services: list[ServiceInfo] = Field(default_factory=list)
 
 
 class BlockLeft(BaseModel):
@@ -1866,21 +1914,6 @@ class IssueDraft(ToolAnswer):
     notice: str = ""
 
 
-def _without_empty(out: Any) -> Any:
-    """A serialized answer without its fields that say nothing (None, "", an empty list or dict); a 0 stays, and so
-    does `summary`, which every answer has."""
-    return {k: v for k, v in out.items() if k == "summary" or v not in (None, "", [], {})} \
-        if isinstance(out, dict) else out
-
-
-class _OmitsEmpty(BaseModel):
-    """A part of an answer sent once per node or record, so what it does not know is left out."""
-
-    @model_serializer(mode="wrap")
-    def _omit_empty(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
-        return cast("dict[str, Any]", _without_empty(handler(self)))
-
-
 class TelemetrySeries(_OmitsEmpty):
     """A node's samples over the window, oldest first: the columns line up, one entry a point. Where there are more
     samples than points, a point stands for several: CPU and GPU their mean, memory its highest. A stretch with no
@@ -1957,6 +1990,7 @@ class TelemetryHolder(_OmitsEmpty):
     rate_per_hour: float | None = Field(default=None, description="what it bills an hour now, in `unit`")
     billing: str | None = None
     walltime_left_s: int | None = None
+    services: list[ServiceInfo] = Field(default_factory=list, description="what programs on its nodes advertise now")
 
 
 class TelemetryView(_OmitsNullReason):
@@ -1980,6 +2014,49 @@ class TelemetryView(_OmitsNullReason):
     @model_serializer(mode="wrap")
     def _omit_null_reason(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:   # (and all else that is)
         return cast("dict[str, Any]", _without_empty(handler(self)))
+
+
+WaitKind = Literal["batch", "job", "env", "campaign", "swarm", "task", "command"]
+
+
+class WaitItem(BaseModel):
+    """What one id of a wait_for is now. Never its output: poll_task(id) or status(id) reads that."""
+
+    id: str
+    kind: WaitKind | None = Field(default=None, description="left out for an id that is not known")
+    state: str = Field(description="the word the id's own status answer uses")
+    done: bool = Field(default=False, description="over: it will not change again")
+    changed: bool = Field(default=False, description="it changed since this call began")
+    facility: str | None = None
+    error: str | None = Field(default=None, description=(
+        "why it is not waited for: unknown_id, no_job (a campaign's block: wait for the campaign) or "
+        "endpoint_changed (its facility's endpoint is not the one the wait began on)"))
+    note: str | None = Field(default=None, description="one line: its counts, its exit code, or why it has an `error`")
+
+    @model_serializer(mode="wrap")
+    def _omit_empty(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        return {k: v for k, v in handler(self).items() if v is not None}
+
+
+class WaitResult(_OmitsNullReason):
+    """wait_for's answer. phase: changed (`woke`: the ids that ended the wait — changed, over already, or not
+    known) | timed_out (nothing changed in `wait_s`: call again, or do other work) | refused (`reason`: the call itself
+    was wrong, and nothing was waited on)."""
+
+    phase: Literal["changed", "timed_out", "refused"]
+    reason: str | None = None
+    timed_out: bool = False
+    waited_s: float = 0.0
+    woke: list[str] = Field(default_factory=list, description="the ids that ended the wait, in the order asked")
+    items: list[WaitItem] = Field(default_factory=list, description="one for each id, in the order asked")
+    session_spend: SessionSpend = None
+    session_spend_unit: SessionSpendUnit = None
+    session_spend_basis: SessionSpendBasis = None
+    session_spend_other: SessionSpendOther = None
+    notice: str | None = None
+    # the asker may be told the session's spend: set by waits.wait_for once it knows that no swarm's worker asked, and
+    # read by calls._fills_spend. Not part of the answer
+    _tells_spend: bool = PrivateAttr(default=False)
 
 
 EndpointStatus.model_rebuild()   # its `swarms` are defined above

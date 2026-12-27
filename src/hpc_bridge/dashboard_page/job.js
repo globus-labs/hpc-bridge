@@ -49,6 +49,7 @@ function renderDrawer() {
     body.append(chartBox);
   }
   if (sel) body.append(nodeDetail(sel, win));
+  if (h.services.length) body.append(servicesTable(h));
   body.append(idsDetails(h));
   drawerEl.replaceChildren(head, body);
   if (chartBox) {   // the chart needs the laid-out width
@@ -147,6 +148,27 @@ function jobNotes(h, s) {
       `${some(s.silent.length)} sent nothing since ${clock(s.silentSince - 1)}. Unknown, not idle: it still bills.`);
   }
   return ul;
+}
+
+/* ---------- services ---------- */
+/* what programs on its nodes advertise now: their names, so text only (`el` sets textContent) */
+function servicesTable(h) {
+  const tb = el("tbody");
+  for (const s of h.services) {
+    const at = (String(s.host).includes(":") ? "[" + s.host + "]" : s.host || "?") + ":" + s.port;
+    const is = [s.ready ? "ready" : "not ready", s.listening === false ? "nothing listens there" : "",
+      s.loopback_only ? "on its own node only" : "", s.stale ? "not heard lately: may be gone" : ""];
+    tb.append(el("tr", null, el("td", {text: s.name}), el("td", {class: "num", text: at}), el("td", {text: s.protocol}),
+      el("td", {text: s.node || "–"}), el("td", {text: is.filter(Boolean).join(", ")})));
+  }
+  if (h.servicesTotal > h.services.length) {
+    const all = `status(detail="services"${h.kind === "block" ? "" : `, id="${h.ref}"`})`;
+    tb.append(el("tr", null, el("td", {class: "muted", colspan: 5,
+      text: `${h.services.length} of ${h.servicesTotal} services shown: ${all} lists them all`})));
+  }
+  return el("table", {class: "t services", "aria-label": "Services its nodes advertise"},
+    el("thead", null, el("tr", null, ...["Service", "Address", "Protocol", "Node", "State"].map((t) => el("th", {text: t})))),
+    tb);
 }
 
 /* ---------- a swarm's nodes ---------- */

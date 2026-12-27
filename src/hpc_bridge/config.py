@@ -161,6 +161,12 @@ TELEMETRY_IS_OFF_WORDS = (
     "Node telemetry is off in this server (HPC_BRIDGE_TELEMETRY=0 or HPC_BRIDGE_STEWARDS=0 in its environment), so "
     "nothing new is read: this is what was kept before.")
 
+# What status(detail="services") says once where this server has the stewards off.
+STEWARDS_ARE_OFF_WORDS = (
+    "Stewards are off in this server (HPC_BRIDGE_STEWARDS=0), so nothing watches the nodes of submit_job's jobs and of "
+    "a facility endpoint's blocks: a service on one of them is not seen here. Swarms, campaigns and the blocks "
+    "hpc-bridge submits itself still advertise theirs.")
+
 # What one sample holds, as the page and `hpc-bridge dashboard --help` say it (the exact keys: vault
 # `Planned/Node telemetry.md` §1a; counterpart.NodeSampler.sample, job_gpus).
 TELEMETRY_SAMPLE_WORDS = (

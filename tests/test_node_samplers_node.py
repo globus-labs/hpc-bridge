@@ -363,29 +363,38 @@ def test_on_its_steward_s_node_it_idles_and_ends_with_its_job_s_exit_code(tmp_pa
 
 
 @pytest.mark.parametrize("where", ["its steward's node", "a second sampler on a node", "another node"])
-def test_with_telemetry_off_every_sampler_ends_at_once(tmp_path, where):
-    """counterpart.json names no period: every sampler ends at once, the one on its steward's node and a node's
-    second one too — it reads the period before anything else (review round 1, C2, its probes)."""
+def test_with_telemetry_off_a_sampler_waits_unconnected_and_ends_with_its_job(tmp_path, where):
+    """counterpart.json names no period: nothing to sample, and nothing to say until its job names a service on this
+    node. The one on its steward's node and a node's second one idle as ever; the other waits. None loads Academy or
+    looks for the exchange (nothing answers at the one named here), and each ends once its job's command has."""
     import fcntl
 
     job = tmp_path / "job"
     job.mkdir()
-    _state(job, 1)
+    _state(job, time.time_ns())
     argv = [sys.executable, "-I", str(_shipped(tmp_path, telemetry_s=None)), "--role", "sampler", *ARGS]
     argv[argv.index("--dir") + 1] = str(job)
+    argv[argv.index("--t0") + 1] = f"{time.time():.3f}"
     if where == "its steward's node":
         argv[argv.index("--lead") + 1] = os.uname().nodename
-    fd = None
+    fd = proc = None
     if where == "a second sampler on a node":   # the first sampler on this node holds the node's lock
         fd = os.open(job / f"sampler.{os.uname().nodename}.lock", os.O_RDWR | os.O_CREAT, 0o600)
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     try:
-        p = subprocess.run(argv, env={"HOME": str(tmp_path), "PATH": os.environ.get("PATH", "/usr/bin:/bin")},
-                           stdin=subprocess.DEVNULL, capture_output=True, timeout=20)
-        assert p.returncode == 0 and p.stdout == p.stderr == b""
+        proc = subprocess.Popen(argv, env={"HOME": str(tmp_path), "PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        time.sleep(1.0)
+        assert proc.poll() is None                                             # waiting, whatever it waits for
+        (job / "exit_code").write_text("0\n")
+        out, err = proc.communicate(timeout=20)
+        assert proc.returncode == 0 and out == err == b""
         log = (job / f"sampler.{os.uname().nodename}.log").read_text()
-        assert "telemetry is off" in log and "idles" not in log, log
+        assert ("telemetry is off" in log) == (where == "another node") == ("idles" not in log), log
+        assert "its command exited" in log and "WARNING" not in log and "Traceback" not in log, log
     finally:
+        if proc is not None and proc.poll() is None:
+            proc.kill()
         if fd is not None:
             os.close(fd)
 

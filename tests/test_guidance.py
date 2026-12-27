@@ -134,3 +134,17 @@ async def test_the_skill_and_poll_task_say_one_wait_goes_to_600_s_and_a_sleep_lo
     assert "(at most 600; default 0 = check once and return now)" in doc
     assert "a `sleep N; squeue` loop in run_shell would hold one of the login shape's two workers" in doc
     assert "min(wait, 600.0)" in inspect.getsource(server._poll_task)  # the number the words give is the code's
+
+
+def test_the_words_on_waits_give_the_codes_own_bound():
+    """One bound for every wait but poll_task's: the skill, its reach part and both tools' descriptions name it."""
+    import inspect
+
+    from hpc_bridge import bring_up
+
+    at_most = f"{bring_up._WAIT_MAX_S:.0f}"
+    skill = _flat((_skill_dir() / "SKILL.md").read_text())
+    for call in ("`status(id, wait_s=…)`", "`wait_for(ids, wait_s=…)`", "`ensure_endpoint_up(wait_s=…)`"):
+        assert f"(up to {at_most} s)" in skill.partition(call)[2][:160], call
+    assert f"`wait_s` (up to {at_most})" in _flat((_skill_dir() / "reach.md").read_text())
+    assert f"`wait_s` (at most {at_most}, for any kind of id)" in _flat(inspect.cleandoc(server.status_tool.__doc__ or ""))

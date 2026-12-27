@@ -1276,6 +1276,12 @@ def _guard_refusal(out: ShellOutcome, guard: session_shell.Guard) -> session_she
         return None
     return session_shell.refusal(out.exit_code, out.stderr_snippet, guard)
 
+def _refused_on_its_node(handle: TaskHandle, out: ShellOutcome) -> bool:
+    """Did a finished command (`out`: its `_finished_outcome`) run nothing, refused there by its wrong-block guard or by
+    its environment? A look: what `_resolve_task` does about it is left to it."""
+    return ((handle.guard is not None and _guard_refusal(out, handle.guard) is not None)
+            or (handle.env is not None and envs.refusal(out.exit_code, out.stderr_snippet, handle.env[0]) is not None))
+
 def _wrong_block_outcome(app: AppCtx, shape: str, runtime: ShapeRuntime | None, guard: session_shell.Guard,
                          refused: session_shell.Refusal, *, reset: bool = False,
                          at: float | None = None, epoch: int | None = None) -> ShellOutcome:

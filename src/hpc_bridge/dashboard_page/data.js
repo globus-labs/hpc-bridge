@@ -48,6 +48,8 @@ function fromPayload() {
                seenBy: x.seenBy || "", sampledPastBound: !!x.sampledPastBound, sampledNeverRead: !!x.sampledNeverRead,
                // a swarm's job: its id, queue, the nodes it asked, and each node's host, worker and state (else null)
                swarm: x.swarm || null,
+               services: x.services || [],   // what its nodes advertise now (names a program there chose)…
+               servicesTotal: x.servicesTotal || 0,   // …the first of so many, where that is not all (0: it is)
                // a block or campaign whose nodes their own node program samples: why one has no sample ("": a steward's)
                unheard: x.unheard || "",
                // what the spend meter holds for it against its envelope's cap (ledger.job_hold; `held` is nodes held)

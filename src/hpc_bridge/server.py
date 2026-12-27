@@ -178,6 +178,7 @@ from .models import (
     SwarmResult,
     TelemetryView,
     ToolAnswer,
+    WaitResult,
 )
 from .shapes import SHAPES
 from .spend_view import with_session_spend  # noqa: F401 - re-exported
@@ -304,7 +305,7 @@ _INSTRUCTIONS_POINTER = (
     "over it. Before you provision a billed compute block, present a spend gate, or handle a Globus/MFA login, READ "
     f"the resource {_GUIDANCE_URI} and follow it — it carries the operating rules (select → discover → gate → "
     "provision → wait; compute-only facilities; stop = draining vs down; never detach long jobs). If you cannot read "
-    "the resource, each tool's own description is the fallback."
+    "the resource, each tool's own description is the fallback. To wait on several commands or jobs at once: wait_for."
 )
 
 
@@ -766,14 +767,14 @@ async def complete_preauth(
 
 
 # MCP tool annotations. Codex lets a tool skip its approval prompt only when it is read-only (or non-destructive AND
-# closed-world). Only the three that just read say so, and report_issue, the one closed-world tool: it writes a draft
+# closed-world). Only the four that just read say so, and report_issue, the one closed-world tool: it writes a draft
 # to a file of its own and reaches nothing else (posting is the agent's `gh`, on the user's yes). Every other tool
 # reaches a remote facility. The spend gate is enforced by the server regardless of a host's approvals.
 _READ_ONLY = ToolAnnotations(readOnlyHint=True, openWorldHint=True)
 _DESTRUCTIVE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=True)
 _LOCAL_DRAFT = ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=False)
 _HINTS = {"list_facilities": _READ_ONLY, "poll_task": _READ_ONLY, "node_telemetry": _READ_ONLY,
-          "teardown_endpoint": _DESTRUCTIVE, "report_issue": _LOCAL_DRAFT}
+          "wait_for": _READ_ONLY, "teardown_endpoint": _DESTRUCTIVE, "report_issue": _LOCAL_DRAFT}
 
 
 def _shown(name: str) -> dict[str, Any]:
@@ -1110,11 +1111,12 @@ async def status_tool(ctx: Context, id: str | None = None, detail: str = "summar
                       active_only: bool = False) -> BatchStatus:
     """How a batch (a `batch-…` id from run_batch) stands: counts by state, and the rows themselves with
     detail="failed" (failed / lost ones, with exit codes) or detail="page" (every row, `offset`/`limit`). `wait_s` (at
-    most 60) waits until the batch ends, a row fails, is lost or is of unknown fate, or its phase changes — rows that
-    complete cleanly are counted, not waited on. It collects results and keeps a running batch going; it never
-    resumes a paused one (phase="needs_confirmation": see `reason`). From another hpc-bridge server it reads the
-    ledger (`owner` names the server that runs the batch). A `job-…` id (submit_job) answers kind="job" with `job`
-    (state, exit code, charged and still committed, the scheduler's reason) and its `envelope`; an `env-…` id answers
+    most 90, for any kind of id) waits until it is over, its phase changes, a swarm's node is ready, or one more row,
+    task or job of it fails, is lost or is of unknown fate — those that complete cleanly are counted, not waited on
+    (wait_for waits for several ids). It collects results and keeps a running batch going; it never resumes a paused
+    one (phase="needs_confirmation": see `reason`). From another hpc-bridge server it reads the ledger (`owner` names
+    the server that runs the batch). A `job-…` id (submit_job) answers kind="job" with `job` (state, exit code, charged
+    and still committed, the scheduler's reason) and its `envelope`; an `env-…` id answers
     kind="envelope": what it holds, what remains, what still bills — each read with one scheduler call. With NO id it
     lists the ledger (kind="list", `entries`): every batch, job, envelope, campaign and swarm (its nodes by state),
     active first then newest, a page at a time (`offset`/`limit`), optionally only `facility`'s or only active ones
@@ -1123,7 +1125,9 @@ async def status_tool(ctx: Context, id: str | None = None, detail: str = "summar
     kind="campaign" with `campaign` (its state, window, chunk, blocks seen, rows by state) and its `envelope`; phase
     open | needs_confirmation (paused: `reason`) | draining (aborting) | closed. A `swm-…` id (open_swarm) answers
     kind="swarm" with `swarm`: its job, each node's state and busy, held and free node-hours (a worker sees its own
-    node only)."""
+    node only). detail="services" answers kind="services" with `services`: the ports that programs on your nodes say
+    another job can use (`host`, `port`, `ready`), those up now; with an id, that one's, the ended ones too (`ended`)
+    unless `active_only`."""
     return await _heartbeat(ctx, _call(ctx).status(id, detail, offset, limit, wait_s, facility, active_only), "status")
 
 
@@ -1151,6 +1155,27 @@ async def node_telemetry(
     It only reads: it starts, changes and bills nothing. A worker of a swarm sees only the nodes it holds."""
     return await _heartbeat(ctx, _call(ctx).node_telemetry(id, facility, hours, detail, offset, limit),
                             "node_telemetry")
+
+
+async def wait_for(
+    ctx: Context,
+    ids: Annotated[list[str], Field(description=(
+        "1 to 20 ids, on any connected facility: batch-, job-, env-, camp- and swm- ids, and the task_id of a command "
+        "that still runs (compute-1, hnd-….1)."))],
+    wait_s: Annotated[float, Field(description="How long to wait at most, 90 s at most.")] = 60.0,
+) -> WaitResult:
+    """Wait for several things at once — commands still running, jobs, batches, campaigns, swarms — until the first of
+    them has news: it is over, its state changed, a swarm's node is ready, or one more row, task or job of it failed. A
+    row or an array task that completes cleanly is counted and does not end the wait. An id that is over already, or not
+    known, ends it at once.
+
+    phase="changed": `woke` names the ids with news, and `items` says how each id is now, with no output — read that
+    with poll_task(id) or status(id). `changed` is since this call began: for what changed between two calls, compare
+    `state` with the last answer. phase="timed_out": nothing changed; call again, or do other work first. Leave an id
+    that is `done` out of the next call. For a compute block that is coming up use ensure_endpoint_up(wait_s=90).
+
+    It only reads: it starts, stops and bills nothing, and a running command keeps running if you stop waiting."""
+    return await _heartbeat(ctx, _call(ctx).wait_for(ids, wait_s), "wait_for")
 
 
 async def cancel_tool(ctx: Context, id: str, mode: str = "drain",  # noqa: A002
@@ -1322,7 +1347,8 @@ def _refuse_reach_starts(server: FastMCP) -> None:
 def _register_tools(server: FastMCP, *, reach: bool) -> None:
     """Every tool, on `server`, in one place. The REPL tools always: they connect one agent to compute. So do the tools
     that MANAGE reach work — status, cancel, and the stop's and teardown's answers about it — so any session can see and
-    end what bills, and node_telemetry, which shows how its nodes and the session's block are used. The tools that START
+    end what bills, node_telemetry, which shows how its nodes and the session's block are used, and wait_for, which
+    waits for the session's commands as for any of it. The tools that START
     reach work (batches, jobs and their envelope, campaigns and swarms) only with `reach` (HPC_BRIDGE_REACH=1, read once
     at start); without it they are not registered, and run_shell takes neither a swarm's `node` nor an envelope's
     `confirm_spend` (`_refuse_reach_starts`); with it, their guidance (the skill's reach.md) is a resource too. Each
@@ -1351,6 +1377,7 @@ def _register_tools(server: FastMCP, *, reach: bool) -> None:
     tool(status_tool, name="status")
     tool(cancel_tool, name="cancel")
     tool(node_telemetry)
+    tool(wait_for)
     tool(report_issue)
     if reach:
         tool(run_batch)

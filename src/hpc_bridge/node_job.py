@@ -38,6 +38,7 @@ from . import (
     row_engine,
     sched_channel,
     sched_jobs,
+    services,
     session_shell,
     stewards,
     telemetry,
@@ -109,7 +110,8 @@ def body(app: AppCtx, *, sched: str, holder: str, job_id: str, mailbox: str, dea
             assert_never(ad.name)
     # -E: a PYTHONHOME or PYTHONPATH the setup exports is for the commands, not for the program's own interpreter
     flags = "-E " if setup else ""
-    way = node_install.proxy_word(facility_meta(app).node_proxy)   # its own facility's way to the exchange
+    meta = facility_meta(app)   # its own facility's way to the exchange, and the network its nodes reach each other by
+    way = f"{node_install.proxy_word(meta.node_proxy)} {node_install.interface_word(meta.interface)}"
     cmd = (f"env {way} '$__hpcb_cp/{node_install.NODE_PYTHON}' {flags}'$__hpcb_cp/counterpart.py' "
            f"--swarm {holder} --job {job_id} "
            f"--dir '$__hpcb_dir' --dead-man-s {dead_man_s} --deadline {int(deadline_at)} --mailbox {mailbox} "
@@ -300,8 +302,8 @@ async def hear(app: AppCtx, mailbox: str, *, job_id: str, keep: Callable[[Starte
     """The events waiting in the job's mailbox: each of its nodes' `started` goes to `keep`. A read takes an event off
     the exchange, so each is handed over the moment it is read, and `keep` must have it in the ledger when it returns.
     What `keep` raises comes out as it is, and that event is not on the exchange any more: `look` finds the same. Its
-    nodes' samples are kept here, however the read ended (telemetry on, else none): as those of the job named `job_id`,
-    whichever row counts it.
+    nodes' samples are kept here, however the read ended (telemetry on, else none), and what they advertise at once
+    (telemetry on or not): as those of the job named `job_id`, whichever row counts it.
 
     NoAnswer or MailboxGone where the read itself failed. An empty mailbox is no failure: nothing is kept."""
     broke: list[Exception] = []
@@ -312,8 +314,11 @@ async def hear(app: AppCtx, mailbox: str, *, job_id: str, keep: Callable[[Starte
             if ev.get("kind") == "started":
                 if ev.get("job") == job_id and (got := _started(ev)) is not None:
                     keep(got)
-            elif ev.get("record") == job_id and (sample := telemetry.sample_of(app, ev)) is not None:
-                samples.append((sample, sched_channel._now()))
+            elif ev.get("record") == job_id:
+                if (sample := telemetry.sample_of(app, ev)) is not None:
+                    samples.append((sample, sched_channel._now()))
+                else:
+                    services.take(ledger_of(app), "job", job_id, ev, sched_channel._now())
         except Exception as exc:
             broke.append(exc)
             raise

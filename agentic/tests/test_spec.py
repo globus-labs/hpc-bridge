@@ -191,6 +191,13 @@ def test_needs_nodes_is_what_it_says_else_what_it_grades(settings, nodes):
     assert ScenarioSpec(name="x", **settings).needs_nodes == nodes
 
 
+@pytest.mark.parametrize("operators", [(), ("claude",), ("alcf", "claude")])
+def test_only_the_operator_that_can_hide_a_tool_may_be_given_a_scenario_that_hides_one(operators):
+    with pytest.raises(ValueError, match=r"scenario 'x' hides wait_for from its model: only the alcf operator can"):
+        ScenarioSpec(name="x", hide=("wait_for",), operators=operators)
+    assert ScenarioSpec(name="x", hide=("wait_for",), operators=("alcf",)).hide == ("wait_for",)
+
+
 def test_who_can_drive_a_scenario_and_with_which_tools():
     happy, batch, persona = load("happy_path"), load("batch_row_srun"), load("gated_provision")
     both = load("batch_fanout_collect")   # an agent's cell the script operator can drive as well
