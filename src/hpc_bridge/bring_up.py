@@ -953,7 +953,7 @@ def _block_answer(app: AppCtx, shape: str, rt: ShapeRuntime, state: ProvisionRes
     status: Literal["up", "provisioning"]
     if state == "warm" and app.state.endpoint_id is not None:
         app.env_repair_handoff.pop(app.state.endpoint_id, None)   # up: nothing waits for the user's login now
-    repaired = _env_repair_note(app)
+    repaired, rt.ran_unread = _env_repair_note(app) + rt.ran_unread, ""   # each said once, before the block's state
     if state == "warm":
         status, notice = "up", repaired + (_worker_notice(rt.last_canary) or "worker live")
         rt.block.cold_since = None  # warm -> the cold-start grace clock resets (#32)

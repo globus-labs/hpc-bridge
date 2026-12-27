@@ -1308,8 +1308,7 @@ class GlobusRunner:
 
     @property
     def check_sent_at(self) -> float | None:
-        """When the last check was sent (time.monotonic). An answer read from the service is dated by the wall clock, so
-        after a sleep of this machine it can be dated before its own check was sent."""
+        """When the last check was sent (time.monotonic)."""
         return self._canary_sent_mono
 
     def _answered_ok(self, fut: Any) -> bool:

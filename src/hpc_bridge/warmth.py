@@ -923,8 +923,8 @@ async def _settle_unread(app: AppCtx, shape: str, rt: ShapeRuntime, *, force: bo
     check is sent in its place. True: the block of this yes is gone, and the user is asked again, by its job. No check
     is sent then: a check is a task, which would start another block on a yes that is used up.
 
-    - It answered before the yes that stands now: a block of an earlier one, or of none. It is counted, if nothing has
-      counted it yet (`AppCtx.billed_to`), and named (`_count_unread`), and this yes goes on: False.
+    - It answered before the yes that stands now (`_before_the_yes`): a block of an earlier one, or of none. It is
+      counted as far as nothing has yet, and named (`_count_unread`), and this yes goes on: False.
     - It is another job's than the confirmed block's: that one went first (`_reap_replaced`). True.
     - Else it is this yes's own block, the confirmed one from here on: its job, its age, and its clock from that answer
       (`_adopt`). Gone by the clock (`_reap_presumed`): True. It may still be up: False, and the check goes out. The
@@ -945,10 +945,10 @@ async def _settle_unread(app: AppCtx, shape: str, rt: ShapeRuntime, *, force: bo
         return False
     job, at = answer.worker_job, answer.answered_at
     _heard_from(app, answer, time.monotonic())
-    counted = app.billed_to.get((app.state.endpoint_id, job or ""))
-    if rt.confirmed_at is not None and max(at, runner.check_sent_at or at) < rt.confirmed_at:
-        if counted is None or at > counted:
-            _count_unread(app, rt, job, at)
+    if _before_the_yes(rt, answer, at):
+        if _count_unread(app, rt, job, at):
+            rt.ran_unread = (f"{_seen_unread(job, at)}, before the user's yes to this block. session_spend counts it "
+                             "as well, to the latest it can have run. ")
         return False
     rt.last_canary = answer
     if _other_job(rt, job):
@@ -956,6 +956,7 @@ async def _settle_unread(app: AppCtx, shape: str, rt: ShapeRuntime, *, force: bo
         return True
     if rt.block.since is None:
         _adopt(app, rt, answer)
+        counted = app.billed_to.get((app.state.endpoint_id, job or ""))
         if counted is not None and rt.warm_since is not None:   # a stop had counted it past this answer already
             rt.warm_since = max(rt.warm_since, counted)
         rt.block.unread = at
@@ -965,6 +966,18 @@ async def _settle_unread(app: AppCtx, shape: str, rt: ShapeRuntime, *, force: bo
         if rt.block.job is None and job:
             _learn_block_job(app, rt, job, rt.block.since)
     return _reap_presumed(app, shape, rt)
+
+def _before_the_yes(rt: ShapeRuntime, answer: CanaryResult, at: float) -> bool:
+    """Did a worker give `answer` (at `at`) before the user's yes that stands now? Never to a check sent since. Else by
+    their ages: an answer read from the service is dated by the wall clock, which runs on while this machine sleeps, so
+    the yes's age is then the larger of its two clocks', as in `_started_since_the_yes`."""
+    sent = getattr(rt.runner, "check_sent_at", None)
+    if rt.confirmed_at is None or (sent is not None and sent >= rt.confirmed_at):
+        return False
+    yes = time.monotonic() - rt.confirmed_at
+    if answer.via_rest and rt.confirmed_wall is not None:
+        yes = max(yes, time.time() - rt.confirmed_wall)
+    return time.monotonic() - at > yes
 
 def _other_job(rt: ShapeRuntime, job: str | None) -> bool:
     """Is `job` a replacement of the shape's confirmed block: another scheduler job, where one block at most runs?"""
@@ -986,23 +999,29 @@ def _reap_replaced(app: AppCtx, shape: str, rt: ShapeRuntime, answer: CanaryResu
             "may still be running: the facility started it for work sent after the old block went. Nothing more runs "
             f"on job {job} until the user confirms, and {_kicked_release_note(app)}")
     _mark_reaped(app, rt, f"the previous block (job {rt.block.job}) is gone. After it, {_seen_unread(job, at)}, and "
-                 f"{what}. session_spend counts both", _release_bound(app, shape, rt, late=False), kicked=not over)
+                 f"{what}. session_spend counts both", _release_bound(app, shape, rt, late=False), kicked=not over,
+                 late=False)
     _count_unread(app, rt, job, at)
 
-def _count_unread(app: AppCtx, rt: ShapeRuntime, job: str | None, at: float) -> None:
-    """A block that only an unread answer tells of, and that no yes standing now is for: counted from that answer to the
-    latest it can live with no work on it, once (`AppCtx.billed_to`), and named. It has no row of its own: its hours are
-    the session's. If it answers again, its clock goes on from where this count ends (`ShapeRuntime.presumed`)."""
+def _count_unread(app: AppCtx, rt: ShapeRuntime, job: str | None, at: float) -> bool:
+    """A block that only an unread answer tells of, and that no yes standing now is for: counted from that answer to
+    the latest it can live with no work on it, but for what is counted already (`AppCtx.billed_to`), and named. False:
+    all of it was, and nothing is new. It has no row of its own: its hours are the session's. If it answers again, its
+    clock goes on from where this count ends (`ShapeRuntime.presumed`, `_date_block`)."""
     eid = app.state.endpoint_id
     until = _latest_end(app, rt, at) or time.monotonic()
-    app.released_spend += node_hours(max(0.0, until - at), _block_nodes(rt, app))
-    app.billed_to[(eid, job or "")] = max(until, app.billed_to.get((eid, job or ""), until))
+    start = max(at, app.billed_to.get((eid, job or ""), at))
+    if until - start < 1.0:
+        return False
+    app.released_spend += node_hours(until - start, _block_nodes(rt, app))
+    app.billed_to[(eid, job or "")] = until
     app.billed_block_seen = True
     app.billed_on.add(facility_key(app))
     if rt.block.since is None:
         since = app.job_seen_since.get((eid, job), at) if job is not None else at
         rt.presumed = Presumed(since, job, until=until, billed_until=until)
     _name_unread(app, rt, job, at)
+    return True
 
 def _latest_end(app: AppCtx, rt: ShapeRuntime, at: float) -> float | None:
     """The latest a block that answered at `at`, and got no work, can bill to. None: neither its idle window nor its
@@ -1200,18 +1219,20 @@ def _presumed_release_at(app: AppCtx, shape: str, rt: ShapeRuntime) -> float | N
     gone = _presumed_reaped(app, shape, rt)
     return gone[1] if gone is not None else None
 
-def _mark_reaped(app: AppCtx, rt: ShapeRuntime, why: str, released_at: float | None, *, kicked: bool = False) -> None:
+def _mark_reaped(app: AppCtx, rt: ShapeRuntime, why: str, released_at: float | None, *, kicked: bool = False,
+                 late: bool = True) -> None:
     """The block this shape's spend acknowledgement covered is gone: stop its clock (at the latest it could have
     lived, not now), forget its warmth, and require a fresh acknowledgement for the next block. `kicked`: the reap
-    was found by a check that may already have asked for a new block."""
+    was found by a check that may already have asked for a new block. `late`: `released_at` takes in an unread answer
+    (`_release_bound`)."""
     _bank_warm_interval(rt, app, until=released_at)
     if (stopped := rt.block.clock_stopped_at) is not None:
         # an unread answer from before that says no more: of this block, nor of the one the bank ran on for (a sibling,
         # or one whose job id is not known: `_last_activity`)
-        late = late_answer(rt)
+        unread = late_answer(rt) if late else None
         jobs = [rt.block.job] if rt.block.job is not None else []
-        if late is not None and (late.answered_at or 0.0) <= stopped:
-            jobs.append(late.worker_job or "")
+        if unread is not None and (unread.answered_at or 0.0) <= stopped:
+            jobs.append(unread.worker_job or "")
         for job in jobs:
             key = (app.state.endpoint_id, job)
             app.billed_to[key] = max(stopped, app.billed_to.get(key, stopped))

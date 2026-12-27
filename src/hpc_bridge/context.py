@@ -309,6 +309,8 @@ class ShapeRuntime:
     block_epoch: int = 0
     # A block an idle presumption may have left still up (`Presumed`).
     presumed: Presumed = field(default_factory=Presumed)
+    # What the next answer says of a block that came and went before the yes, seen by no call (warmth._settle_unread).
+    ran_unread: str = ""
     # Synchronous dispatches in flight on this shape (run_shell / reset_session inside their sync-wait). They hold
     # no poll handle, yet they ARE the worker's work: a canary queued behind one is not evidence the block is gone.
     inflight: int = 0

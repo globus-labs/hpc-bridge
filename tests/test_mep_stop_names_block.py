@@ -1157,6 +1157,42 @@ async def test_a_block_that_came_and_went_while_this_machine_slept_is_asked_abou
     assert _billed_s(app) == pytest.approx(GONE_S, abs=1)
 
 
+async def test_a_check_from_before_the_yes_answered_after_it_and_read_after_a_sleep_is_this_yess_block(monkeypatch):
+    """The yes waits on the check that found job 100 gone, still queued. Job 111 answers it 30 s after the yes, only
+    the service has that answer, and the laptop sleeps: 111 came up on this yes, so it is asked about."""
+    app, rt, svc, made = await _asked_for_a_block(monkeypatch)
+    await _came_up(app, rt, made, "100")
+    _time_passes(app, 200)
+    assert (await _ensure_endpoint_up(app, shape="compute")).status == "needs_confirmation"
+    assert (await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)).status == "provisioning"
+    assert _sent(made) == 2
+    before = _billed_s(app)
+    rt.confirmed_wall -= 3600
+    rt.runner._canary_sent_wall -= 3700
+    svc.done(made[-1].sent[-1].task_id, _out("111"), ago=3570)
+    rt.runner._looked.clear()
+    res = await _ensure_endpoint_up(app, shape="compute")
+    assert res.status == "needs_confirmation" and "job 111" in res.notice and _sent(made) == 2
+    assert _billed_s(app) == pytest.approx(before + GONE_S, abs=2)
+
+
+async def test_a_block_that_lived_past_what_a_reap_counted_is_counted_on(monkeypatch):
+    """Job 111, adopted from an unread answer, answers a slow check 300 s later, but only the service hears it. The clock
+    takes it for gone, counted from its first answer; the next yes finds the later one, and counts the rest."""
+    app, rt, svc, made = await _asked_for_a_block(monkeypatch)
+    _passed(rt, 100)
+    _answered(rt, made, "111", 45)
+    assert (await _ensure_endpoint_up(app, shape="compute")).status == "provisioning"
+    _time_passes(app, 900)
+    assert (await _ensure_endpoint_up(app, shape="compute")).status == "needs_confirmation"
+    assert _billed_s(app) == pytest.approx(GONE_S, abs=2)
+    svc.done(made[-1].sent[-1].task_id, _out("111"), ago=645)      # 300 s after its first answer
+    rt.runner._looked.clear()
+    yes = await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)
+    assert yes.status == "provisioning" and _sent(made) == 3
+    assert _billed_s(app) == pytest.approx(300 + GONE_S, abs=3)
+
+
 async def test_the_next_yes_after_such_a_block_starts_one_block(monkeypatch):
     app, rt, _, made = await _asked_for_a_block(monkeypatch)
     _passed(rt, 960)
@@ -1339,6 +1375,7 @@ async def test_a_block_that_came_up_before_the_yes_is_counted_and_the_yes_goes_o
     _time_passes(app, ago)
     yes = await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)
     assert yes.status == "provisioning" and rt.spend_confirmed and _sent(made) == 3
+    assert yes.notice.startswith("block job 111 came up while no call was waiting") and rt.ran_unread == "", yes.notice
     assert _billed_s(app) == pytest.approx(before + GONE_S, abs=3)
     assert [b.job for b in app.left_blocks] == ["111"]    # a stop names it
     _answered(rt, made, "111" if ago == 100 else "112", 0)

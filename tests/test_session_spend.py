@@ -520,7 +520,10 @@ async def test_c3_an_answer_from_before_a_requeue_does_not_hide_it(monkeypatch):
     assert conf.status == "up" and rt.warm_since is not None     # it said needs_confirmation, the clock stopped
     assert now - rt.block.since < 5.0                            # a fresh walltime, from the requeued run's answer
     assert now - rt.warm_since < 5.0                             # billed from it: not from the old run's stamp
-    assert cost._total_session_spend(app) - spent < 0.01         # (it billed the presumed-released gap again)
+    # The old answer shows the first run up 100 s after its last known sign of life, so its idle window ended 100 s
+    # later than counted: those 100 s are billed, and none of the presumed-released gap after them (it was once).
+    again = (cost._total_session_spend(app) - spent) * 3600
+    assert again == pytest.approx(100, abs=5)
     nxt = await _ensure_endpoint_up(app)
     assert nxt.status == "up" and rt.warm_since is not None      # the live requeued run is billed
 
