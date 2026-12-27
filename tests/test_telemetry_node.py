@@ -21,7 +21,9 @@ nvidia-smi that is a callable handed in — no command is put on any PATH. What 
 (g) Linux only: the real /proc and cgroup are read;
 (h) the telemetry default's readiness review: the node's own use (`NODE_WIDE`) goes only where the job's cgroup cannot
     be read (B2); one round serves every agent asking at once, the node read once, none lost (L4); a process's agents
-    share its ticks; counterpart.json is read again when it changes, so an opt-out lands within a tick (B2).
+    share its ticks; counterpart.json is read again when it changes, so an opt-out lands within a tick (B2);
+(i) the numbers a job writes itself (HPCB_METRICS_FILE): which file is each job's own; a hostile, half-written or stale
+    one; a filesystem that hangs — `custom` unknown, never the rest of the sample, a thread of the sampler's or a raise.
 
 Only the standard library and the node program are imported, so the file also runs in the fake node container
 (`--noconftest`), as the gate's Linux run does.
@@ -514,7 +516,7 @@ def test_a_full_sample_of_a_gpu_node_is_small(tmp_path):
     assert ev is not None and len(json.dumps(ev)) < 2048, len(json.dumps(ev))
     # its job's cgroup read: every field but the node-wide ones (sent only where the cgroup cannot be read)
     assert set(ev) - {"v", "kind", "agent", "seq", "t", "record", "scheduler", "job", "task", "host"} == set(
-        cp.SAMPLE_FIELDS) - set(cp.NODE_WIDE)
+        cp.SAMPLE_FIELDS) - set(cp.NODE_WIDE) - {"custom", "custom_age_s"}   # (its job wrote no numbers of its own)
 
 
 # ---- review of the default: data minimisation, one round per tick, the opt-out read again ----------------------------
@@ -747,3 +749,298 @@ async def test_a_round_samples_a_whole_node_steward_s_gpus(tmp_path):
     st.whole_node = True
     got = await cp.sampled(s, st, 60.0)
     assert len(got["gpus"]) == 4 and "gpu" not in got["unknown"]
+
+
+# ---- (i) the numbers a job writes itself (HPCB_METRICS_FILE) ----------------------------------------------------------
+
+def _drop(st: cp.Sampled, text: str | bytes, *, age: float = 0.0) -> Path:
+    """What a job's own command writes: its node's metrics file, `age` seconds old."""
+    at = st.metrics_at
+    assert at is not None
+    path = Path(at[0]) / at[1]
+    path.parent.mkdir(mode=0o700, exist_ok=True)
+    path.write_bytes(text.encode() if isinstance(text, str) else text)
+    if age:
+        os.utime(path, (time.time() - age,) * 2)
+    return path
+
+
+@pytest.fixture
+def drop_ins(monkeypatch):
+    """The process's reader of drop-in files, a new one: no other test's threads or backoffs."""
+    monkeypatch.setattr(cp, "_DROP_INS", cp.DropIns())
+    return cp._DROP_INS
+
+
+# (what was written, what is kept of it, whether some of it was no use): hpc-bridge's side has the same rule
+# (telemetry.clean_metrics), checked on the same table in tests/test_telemetry.py
+METRICS: list[tuple[object, dict[str, float], bool]] = [
+    ({"loss": 0.25, "step": 1200}, {"loss": 0.25, "step": 1200.0}, False),
+    ({"grad": -3.5, "tiny": -1e-300}, {"grad": -3.5, "tiny": -1e-300}, False),        # a finite number, negative too
+    ({"a.b-c_D9": 1, "x": "2.5"}, {"a.b-c_D9": 1.0, "x": 2.5}, False),                 # a number written as text
+    ({"loss\n": 1.0, "ok": 1}, {"ok": 1.0}, True),                                     # `$` would let this one through
+    ({"": 1, "9lives": 1, "_x": 1, "a b": 1, "é": 1, "a/b": 1, "<b>": 1, "k" * 49: 1}, {}, True),
+    ({"k" * 48: 1}, {"k" * 48: 1.0}, False),
+    ({"up": True, "down": False, "ok": 2}, {"ok": 2.0}, True),                         # a bool is an int to Python
+    ({"a": float("nan"), "b": float("inf"), "c": float("-inf"), "d": "nan", "e": "1e999"}, {}, True),
+    ({"huge": int("9" * 4000), "ok": 3}, {"ok": 3.0}, True),                           # float() raises OverflowError
+    ({"a": None, "b": [1], "c": {"d": 1}, "e": "fast", "ok": 4}, {"ok": 4.0}, True),
+    ({}, {}, True), ([1, 2], {}, True), (3, {}, True), ("x", {}, True), (None, {}, True),
+    ({f"m{i}": i for i in range(24)}, {f"m{i}": float(i) for i in range(24)}, False),
+    ({f"m{i}": i for i in range(25)}, {}, True),                                       # over the number of metrics
+    ({f"{i:02d}".join("ab") + "k" * 40: 0.1234567890123456 for i in range(24)}, {}, True),   # over the size, as JSON
+]
+
+
+@pytest.mark.parametrize(("raw", "kept", "dropped"), METRICS, ids=[str(i) for i in range(len(METRICS))])
+def test_a_job_s_own_metrics_are_a_few_named_finite_numbers(raw, kept, dropped):
+    got = cp.clean_metrics(raw)
+    assert got == (kept, dropped)
+    assert all(type(v) is float for v in got[0].values())
+
+
+def test_a_metrics_file_is_read_with_its_age(tmp_path):
+    st = _steward(tmp_path)
+    assert st.metrics_at == (str(tmp_path / "job" / "metrics"), "node7.json")
+    assert cp.read_metrics(*st.metrics_at) == {}                                       # none written: nothing said
+    Path(st.metrics_at[0]).mkdir()
+    assert cp.read_metrics(*st.metrics_at) == {}
+    _drop(st, '{"loss": 0.5, "delta": -2}')
+    got = cp.read_metrics(*st.metrics_at)
+    assert got["custom"] == {"loss": 0.5, "delta": -2.0} and 0 <= got["custom_age_s"] < 30 and set(got) == {
+        "custom", "custom_age_s"}
+    _drop(st, '{"loss": 0.5}', age=7200)                    # left by an earlier run in the same directory: its age says so
+    assert 7200 <= cp.read_metrics(*st.metrics_at)["custom_age_s"] < 7300
+    _drop(st, '{"loss": 0.5}', age=-3600)                   # a clock ahead of the node's: never a negative age
+    assert cp.read_metrics(*st.metrics_at)["custom_age_s"] == 0.0
+
+
+@pytest.mark.parametrize("text", [
+    b"", b"{", b'{"loss": 0.', b"loss=0.5\n", b"[1, 2]", b"{}", b"\xff\xfe\x00", b'{"a": NaN}', b'{"a": Infinity}',
+    b"[" * 4000, b'{"a":' * 800, b'{"a": ' + b"9" * 4000 + b"}", b'{"a": 1}' + b" " * 4096],
+    ids=["empty", "open", "cut", "text", "list", "none", "binary", "nan", "inf", "deep", "deep-object", "long-int",
+         "over-the-cap"])
+def test_a_metrics_file_that_is_no_use_is_unknown_and_never_raises(tmp_path, monkeypatch, text):
+    monkeypatch.setattr(cp, "DROP_IN_AGAIN_S", 0.0)
+    st = _steward(tmp_path)
+    _drop(st, text)
+    assert cp.read_metrics(*st.metrics_at) == {"unknown": ["custom"]}
+
+
+def test_one_bad_metric_is_dropped_and_named_the_others_are_kept(tmp_path):
+    st = _steward(tmp_path)
+    _drop(st, '{"loss": 0.5, "bad key": 1, "up": true}')
+    got = cp.read_metrics(*st.metrics_at)
+    assert got["custom"] == {"loss": 0.5} and got["unknown"] == ["custom"] and "custom_age_s" in got
+
+
+@pytest.mark.parametrize("half", ["", '{"loss": 0.'], ids=["empty", "cut"])
+def test_a_file_caught_half_written_is_read_once_more(tmp_path, monkeypatch, half):
+    st = _steward(tmp_path)
+    path = _drop(st, half)
+    slept: list[float] = []
+    monkeypatch.setattr(cp.time, "sleep", lambda s: slept.append(s) or path.write_text('{"loss": 0.5}'))
+    assert cp.read_metrics(*st.metrics_at)["custom"] == {"loss": 0.5}
+    assert slept == [cp.DROP_IN_AGAIN_S]                                              # once, a moment later
+
+
+def test_a_drop_in_is_a_plain_file_of_this_user_s_in_a_directory_of_this_user_s(tmp_path, monkeypatch):
+    """`read_drop_in`, whatever the file holds: never a link followed (the file, or its directory), never a FIFO,
+    another user's or a big one."""
+    d = tmp_path / "metrics"
+    assert cp.read_drop_in(str(d), "a.json", 64) == cp.ABSENT                         # no directory
+    d.mkdir()
+    assert cp.read_drop_in(str(d), "a.json", 64) == cp.ABSENT                         # no file
+    (d / "a.json").write_bytes(b"x" * 64)
+    os.utime(d / "a.json", (1000.0, 1000.0))
+    assert cp.read_drop_in(str(d), "a.json", 64) == (b"x" * 64, 1000.0)
+    assert cp.read_drop_in(str(d), "a.json", 63) == cp.BAD                            # over its cap
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / "secret").write_text("not the job's")
+    (elsewhere / "a.json").write_text("{}")
+    (d / "link").symlink_to(elsewhere / "secret")
+    (d / "gone").symlink_to(elsewhere / "nothing")
+    (d / "sub").mkdir()
+    (tmp_path / "linked").symlink_to(elsewhere, target_is_directory=True)
+    assert cp.read_drop_in(str(d), "link", 64) == cp.BAD
+    assert cp.read_drop_in(str(d), "gone", 64) == cp.BAD
+    assert cp.read_drop_in(str(d), "sub", 64) == cp.BAD
+    assert cp.read_drop_in(str(tmp_path / "linked"), "a.json", 64) == cp.BAD          # its directory is a link
+    assert cp.read_drop_in(str(d / "a.json"), "a.json", 64) == cp.BAD                 # …or no directory
+    for name in ("", ".", "..", "../elsewhere/a.json", "sub/x", "a\0b"):
+        assert cp.read_drop_in(str(d), name, 64) == cp.BAD, name
+    monkeypatch.setattr(cp.os, "getuid", lambda: os.stat(d).st_uid + 1)
+    assert cp.read_drop_in(str(d), "a.json", 64) == cp.BAD                            # another user's
+
+
+def test_a_drop_in_reader_leaves_no_file_open(tmp_path):
+    fds = "/proc/self/fd" if os.path.isdir("/proc/self/fd") else "/dev/fd"
+    d = tmp_path / "metrics"
+    d.mkdir()
+    (d / "a").write_text("{}")
+    os.mkfifo(d / "pipe")
+    before = len(os.listdir(fds))
+    for _ in range(20):
+        for name in ("a", "pipe", "none"):
+            cp.read_drop_in(str(d), name, 1)
+    assert len(os.listdir(fds)) == before
+
+
+async def test_a_fifo_for_a_metrics_file_holds_up_nothing(tmp_path, drop_ins):
+    """A FIFO with no writer: a plain open would block for good. Its sample says `custom` unknown, every other number
+    is there, and no thread is left behind (the sampler's own slots least of all)."""
+    _no_sample_threads()
+    s, *_ = _world(tmp_path)
+    st = _steward(tmp_path)
+    assert st.metrics_at is not None
+    os.mkdir(st.metrics_at[0])
+    os.mkfifo(os.path.join(*st.metrics_at))
+    for _ in range(4):
+        got = await asyncio.wait_for(cp.sampled_whole(s, st, 60.0), 10.0)
+        assert got["job_mem_mb"] == 2048.0 and got["unknown"] == ["custom"] and "custom" not in got, got
+    assert cp._SAMPLE_SLOTS._value == cp.SAMPLE_THREADS
+    _no_sample_threads()
+    _no_drop_in_threads()
+
+
+def _no_drop_in_threads(s: float = 5.0) -> None:
+    """The reader's threads end once nothing waits for them."""
+    end = time.monotonic() + s
+    while any(t.name == "hpcb-drop-in" and t.is_alive() for t in threading.enumerate()):
+        assert time.monotonic() < end, "a drop-in thread is still running"
+        time.sleep(0.02)
+
+
+async def test_a_job_s_metrics_go_with_its_sample_and_none_written_says_nothing(tmp_path, drop_ins):
+    s, *_ = _world(tmp_path)
+    st = _steward(tmp_path)
+    st.id = str(uuid.uuid4())
+    bare = await cp.sampled_whole(s, st, 60.0)
+    assert bare["unknown"] == [] and not {"custom", "custom_age_s"} & set(bare)
+    _drop(st, json.dumps({f"metric_{i:02d}.p99": i * 1.5 for i in range(24)}))
+    ev = st.sample_event(await cp.sampled_whole(s, st, 60.0))
+    assert ev is not None and len(ev["custom"]) == 24 and ev["custom"]["metric_02.p99"] == 3.0
+    assert ev["custom_age_s"] >= 0 and ev["job_mem_mb"] == 2048.0 and ev["unknown"] == []
+
+
+async def test_a_shared_filesystem_that_hangs_costs_the_metrics_only(tmp_path, monkeypatch, drop_ins):
+    """The read of the file never comes back (Lustre, a server away): the sample goes with everything else, `custom`
+    unknown; the next ones say so at once, one thread held and no more; the sampler's own threads are free."""
+    _no_sample_threads()
+    monkeypatch.setattr(cp, "DROP_IN_S", 0.3)
+    s, *_ = _world(tmp_path)
+    st = _steward(tmp_path)
+    _drop(st, '{"loss": 0.5}')
+    hold, reads = threading.Event(), []
+    real = cp.read_metrics
+    monkeypatch.setattr(cp, "read_metrics", lambda *at: reads.append(at) or (hold.wait() and real(*at)))
+    try:
+        for i in range(5):
+            t0 = time.monotonic()
+            got = await cp.sampled_whole(s, st, 60.0)
+            assert got["job_mem_mb"] == 2048.0 and got["unknown"] == ["custom"], got
+            assert i == 0 or time.monotonic() - t0 < 0.3                              # not waited for again
+        assert len(reads) == 1 and cp._SAMPLE_SLOTS._value == cp.SAMPLE_THREADS
+    finally:
+        hold.set()
+    _no_drop_in_threads()
+    assert (await cp.sampled_whole(s, st, 60.0))["unknown"] == ["custom"] and len(reads) == 1   # it came back late:
+    drop_ins.clock = lambda: time.monotonic() + cp.DROP_IN_BACKOFF_S + 1                  # left alone for a while…
+    assert (await cp.sampled_whole(s, st, 60.0))["custom"] == {"loss": 0.5}               # …then read again
+
+
+async def test_a_job_s_wedged_file_never_holds_up_another_job_s(tmp_path, monkeypatch, drop_ins):
+    """One node's process, several jobs: each file waits for its own read only, while a thread is free. With every
+    thread in a read that does not end, the next is unknown at once."""
+    monkeypatch.setattr(cp, "DROP_IN_S", 0.3)
+    hold = threading.Event()
+
+    def wedged() -> str:
+        hold.wait()
+        return "late"
+
+    try:
+        for i in range(cp.DROP_IN_THREADS):
+            assert await drop_ins.get("/ok", lambda: "read") == "read", i             # a thread is free: read
+            assert await drop_ins.get(f"/wedged/{i}", wedged) is None
+        t0 = time.monotonic()
+        assert await drop_ins.get("/ok", lambda: "read") is None                      # none free: at once
+        assert time.monotonic() - t0 < 0.3
+        assert sum(t.name == "hpcb-drop-in" for t in threading.enumerate()) == cp.DROP_IN_THREADS
+    finally:
+        hold.set()
+    _no_drop_in_threads()
+    assert await drop_ins.get("/ok", lambda: "read") == "read"                        # they came back: as before
+
+
+async def test_many_jobs_of_a_node_asking_at_once_all_have_their_file_read(tmp_path, drop_ins):
+    """32 array tasks packed onto one node, on the same tick (as the sampler's own round): none lost, never more than
+    DROP_IN_THREADS reads at once."""
+    lock, now, most = threading.Lock(), [0], [0]
+
+    def read(i: int) -> int:
+        with lock:
+            now[0] += 1
+            most[0] = max(most[0], now[0])
+        time.sleep(0.005)
+        with lock:
+            now[0] -= 1
+        return i
+
+    got = await asyncio.gather(*(drop_ins.get(f"/job/{i}", lambda i=i: read(i)) for i in range(32)))
+    assert got == list(range(32)) and 1 < most[0] <= cp.DROP_IN_THREADS
+    _no_drop_in_threads()
+
+
+async def test_a_reader_that_fails_or_cannot_start_a_thread_is_unknown_never_raised(tmp_path, monkeypatch, drop_ins):
+    def broken() -> None:
+        raise SystemExit("no")
+
+    assert await drop_ins.get("/a", broken) is None
+    assert await drop_ins.get("/a", lambda: "read") == "read"                         # no backoff: it was quick
+    _no_drop_in_threads()
+    monkeypatch.setattr(cp.threading.Thread, "start", lambda self: (_ for _ in ()).throw(RuntimeError("no threads")))
+    assert await drop_ins.get("/a", lambda: "read") is None
+    monkeypatch.undo()
+    assert await drop_ins.get("/a", lambda: "read") == "read"
+
+
+async def test_two_jobs_of_one_node_s_process_each_have_their_own_metrics(tmp_path, monkeypatch, drop_ins):
+    """The node's one steward process serves both jobs, and runs in a third's environment: whose file it reads comes
+    from the job's own directory, never from HPCB_METRICS_FILE."""
+    s, *_ = _world(tmp_path)
+    monkeypatch.setenv("HPCB_METRICS_FILE", str(tmp_path / "other.json"))
+    monkeypatch.setenv("HPCB_METRICS_DIR", str(tmp_path))
+    (tmp_path / "other.json").write_text('{"whose": 99}')
+    (tmp_path / "n1.json").write_text('{"whose": 98}')
+    sts = []
+    for n, task in ((1, None), (2, None), (3, "7"), (3, "8")):
+        d = tmp_path / f"job{n}"
+        d.mkdir(exist_ok=True)
+        kw = {"mailbox": MAILBOX, "record": f"job-00000000000{n}", "dir": str(d), "walltime_s": 600.0,
+              "payload": True, "t0": None, "batch": os.getpid()}
+        env = {"SLURM_JOB_ID": str(4000 + n), **({"SLURM_ARRAY_TASK_ID": task} if task else {})}
+        st = cp.steward_of(json.loads(json.dumps(cp.make_request(kw, env, keeper=1))), host="n1")
+        assert st.metrics_at == (str(d / "metrics"), f"n1.{task}.json" if task else "n1.json")
+        _drop(st, json.dumps({"whose": n * 10 + int(task or 0)}))
+        sts.append(st)
+    none = tmp_path / "job9"
+    none.mkdir()
+    sts.append(cp.steward_of(json.loads(json.dumps(cp.make_request(
+        {**kw, "dir": str(none)}, {"SLURM_JOB_ID": "4009"}, keeper=1))), host="n1"))
+    got = await asyncio.gather(*(cp.sampled_whole(s, st, 60.0) for st in sts))
+    assert [g.get("custom") for g in got] == [{"whose": 10.0}, {"whose": 20.0}, {"whose": 37.0}, {"whose": 38.0}, None]
+
+
+async def test_a_block_s_steward_reads_no_metrics(tmp_path, drop_ins):
+    """A facility endpoint's block: its commands are told no file (`stewards.snippet` is as it was), so none is
+    looked for."""
+    st = cp.Steward(mailbox=MAILBOX, record="blk-0123456789ab", dir=str(tmp_path), walltime_s=600.0, payload=False,
+                    env=SLURM, host="node7", parent=JOB_PID, clock=Clock(), later=lambda _s, _f: None)
+    assert st.metrics_at is None
+    (tmp_path / "metrics").mkdir()
+    (tmp_path / "metrics" / "node7.json").write_text('{"loss": 1}')
+    s, *_ = _world(tmp_path)
+    got = await cp.sampled_whole(s, st, 60.0)
+    assert "custom" not in got and got["unknown"] == []

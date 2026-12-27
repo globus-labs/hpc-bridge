@@ -68,6 +68,7 @@ import hashlib
 import itertools
 import json
 import logging
+import math
 import os
 import random
 import re
@@ -79,6 +80,7 @@ import sys
 import threading
 import time
 import uuid
+from collections import deque
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Any, NamedTuple, Protocol
 
@@ -108,8 +110,11 @@ SESSION = re.compile(r"^[A-Za-z0-9_-]{1,64}$")   # a session id: a plain name (r
 _OWN_VARS = ("HPCB_COUNTERPART_",)   # the counterpart's own settings: never a command's
 _SIGNALS = {"TERM": signal.SIGTERM, "INT": signal.SIGINT, "USR1": signal.SIGUSR1, "USR2": signal.SIGUSR2,
             "HUP": signal.SIGHUP, "CONT": signal.SIGCONT, "KILL": signal.SIGKILL}
-# never kept in a session's env file: the shell's own, the wrapper's own, and the marker (set afresh for each command)
-_SKIP_ENV = "PWD|OLDPWD|SHLVL|_|SHELLOPTS|BASHOPTS|BASH_*|__hpcb_*|" + WORK_MARKER
+# never kept in a session's env file: the shell's own, the wrapper's own, the marker (set afresh for each command), and
+# what this job or node is told by hpc-bridge (its metrics file, its services, its fabric's address): kept, a session
+# would carry one job's into the next (session_shell._VOLATILE_NAME_GLOBS names the same)
+_SKIP_ENV = ("PWD|OLDPWD|SHLVL|_|SHELLOPTS|BASHOPTS|BASH_*|__hpcb_*|HPCB_METRICS_*|HPCB_SERVICES_*|HPCB_FABRIC_HOST|"
+             + WORK_MARKER)
 # the job's own scheduler variables (job.env, written by the job script): the only names read from that file
 JOB_VARS = ("PBS_JOBID", "PBS_NODEFILE", "SLURM_JOB_ID", "SLURM_JOBID", "SLURM_JOB_NODELIST", "SLURM_NODELIST",
             "SLURM_JOB_NUM_NODES", "SLURM_NNODES")
@@ -166,6 +171,16 @@ XPU_SMI_PATHS = ("/opt/aurora/*/spack/unified/*/install/linux-x86_64/xpu-smi-*/b
 XPU_SMI_FOUND_MAX = 32     # paths a pattern yields, at most
 XPU_SMI_ARGS = ("dump", "-d", "-1", "-m", "0,18", "-n", "1")   # every device once: utilisation %, memory used MiB
 XPU_SMI_S = 30.0           # a dump, at most (~6 s on Aurora: never waited on, `NodeSampler._xpu`)
+# the numbers a job writes itself (`read_metrics`): a small JSON file for its node, in its own directory
+METRICS_DIR = "metrics"    # …under the job's directory: `HPCB_METRICS_DIR`, the file in it `HPCB_METRICS_FILE`
+METRICS_FILE_MAX = 4096    # the file, at most (bytes)
+METRICS_MAX = 24           # the metrics in it, at most…
+METRICS_BYTES = 1536       # …and what a sample carries of them, as JSON (bytes)
+_METRIC = re.compile(r"[A-Za-z][A-Za-z0-9_.-]{0,47}")   # a metric's name (matched whole: `fullmatch`)
+DROP_IN_S = 2.0            # a read of such a file is waited for this long, at most: a shared filesystem may hang…
+DROP_IN_BACKOFF_S = 120.0  # …and one that took longer is not tried again for this long
+DROP_IN_THREADS = 4        # threads reading them at once, at most, in a process: apart from the samples' own
+DROP_IN_AGAIN_S = 0.05     # one caught half written is read once more, this much later
 log = logging.getLogger("hpc_bridge.steward")
 
 
@@ -399,8 +414,11 @@ class Node:
 
     # ---- its start ------------------------------------------------------------------------------------------------
     def announce(self) -> None:
-        """Up: its id written where hpc-bridge reads it (`_record`); one started past the deadline stops at once."""
+        """Up: its id written where hpc-bridge reads it (`_record`), and the directory its commands may write their
+        own numbers in made (`metrics_at`); one started past the deadline stops at once."""
         self._record()
+        with contextlib.suppress(OSError):
+            make_dirs(os.path.join(self.dir, METRICS_DIR))
         if self.started_late:
             self.stop_now()
 
@@ -465,11 +483,19 @@ class Node:
             pass
         return got
 
+    @property
+    def metrics_at(self) -> tuple[str, str]:
+        """Where its commands may write their own numbers (`read_metrics`), one file a node: (the directory, the file's
+        name). Every session of the node, and every row of a campaign's chunk running on it, is told this same file."""
+        return os.path.join(self.dir, METRICS_DIR), f"node{self.node}.json"
+
     def _env(self, session: str) -> dict[str, str]:
         env = {k: v for k, v in os.environ.items()
                if not k.startswith(_OWN_VARS) and k not in self.own_env_keys}
         env.update(self._job_vars())
         env[WORK_MARKER] = f"{self.id}/{session}"
+        env["HPCB_METRICS_DIR"] = self.metrics_at[0]
+        env["HPCB_METRICS_FILE"] = os.path.join(*self.metrics_at)
         return env
 
     def _place(self, asked: Any, separate: bool) -> Place | str:
@@ -1269,6 +1295,13 @@ class Steward:
         """It runs as one agent of its node's shared process (job.sh's), not in a process of its own."""
         return self.batch is not None
 
+    @property
+    def metrics_at(self) -> tuple[str, str] | None:
+        """Where its job's command may write its own numbers (`read_metrics`), as job.sh tells it (`HPCB_METRICS_FILE`):
+        by its OWN job's directory and task, never by this process's environment, which is another job's where the
+        node's one process serves several. None for a block's: its commands are told no file."""
+        return (os.path.join(self.dir, METRICS_DIR), metrics_name(self.host, self.task)) if self.payload else None
+
     # ---- what the node's shared process keeps of it, beside job.sh (a later process goes on as the same agent) -----
     def _take_state(self) -> None:
         """What an earlier node process said as this agent, this run of the job (job.sh removes the file at its start):
@@ -1883,7 +1916,8 @@ def steward_of(req: Mapping[str, Any], *, host: str, clock: Callable[[], float] 
 # nothing here is a reason to stay up (the loop ends with the agent).
 
 SAMPLE_FIELDS = ("period_s", "node_cpu_pct", "load1", "ncpu", "mem_total_mb", "mem_used_mb", "job_cpu_used",
-                 "job_cpus", "job_mem_mb", "job_mem_limit_mb", "job_oom_kills", "gpus", "unknown")
+                 "job_cpus", "job_mem_mb", "job_mem_limit_mb", "job_oom_kills", "gpus", "custom", "custom_age_s",
+                 "unknown")
 # The node's own use — on a shared node, other users' work as well: sent only as a fallback, where the job's own cgroup
 # cannot be read (its sample then names `cgroup` unknown: these are node-wide). The node's size (`ncpu`,
 # `mem_total_mb`) describes nobody's work and always goes.
@@ -2391,14 +2425,18 @@ def node_sampler() -> NodeSampler:
 
 
 class Sampled(Protocol):
-    """What a sampling round needs of whoever asks (a `Steward`, or a swarm's `Node`): whose cgroup is its job's
-    (`parent`), and whether its job holds its node whole (`whole_node`: every GPU there is its own)."""
+    """What a sample needs of whoever asks (a `Steward`, a swarm's `Node`, a `JobNode`): whose cgroup is its job's
+    (`parent`), whether its job holds its node whole (`whole_node`: every GPU there is its own), and where its job's own
+    numbers are, if it was told a file for them (`metrics_at`: the directory, the file's name)."""
 
     @property
     def parent(self) -> int | None: ...
 
     @property
     def whole_node(self) -> bool: ...
+
+    @property
+    def metrics_at(self) -> tuple[str, str] | None: ...
 
 
 class SampleRounds:
@@ -2510,6 +2548,188 @@ async def sampled(sampler: NodeSampler, st: Sampled, period: float) -> dict[str,
         return unknown
 
 
+# ---- a small file a job leaves for its node's program, and the numbers a job writes itself ----
+# The job's own processes write these files, on a filesystem that may hang: a file is checked before a byte of it is
+# read, its text is never logged, and its reads run on threads of their own — none of a sample's, never the event loop.
+
+ABSENT, BAD = "absent", "bad"   # `read_drop_in`'s other two answers
+
+
+def read_drop_in(directory: str, name: str, cap: int) -> tuple[bytes, float] | str:
+    """The small file `name` a job left in `directory`: its bytes and when it was last written (its mtime). ABSENT: no
+    such file, or no such directory. BAD: something is there that is not read — the directory or the file is a link, or
+    another user's; it is no plain file (a FIFO, a device, a directory); it is over `cap` bytes; or it cannot be opened.
+    It may block where its filesystem does: `DropIns` bounds it."""
+    if not name or name in (".", "..") or "/" in name or "\0" in name:
+        return BAD
+    dirfd = fd = -1
+    try:
+        dirfd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        d = os.fstat(dirfd)
+        if not stat.S_ISDIR(d.st_mode) or d.st_uid != os.getuid():
+            return BAD
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dirfd)   # (a FIFO's open never waits)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_size > cap:
+            return BAD
+        data = os.read(fd, cap + 1)
+        return BAD if len(data) > cap else (data, st.st_mtime)   # (it may have grown since)
+    except FileNotFoundError:
+        return ABSENT
+    except OSError:
+        return BAD
+    finally:
+        for f in (fd, dirfd):
+            if f >= 0:
+                with contextlib.suppress(OSError):
+                    os.close(f)
+
+
+class DropIns:
+    """The bounded reader of those files, one for the process (`_DROP_INS`): at most DROP_IN_THREADS daemon threads,
+    which end once nothing waits, and one read of a path at a time. A read is waited for DROP_IN_S at most. One that
+    takes longer holds its own thread and nothing else: its path is refused while it lasts and for DROP_IN_BACKOFF_S
+    after, and every other path is still read while a thread is free. When every thread is held so, each ask is refused
+    at once: no job's file is read until one comes back, and everything else a sample says goes as before."""
+
+    def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
+        self.clock = clock
+        self._lock = threading.Lock()
+        self._waiting: deque[tuple[str, Callable[[], Any], Callable[[Any], None]]] = deque()
+        self._reading: dict[str, bool] = {}   # each path being read → its asker has given up on it
+        self._until: dict[str, float] = {}    # each path whose read took too long → when it may be read again
+        self._threads = 0
+
+    def _ask(self, path: str, read: Callable[[], Any], deliver: Callable[[Any], None]) -> bool:
+        """`read` runs on one of the threads and `deliver` gets its answer there. False: refused."""
+        with self._lock:
+            now = self.clock()
+            self._until = {p: t for p, t in self._until.items() if t > now}
+            if (path in self._until or path in self._reading or any(path == w[0] for w in self._waiting)
+                    or sum(self._reading.values()) >= DROP_IN_THREADS):
+                return False
+            self._waiting.append((path, read, deliver))
+            if self._threads < DROP_IN_THREADS:
+                try:
+                    threading.Thread(target=self._serve, name="hpcb-drop-in", daemon=True).start()
+                    self._threads += 1
+                except RuntimeError:   # no thread to be had: another one takes it, if any runs
+                    if not self._threads:
+                        self._waiting.pop()
+                        return False
+            return True
+
+    def _serve(self) -> None:
+        while True:
+            with self._lock:
+                if not self._waiting:
+                    self._threads -= 1
+                    return
+                path, read, deliver = self._waiting.popleft()
+                self._reading[path] = False
+            try:
+                got = read()
+            except BaseException:  # noqa: BLE001 - a job's file never ends its node's program
+                got = None
+            with self._lock:
+                if self._reading.pop(path):
+                    self._until[path] = self.clock() + DROP_IN_BACKOFF_S
+            deliver(got)
+
+    def _give_up(self, path: str) -> None:
+        """Nobody waits for `path`'s read any more: still queued, it is not made; being made, it is a stuck one."""
+        with self._lock:
+            if path in self._reading:
+                self._reading[path] = True
+            self._waiting = deque(w for w in self._waiting if w[0] != path)
+
+    async def get(self, path: str, read: Callable[[], Any]) -> Any:
+        """What `read` (a read of `path`) answers; None when it is refused, fails, or takes longer than DROP_IN_S."""
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[Any] = loop.create_future()
+
+        def deliver(got: Any) -> None:
+            with contextlib.suppress(RuntimeError):   # the loop has closed: nobody waits for it
+                loop.call_soon_threadsafe(lambda: None if fut.done() else fut.set_result(got))
+
+        if not self._ask(path, read, deliver):
+            return None
+        try:
+            return await asyncio.wait_for(fut, DROP_IN_S)
+        except asyncio.TimeoutError:  # noqa: UP041 - the node's Python may be 3.10
+            return None
+        finally:
+            if fut.cancelled():   # (past its bound, or its asker is shutting down)
+                self._give_up(path)
+
+
+_DROP_INS = DropIns()
+
+
+def metrics_name(host: str, task: str | None) -> str:
+    """The metrics file of a job's node `host` (its `uname -n`), and of its array task: as job.sh names it."""
+    return f"{host}{'.' + task if task else ''}.json"
+
+
+def clean_metrics(raw: Any) -> tuple[dict[str, float], bool]:
+    """The metrics of a job's file that a sample carries, and whether some of it was no use: a flat object of at most
+    METRICS_MAX names (`_METRIC`) and finite numbers, negative too, at most METRICS_BYTES as JSON. An entry that is
+    none (a bad name, a bool, NaN, a text that is no number) is left out and the others kept; one that is no such
+    object, or is over a cap, leaves nothing. (telemetry.clean_metrics: hpc-bridge's own check, the same rule.)"""
+    if not isinstance(raw, dict) or not 0 < len(raw) <= METRICS_MAX:
+        return {}, True
+    kept: dict[str, float] = {}
+    for k, v in raw.items():
+        if not isinstance(k, str) or not _METRIC.fullmatch(k) or isinstance(v, bool):
+            continue
+        try:
+            fv = float(v)
+        except (TypeError, ValueError, OverflowError):   # (OverflowError: an integer of thousands of digits)
+            continue
+        if math.isfinite(fv):
+            kept[k] = fv
+    if len(json.dumps(kept)) > METRICS_BYTES:
+        return {}, True
+    return kept, len(kept) < len(raw)
+
+
+def read_metrics(directory: str, name: str) -> dict[str, Any]:
+    """What a sample says of the numbers its job wrote itself in `directory`/`name`: `custom` (`clean_metrics`) and
+    `custom_age_s`, how long ago the file was written by this node's clock — a file an earlier run left in the same
+    directory is read like any other, and its age is what tells. No file: nothing. One that cannot be used, or some of
+    it: `custom` in `unknown`. One caught half written (empty, or not whole JSON) is read once more, DROP_IN_AGAIN_S
+    later: a writer that does not write another file and rename it."""
+    for again in (True, False):
+        got = read_drop_in(directory, name, METRICS_FILE_MAX)
+        if got == ABSENT:
+            return {}
+        if not isinstance(got, str):
+            data, written = got
+            try:
+                kept, dropped = clean_metrics(json.loads(data))
+            except (ValueError, RecursionError):   # (RecursionError: lists nested thousands deep)
+                pass
+            else:
+                age = round(max(0.0, time.time() - written), 1)
+                return {**({"custom": kept, "custom_age_s": age} if kept else {}),
+                        **({"unknown": ["custom"]} if dropped else {})}
+        if again:
+            time.sleep(DROP_IN_AGAIN_S)
+    return {"unknown": ["custom"]}
+
+
+async def sampled_whole(sampler: NodeSampler, st: Sampled, period: float) -> dict[str, Any]:
+    """`sampled`, and beside it the numbers `st`'s job wrote itself (`read_metrics`): the two at once, each within its
+    own bound, so a filesystem that hangs costs `custom` (unknown) and at most DROP_IN_S, never the other numbers."""
+    at = st.metrics_at
+    if at is None:   # its job was told no file
+        return await sampled(sampler, st, period)
+    body, own = await asyncio.gather(sampled(sampler, st, period),
+                                     _DROP_INS.get(os.path.join(*at), lambda: read_metrics(*at)))
+    own = {"unknown": ["custom"]} if own is None else own
+    return {**body, **own, "unknown": [*body.get("unknown", []), *own.get("unknown", [])]}
+
+
 _PHASE = random.random() * 3600.0   # this process's tick phase: its agents sample together, other nodes' at other times
 
 
@@ -2604,7 +2824,7 @@ async def swarm_samples(node: Node | JobNode, push: Callable[[dict[str, Any]], A
         if switch.period() is None:
             continue
         try:
-            ev = node.sample_event(await sampled(sampler, node, period))
+            ev = node.sample_event(await sampled_whole(sampler, node, period))
             if ev is None:
                 return   # it is winding down
             if not await push(ev):
@@ -3693,7 +3913,7 @@ def steward_agent(st: Steward, watch: CredentialWatch, slot: Slot) -> Any:   # p
                 if switch.period() is None:
                     continue
                 try:
-                    body = await sampled(sampler, st, period)
+                    body = await sampled_whole(sampler, st, period)
                     async with self._sending:
                         ev = st.sample_event(body)
                     if ev is None:
@@ -4102,10 +4322,11 @@ class JobNode:
     and the one action it answers (`status`)."""
 
     def __init__(self, *, mailbox: str, record: str, host: str, lead: str | None, task: str = "",
-                 whole_node: bool = False, env: Mapping[str, str] | None = None,
+                 whole_node: bool = False, env: Mapping[str, str] | None = None, dir: str | None = None,  # noqa: A002
                  clock: Callable[[], float] = time.time) -> None:
         self.id = ""
         self.mailbox, self.record, self.host, self.lead = mailbox, record, host, lead
+        self.dir = dir   # its job's directory
         self.whole_node = bool(whole_node)
         self.parent: int | None = os.getpid()
         self.telemetry_s: float | None = None
@@ -4118,6 +4339,11 @@ class JobNode:
         self.clock = clock
         self.seq = 0
         self._seq_lock = threading.Lock()
+
+    @property
+    def metrics_at(self) -> tuple[str, str] | None:
+        """Where its job's ranks on THIS node may write their own numbers, as a steward's node has its file."""
+        return (os.path.join(self.dir, METRICS_DIR), metrics_name(self.host, self.task)) if self.dir else None
 
     def sample_event(self, body: Mapping[str, Any]) -> dict[str, Any] | None:
         """A steward's sample's shape plus `lead`; None before it is registered or knows its steward, or once ending."""
@@ -4246,7 +4472,7 @@ def run_sampler(argv: list[str]) -> int:   # pragma: no cover - runs on the faci
             time.sleep(SAMPLER_LOOK_S)
             watch.check()
         jn = JobNode(mailbox=kw["mailbox"], record=kw["record"], host=host, lead=end.lead, task=task,
-                     whole_node=kw["whole_node"])
+                     whole_node=kw["whole_node"], dir=kw["dir"])
         jn.telemetry_s = period
         log.info("this sampler samples its node beside its job's steward (agent %s)", end.lead)
         run_agent(steward_factory(cfg, headers), sampler_agent(jn, end, watch),
