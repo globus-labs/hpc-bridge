@@ -292,7 +292,7 @@ __hb_snap __hb_B_ __hb_BN
 [ -f @@SD@@/.env ] && . @@SD@@/.env 2>/dev/null
 @@SCRUB@@@@ENV@@@@OPEN@@eval "$(printf %s @@B64@@ | base64 -d)"@@TEE@@
 __hb_rc=$?
-@@RESULT@@pwd >| @@SD@@/.cwd.hb$$ 2>/dev/null
+@@RESULT@@pwd >| @@SD@@/.cwd.hb"$$" 2>/dev/null
 # The persist loops run in a known shell state whatever the command left (review NS8: its `set -x` would trace every
 # value, `set -a` export the wrapper's own variables, an `IFS=:` join every name into one word, a nocasematch match
 # names loosely), restored after; the wrapper's own `__hb_*` variables are never the session's.
@@ -319,7 +319,7 @@ if [ "$__hb_sifz" = 1 ]; then IFS=$__hb_sifs; else unset IFS; fi
 [ "$__hb_sncm" = 0 ] || shopt -s nocasematch
 case "$__hb_so" in *a*) set -a;; esac; case "$__hb_so" in *e*) set -e;; esac; case "$__hb_so" in *u*) set -u;; esac
 @@EXIT@@case "$__hb_so" in *x*) set -x;; esac
-exit $__hb_rc
+exit "$__hb_rc"
 """
 
 # The session's env (block environments, hpc_bridge.envs), activated AFTER the session's own .env (so it wins over a
@@ -371,7 +371,7 @@ _RESULT_OPEN = "{ __hb_tp=$!; "
 _RESULT_TEE = ("; } > >(__hb_tee=tee; __hb_tail=tail; command -v gnutee >/dev/null 2>&1 && __hb_tee=gnutee; "
                "command -v gnutail >/dev/null 2>&1 && __hb_tail=gnutail; "
                '"$__hb_tee" >("$__hb_tail" -c 4096 > @@SD@@/results/@@KEY@@/tail 2>/dev/null) <&0 & '
-               "echo $! >| @@SD@@/results/@@KEY@@/tee)")
+               "echo \"$!\" >| @@SD@@/results/@@KEY@@/tee)")
 # The `tee` runs beside the shell, and whoever waits for the shell reads its stdout as soon as it has gone
 # (ShellFunction, a node's program: a file): so the shell ends once the `tee` has passed everything on. Until 2026-12-27
 # it did not wait, and about 3 in 100 of the commands that call `exit` themselves, or end under `set -e`, had no output
@@ -379,19 +379,26 @@ _RESULT_TEE = ("; } > >(__hb_tee=tee; __hb_tail=tail; command -v gnutee >/dev/nu
 # keeps the `tee` too: at most TEE_WAIT_S. (The EXIT trap closes the shell's own stdout first: from 5.2 on, bash still
 # has the pipe there when a function called `exit`.) By `kill -0`, as it is no child of this shell; its trace is
 # nobody's. A command that ends at once may be here before the `tee`'s pid is: first until that is written, or its
-# writer has gone without (a full disk), then until the `tee` has. The command may have emptied PATH or unset it,
-# `set -u` on: the system's own `sleep`, never one from the directory it is in.
+# writer has gone without (a full disk), then until the `tee` has. One that has ended and was never reaped (process 1
+# of some containers reaps nothing) has gone too. The command may have emptied PATH or unset it, `set -u` on: the
+# system's own `sleep`, never one from the directory it is in. IFS may hold digits: `read` would drop the pid's last.
 TEE_WAIT_S = 2
 _RESULT_READ = ("__hb_nap() {\n"
                 f"  [ \"$__hb_i\" -lt {TEE_WAIT_S * 50} ] || return 1\n"
                 "  PATH=\"/usr/bin:/bin${PATH:+:$PATH}\" command sleep 0.02; __hb_i=$((__hb_i+1))\n"
                 "}\n"
+                "__hb_there() {\n"
+                "  builtin kill -0 \"$1\" || return 1\n"
+                "  __hb_ts=; [ ! -r \"/proc/$1/stat\" ] || IFS= builtin read -r __hb_ts < \"/proc/$1/stat\"\n"
+                "  case \"$__hb_ts\" in *\") Z \"*) return 1;; esac\n"
+                "}\n"
                 "__hb_read() {\n"
                 "  [ -n \"${__hb_tp:-}\" ] || return 0\n"
                 "  __hb_i=0; __hb_tf=${__hb_rcf%/rc}/tee\n"
-                "  while [ ! -s \"$__hb_tf\" ] && builtin kill -0 \"$__hb_tp\" && __hb_nap; do :; done\n"
-                "  __hb_tp=; builtin read -r __hb_tp < \"$__hb_tf\"\n"
-                "  while builtin kill -0 \"$__hb_tp\" && __hb_nap; do :; done\n"
+                "  while [ ! -s \"$__hb_tf\" ] && __hb_there \"$__hb_tp\" && __hb_nap; do :; done\n"
+                "  __hb_tp=; IFS= builtin read -r __hb_tp < \"$__hb_tf\"\n"
+                "  [ -n \"$__hb_tp\" ] || return 0\n"
+                "  while __hb_there \"$__hb_tp\" && __hb_nap; do :; done\n"
                 "  __hb_tp=\n"
                 "}\n")
 # An EXIT trap, so a command that calls `exit` itself (it runs in this shell) still leaves its status. In a shell that a
