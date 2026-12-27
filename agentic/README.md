@@ -117,7 +117,7 @@ agentic/
       value_collect.py   ← what the value study samples from the host while a cell runs
   tests/                 ← hermetic tests of all of it: `python -m pytest agentic/tests -q -n auto`. `_support.py` holds what
                            several test files share
-  scenarios/             ← 142 scenarios, one file each, in a folder for each domain (test_sweep.py keeps this list equal to
+  scenarios/             ← 143 scenarios, one file each, in a folder for each domain (test_sweep.py keeps this list equal to
                            the folders). A folder is for the reader: a scenario is run, and imported, by its name alone
     core/                ← 20: the path every user takes: connect, run, reuse, stop, tear down
                            connect and reuse: happy_path · zero_config_list · no_facility_first · unknown_host_key ·
