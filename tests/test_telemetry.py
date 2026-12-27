@@ -409,6 +409,153 @@ async def test_a_read_keeps_its_samples_in_one_write_even_when_it_is_cut(w, tfla
     assert writes == [5, 3] and len(w.led.samples_since(0)) == 8   # taken off the exchange: kept
 
 
+# ---- the reads an agent's look makes (`refresh`) ------------------------------------------------------------------
+
+ONLY_ON = pytest.mark.parametrize("tflag", [True], indirect=True, ids=["telemetry-on"])
+A, B = ("job", "job-aaaaaaaaaaaa"), ("job", "job-bbbbbbbbbbbb")
+
+
+def _two_live_jobs(w) -> None:
+    from hpc_bridge.ledger import Owner
+
+    w.led.add_envelope("env-0123456789ab", facility="f", account=None, unit="node-hours", cap=10.0,
+                       deadline=w.clock.t + HOUR, approved_by="s1", owner=Owner.here(), now=w.clock.t,
+                       endpoint_id=w.app.state.endpoint_id)
+    for key in (A, B):
+        w.led.reserve_job("env-0123456789ab", key[1], session="s1", worst_case=1.0, state="running", now=w.clock.t)
+        _box(w, *key)
+
+
+@pytest.fixture
+def slow_reads(w, monkeypatch):
+    """Two live jobs, and reads that end only when the test says (`go`): `read` lists those that began."""
+    from types import SimpleNamespace
+
+    _two_live_jobs(w)
+    out = SimpleNamespace(read=[], go=asyncio.Event(), how="read")
+
+    async def fake_read(app, kind, ref, *, budget_s):
+        assert not app.lock.locked()
+        out.read.append((kind, ref))
+        await out.go.wait()
+        if out.how == "read":
+            w.led.read_result(kind, ref, ok=True, now=w.clock.t)
+        return out.how
+
+    monkeypatch.setattr(stewards, "read_how", fake_read)
+    return out
+
+
+async def _until(holds) -> None:
+    for _ in range(500):
+        if holds():
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("it did not come to hold in 5 s")
+
+
+@ONLY_ON
+async def test_a_refresh_reads_only_what_is_asked_and_no_mailbox_just_read(w, slow_reads):
+    slow_reads.go.set()
+    assert await telemetry.refresh(w.app, w.led, {A}) == 0 and slow_reads.read == [A]
+    assert await telemetry.refresh(w.app, w.led, {A}) == 0 and slow_reads.read == [A]      # read a moment ago
+    assert await telemetry.refresh(w.app, w.led) == 0 and slow_reads.read == [A, B]        # all: the one not yet read
+    w.clock.t += telemetry.FRESH_S
+    assert await telemetry.refresh(w.app, w.led, {B}) == 0 and slow_reads.read == [A, B, B]
+    assert await telemetry.refresh(w.app, w.led, {("job", "job-ffffffffffff")}) == 0       # nothing of ours to read
+    assert len(slow_reads.read) == 3 and stewards.local(w.app).reading == {}
+
+
+@ONLY_ON
+async def test_two_looks_at_once_read_a_mailbox_once_and_neither_skips_the_other_s(w, slow_reads):
+    one = asyncio.ensure_future(telemetry.refresh(w.app, w.led, {A}))
+    two = asyncio.ensure_future(telemetry.refresh(w.app, w.led, {A}))
+    other = asyncio.ensure_future(telemetry.refresh(w.app, w.led, {B}))
+    await _until(lambda: len(slow_reads.read) == 2)
+    assert sorted(slow_reads.read) == [A, B] and not any(t.done() for t in (one, two, other))
+    slow_reads.go.set()
+    assert await asyncio.gather(one, two, other) == [0, 0, 0]
+    assert sorted(slow_reads.read) == [A, B] and stewards.local(w.app).reading == {}
+
+
+@ONLY_ON
+async def test_a_cancelled_look_ends_no_read_and_leaves_no_other_caller_stuck(w, slow_reads):
+    first = asyncio.ensure_future(telemetry.refresh(w.app, w.led, {A}))
+    await _until(lambda: slow_reads.read == [A])
+    second = asyncio.ensure_future(telemetry.refresh(w.app, w.led, {A}))
+    await asyncio.sleep(0)
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    slow_reads.go.set()
+    assert await second == 0 and slow_reads.read == [A]        # the read went on, and the second had its answer
+    assert stewards.local(w.app).reading == {}
+    # the pass itself cancelled before its first step (the server's shutdown): what it had claimed is free again
+    w.clock.t += telemetry.FRESH_S
+    third = asyncio.ensure_future(telemetry.refresh(w.app, w.led, {B}))
+    await asyncio.sleep(0)
+    [task] = w.app.reconciler.running("telemetry refresh")
+    task.cancel()
+    assert await asyncio.wait_for(third, 5) == 1 and slow_reads.read == [A]
+    assert stewards.local(w.app).reading == {}
+    assert await telemetry.refresh(w.app, w.led, {B}) == 0 and slow_reads.read == [A, B]
+
+
+@ONLY_ON
+async def test_a_refresh_is_bounded_and_says_how_many_it_did_not_read(w, slow_reads, monkeypatch):
+    monkeypatch.setattr(telemetry, "REFRESH_S", 0.3)
+    t0 = time.monotonic()
+    assert await telemetry.refresh(w.app, w.led) == 2
+    assert 0.25 <= time.monotonic() - t0 < 2.0
+    assert sorted(slow_reads.read) == [A, B]
+    assert await telemetry.refresh(w.app, w.led, {A}) == 1 and len(slow_reads.read) == 2   # still on its way: waited for
+    slow_reads.how = "failed"
+    slow_reads.go.set()
+    await _until(lambda: not stewards.local(w.app).reading)
+    assert await telemetry.refresh(w.app, w.led, {A}) == 1 and len(slow_reads.read) == 2   # it waits after a failure
+    assert await telemetry.refresh(w.app, w.led) == 2
+
+
+@ONLY_ON
+async def test_a_whole_refresh_against_an_exchange_that_does_not_answer_is_over_in_its_time(w, monkeypatch):
+    """The real read path (stewards.read_how), its exchange silent: REFRESH_S at most, at its own values."""
+    _two_live_jobs(w)
+
+    async def hangs(mailbox, keep, *, budget_s):
+        await asyncio.sleep(3600)
+
+    monkeypatch.setattr(w.exchange, "read_events", hangs)
+    t0 = time.monotonic()
+    assert await telemetry.refresh(w.app, w.led) == 2
+    assert time.monotonic() - t0 < telemetry.REFRESH_S + 1.0 and telemetry.REFRESH_S <= 2.5
+    await _until(lambda: not stewards.local(w.app).reading)
+
+
+@ONLY_ON
+async def test_the_minute_s_pass_and_a_look_never_read_one_mailbox_at_once(w, slow_reads):
+    look = asyncio.ensure_future(telemetry.refresh(w.app, w.led, {A}))
+    await _until(lambda: slow_reads.read == [A])
+    minute = asyncio.ensure_future(telemetry.read_once(w.app))
+    await _until(lambda: len(slow_reads.read) == 2)
+    assert slow_reads.read == [A, B]                           # the pass leaves A to the look
+    joined = asyncio.ensure_future(telemetry.refresh(w.app, w.led, {B}))
+    await asyncio.sleep(0.05)
+    slow_reads.go.set()
+    assert await asyncio.gather(look, minute, joined) == [0, 1, 0] and slow_reads.read == [A, B]
+
+
+@ONLY_ON
+async def test_nothing_is_read_or_left_claimed_with_the_server_closing(w, slow_reads):
+    await w.app.reconciler.close()
+    assert await telemetry.refresh(w.app, w.led) == 2 and slow_reads.read == []
+    assert stewards.local(w.app).reading == {}
+
+
+@pytest.mark.parametrize("tflag", [False], indirect=True, ids=["telemetry-off"])
+async def test_a_refresh_with_telemetry_off_reads_nothing(w, slow_reads):
+    assert await telemetry.refresh(w.app, w.led) == 0 and slow_reads.read == []
+
+
 async def test_the_loop_is_never_started_off_and_lives_with_the_process(w, tflag):
     """Review (L1): the loop no longer ends when nothing is live — its prune runs on a timer whatever is live."""
     w.app.batch_autoloop = True
@@ -793,3 +940,75 @@ def test_the_view_reads_the_ledger_only(tmp_path):
     telemetry.view(led, now)
     assert before == {t: [tuple(r) for r in led._con.execute(f"select * from {t} order by rowid")] for t in tables}
     assert json.dumps([h.holder for h in telemetry.view(led, now)])
+
+
+# ---- one definition for the page and the tool ----------------------------------------------------------------------
+
+_UNREAL = {"nan": float("nan"), "inf": float("inf"), "past-a-float": 10 ** 400, "a-bool": True, "text": "9"}
+
+
+@pytest.mark.parametrize("bad", _UNREAL.values(), ids=_UNREAL)
+def test_a_number_that_cannot_be_shown_never_reaches_the_page_or_a_flag(tmp_path, bad):
+    """A sample's body is checked as it is read (`clean_sample`), but the ledger is a file, and Python's JSON writes and
+    reads NaN and Infinity: one such row made the page's JSON refuse (`allow_nan=False`), so no page at all."""
+    from hpc_bridge import dashboard
+    from hpc_bridge.ledger import Owner
+
+    now = time.time()
+    led = Ledger.open(tmp_path / "state")
+    led.add_envelope("env-0123456789ab", facility="f", account=None, unit="node-hours", cap=10.0,
+                     deadline=now + HOUR, approved_by="s1", owner=Owner.here(), now=now - HOUR)
+    led.reserve_job("env-0123456789ab", "job-0123456789ab", session="s1", worst_case=1.0, state="running",
+                    now=now - HOUR)
+    led.add_steward_box("job", "job-0123456789ab", mailbox=str(uuid.uuid4()), why_none=None, exchange="x",
+                        now=now - HOUR)
+    agent = str(uuid.uuid4())
+    names = ("period_s", "node_cpu_pct", "load1", "ncpu", "mem_total_mb", "mem_used_mb", "job_cpu_used", "job_cpus",
+             "job_mem_mb", "job_mem_limit_mb", "job_oom_kills")
+    good = {"node_cpu_pct": 50.0, "ncpu": 8, "mem_total_mb": 1000.0, "mem_used_mb": 500.0, "gpus": [{"util": 5.0}]}
+    bodies = [dict.fromkeys(names, bad) | {"gpus": [{"util": bad, "mem": bad, "total": bad}]}, good,
+              {**good, "custom": {"loss": bad, "step": 3.0}, "custom_age_s": bad, "nested": {"a": [bad, 1.0]}}]
+    led.add_samples("job", "job-0123456789ab", [
+        ({"v": 1, "kind": "sample", "agent": agent, "seq": 2 + n, "t": now - 170 + 60 * n if n or bad == 10 ** 400 else bad,
+          "host": "c0001", **body}, now - 165 + 60 * n) for n, body in enumerate(bodies)])
+    led.read_result("job", "job-0123456789ab", ok=True, now=now - 5)
+    payload = telemetry.timeline(led, now)
+    json.loads(dashboard.script_json(payload), parse_constant=lambda c: pytest.fail(f"{c} in the page"))
+    dashboard.render(payload)
+    [node] = payload["holders"][0]["nodes"]
+    if not isinstance(bad, bool | str):
+        assert node["last"]["custom"] == {"step": 3.0} and "custom_age_s" not in node["last"]
+        assert node["last"]["nested"] == {"a": [None, 1.0]}
+    [h] = telemetry.view(led, now)
+    assert _keys(h) == [] and h.points[0].gpu_max is None and h.points[0].node_cpu_pct is None
+    led.close()
+
+
+def test_a_look_at_some_records_is_the_page_s_of_them(tmp_path):
+    """`only` narrows what is read, never what is said: each record's facts, holdings and flags are the whole view's —
+    and a record asked for is there whatever its state, a finished or never sampled one too."""
+    now = time.time()
+    refs = _demo().build(tmp_path, now)
+    led = Ledger.open(tmp_path)
+    whole = {(h["kind"], h["ref"]): h for h in telemetry.by_holder(led, now, hours=3.0, start=now - 3 * HOUR)}
+    assert {ref for _kind, ref in whole} >= set(refs.values())
+    for key, all_of_it in whole.items():
+        [one] = telemetry.by_holder(led, now, hours=3.0, start=now - 3 * HOUR, only={key})
+        assert one == all_of_it, key
+    _env(led, now)
+    led.reserve_job("env-0123456789ab", "job-eeeeeeeeeeee", session="s1", worst_case=1.0, state="done", now=now)
+    [ended] = telemetry.by_holder(led, now, hours=3.0, start=now - 3 * HOUR, only={("job", "job-eeeeeeeeeeee")})
+    assert ended["holdings"] == [] and not ended["live"]
+    assert telemetry.by_holder(led, now, hours=3.0, start=now - 3 * HOUR, only=set()) == []
+    led.close()
+
+
+def test_a_node_reports_while_its_newest_sample_is_recent_and_its_record_lives():
+    """The page's word (ui.js): current, not ended, not silent."""
+    now = 10_000.0
+    fresh = _h([_pt(now - 60)], read_at=now)
+    assert telemetry.reports(fresh, now)
+    for quiet in (_h([_pt(now - 600)], read_at=now), _h([], read_at=now), _h([_pt(now - 60)], live=False, read_at=now)):
+        assert not telemetry.reports(quiet, now)
+    fresh.current = False
+    assert not telemetry.reports(fresh, now)

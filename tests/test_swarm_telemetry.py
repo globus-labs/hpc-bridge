@@ -167,7 +167,7 @@ async def test_a_swarm_another_process_owns_is_left_to_it(tmp_path, monkeypatch)
     _ledger().update_swarm(sid, owner_pid=999_999_999)
     n = next(iter(w.exchange.nodes.values()))
     _post(w, n, BUSY)
-    assert telemetry._swarms_to_read(w.app, _ledger()) == []
+    assert telemetry._swarms_to_read(w.app, _ledger(), set()) == []
     await telemetry.read_once(w.app)
     assert _ledger().samples_since(0) == [] and w.exchange.boxes[n.mailbox]   # still waiting, for its owner
 
