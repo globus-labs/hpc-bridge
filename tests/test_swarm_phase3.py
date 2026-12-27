@@ -282,7 +282,8 @@ async def test_asking_for_a_swarm_still_submits_nothing(tmp_path, monkeypatch):
 
 def test_assign_node_is_the_one_new_tool_with_two_flat_arguments():
     tools = _tools()
-    later = {"assign_node", "report_issue"}   # report_issue: the bug report (2026-12-15), not a swarm tool
+    # report_issue: the bug report (2026-12-15); node_telemetry: how nodes are used (2026-12-26): neither a swarm tool
+    later = {"assign_node", "report_issue", "node_telemetry"}
     assert set(tools) == set(REQUIRED_PHASE2) | later, sorted(set(tools) ^ (set(REQUIRED_PHASE2) | later))
     schema = tools["assign_node"].inputSchema
     assert set(schema["properties"]) == {"swarm_id", "worker"}               # any free node: no `node` argument

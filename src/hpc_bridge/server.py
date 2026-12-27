@@ -176,6 +176,7 @@ from .models import (
     PreauthStatus,
     ShellOutcome,
     SwarmResult,
+    TelemetryView,
     ToolAnswer,
 )
 from .shapes import SHAPES
@@ -765,14 +766,14 @@ async def complete_preauth(
 
 
 # MCP tool annotations. Codex lets a tool skip its approval prompt only when it is read-only (or non-destructive AND
-# closed-world). Only the two that just read say so, and report_issue, the one closed-world tool: it writes a draft to a
-# file of its own and reaches nothing else (posting is the agent's `gh`, on the user's yes). Every other tool reaches a
-# remote facility. The spend gate is enforced by the server regardless of a host's approvals.
+# closed-world). Only the three that just read say so, and report_issue, the one closed-world tool: it writes a draft
+# to a file of its own and reaches nothing else (posting is the agent's `gh`, on the user's yes). Every other tool
+# reaches a remote facility. The spend gate is enforced by the server regardless of a host's approvals.
 _READ_ONLY = ToolAnnotations(readOnlyHint=True, openWorldHint=True)
 _DESTRUCTIVE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=True)
 _LOCAL_DRAFT = ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=False)
-_HINTS = {"list_facilities": _READ_ONLY, "poll_task": _READ_ONLY, "teardown_endpoint": _DESTRUCTIVE,
-          "report_issue": _LOCAL_DRAFT}
+_HINTS = {"list_facilities": _READ_ONLY, "poll_task": _READ_ONLY, "node_telemetry": _READ_ONLY,
+          "teardown_endpoint": _DESTRUCTIVE, "report_issue": _LOCAL_DRAFT}
 
 
 def _shown(name: str) -> dict[str, Any]:
@@ -1126,6 +1127,32 @@ async def status_tool(ctx: Context, id: str | None = None, detail: str = "summar
     return await _heartbeat(ctx, _call(ctx).status(id, detail, offset, limit, wait_s, facility, active_only), "status")
 
 
+async def node_telemetry(
+    ctx: Context,
+    id: Annotated[str | None, Field(description=(  # noqa: A002
+        "A job-, batch-, camp-, swm- or hnd- id, or \"block\" for the compute block. Default: all that this session's "
+        "facilities hold."))] = None,
+    facility: Annotated[str | None, Field(description="Only this facility.")] = None,
+    hours: Annotated[float, Field(description="How far back to look, 168 at most.")] = 1.0,
+    detail: Annotated[Literal["summary", "series"], Field(description=(
+        "\"series\" adds each node's samples over `hours`, at most 20 points, for at most 4 nodes."))] = "summary",
+    offset: int = 0,
+    limit: Annotated[int, Field(description="Nodes in one answer, 1 to 50.")] = 16,
+) -> TelemetryView:
+    """How busy the nodes of your jobs, blocks, campaigns and swarms are: CPU, memory and GPU use, sampled once a minute
+    on each node, and what looks wrong (`flags`, explained in `flag_meanings`): a process killed for memory, memory near
+    its limit, a GPU or CPUs idle while they bill. Per job: nodes held and reporting, what it has billed, its walltime
+    left. Per node, those with flags first: its newest sample, `age_s` old. A node that sent no sample is unknown, not
+    idle (`not_sampled_why`).
+
+    A program can add numbers of its own (a loss, a step, a rate): written as one flat JSON object of numbers to the
+    file that $HPCB_METRICS_FILE names in its environment, they come back as `custom`.
+
+    It only reads: it starts, changes and bills nothing. A worker of a swarm sees only the nodes it holds."""
+    return await _heartbeat(ctx, _call(ctx).node_telemetry(id, facility, hours, detail, offset, limit),
+                            "node_telemetry")
+
+
 async def cancel_tool(ctx: Context, id: str, mode: str = "drain",  # noqa: A002
                       facility: _OnFacility = None) -> CancelResult:
     """Stop a batch. mode="drain": admit nothing more, let the tasks in flight finish, keep the backlog (resumable with
@@ -1295,12 +1322,12 @@ def _refuse_reach_starts(server: FastMCP) -> None:
 def _register_tools(server: FastMCP, *, reach: bool) -> None:
     """Every tool, on `server`, in one place. The REPL tools always: they connect one agent to compute. So do the tools
     that MANAGE reach work — status, cancel, and the stop's and teardown's answers about it — so any session can see and
-    end what bills. The tools that START reach work (batches, jobs and their envelope, campaigns and swarms) only with
-    `reach` (HPC_BRIDGE_REACH=1, read once at start); without it they are not registered, and
-    run_shell takes neither a swarm's `node` nor an envelope's `confirm_spend` (`_refuse_reach_starts`); with it, their
-    guidance (the skill's reach.md) is a resource too. Each tool gets its title and hints (`_shown`), and its docstring
-    as its description through `inspect.cleandoc`: before Python 3.13 a docstring keeps its indentation, which every
-    host would otherwise read on every line."""
+    end what bills, and node_telemetry, which shows how its nodes and the session's block are used. The tools that START
+    reach work (batches, jobs and their envelope, campaigns and swarms) only with `reach` (HPC_BRIDGE_REACH=1, read once
+    at start); without it they are not registered, and run_shell takes neither a swarm's `node` nor an envelope's
+    `confirm_spend` (`_refuse_reach_starts`); with it, their guidance (the skill's reach.md) is a resource too. Each
+    tool gets its title and hints (`_shown`), and its docstring as its description through `inspect.cleandoc`: before
+    Python 3.13 a docstring keeps its indentation, which every host would otherwise read on every line."""
     def tool(fn: Callable[..., Any], name: str | None = None, description: str | None = None) -> None:
         server.add_tool(fn, name=name, description=inspect.cleandoc(description or fn.__doc__ or ""),
                         **_shown(name or fn.__name__))
@@ -1323,6 +1350,7 @@ def _register_tools(server: FastMCP, *, reach: bool) -> None:
     tool(reset_session)
     tool(status_tool, name="status")
     tool(cancel_tool, name="cancel")
+    tool(node_telemetry)
     tool(report_issue)
     if reach:
         tool(run_batch)

@@ -347,6 +347,8 @@ RULES: dict[str, dict[str, Check] | str] = {
     "reset_session": {"session_id": as_given, "shape": shape, "facility": facility},
     "status": {"id": as_given, "detail": as_given, "offset": as_given, "limit": as_given, "wait_s": as_given,
                "facility": facility, "active_only": as_given},
+    "node_telemetry": {"id": as_given, "facility": facility, "hours": as_given, "detail": as_given, "offset": as_given,
+                       "limit": as_given},   # it only reads
     "cancel": {"id": as_given, "mode": as_given, "facility": facility},   # only ids of hpc-bridge's own record
     "stop_endpoint": STOP,
     "teardown_endpoint": STOP,   # the run's own endpoint: `environment_problem` holds its name before the server starts
