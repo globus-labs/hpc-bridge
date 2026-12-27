@@ -159,10 +159,11 @@ agentic/
                              swarm_guard_rails · swarm_abort_scoped · swarm_stop_asks · swarm_stop_scoped
                            the server's side: swarm_bound_facility · swarm_one_meter · swarm_started_after_restart ·
                              swarm_reach_off
-    stewards/            ← 9: what a job's steward reports, and what the server does without one ("Steward cells" below)
+    stewards/            ← 10: what a job's steward reports, and what the server does without one ("Steward cells" below)
                            a job's end: steward_job_exit · steward_job_cancel · steward_job_walltime · steward_no_exchange ·
                              steward_node_lost
                            the steward itself: steward_rotation · steward_shared_node
+                           a job's own numbers: telemetry_custom_metrics
                            on a facility endpoint: steward_end_drains_first · steward_block_idles_out
     site/                ← 27: one site's own ways
                            sign-ins and bans: otp_preauth · password_pusher · wrong_code · cached_password_otp · f2b_stranger
@@ -593,7 +594,7 @@ These profiles declare `stewards = "on"`, so the cell's server runs with `HPC_BR
 (`world/setup.py` `scenario_server_env`), and `HPC_BRIDGE_TELEMETRY=0` (the cells were proven without node samples). Any `default` or
 `pbs` cell run on them runs with stewards on too. Every other profile's cells run with `HPC_BRIDGE_STEWARDS=0`, set
 explicitly (the product's default is on), so that a steward's process is never what decides them. A cell's own
-`extra_env` wins. They are swept there (script only), after the agent waves.
+`extra_env` wins (`telemetry_custom_metrics` turns the node samples on). They are swept there (script only), after the agent waves.
 
 - **What the fake schedulers do** (measured on side stacks, 2026-12-14; `steward_checks.py`'s docstring holds the
   numbers):
@@ -688,6 +689,11 @@ HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=stewards_pbs_mep python 
   processes — one per node; task 1's steward is sent `end()` straight through the cell's exchange (a job's own cancel
   never does), and only task 1 is CANCELLED in sacct, its steward's last word `ending` (reason `end`), every other task
   COMPLETED. About 6 minutes.
+- `telemetry_custom_metrics` — node samples on (`HPC_BRIDGE_TELEMETRY=1`): four one-core jobs, side by side on a node,
+  each write their own `$HPCB_METRICS_FILE`: two good numbers (one negative), a text that is no JSON, a link to a good
+  file elsewhere, and a FIFO nobody writes to. `node_telemetry` shows the first job's numbers and no other's, says
+  `custom` is unread for the other three with their node's memory still there, and goes on sampling the FIFO's job; the
+  ledger agrees.
 
 ## A personal route's blocks: hpc-bridge's own scheduler jobs (`harness/checks/own_jobs.py`)
 
