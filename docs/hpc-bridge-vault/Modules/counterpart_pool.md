@@ -22,6 +22,15 @@ On PBS a block's slice asks to share its node where the queue's default place is
   `START_S` (180 s) for the block's program to come up, since the walltime runs from the job's start. `plan` refuses a
   shorter one.
 
+### Hearing that a block started
+
+- **A starting block's mailbox is read every `HEAR_EVERY_S`** (2.5 s; it was 10 s until 2026-12-27), so in practice on each
+  pass of the campaign's loop, about every 3 s while rows wait. One that has been in the queue for `QUEUED_LONG_S` (10 min)
+  is listened for every `HEAR_SLOWLY_S` (30 s), as before.
+- **The login node is read no more often than before**: at most every `LOOK_EVERY_S` (10 s). That is the block's directory,
+  where the mailbox cannot be read or the block has run `QUIET_START_S` (60 s) and said nothing, and what an ended block
+  left (`_judge`). Both went at `HEAR_EVERY_S` when that was 10 s.
+
 ### The breaker: blocks that come to nothing
 
 Each block that ended is one of three things, on its row in the [[ledger]]:

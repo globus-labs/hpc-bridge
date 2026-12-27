@@ -425,6 +425,140 @@ async def test_a_swarms_credential_write_is_written_over_by_the_next_placement(o
     assert got.mailbox is not None and cred.read_text().strip() == TOKEN
 
 
+async def _both_steps(on, monkeypatch, *, write=None, make=None, answer=None) -> None:
+    """A warm placement (the node program installed), then `write` and `make` awaited before a placement's credential is
+    written and its mailbox made, and `answer` before the exchange says that it made it."""
+    await stewards.place(on.app, "job", "job-0000000000aa", walltime_s=HOUR, footprint_ok=True)
+    real_write, real_make = node_install.write_credential, on.exchange.new_mailbox
+
+    async def writes(app, tok, expires_at=None):
+        if write is not None:
+            await write()
+        return await real_write(app, tok, expires_at)
+
+    async def makes(kind: str = "swarm") -> str:
+        if make is not None:
+            await make()
+        box = real_make(kind)
+        if answer is not None:
+            await answer()
+        return box
+
+    monkeypatch.setattr(node_install, "write_credential", writes)
+    on.exchange.new_mailbox = makes
+
+
+async def _hangs() -> None:
+    await asyncio.sleep(3600)
+
+
+async def _settled(app) -> None:
+    """What the placement left to the server is done."""
+    for _ in range(1000):
+        if not app.reconciler.running("record's mailbox") and not app.reconciler.running("end of an unused mailbox"):
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError(app.reconciler.running())
+
+
+async def test_a_placement_writes_the_credential_and_makes_the_mailbox_side_by_side(on, monkeypatch):
+    """Each is a round trip of a second or more, and neither needs the other."""
+    writing, making = asyncio.Event(), asyncio.Event()
+
+    async def write() -> None:   # (one after the other, the first of the two waits here for ever)
+        writing.set()
+        await making.wait()
+
+    async def make() -> None:
+        making.set()
+        await writing.wait()
+
+    await _both_steps(on, monkeypatch, write=write, make=make)
+    cred = on.home / node_install.COUNTERPART_DIR / "credential"
+    cred.unlink()
+    got = await stewards.place(on.app, "job", "job-0123456789ab", walltime_s=HOUR, footprint_ok=True)
+    assert got.why_none is None and got.mailbox in on.exchange.boxes, got
+    assert cred.read_text().strip() == TOKEN
+    await _settled(on.app)
+    assert on.exchange.ended == []
+
+
+@pytest.mark.parametrize("first", ["credential", "mailbox"])   # which of the two is over first
+@pytest.mark.parametrize(("fails", "why", "counted"), [
+    ("credential", "install_failed", 0),   # the mailbox was made: the exchange works, and its breaker closes
+    ("mailbox", "mailbox", 3),
+    ("both", "install_failed", 2)])        # (a laptop with no network: said of the login node, not of the exchange)
+async def test_a_placements_failure_is_said_and_counted_as_if_the_mailbox_came_second(
+        on, monkeypatch, fails, why, counted, first):
+    over = asyncio.Event()
+
+    async def step(name: str) -> None:
+        if name != first:
+            await over.wait()
+        else:   # (once this turn is over: the other then goes on)
+            asyncio.get_running_loop().call_later(0.05, over.set)
+        if fails in (name, "both"):
+            raise ConnectionError(f"the {name} step failed")
+
+    await _both_steps(on, monkeypatch, write=lambda: step("credential"), make=lambda: step("mailbox"))
+    before, loc = dict(on.exchange.boxes), stewards.local(on.app)
+    loc.exchange_failures, loc.exchange_failed_at = stewards.BREAKER_FAILURES - 1, on.clock.t   # one more opens it
+    cred = on.home / node_install.COUNTERPART_DIR / "credential"
+    cred.unlink()
+    got = await stewards.place(on.app, "job", "job-0123456789ab", walltime_s=HOUR, footprint_ok=True)
+    assert got == stewards.Placement(None, why), got
+    assert (_box(on, "job-0123456789ab")["mailbox"], _box(on, "job-0123456789ab")["why_none"]) == (None, why)
+    await _settled(on.app)
+    assert loc.exchange_failures == counted and stewards._breaker_open(on.app) is (counted == 3)
+    assert cred.exists() is (fails == "mailbox")
+    assert on.exchange.boxes == before and len(on.exchange.ended) == (fails == "credential")   # none left there
+
+
+async def test_a_credential_that_was_not_written_is_said_at_once_though_the_exchange_hangs(on, monkeypatch):
+    async def refused() -> None:
+        raise ConnectionError("the login node is out")
+
+    await _both_steps(on, monkeypatch, write=refused, make=_hangs)
+    monkeypatch.setattr(stewards, "CALL_TIMEOUT_S", 1.0)
+    got = await stewards.place(on.app, "job", "job-0123456789ab", walltime_s=HOUR, footprint_ok=True)
+    assert got == stewards.Placement(None, "install_failed") and on.app.reconciler.running("record's mailbox")
+    await _settled(on.app)                                     # its whole call and no answer: still not the exchange's
+    assert stewards.local(on.app).exchange_failures == 0
+
+
+@pytest.mark.parametrize(("cut", "at"), [("budget", "credential"), ("cancel", "credential"), ("cancel", "mailbox")])
+async def test_a_placement_that_is_cut_off_leaves_no_mailbox(on, monkeypatch, cut, at):
+    """Cut off by its budget, or stopped while the exchange has made the mailbox and its answer is still on the way."""
+    made, answered = asyncio.Event(), asyncio.Event()
+
+    async def answer() -> None:
+        made.set()
+        await answered.wait()
+
+    await _both_steps(on, monkeypatch, write=_hangs if at == "credential" else None, answer=answer)
+    before = dict(on.exchange.boxes)
+    if cut == "budget":
+        monkeypatch.setattr(stewards, "PLACE_BUDGET_S", 2.0)
+    placing = asyncio.ensure_future(
+        stewards.place(on.app, "job", "job-0123456789ab", walltime_s=HOUR, footprint_ok=True))
+    await asyncio.wait_for(made.wait(), 10)
+    if cut == "budget":
+        answered.set()
+        assert await placing == stewards.Placement(None, "install_failed")
+    else:
+        if at == "mailbox":
+            while on.app.reconciler.running("write of the nodes' credential"):
+                await asyncio.sleep(0.01)
+        placing.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await placing
+        assert on.exchange.boxes != before
+        answered.set()
+    await _settled(on.app)
+    assert len(on.exchange.ended) == 1 and on.exchange.boxes == before
+    assert stewards.local(on.app).exchange_failures == 0
+
+
 @pytest.mark.parametrize("kind", ["block", "campaign"])
 async def test_a_block_or_campaign_under_the_footprint_rule_is_small(on, kind):
     """A block's steward is a process of its own (its worker_init): under the rule, none (`small`)."""
@@ -544,7 +678,9 @@ async def test_a_credential_that_could_not_be_written_is_install_failed(on, monk
 
     monkeypatch.setattr(node_install, "write_credential", refused)
     got = await stewards.place(on.app, "job", "job-0123456789ab", walltime_s=HOUR, footprint_ok=True)
-    assert got == stewards.Placement(None, "install_failed") and on.exchange.boxes == {}
+    assert got == stewards.Placement(None, "install_failed")
+    await _settled(on.app)
+    assert on.exchange.boxes == {}
 
 
 async def test_a_mailbox_that_could_not_be_made_is_mailbox(on):

@@ -756,11 +756,13 @@ class SessionState:
     swarms: dict[str, dict[str, Any]] = field(default_factory=dict)
     # Swarm phase 3: the exchange the swarms' counterparts are reached through (hpc_bridge.exchange; connected on first
     # use, or set by the tests to their own) — and this process's background loop of the swarms' tick (when
-    # `batch_autoloop`: started by any swarm call and at bind), how many ticks it has run, and the login channels it
+    # `batch_autoloop`: started by any swarm call and at bind), how many ticks it has run, when each swarm's starting
+    # nodes were last listened for (swarm_nodes.hear_starting; time.monotonic, by swarm id), and the login channels it
     # opened to the endpoints of swarms on another facility than the bound one (by endpoint id).
     exchange: Any = None
     swarm_loop: Any = None
     swarm_ticks: int = 0
+    swarm_heard: dict[str, float] = field(default_factory=dict)
     swarm_logins: dict[str, Any] = field(default_factory=dict)
     # Catch up on connect (governance.ensure_catch_up): this process's latest catch-up of each facility, by facility key
     # (`governance.CatchUp`: its task, when its read went out, what came of it) — one at a time per facility, and none

@@ -1,9 +1,9 @@
 """One wait for everything that takes time: `wait_for`, and `status(wait_s)`.
 
 A wait only looks. What this process and its ledger hold is read every POLL_S (free: `_Watch.look`); what must be asked
-elsewhere — a facility's scheduler, a queue's pass, a swarm's node — is asked beside it by a reader, one for each, so
-that a slow or failed one never holds up the news of another. A facility's scheduler has one for all the waits of the
-session (`_SchedulerReads`). The wait ends as soon as one id has news:
+elsewhere — a facility's scheduler, a queue's pass, a swarm's mailbox or node — is asked beside it by a reader, one for
+each, so that a slow or failed one never holds up the news of another. A facility's scheduler has one for all the waits
+of the session (`_SchedulerReads`). The wait ends as soon as one id has news:
 
 - it changed, against what it was when the call began: its state, one more error, a swarm's node ready. A row or an
   array task that ends cleanly is counted and never ends a wait (the demo of 2026-11-03 spent one status call, and one
@@ -379,6 +379,11 @@ class _Swarm(_Watch):
         swarm_nodes.touch(app, agent, row)   # a coordinator that waits is there (the dead-man's switch)
         swarm_nodes.ensure_loop(app)
 
+    async def hear(self) -> None:
+        """Its nodes that are starting, listened for: the ledger then says which are ready. Quiet once all are known,
+        and where another process looks after the swarm."""
+        await swarm_nodes.hear_starting(self.app, self.ident)
+
     def _nodes(self) -> tuple[int, int, int]:
         """(its nodes, the ready ones, the lost ones)"""
         nodes = [n for n in self.led.swarm_nodes(self.ident) if self.mine is None or n.get("handle") in self.mine]
@@ -743,14 +748,16 @@ class _SchedulerWait(_Asked):
 
 
 def _readers(watches: list[_Watch], news: asyncio.Event) -> Iterator[_Asked]:
-    """What must be asked elsewhere for these ids: each facility's scheduler, each queue, and each swarm's node with a
-    command among them. One at a time, each asking from then on: its caller stops those it has, also where the next
-    could not be made."""
+    """What must be asked elsewhere for these ids: each facility's scheduler, each queue, each swarm's mailbox while
+    nodes of it are starting, and each swarm's node with a command among them. One at a time, each asking from then on:
+    its caller stops those it has, also where the next could not be made."""
     jobs: dict[int, list[_Watch]] = {}
     queues: dict[str, list[_Watch]] = {}
     for w in watches:
         if isinstance(w, _Command):   # (over the exchange: a worker in a process of its own connects no facility)
             yield _Reader([w], w.ask, lambda: NODE_REST_S, news, cut=True)
+        elif isinstance(w, _Swarm):   # (over the exchange too)
+            yield _Reader([w], w.hear, lambda: swarm_nodes.START_HEAR_S, news)
         elif w.on is None:
             continue   # nothing here can ask for it
         elif isinstance(w, _Job | _Envelope):
@@ -877,14 +884,15 @@ _STATUS_IDS = ("batch-", "job-", "env-", "camp-", "swm-")
 
 async def for_status(app: AppCtx, agent: Agent, ident: str, wait_s: Any, *, home: _Home) -> Ended:
     """status(id, wait_s): the wait before its answer. None at all for an id that names nothing `agent` may wait for, or
-    that nothing here reads: its status says which. Nor for a batch that this call took over from a server that is gone,
-    and so paused: that is what its status has to say."""
+    that nothing here reads: its status says which. (A swarm is waited for with no facility connected too, as wait_for
+    does: its nodes are heard over the exchange, and on the ledger.) Nor for a batch that this call took over from a
+    server that is gone, and so paused: that is what its status has to say."""
     wait = bring_up._wait_limit(wait_s)
     if wait <= 0 or not isinstance(ident, str) or not ident.startswith(_STATUS_IDS):
         return Ended()
     w = _watch_for(app, agent, ident, home, _own(app, agent), adopt=True)
-    if (w.on is None or w.error is not None or (isinstance(w, _Queued) and not w.ours)
-            or (isinstance(w, _Batch) and w.paused)):
+    if ((w.on is None and not isinstance(w, _Swarm)) or w.error is not None
+            or (isinstance(w, _Queued) and not w.ours) or (isinstance(w, _Batch) and w.paused)):
         return Ended()
     readers, _waited = await _until_news([w], wait)
     # (a pass that failed is made again by its status, which says how)
