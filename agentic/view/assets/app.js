@@ -142,7 +142,7 @@ function facts(r) {
   const cells = [["Where", [place(r), r.route && r.route + " route"].filter(Boolean).join(", ")],
     ["Operator", [r.operator, model(r), r.persona].filter(Boolean).join(" · ")], ["Took", r.wall == null ? "not timed" : span(r.wall)],
     ["Compute", [worrying(r) ? [icon("risk"), " "] : null, r.compute.label]],
-    ["Spend", spend(r).filter(Boolean).join(" ") + (r.spend && r.spend.at_most ? ", counted to its latest end" : "")]];
+    ["Spend", spend(r).filter(Boolean).join(" ") + (r.spend && r.spend.at_most ? ", if it ran to its limit" : "")]];
   const passed = r.checks.filter((c) => c.tier === "passed").length;
   return el("dl", {class: "facts"}, cells.map(([k, v]) => el("div", null, el("dt", null, k), el("dd", null, v || NONE))),
     el("div", null, passed ? el("button", {class: "linkbtn", type: "button", onclick: () => OPEN_RUN.story.passed()}, plural(passed, "check") + " passed")

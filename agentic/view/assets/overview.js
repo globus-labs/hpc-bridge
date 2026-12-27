@@ -32,7 +32,7 @@ function matrix() {
     el("div", {class: "tablebox"}, el("table", {class: "t"},
       el("thead", null, el("tr", null, ["Facility", "Scheduler", "Route", ...levels.map((l) => LEVELS[l]), "What it needs"].map((h) => el("th", {scope: "col"}, h)))),
       el("tbody", null, routes.map((r, i) => el("tr", null,
-        el("td", {class: "nw"}, i && routes[i - 1].f === r.f ? el("span", {class: "sr"}, r.f.name) : el("b", null, r.f.name)), el("td", null, r.f.scheduler || el("span", {class: "muted"}, "not known")),
+        el("td", {class: "nw"}, i && routes[i - 1].f === r.f ? el("span", {class: "sr"}, r.f.name) : el("b", null, r.f.name)), el("td", {class: "nw"}, r.f.scheduler || el("span", {class: "muted"}, "not known")),
         el("td", null, r.name), levels.map((l) => proofCell(r.proofs[l])), el("td", {class: "muted"}, r.f.needs[r.name] || NONE)))))),
     el("p", {class: "note meta"}, "As live/ last left it, read from " + DATA.facilitySource + "."));
 }
@@ -83,7 +83,7 @@ function ledger(rows) {
       const [kind, words] = verdict(r.verdict), open = {run: r.id}, said = why(r), [used, left] = r.compute.label.split(" · "), [amount, unit] = spend(r);
       return el("tr", {class: "click", onclick: (e) => { if (!e.target.closest("a")) go(open); }},
         el("td", null, el("a", {class: "run clip", href: hash(open), title: r.what}, r.scenario), line(when(r.at, "2-digit"), "sub")),
-        el("td", null, chip(kind, words), said ? el("span", {class: "sub pair"}, said[2] ? [said[2], " "] : null, line(said[0]), said[1] ? el("span", null, said[1]) : null) : null),
+        el("td", null, chip(kind, words), said ? el("span", {class: "sub pair"}, said[2], line(said[0]), said[1] ? el("span", null, said[1]) : null) : null),
         el("td", null, line(place(r)), line(r.route ? r.route + " route" : NONE, "sub")),
         el("td", null, line(r.operator), model(r) || r.persona ? line([model(r), r.persona].filter(Boolean).join(" · "), "sub") : null),
         el("td", null, line(used), left ? el("span", {class: "sub clip", title: left}, worrying(r) ? [icon("risk"), " "] : null, left) : null),
