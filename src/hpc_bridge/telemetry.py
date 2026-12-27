@@ -65,11 +65,14 @@ GPUS_MAX = 16            # as the node program's
 NODES_MAX = 100_000      # a swarm node's index, at most (a sample naming another is kept without it)
 
 _HOST = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
-UNKNOWN_PARTS = ("node", "cgroup", "gpu", "sample")
+UNKNOWN_PARTS = ("node", "cgroup", "gpu", "custom", "sample")
 # each number a sample may carry, and the most it may say (past it, or not a finite number of 0 or more: not kept)
 _NUMS = {"period_s": 86400.0, "node_cpu_pct": 100.0, "load1": 1e5, "ncpu": 1e5, "mem_total_mb": 1e9,
          "mem_used_mb": 1e9, "job_cpu_used": 1e5, "job_cpus": 1e5, "job_mem_mb": 1e9, "job_mem_limit_mb": 1e9,
          "job_oom_kills": 1e9}
+METRICS_MAX = 24         # the job's own metrics in a sample, at most…
+METRICS_BYTES = 1536     # …and at most this much, as JSON (both as the node program's)
+_METRIC = re.compile(r"[A-Za-z][A-Za-z0-9_.-]{0,47}")
 LEVELS = ("critical", "serious", "warning", "unknown")
 
 
@@ -88,10 +91,33 @@ def _bounded(v: Any, hi: float) -> float | None:
     return float(min(v, hi))
 
 
+def clean_metrics(raw: Any) -> tuple[dict[str, float], bool]:
+    """The metrics a job wrote itself, as a sample is kept with them, and whether some of what came was no use: at most
+    METRICS_MAX names (`_METRIC`) and finite numbers, negative too, at most METRICS_BYTES as JSON. An entry that is
+    none is left out and the others kept; one that is no such object, or is over a cap, leaves nothing. The node
+    program's own rule (counterpart.clean_metrics), checked again on what comes off the exchange."""
+    if not isinstance(raw, dict) or not 0 < len(raw) <= METRICS_MAX:
+        return {}, True
+    kept: dict[str, float] = {}
+    for k, v in raw.items():
+        if not isinstance(k, str) or not _METRIC.fullmatch(k) or isinstance(v, bool):
+            continue
+        try:
+            fv = float(v)
+        except (TypeError, ValueError, OverflowError):   # (OverflowError: an integer of thousands of digits)
+            continue
+        if math.isfinite(fv):
+            kept[k] = fv
+    if len(json.dumps(kept)) > METRICS_BYTES:
+        return {}, True
+    return kept, len(kept) < len(raw)
+
+
 def clean_sample(ev: Any) -> dict[str, Any] | None:
     """A steward's `sample` as the ledger keeps it, or None when it is not one (schema v1: `v`, `kind` sample, `agent`
     a UUID, `seq` an int >= 1). Every number typed and bounded (`_NUMS`), at most GPUS_MAX GPUs, `unknown` only the
-    parts the node program names, a host that does not look like one dropped."""
+    parts the node program names, a host that does not look like one dropped. `custom` (the metrics the job wrote
+    itself, `clean_metrics`) and `custom_age_s` are there together or not at all."""
     if not isinstance(ev, dict) or ev.get("v") != 1 or ev.get("kind") != "sample":
         return None
     seq = ev.get("seq")
@@ -112,7 +138,15 @@ def clean_sample(ev: Any) -> dict[str, Any] | None:
                      "total": _bounded(g.get("total"), 1e7)} for g in gpus[:GPUS_MAX] if isinstance(g, dict)]
                    if isinstance(gpus, list) else None)
     unknown = ev.get("unknown")
-    out["unknown"] = sorted({u for u in unknown if u in UNKNOWN_PARTS}) if isinstance(unknown, list) else []
+    parts = {u for u in unknown if u in UNKNOWN_PARTS} if isinstance(unknown, list) else set()
+    if "custom" in ev:
+        custom, dropped = clean_metrics(ev["custom"])
+        age = _bounded(ev.get("custom_age_s"), 1e10)
+        if custom and age is not None:   # (with no age they could be an earlier run's: not kept)
+            out["custom"], out["custom_age_s"] = custom, age
+        if dropped or age is None:
+            parts.add("custom")
+    out["unknown"] = sorted(parts)
     node = ev.get("node")   # a swarm counterpart's: its node's index in the swarm's job (the page joins by its agent)
     if isinstance(node, int) and not isinstance(node, bool) and 0 <= node <= NODES_MAX:
         out["node"] = node

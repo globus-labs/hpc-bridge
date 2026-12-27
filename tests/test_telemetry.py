@@ -36,13 +36,14 @@ from pathlib import Path
 
 import pytest
 
-from hpc_bridge import config, node_install, server, stewards, telemetry
+from hpc_bridge import config, counterpart, node_install, server, stewards, telemetry
 from hpc_bridge.ledger import Ledger
 from hpc_bridge.profile import Profile
 from hpc_bridge.server import AppCtx
 from hpc_bridge.telemetry import Flag, Holding, Point
 from tests.fakes import FakeFacility
 from tests.test_stewards import HOUR, TOKEN, _world, no_login  # noqa: F401 - no_login: a fixture
+from tests.test_telemetry_node import METRICS
 
 ROOT = Path(__file__).resolve().parents[1]
 _DOWN = re.compile(r"\b(down|dead|lost|crashed)\b", re.I)
@@ -130,7 +131,7 @@ def test_only_config_reads_the_variable():
 
 
 def test_no_telemetry_wording_says_opt_in_or_experimental():
-    from hpc_bridge import counterpart, dashboard
+    from hpc_bridge import dashboard
 
     banned = re.compile(r"opt-in|opt in|experimental", re.I)
     for mod in (telemetry, dashboard):
@@ -195,8 +196,6 @@ def test_counterpart_json_names_the_period_only_with_telemetry_and_stewards_on(t
 
 
 def test_the_node_program_takes_the_period_the_install_writes():
-    from hpc_bridge import counterpart
-
     assert counterpart.telemetry_period({"telemetry_s": node_install.TELEMETRY_S}) == 60.0
 
 
@@ -541,6 +540,33 @@ def test_every_value_is_typed_and_bounded():
     assert got["job_oom_kills"] == 2.0 and got["unknown"] == ["gpu", "node"] and "extra" not in got
     # at most 16 entries are looked at, and what is not a GPU among them dropped
     assert len(got["gpus"]) == 8 and got["gpus"][0] == {"util": 50.0, "mem": None, "total": None}
+    assert "custom" not in got and "custom_age_s" not in got      # a job that writes no numbers itself: no key at all
+
+
+@pytest.mark.parametrize(("raw", "kept", "dropped"), METRICS, ids=[str(i) for i in range(len(METRICS))])
+def test_a_job_s_own_metrics_are_checked_again_here_by_the_node_s_rule(raw, kept, dropped):
+    """What comes off the exchange is not trusted to be what the node program checked: the same rule, written twice
+    (this module never imports the node's), over one table."""
+    assert telemetry.clean_metrics(raw) == counterpart.clean_metrics(raw) == (kept, dropped)
+    got = telemetry.clean_sample({"v": 1, "kind": "sample", "agent": AGENT, "seq": 1, "custom": raw,
+                                  "custom_age_s": 12.5, "unknown": ["gpu"]})
+    assert got is not None and got["unknown"] == (["custom", "gpu"] if dropped else ["gpu"])
+    assert {k: got[k] for k in ("custom", "custom_age_s") if k in got} == (
+        {"custom": kept, "custom_age_s": 12.5} if kept else {})
+    json.dumps(got, allow_nan=False)
+
+
+def test_the_node_s_word_that_a_metrics_file_was_no_use_is_kept():
+    got = telemetry.clean_sample({"v": 1, "kind": "sample", "agent": AGENT, "seq": 1, "unknown": ["custom"]})
+    assert got is not None and got["unknown"] == ["custom"] and "custom" not in got
+
+
+@pytest.mark.parametrize("age", [None, "12", True, -1.0, float("nan"), float("inf")])
+def test_metrics_with_no_age_are_not_kept(age):
+    """Their age is what tells a running job's numbers from those an earlier run left: with none, they say nothing."""
+    got = telemetry.clean_sample({"v": 1, "kind": "sample", "agent": AGENT, "seq": 1, "custom": {"loss": 0.5},
+                                  "custom_age_s": age})
+    assert got is not None and got["unknown"] == ["custom"] and "custom" not in got and "custom_age_s" not in got
 
 
 # ---- the ledger ----------------------------------------------------------------------------------------------------
