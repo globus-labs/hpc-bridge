@@ -8,6 +8,8 @@ scancelling itself) was rejected: the task stays outstanding until the manager n
 
 Drives a REAL MEPFacility through the real server paths, with a fake runner whose canary reports a scheduler job.
 """
+import asyncio
+import dataclasses
 import shutil
 import subprocess
 import time
@@ -1091,6 +1093,29 @@ def _answered(rt: ShapeRuntime, made, job: str, ago: float) -> None:
     rt.runner._canary_done_at = time.monotonic() - ago
 
 
+def _time_passes(app, s: float) -> None:
+    """`s` seconds with no call made: everything the session has dated moves that far into the past."""
+    rt = app.shapes["compute"]
+    _age(rt, s)
+    _passed(rt, s) if rt.confirmed_at is not None else None
+    if rt.runner._canary_done_at is not None:
+        rt.runner._canary_done_at -= s
+    if rt.block.clock_stopped_at is not None:
+        rt.block.clock_stopped_at -= s
+    if rt.block.unread is not None:
+        rt.block.unread -= s
+    if rt.presumed.since is not None:
+        rt.presumed = dataclasses.replace(rt.presumed, since=rt.presumed.since - s, until=rt.presumed.until - s,
+                                          billed_until=rt.presumed.billed_until - s)
+    app.billed_to = {k: t - s for k, t in app.billed_to.items()}
+    app.job_seen_since = {k: t - s for k, t in app.job_seen_since.items()}
+
+
+async def _came_up(app, rt: ShapeRuntime, made, job: str) -> None:
+    _answered(rt, made, job, 0)
+    assert (await _ensure_endpoint_up(app, shape="compute")).status == "up" and rt.block.job == job
+
+
 GONE_S = IDLE + _RELEASE_BOUND_S   # a block that answered once and got no work bills this long, at most
 
 
@@ -1120,6 +1145,18 @@ async def test_a_block_that_came_and_went_between_two_calls_is_counted_named_and
     assert _billed_s(app) == pytest.approx(GONE_S, abs=1)
 
 
+async def test_a_block_that_came_and_went_while_this_machine_slept_is_asked_about(monkeypatch):
+    """The monotonic clock stops while the machine sleeps, so the answer, dated by the service, reads as from before
+    the yes that its check was sent for. It is that yes's block all the same."""
+    app, rt, svc, made = await _asked_for_a_block(monkeypatch)
+    rt.confirmed_wall -= 960
+    rt.runner._canary_sent_wall -= 960
+    svc.done(made[-1].sent[-1].task_id, _out("111"), ago=900)
+    res = await _ensure_endpoint_up(app, shape="compute")
+    assert res.status == "needs_confirmation" and "job 111" in res.notice and _sent(made) == 1
+    assert _billed_s(app) == pytest.approx(GONE_S, abs=1)
+
+
 async def test_the_next_yes_after_such_a_block_starts_one_block(monkeypatch):
     app, rt, _, made = await _asked_for_a_block(monkeypatch)
     _passed(rt, 960)
@@ -1133,21 +1170,38 @@ async def test_the_next_yes_after_such_a_block_starts_one_block(monkeypatch):
     assert _billed_s(app) == pytest.approx(GONE_S, abs=5)
 
 
-@pytest.mark.parametrize("next_job", ["112", None])
-async def test_a_block_still_in_its_idle_window_is_asked_and_counted_when_it_does_not_answer(monkeypatch, next_job):
-    """Its answer is 100 s old: it is most likely up, so the check goes out. Another job answers it, or nothing does."""
+async def test_a_block_still_in_its_idle_window_is_asked_about_when_another_job_answers(monkeypatch):
+    """Its answer is 100 s old: it is most likely up, so the check goes out. Another job answers it."""
     app, rt, svc, made = await _asked_for_a_block(monkeypatch)
     _passed(rt, 160)
     _answered(rt, made, "111", 100)
-    if next_job is not None:
-        svc.answer_all = _out(next_job)
+    svc.answer_all = _out("112")
     res = await _ensure_endpoint_up(app, shape="compute")
-    assert res.status == "needs_confirmation" and "job 111" in res.notice and _sent(made) == 2
-    assert (next_job is None) or f"job {next_job}" in res.notice
-    assert 100 <= _billed_s(app) < 130                   # 111, from its answer to the check that found it gone
+    assert res.status == "needs_confirmation" and "job 111" in res.notice and "job 112" in res.notice
+    assert _sent(made) == 2 and 100 <= _billed_s(app) < 130   # 111, from its answer to the check that found it gone
     stop = await _stop_endpoint(app)
-    assert "scheduler job 111" in stop.notice.lower()
-    assert stop.block_job_id == (next_job or "111")
+    assert "scheduler job 111" in stop.notice.lower() and stop.block_job_id == "112"
+
+
+@pytest.mark.parametrize("then", ["it answers", "it is gone"])
+async def test_a_slow_check_does_not_say_that_a_block_no_call_has_found_up_is_gone(monkeypatch, then):
+    """Review of the first fix: it asked again about a block that was up, after one check slower than its wait."""
+    app, rt, _, made = await _asked_for_a_block(monkeypatch)
+    _passed(rt, 100)
+    _answered(rt, made, "111", 45)
+    res = await _ensure_endpoint_up(app, shape="compute")
+    assert res.status == "provisioning" and rt.spend_confirmed and _sent(made) == 2
+    assert 45 <= _billed_s(app) < 60                     # it bills meanwhile, from its first answer
+    if then == "it answers":
+        _answered(rt, made, "111", 0)
+        up = await _ensure_endpoint_up(app, shape="compute")
+        assert up.status == "up" and rt.block.job == "111" and rt.block.unread is None and app.left_blocks == []
+        assert 45 <= _billed_s(app) < 60 and _sent(made) == 2
+        return
+    _time_passes(app, 900)
+    res = await _ensure_endpoint_up(app, shape="compute")
+    assert res.status == "needs_confirmation" and "block job 111 came up" in res.notice and _sent(made) == 2
+    assert _billed_s(app) == pytest.approx(GONE_S, abs=2)
 
 
 async def test_a_block_still_up_goes_on_with_nothing_asked(monkeypatch):
@@ -1204,18 +1258,92 @@ async def test_a_confirmed_block_replaced_with_nobody_waiting_leaves_both_counte
     app, rt, _, made = await _asked_for_a_block(monkeypatch)
     _answered(rt, made, "100", 0)
     assert (await _ensure_endpoint_up(app, shape="compute")).status == "up"
-    _age(rt, 200)
+    _time_passes(app, 200 + ago)
     made[-1].submit(None)
     rt.runner._canary_fut = made[-1].sent[-1]           # …the check the stream lost, its answer in since
     _answered(rt, made, "111", ago)
     if ago == 900:
-        _age(rt, 800)
         rt.block.last_proof_at = time.monotonic() - 300   # (a command's: the clock presumes nothing about 100)
     before = _billed_s(app)
     res = await _ensure_endpoint_up(app, shape="compute")
     assert res.status == "needs_confirmation" and "job 100" in res.notice and "job 111" in res.notice
     assert _sent(made) == 2 and rt.block == Block()
-    assert _billed_s(app) == pytest.approx(before + (GONE_S if ago == 900 else 0), abs=2)
+    assert _billed_s(app) == pytest.approx(before + GONE_S, abs=2)
     stop = await _stop_endpoint(app)
     assert stop.block_job_id == "111"
     assert _billed_s(app) == pytest.approx(before + GONE_S, abs=2)
+
+
+async def test_a_block_a_stop_left_that_answers_the_next_yes_unread_is_counted_on_and_asked_about(monkeypatch):
+    """A stop counts job 100 to the latest it can live: past an answer it gives the next yes 300 s later. That answer
+    was taken for one counted already, and dropped: the block ran on uncounted, and the next one started unasked."""
+    app, rt, _, made = await _asked_for_a_block(monkeypatch)
+    await _came_up(app, rt, made, "100")
+    await _stop_endpoint(app)
+    assert _billed_s(app) == pytest.approx(GONE_S, abs=2)
+    app.billed_to = {k: t - 300 for k, t in app.billed_to.items()}
+    app.job_seen_since = {k: t - 300 for k, t in app.job_seen_since.items()}
+    assert (await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)).status == "provisioning"
+    rt = app.shapes["compute"]
+    _answered(rt, made, "100", 0)
+    _time_passes(app, 2 * GONE_S)
+    sent = _sent(made)
+    res = await _ensure_endpoint_up(app, shape="compute")
+    assert res.status == "needs_confirmation" and "job 100" in res.notice and _sent(made) == sent
+    assert _billed_s(app) == pytest.approx(300 + GONE_S, abs=3)      # each second of it once
+
+
+@pytest.mark.parametrize("job", ["111", "100", None])
+@pytest.mark.parametrize("max_blocks", [None, 2])
+async def test_a_check_a_cancelled_call_left_out_is_counted_once_and_never_spends_the_next_yes(monkeypatch, job, max_blocks):
+    """Job 100 is up 200 s when the user cancels a call (Esc) with its check out; a worker of `job` answers it."""
+    app, rt, _, made = await _asked_for_a_block(monkeypatch)
+    await _came_up(app, rt, made, "100")
+    if max_blocks:
+        rt.user_endpoint_config["max_blocks"] = max_blocks
+    _time_passes(app, 200)
+    monkeypatch.setattr(warmth, "canary_timeout_s", lambda: 5.0)
+    call = asyncio.create_task(_ensure_endpoint_up(app, shape="compute"))
+    while _sent(made) < 2:
+        await asyncio.sleep(0.01)
+    call.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await call
+    monkeypatch.setattr(warmth, "canary_timeout_s", lambda: 0.05)
+    made[-1].sent[-1].set_result(_out(job) if job else _Res(0, "HPCB_CANARY\n3.12.3 0.3.9 c1\n", ""))
+    rt.runner._canary_done_at = time.monotonic()
+    _time_passes(app, 900)
+    res = await _ensure_endpoint_up(app, shape="compute")
+    assert res.status == "needs_confirmation" and _sent(made) == 2
+    if job == "111" and not max_blocks:
+        assert "job 100" in res.notice and "job 111" in res.notice, res.notice
+        most = GONE_S + GONE_S                             # two blocks, each to the latest it can have lived
+    else:
+        most = 200 + GONE_S
+    assert _billed_s(app) == pytest.approx(most, abs=3)
+    yes = await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)
+    assert yes.status == "provisioning" and _sent(made) == 3   # the yes is for a new block, and starts it
+    assert _billed_s(app) == pytest.approx(most, abs=3)
+
+
+@pytest.mark.parametrize("ago", [100, 900])
+async def test_a_block_that_came_up_before_the_yes_is_counted_and_the_yes_goes_on(monkeypatch, ago):
+    """Job 100 stopped answering, and the user was asked. The check that found it so then had the facility start job
+    111, `ago` s before the user's yes: idle since, and still up or gone."""
+    app, rt, _, made = await _asked_for_a_block(monkeypatch)
+    await _came_up(app, rt, made, "100")
+    _time_passes(app, 200)
+    assert (await _ensure_endpoint_up(app, shape="compute")).status == "needs_confirmation"
+    before = _billed_s(app)
+    _answered(rt, made, "111", 0)
+    _time_passes(app, ago)
+    yes = await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)
+    assert yes.status == "provisioning" and rt.spend_confirmed and _sent(made) == 3
+    assert _billed_s(app) == pytest.approx(before + GONE_S, abs=3)
+    assert [b.job for b in app.left_blocks] == ["111"]    # a stop names it
+    _answered(rt, made, "111" if ago == 100 else "112", 0)
+    assert (await _ensure_endpoint_up(app, shape="compute")).status == "up"
+    assert _billed_s(app) == pytest.approx(before + GONE_S, abs=3)   # 111 is counted that far already; 112 starts now
+    _time_passes(app, 900)
+    assert (await _ensure_endpoint_up(app, shape="compute")).status == "needs_confirmation"
+    assert _billed_s(app) == pytest.approx(before + GONE_S + (ago if ago == 100 else GONE_S), abs=4)

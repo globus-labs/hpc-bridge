@@ -72,6 +72,9 @@ class Block:
     # The block's last proof of life when something voided warm_confirmed_at (a failed dispatch or check, a runner
     # rebuild) without finding it gone: the idle clock and the billing bound keep counting from it (warmth._void_warm).
     last_proof_at: float | None = None
+    # When this block answered a check that no call was waiting for (warmth._settle_unread), until a call's own check
+    # finds it up: it bills from there, and is named if it goes meanwhile, but one slow check does not say it is gone.
+    unread: float | None = None
     # Where the spend clock stopped while the block kept its identity (not found gone): a terminal verdict, a failed
     # check with no idle window to bound a hold, the manager offline, an orphaned task, a runner rebuild, an error. If
     # that block answers again, its clock resumes from here, so the gap is billed (cost._bank_warm_interval records it;

@@ -1306,6 +1306,12 @@ class GlobusRunner:
         self._canary_fut = None
         return _canary_result(fut.result(), answered)
 
+    @property
+    def check_sent_at(self) -> float | None:
+        """When the last check was sent (time.monotonic). An answer read from the service is dated by the wall clock, so
+        after a sleep of this machine it can be dated before its own check was sent."""
+        return self._canary_sent_mono
+
     def _answered_ok(self, fut: Any) -> bool:
         """A worker answered the check `fut`, not read yet: the stream brought its answer, or a look found it."""
         return id(fut) in self._rest_ok or (id(fut) not in self._rest_failed and _answered(fut))

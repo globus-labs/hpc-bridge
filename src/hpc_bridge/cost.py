@@ -198,10 +198,10 @@ def _bank_warm_interval(rt: ShapeRuntime, app: AppCtx, *, until: float | None = 
     window or walltime ran out while nobody was calling), so the gap after it is not billed."""
     if rt.warm_since is not None:
         end = time.monotonic() if until is None else min(time.monotonic(), until)
-        accrue(rt, app, node_hours(max(0.0, end - rt.warm_since), _block_nodes(rt, app)))
-        rt.warm_since = None
+        since, rt.warm_since = rt.warm_since, None
+        accrue(rt, app, node_hours(max(0.0, end - since), _block_nodes(rt, app)))
         if rt.block.since is not None:  # the block keeps its identity: if it answers again, its clock resumes here
-            rt.block.clock_stopped_at = end
+            rt.block.clock_stopped_at = max(end, since)   # (or where it was to start: counted to there already)
 
 def _billable(rt: ShapeRuntime) -> bool:
     """LocalProvider (login-node) shapes consume no allocation, so they don't bill."""
