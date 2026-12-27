@@ -475,6 +475,20 @@ async def test_a_job_whose_services_file_nothing_reads_is_said_to_be_one(s, why,
     assert (await _ask(s, JOB))["notice"] == f"No service is advertised by '{JOB}'."   # over: nothing to wait for
 
 
+async def test_a_job_whose_steward_was_never_heard_is_not_said_to_have_no_service(s):
+    """Its mailbox is there, but no steward came up beside it: too small a job for one, or it could not register."""
+    s.led.add_steward_box("job", _job(s), mailbox=str(uuid.uuid4()), why_none=None, exchange="x", now=s.clock.t - 900)
+    for ident in (JOB, None):
+        out = await _ask(s, ident)
+        assert out["total"] == 0 and out["notice"].startswith(f"Nothing reads the services file of {JOB}")
+        assert "no steward heard yet" in out["notice"] and "No service is advertised" not in out["notice"]
+    s.led.update_job(JOB, sched_state="PENDING", state="submitted")        # queued: nothing of it runs yet
+    assert "Nothing reads" not in (await _ask(s, JOB))["notice"]
+    s.led.update_job(JOB, sched_state="RUNNING", state="running")
+    _steward(s)
+    assert (await _ask(s, JOB))["notice"] == f"No service is advertised by '{JOB}'."
+
+
 async def test_with_no_id_it_says_once_which_live_jobs_nothing_watches(s):
     refs = [_no_box(s, _job(s, f"job-{i:012x}", native_id=f"200{i}")) for i in range(5)]
     _no_box(s, _job(s, "job-aaaaaaaaaaaa", "gamma", native_id="2010"))      # at a facility that is not this session's

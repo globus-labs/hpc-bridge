@@ -604,16 +604,19 @@ async def test_an_agent_refused_waits_for_a_newer_usable_credential_never_the_re
             p.kill()
 
 
-async def test_a_steward_waiting_for_a_credential_still_tells_its_job_s_samplers_that_it_is_there(tmp_path):
+@pytest.mark.parametrize("registered", [True, False])
+async def test_a_steward_waiting_for_a_credential_still_tells_its_job_s_samplers_that_it_is_there(tmp_path, registered):
     """They end once `steward.state` has not changed for LEAD_SILENT_S: a refusal of that long (a laptop asleep past
-    its credential's life) ended every one of them, though their job, and its steward, went on."""
+    its credential's life) ended every one of them, though their job, and its steward, went on. A steward refused as it
+    registers has no id yet: its samplers wait for that, and none is taken from its state."""
     path = tmp_path / "credential"
     watch = counterpart.CredentialWatch(str(path), {})
     p = _sleeper()
     try:
         st = _shared(tmp_path, p.pid)
         st.hb_s = 0.0                                                         # each look, in place of every 30 s
-        st.registered(str(uuid.uuid4()))
+        if registered:
+            st.registered(str(uuid.uuid4()))
         now = [0.0]
         end = counterpart.JobEnd(st.dir, st.task or "", t0=None, walltime_s=1e6, mono=lambda: now[0])
         looks: list[str | None] = []
@@ -627,7 +630,11 @@ async def test_a_steward_waiting_for_a_credential_still_tells_its_job_s_samplers
 
         assert await counterpart.wait_newer_credential(watch, st, None, need_exp=False, sleep=sleep)
         assert looks == [None] * 4
-        assert end.why() is None
+        assert end.why() is None and end.lead == (st.id or None)
+        Path(st._exit_path).write_text("0\n")                                 # its payload ends, and its process with it:
+        after = _shared(tmp_path, p.pid)                                      # the next one has its id, if it had any,
+        assert after.id == st.id and after.payload_exit()[0]                  # and knows that exit for its own
+        os.unlink(st._exit_path)
         now[0] += counterpart.LEAD_SILENT_S                                   # one that is silent is gone, as before
         assert "said nothing" in str(end.why())
     finally:

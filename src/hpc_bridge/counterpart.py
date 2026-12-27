@@ -1381,8 +1381,9 @@ class Steward:
             before) == 3 else None
 
     def keep_state(self) -> None:
-        """What it has said, written whole beside job.sh (the shared process only)."""
-        if not self.shared or not self.id:
+        """What it has said, written whole beside job.sh (the shared process only). One that is not registered yet
+        (`wait_newer_credential`) has no id: the process that takes it over registers it."""
+        if not self.shared:
             return
         body = {"agent": self.id, "seq": self.seq, "started": self.started_sent, "services": self.said_services,
                 "exit_before": list(self._exit_before) if self._exit_before else None}
@@ -3195,12 +3196,12 @@ class Advertiser:
 
     It says the node's whole list, and says it again when that changed (the file, or what listens on one of its ports)
     and every SERVICES_REPEAT_S when it did not, an empty one too: a message can be lost after its push went. One that
-    did not reach the exchange is said again at the next look, as it is by then, until one did. It may have arrived all
+    did not reach the exchange is said again at a next look, as it is by then, until one did. It may have arrived all
     the same (its answer lost), so what was said before it no longer counts as what hpc-bridge holds.
 
-    The mailbox carries its job's `exit` too, so nothing a command writes floods it: numbers alone (`meta`) are said at
-    most every SERVICE_META_S, and after SERVICES_BURST quick changes one push goes for each SERVICES_PACE_S, with the
-    list as it is by then.
+    The mailbox carries its job's `exit` too, so neither what a command writes nor an outage floods it: numbers alone
+    (`meta`) are said at most every SERVICE_META_S, and after SERVICES_BURST quick pushes, failed ones too, one goes for
+    each SERVICES_PACE_S, with the list as it is by then.
 
     One per node, not per run of its agent: run again after a refused credential, it knows what it has said. `said`: the
     same agent said services before, in another process (`Steward.said_services`)."""
@@ -3233,10 +3234,10 @@ class Advertiser:
             body = await self._body()
             if body is None or not self._news(body) or not self._paced():
                 return
+            self._pushes -= 1.0
             self._said = None   # not known while it is under way, nor after one that seemed to fail or was cut
             if await send(body):
                 self._said, self._said_at = body, self._clock()
-                self._pushes -= 1.0
         except Exception as exc:  # noqa: BLE001 - looked at again at the next turn: never its agent's end
             log.warning("its services: %s", why(exc))
 
@@ -3274,8 +3275,7 @@ class Advertiser:
         return plain(body) != plain(self._said) or ago >= SERVICE_META_S
 
     def _paced(self) -> bool:
-        """It may push now: SERVICES_BURST at once, each regained SERVICES_PACE_S after it. One that failed is not
-        counted."""
+        """It may push now: SERVICES_BURST at once, each regained SERVICES_PACE_S after it."""
         now = self._clock()
         self._pushes = min(float(SERVICES_BURST), self._pushes + (now - self._pushes_at) / SERVICES_PACE_S)
         self._pushes_at = now
@@ -4407,16 +4407,17 @@ async def wait_newer_credential(watch: CredentialWatch, st: Steward, rejected: s
     its job script has ended (`Steward.script_alive`) — not merely its payload: a terminal event claimed meanwhile (the
     payload's exit, a SIGTERM) is sent once the agent runs again, and job.sh's own wait for that report (at most 15 s
     after the exit, `steward.done`) bounds how long its script lives on for it. Its state is written again at its
-    heartbeat's pace meanwhile: it says nothing on the exchange, and its job's samplers on the other nodes, refused as
-    it is, would read that silence as their job's end (`JobEnd`)."""
+    heartbeat's pace meanwhile, registered or not: it says nothing on the exchange, and its job's samplers on the other
+    nodes, refused as it is, would read that silence as their job's end (`JobEnd`)."""
     kept = time.monotonic()
 
     def waiting() -> bool:
         nonlocal kept
-        if time.monotonic() - kept >= st.hb_s:
+        alive = st.script_alive()
+        if alive and time.monotonic() - kept >= st.hb_s:
             kept = time.monotonic()
             st.keep_state()
-        return st.script_alive()
+        return alive
 
     return await newer_credential(watch, rejected, waiting, need_exp=need_exp, sleep=sleep)
 

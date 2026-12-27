@@ -575,15 +575,20 @@ async def test_what_could_not_be_used_is_said_without_its_text(tmp_path, ports):
     assert body["fabric_host"] == FABRIC and "elsewhere" not in json.dumps(body)
 
 
-async def test_a_push_that_failed_is_made_again_at_the_next_look_until_one_went(tmp_path, ports):
-    at, said = _file(tmp_path, ONE), Said(down=True)
-    ad = cp.Advertiser(FakeNode(at), cp.DropIns())
-    tries = cp.SERVICES_BURST + 2                                  # one that did not go counts for nothing
-    for _ in range(tries):
+async def test_a_push_that_failed_is_made_again_until_one_went_and_an_outage_is_no_flood(tmp_path, ports):
+    at, said, clock = _file(tmp_path, ONE), Said(down=True), [0.0]
+    ad = cp.Advertiser(FakeNode(at), cp.DropIns(), clock=lambda: clock[0])
+    for _ in range(cp.SERVICES_BURST + 2):
         await _look(ad, said)
-    assert said.lists() == [["model"]] * tries
+    assert said.lists() == [["model"]] * cp.SERVICES_BURST         # at each of the next looks, a few times…
+    for _ in range(60):                                            # …then once every SERVICES_PACE_S: 2 minutes here
+        clock[0] += 2.0
+        await _look(ad, said)
+    tries = len(said.bodies)
+    assert cp.SERVICES_BURST + 3 <= tries <= cp.SERVICES_BURST + 5
     os.unlink(os.path.join(*at))                                   # …with what is true by then
     said.down = False
+    clock[0] += cp.SERVICES_PACE_S
     await _look(ad, said)
     await _look(ad, said)
     assert said.lists() == [["model"]] * tries + [[]]

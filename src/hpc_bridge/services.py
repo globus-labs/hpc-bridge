@@ -520,8 +520,8 @@ async def _read(app: AppCtx, led: Ledger, scope: _Scope) -> str:
 
 def _unwatched(app: AppCtx, look: _Look, scope: _Scope, now: float) -> str:
     """What to say where a service may be up that this server cannot see: the record asked for, or with no id one that
-    runs now, has no mailbox for its nodes to say it in, and why. A swarm's nodes and those of a block that is a node
-    job need no steward: their own node programs say theirs."""
+    runs now, has no mailbox for its nodes to say it in, or runs and no steward was heard in its own, and why. A swarm's
+    nodes and those of a block that is a node job need no steward: their own node programs say theirs."""
     from . import telemetry
 
     if not app.stewards and look.ask.id is None:
@@ -533,8 +533,9 @@ def _unwatched(app: AppCtx, look: _Look, scope: _Scope, now: float) -> str:
                 scope.only is None and rec["facility"] not in scope.facilities):
             continue
         box = look.led.steward_box(*key)
+        heard = rec["phase"] != "running" or look.led.stewards_of(*key)   # (none is to be heard before it runs)
         # (a block's is written once it is asked for: one still queued may have none yet)
-        if (app.stewards and box and box.get("mailbox")) or (
+        if (app.stewards and box and box.get("mailbox") and heard) or (
                 box is None and key[0] == "block" and rec["phase"] == "queued"):
             continue
         if not app.stewards and key[0] != "campaign":
