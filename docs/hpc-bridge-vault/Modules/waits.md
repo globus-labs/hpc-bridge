@@ -27,7 +27,7 @@
 - The last read is shared only while the facility is on the endpoint it was made on.
 - The readers are made one at a time inside the wait's own `try`, so one that cannot be made (the ledger locked) leaves none of the others running.
 - A read that got nothing is said on its ids ("not read just now (…)"), and so is a first one that has not come back when the wait ends. It is no news.
-- **An id on a facility that is not connected** is read from the ledger alone, and its `note` says so. A command on a swarm's node is not: it is asked for over the exchange, so a worker in a process of its own, which connects no facility, waits for it all the same.
+- **An id on a facility that is not connected** is read from the ledger alone, and its `note` says so. A command on a swarm's node is not: it is asked for over the exchange, so a worker in a process of its own, which connects no facility, waits for it all the same. `status(id, wait_s)` does not wait at all for an id on such a facility, but for a swarm it does, as `wait_for` does: the process that owns the swarm hears its nodes over the exchange, and this one sees them on the ledger.
 - With news in hand the wait gives the first reads still out `GRACE_S` (3 s), so that one answer says what they bring too. With none, a wait shorter than its first read is drawn out to `FIRST_S` (10 s) at most.
 - The readers are the server's background work ([[reconciler]], `sched_channel.detached_context`): a read under way when the wait ends, or when the user stops the call, finishes and writes what it read. None goes over an SSH connection of the user's.
 

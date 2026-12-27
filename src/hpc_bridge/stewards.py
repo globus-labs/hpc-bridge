@@ -508,9 +508,9 @@ async def _no_consent(app: AppCtx) -> Ready:
 # steward, as for any other reason — and then tried again: a mailbox made closes the breaker, one more failure opens it
 # for another cool-down (while the exchange stays down, one placement in each tries it). Only the exchange's own
 # failure counts (`_new_mailbox`): its call raised, or timed out with its whole CALL_TIMEOUT_S — never a call cut short
-# by the placement's own budget (a slow credential write before it, review round 1), nor a placement that answers
-# before it (`small`, `consent`, `installing`, …). "In a row": a failure more than BREAKER_QUIET_S after the one before
-# counts afresh, so blips days apart never add up (and one right after a cool-down is still in a row).
+# by the placement's own budget (a slow install or token refresh before it), nor a placement that answers before it
+# (`small`, `consent`, `installing`, …). "In a row": a failure more than BREAKER_QUIET_S after the one before counts
+# afresh, so blips days apart never add up (and one right after a cool-down is still in a row).
 
 def _breaker_open(app: AppCtx) -> bool:
     return _now() < local(app).exchange_skip_until
@@ -608,7 +608,8 @@ async def _credential_and_mailbox(app: AppCtx, kind: str, tok: str, left: Callab
     step[0] = "install_failed"
     writing = app.reconciler.start("write of the nodes' credential", _credential(app, tok, wait_s=left()), awaited=True)
     making = app.reconciler.start("record's mailbox", _new_mailbox(app, kind, min(CALL_TIMEOUT_S, left()),
-                                                                   beside=writing), awaited=True)
+                                                                   beside=writing),
+                                  context=detached_context(), awaited=True)
     try:
         await writing
         step[0] = "mailbox"

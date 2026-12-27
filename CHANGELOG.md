@@ -48,8 +48,9 @@ installed plugin only when that version changes); git tags mark releases.
 - **A node that has started is seen within a few seconds.** A swarm's node was noticed up to 60 s after it came up, on
   billed time, and a campaign's block up to 10 s after. While nodes are starting, hpc-bridge now listens for them about every
   3 s, and `status`, `wait_for` and `status(id, wait_s=…)` listen too, so a wait ends as soon as a node is ready. A `status`
-  of a swarm whose nodes are starting takes about a second longer, 4 s at most. The login node and the scheduler are read
-  no more often than before.
+  of a swarm whose nodes are starting takes about a second longer, 4 s at most. After 10 minutes in the queue hpc-bridge
+  listens for a swarm by itself every 30 s only, until its job starts; `status` and the waits listen as before. The login
+  node and the scheduler are read no more often than before.
 - **A job with a steward is submitted sooner**, usually by a second or more: its credential is written and its mailbox made
   at the same time, no longer one after the other.
 - **A worker of a swarm has the status of its own swarm and of nothing else.** While a swarm is open, `status(id)` from any

@@ -1670,6 +1670,60 @@ async def test_the_loop_listens_only_while_a_node_is_starting_and_its_ticks_come
     assert w.app.swarm_ticks - ticks <= time.monotonic() - began + 1          # never more than one tick a LOOP_S
 
 
+@pytest.mark.parametrize("starts", ["the swarm's start", "its job's state"])
+async def test_a_swarm_queued_for_10_minutes_is_listened_for_every_30_s_until_its_job_starts(
+        tmp_path, monkeypatch, starts):
+    """The loop's own pace: a `status` hears at once all the same, and a swarm opened meanwhile is listened for as
+    ever."""
+    from hpc_bridge import swarm_nodes
+
+    n = swarm_nodes
+    assert (n.QUEUED_LONG_S, n.HEAR_SLOWLY_S, n.START_HEAR_S, n.HEAR_AGAIN_S) == (600, 30, 2.5, 2)
+    monkeypatch.setattr(swarm_nodes, "START_HEAR_S", 0.02)
+    monkeypatch.setattr(swarm_nodes, "HEAR_AGAIN_S", 0.0)
+    monkeypatch.setattr(swarm_nodes, "HEAR_SLOWLY_S", 3600.0)     # so a read of the loop's is one at its usual pace
+    monkeypatch.setattr(swarm_nodes, "LOOP_S", 3600.0)            # no second tick
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    sid = await _asked_for(w, g, monkeypatch, loop=True)
+    box, reads = str(_ledger().swarm(sid)["mailbox"]), _reads(w)
+
+    async def listens(mailbox: str) -> None:
+        reads.clear()
+        await _comes_true(lambda: reads.count(mailbox) >= 3, 5)
+
+    w.clock.advance(600)
+    await listens(box)
+    w.clock.advance(1)                                                        # over 10 minutes in the queue
+    await asyncio.sleep(0.1)
+    reads.clear()
+    await asyncio.sleep(0.4)
+    assert reads == []
+
+    began = time.monotonic()
+    await _as(w.app, COORD, "status", id=sid)
+    assert reads == [box] and time.monotonic() - began < 2
+
+    other = (await _open(w, g, agents=1)).swarm.swarm_id
+    await listens(str(_ledger().swarm(other)["mailbox"]))
+    assert box not in reads
+
+    monkeypatch.setattr(swarm_nodes, "HEAR_SLOWLY_S", 0.4)
+    at = []
+    for _ in range(3):
+        reads.clear()
+        await _comes_true(lambda: box in reads, 5)
+        at.append(time.monotonic())
+    assert at[2] - at[0] >= 2 * 0.4 - 0.05, at                                # (seen up to 0.02 s after each read)
+
+    monkeypatch.setattr(swarm_nodes, "HEAR_SLOWLY_S", 3600.0)
+    if starts == "the swarm's start":
+        _ledger().update_swarm(sid, started_at=w.clock.t)
+    else:
+        _ledger().update_job(str(_ledger().swarm(sid)["job_id"]), state="running")
+    await listens(box)
+
+
 async def test_a_slow_read_of_the_mailbox_never_holds_up_the_loops_next_tick(tmp_path, monkeypatch):
     """The ticks renew the leases of the nodes that are up."""
     from hpc_bridge import swarm_nodes

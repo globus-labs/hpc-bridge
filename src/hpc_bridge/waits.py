@@ -884,14 +884,15 @@ _STATUS_IDS = ("batch-", "job-", "env-", "camp-", "swm-")
 
 async def for_status(app: AppCtx, agent: Agent, ident: str, wait_s: Any, *, home: _Home) -> Ended:
     """status(id, wait_s): the wait before its answer. None at all for an id that names nothing `agent` may wait for, or
-    that nothing here reads: its status says which. Nor for a batch that this call took over from a server that is gone,
-    and so paused: that is what its status has to say."""
+    that nothing here reads: its status says which. (A swarm is waited for with no facility connected too, as wait_for
+    does: its nodes are heard over the exchange, and on the ledger.) Nor for a batch that this call took over from a
+    server that is gone, and so paused: that is what its status has to say."""
     wait = bring_up._wait_limit(wait_s)
     if wait <= 0 or not isinstance(ident, str) or not ident.startswith(_STATUS_IDS):
         return Ended()
     w = _watch_for(app, agent, ident, home, _own(app, agent), adopt=True)
-    if (w.on is None or w.error is not None or (isinstance(w, _Queued) and not w.ours)
-            or (isinstance(w, _Batch) and w.paused)):
+    if ((w.on is None and not isinstance(w, _Swarm)) or w.error is not None
+            or (isinstance(w, _Queued) and not w.ours) or (isinstance(w, _Batch) and w.paused)):
         return Ended()
     readers, _waited = await _until_news([w], wait)
     # (a pass that failed is made again by its status, which says how)

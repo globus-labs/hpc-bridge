@@ -838,10 +838,13 @@ async def _queued_swarm(tmp_path, monkeypatch, *, hear_s: float = 0.02):
 
 
 @needs_bash
+@pytest.mark.parametrize("queued_s", [0, 3600])
 @pytest.mark.parametrize("tool", ["wait_for", "status"])
-async def test_a_wait_hears_a_swarms_nodes_start_itself(tmp_path, monkeypatch, rests, tool):
-    """No tick and no loop: a wait slept until the next tick, up to 60 s after the node had said that it started."""
+async def test_a_wait_hears_a_swarms_nodes_start_itself(tmp_path, monkeypatch, rests, tool, queued_s):
+    """No tick and no loop: a wait slept until the next tick, up to 60 s after the node had said that it started. It
+    listens as often after an hour in the queue, when the loop does not."""
     w, sid = await _queued_swarm(tmp_path, monkeypatch)
+    w.clock.advance(queued_s)
     rests.app = w.app
     ask = {"ids": [sid]} if tool == "wait_for" else {"id": sid}
     wait = _waiting(_as(w.app, COORD, tool, wait_s=90, **ask))
@@ -972,6 +975,20 @@ async def test_a_command_on_a_swarms_node_is_waited_for_in_a_process_with_nothin
     out = await _done(wait)
     [item] = out.items
     assert (out.woke, item.state, item.done) == ([task], "complete", True) and "exit code 0" in item.note, out
+
+
+@needs_bash
+async def test_a_status_waits_for_a_swarm_in_a_process_with_nothing_connected(tmp_path, monkeypatch, rests):
+    """As wait_for does. The swarm's owner hears its nodes; this process sees them on the ledger."""
+    w, sid = await _queued_swarm(tmp_path, monkeypatch)
+    app = _unbound_app()
+    app.exchange = w.exchange.view()
+    wait = _waiting(_as(app, COORD, "status", id=sid, wait_s=90))
+    await _still_waits(rests, wait)
+    w.exchange.start(w, hosts=HOSTS[:2])
+    await swarm_nodes.hear_starting(w.app, sid)
+    out = await _done(wait)
+    assert [n.state for n in out.swarm.nodes] == ["free", "free"], out
 
 
 @needs_bash

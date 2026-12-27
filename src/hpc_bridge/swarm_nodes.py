@@ -80,6 +80,8 @@ RENEW_S = 60.0                    # the owner renews every counterpart's lease t
 LOOP_S = RENEW_S                  # the owner's loop ticks this often (real time)
 START_HEAR_S = 2.5                # …and between two ticks only listens this often for nodes that are starting: their
 #                                   mailbox on the exchange, never a renewal nor the login node (`hear_starting`)
+QUEUED_LONG_S = 600.0             # a swarm whose job has waited in the queue longer than this…
+HEAR_SLOWLY_S = 30.0              # …is listened for only this often by the loop (`_queued_long`), until its job starts
 HEAR_AGAIN_S = 2.0                # a swarm's mailbox read this recently is not read again for that, whoever asks
 HEAR_WAIT_S = 4.0                 # what a `status` waits for such a read (which goes on after it)
 READ_MAX_S = 60.0                 # one read of a swarm's mailbox, however long its messages keep coming
@@ -1417,9 +1419,27 @@ def _looping(app: AppCtx) -> bool:
         return True
 
 
+def _queued_long(led: Ledger, row: dict[str, Any]) -> bool:
+    """Whether swarm `row`'s job has waited in the queue for more than QUEUED_LONG_S: it may wait for hours yet."""
+    job = led.job(row["job_id"])
+    return (job is not None and not row.get("started_at") and job["state"] != "running"
+            and _now() - float(job["created_at"]) > QUEUED_LONG_S)
+
+
+def _listen_now(app: AppCtx, led: Ledger, row: dict[str, Any]) -> bool:
+    """Whether the loop's look listens for the nodes of swarm `row`: they are starting, and it is not one queued for
+    long whose mailbox was read in the last HEAR_SLOWLY_S."""
+    if not _starting(app, led, row):
+        return False
+    unheard_s = time.monotonic() - app.swarm_heard.get(str(row["id"]), -math.inf)
+    return unheard_s >= HEAR_SLOWLY_S or not _queued_long(led, row)
+
+
 async def _until_next_tick(app: AppCtx) -> None:
     """The loop's LOOP_S between two ticks. Every START_HEAR_S of it the ledger is looked at, and where a swarm's nodes
-    are starting they are listened for; that never holds up the tick."""
+    are starting they are listened for; that never holds up the tick. A swarm whose job has been queued for long is
+    listened for every HEAR_SLOWLY_S only, and holds back no other: the look at the ledger comes as often as ever. That
+    is the loop's own pace. A `status` or a wait asks `hear_starting` itself, and hears at once."""
     end = time.monotonic() + LOOP_S
     while (left := end - time.monotonic()) > 0:
         await asyncio.sleep(min(START_HEAR_S, left))
@@ -1427,7 +1447,7 @@ async def _until_next_tick(app: AppCtx) -> None:
             return
         try:
             led = _led(app)
-            starting = [str(row["id"]) for row in led.swarms(states=("open",)) if _starting(app, led, row)]
+            starting = [str(row["id"]) for row in led.swarms(states=("open",)) if _listen_now(app, led, row)]
             # (one that takes long holds up the others' next look by START_HEAR_S at most)
             await asyncio.gather(*(hear_starting(app, sid, wait_s=min(START_HEAR_S, left)) for sid in starting))
         except Exception:  # noqa: BLE001 - not heard now: a later look, or the tick
