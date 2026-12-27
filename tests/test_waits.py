@@ -750,6 +750,21 @@ async def test_a_campaign_ends_a_wait_once_no_row_of_it_is_left(world, rests):
     assert item.error == "no_job" and f"wait for '{c.campaign_id}'" in item.note, item
 
 
+@needs_bash
+async def test_a_campaigns_row_that_fails_ends_a_wait(world, rests):
+    app = world.app
+    c = (await _opened(app, {**POOL, "max_blocks": 1})).campaign
+    batch = (await _rows(app, c.campaign_id, 2)).batch_id
+    wait = _waiting(Core(app).call().wait_for([c.campaign_id], 90))
+    await _still_waits(rests, wait)
+    row = app.ledger.tasks(batch)[0]
+    assert app.ledger.settle(batch, row["idx"], row["attempt"], "failed")
+    out = await _done(wait)
+    [item] = out.items
+    assert (out.woke, item.state, item.changed, item.done) == ([c.campaign_id], "open", True, False), out
+    assert "0 of 2 rows done, 1 failed" in item.note, item
+
+
 # ---- swarms ----------------------------------------------------------------------------------------------------------
 
 async def _a_swarm(tmp_path, monkeypatch, **over):
@@ -781,6 +796,23 @@ async def test_a_swarms_node_ready_ends_its_coordinators_wait(tmp_path, monkeypa
     assert led.swarm(sid)["coordinator_call"] == w.clock.t        # a coordinator that waits is there (the dead man's)
     led.update_swarm_node(sid, 1, state="lost")
     assert (await _done(wait)).swarm.swarm_id == sid
+
+
+@needs_bash
+async def test_a_swarms_node_that_cannot_start_ends_a_wait(tmp_path, monkeypatch, rests):
+    """No node is ready before it or after it: the one more that is lost is the news."""
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    _clocked(w, monkeypatch)
+    _node_env(w, monkeypatch)
+    sid = (await _open(w, g, agents=2)).swarm.swarm_id
+    wait = _waiting(_as(w.app, COORD, "wait_for", ids=[sid], wait_s=90))
+    await _still_waits(rests, wait)
+    _ledger().update_swarm_node(sid, 1, state="refused")
+    out = await _done(wait)
+    [item] = out.items
+    assert (out.woke, item.changed, item.done) == ([sid], True, False), out
+    assert "0 of 2 nodes ready, 1 lost" in item.note, item
 
 
 @needs_bash
