@@ -33,6 +33,18 @@ installed plugin only when that version changes); git tags mark releases.
 - **A login node that comes up after `connect_facility` has answered** now says that the allocations are not read yet, and to
   call `connect_facility` again for them.
 
+### Waiting
+
+- **One wait for several things: a new tool, `wait_for`.** Give it up to 20 ids (jobs, batches, campaigns, envelopes, swarms
+  and commands, on any facility this session is connected to). It answers as soon as one of them has news, or after `wait_s`,
+  at most 90 s. The answer says which ids changed, and gives each one's state now. It only reads: it never takes a command's
+  output, which `poll_task` still returns. It is always there, so with `node_telemetry` below there are now 17 tools by
+  default, and 22 with `HPC_BRIDGE_REACH=1`.
+- **`status(id, wait_s=…)` waits for every kind of id**, up to 90 s (it was 60 s): jobs, envelopes, campaigns and swarms as
+  well as batches. The session's other calls go on while it waits.
+- **All the waits of a session share one question to each facility's scheduler**, about every 8 s, however many jobs they
+  wait for.
+
 ### How your nodes are used
 
 - **Your agent can see how busy its nodes are: a new tool, `node_telemetry`.** For the session's jobs, blocks, campaigns and
@@ -40,8 +52,7 @@ installed plugin only when that version changes); git tags mark releases.
   memory, memory near the job's limit, GPUs or CPUs idle while they bill. Each job also has its bill so far and its walltime
   left. `detail="series"` adds up to 20 points a node over the hours asked for. It only reads, and bills nothing. It fetches
   newer samples first, for 2.5 s at most. A node that sent no sample is said to be unknown, never idle. A worker of a swarm
-  sees only the nodes it holds. The tool is always there, so there are now 16 tools by default, and 21 with
-  `HPC_BRIDGE_REACH=1`.
+  sees only the nodes it holds. The tool is always there.
 - **A job can add numbers of its own to its node's samples**, such as a loss, a step or a rate. It writes one flat JSON object
   of names and numbers to the file `$HPCB_METRICS_FILE` names (at most 24 names and 4 KB), and the next sample carries them.
   They come back as `custom` in `node_telemetry`, with how old the file was, and on the node page. The variable is set in
@@ -57,6 +68,10 @@ installed plugin only when that version changes); git tags mark releases.
   of the suite no longer finds it.
 - **A new scripted scenario, `telemetry_custom_metrics`** (the `stewards` profile): four jobs on one node, each with a metrics
   file of its own (good, malformed, a link, a FIFO).
+- **Two new scripted scenarios for waiting**: `wait_for_heterogeneous` waits for a job, a batch and a command at once,
+  and `wait_for_federated` waits over two facilities (it needs `HPCB_MEP_EMAIL`).
+- **The server's batch events reach a run's trace under the `alcf` operator too**, so `batch_fanout_collect` is graded on them.
+- **A test's name no longer quotes the time of day**, which could stop a parallel run with "Different tests were collected".
 - **The live tier's scenarios are in eight folders by domain**, `agentic/scenarios/<domain>/<name>.py`: `core`, `spend`,
   `batch`, `mep`, `swarm`, `stewards`, `site` and `value`. A scenario is still run, and imported, by its name alone. Nine that
   no sweep ran are gone: `aurora_pbs_bringup`, `long_job_30m`, `mep_compute_only`, `mep_no_account`, `needs_login_paste`,
