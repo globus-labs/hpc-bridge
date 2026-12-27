@@ -4321,8 +4321,8 @@ class JobNode:
     """One other node of a multi-node job, as `swarm_samples` samples it (its own process's cgroup is its job's there),
     and the one action it answers (`status`)."""
 
-    def __init__(self, *, mailbox: str, record: str, host: str, lead: str | None, task: str = "",
-                 whole_node: bool = False, env: Mapping[str, str] | None = None, dir: str | None = None,  # noqa: A002
+    def __init__(self, *, mailbox: str, record: str, dir: str, host: str, lead: str | None, task: str = "",  # noqa: A002
+                 whole_node: bool = False, env: Mapping[str, str] | None = None,
                  clock: Callable[[], float] = time.time) -> None:
         self.id = ""
         self.mailbox, self.record, self.host, self.lead = mailbox, record, host, lead
@@ -4341,9 +4341,10 @@ class JobNode:
         self._seq_lock = threading.Lock()
 
     @property
-    def metrics_at(self) -> tuple[str, str] | None:
-        """Where its job's ranks on THIS node may write their own numbers, as a steward's node has its file."""
-        return (os.path.join(self.dir, METRICS_DIR), metrics_name(self.host, self.task)) if self.dir else None
+    def metrics_at(self) -> tuple[str, str]:
+        """Where its job's ranks on THIS node may write their own numbers (`read_metrics`): beside its steward's node's
+        file, by this node's name."""
+        return os.path.join(self.dir, METRICS_DIR), metrics_name(self.host, self.task)
 
     def sample_event(self, body: Mapping[str, Any]) -> dict[str, Any] | None:
         """A steward's sample's shape plus `lead`; None before it is registered or knows its steward, or once ending."""
@@ -4471,8 +4472,8 @@ def run_sampler(argv: list[str]) -> int:   # pragma: no cover - runs on the faci
                 return 0
             time.sleep(SAMPLER_LOOK_S)
             watch.check()
-        jn = JobNode(mailbox=kw["mailbox"], record=kw["record"], host=host, lead=end.lead, task=task,
-                     whole_node=kw["whole_node"], dir=kw["dir"])
+        jn = JobNode(mailbox=kw["mailbox"], record=kw["record"], dir=kw["dir"], host=host, lead=end.lead, task=task,
+                     whole_node=kw["whole_node"])
         jn.telemetry_s = period
         log.info("this sampler samples its node beside its job's steward (agent %s)", end.lead)
         run_agent(steward_factory(cfg, headers), sampler_agent(jn, end, watch),
