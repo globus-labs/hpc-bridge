@@ -20,7 +20,6 @@ The install's shell runs under this machine's bash, or the Linux image's (tests/
 """
 from __future__ import annotations
 
-import asyncio
 import os
 import shutil
 import subprocess
@@ -209,30 +208,6 @@ def test_a_running_steward_keeps_its_own_builds_files_after_a_switch(tmp_path):
 
 
 # ---- 2. the breaker counts only the exchange's own failure, in a row ---------------------------------------------------
-
-@pytest.mark.slow
-async def test_a_slow_credential_write_takes_none_of_the_mailbox_calls_time(on, monkeypatch):  # noqa: F811
-    """The reviewer's repro, turned around: a healthy exchange and a slow login shape, whose two round trips do not fit
-    the placement's budget one after the other. The mailbox call then got what the write left and timed out; the two
-    now run side by side, so the placement gets its mailbox. (Each takes about half the budget: room for the steps
-    before them on a loaded CI runner.)"""
-    monkeypatch.setattr(stewards, "PLACE_BUDGET_S", 2.8)                 # (30 s in use; the shape is the same)
-    real_write, made_by = node_install.write_credential, on.exchange.new_mailbox
-
-    async def slow_write(app, tok, expires_at=None):
-        await asyncio.sleep(1.5)
-        return await real_write(app, tok, expires_at)
-
-    async def healthy(kind: str = "swarm") -> str:
-        await asyncio.sleep(1.5)
-        return made_by(kind)
-
-    assert (await _place(on, "job-0000000000w0")).mailbox is not None    # warm: the install done, as in use
-    on.exchange.new_mailbox = healthy
-    monkeypatch.setattr(node_install, "write_credential", slow_write)
-    got = await _place(on, "job-0000000000a1")
-    assert got.mailbox is not None and stewards.local(on.app).exchange_failures == 0, got
-
 
 @pytest.mark.slow
 async def test_a_placement_whose_own_budget_ends_at_the_mailbox_counts_nothing(on, monkeypatch):  # noqa: F811

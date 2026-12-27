@@ -1682,17 +1682,53 @@ async def test_a_slow_read_of_the_mailbox_never_holds_up_the_loops_next_tick(tmp
     await _asked_for(w, g, monkeypatch, loop=True)
     monkeypatch.setattr(swarm_nodes, "CALL_TIMEOUT_S", 20.0)
     real, hung = w.exchange.read_started, []
+    hear, waits = swarm_nodes.hear_starting, []
 
     async def read(mailbox, keep):
-        if not hung and w.app.reconciler.running(swarm_nodes._HEARING):       # between two ticks; theirs go through
+        if not hung and w.app.reconciler.running(swarm_nodes._HEARING):       # between two ticks
             hung.append(mailbox)
             await asyncio.sleep(3600)
         await real(mailbox, keep)
 
+    async def hearing(app, sid, *, wait_s=None):
+        waits.append(wait_s)
+        await hear(app, sid, wait_s=wait_s)
+
     w.exchange.read_started = read
+    monkeypatch.setattr(swarm_nodes, "hear_starting", hearing)
     await _comes_true(lambda: hung, 5)
     ticks = w.app.swarm_ticks
     await _comes_true(lambda: w.app.swarm_ticks >= ticks + 2, 5)
+    assert waits and max(waits) <= swarm_nodes.START_HEAR_S                   # nor another swarm's look for long
+
+
+async def test_a_read_goes_on_while_messages_come_and_its_nodes_are_taken_meanwhile(tmp_path, monkeypatch):
+    """The exchange takes the next message out before it is asked for, so a read cut off between two can lose one. The
+    nodes of a large job start one after another for longer than a call may take."""
+    from hpc_bridge import swarm_nodes
+
+    monkeypatch.setattr(swarm_nodes, "START_HEAR_S", 0.05)
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    sid = await _asked_for(w, g, monkeypatch)
+    w.exchange.start(w, hosts=HOSTS[:2])
+    box = w.exchange.boxes[str(_ledger().swarm(sid)["mailbox"])]
+    box.sort(key=lambda said: said["node"])
+    reads, seen = [], []
+
+    async def trickles(mailbox, keep):
+        reads.append(mailbox)
+        keep(box.pop(0))
+        for _ in range(30):                                                   # 1.5 s of others: a call may take 0.5
+            await asyncio.sleep(0.05)
+            keep({"kind": "sample"})
+        seen.extend(_states(sid))
+        keep(box.pop(0))
+
+    w.exchange.read_started = trickles
+    await _as(w.app, COORD, "status", id=sid)
+    await _comes_true(lambda: _states(sid) == ["free", "free"], 10)
+    assert seen == ["free", "starting"] and len(reads) == 1
 
 
 async def test_a_status_shows_a_node_that_came_up_just_now(tmp_path, monkeypatch):

@@ -602,33 +602,27 @@ async def _credential_and_mailbox(app: AppCtx, kind: str, tok: str, left: Callab
     neither needs the other, and each is a round trip of a second or more. The mailbox, once both are done.
 
     What fails is said, and counted, as if the mailbox came second: until the credential is written the step is
-    `install_failed`, whatever becomes of the mailbox, and the exchange's breaker counts nothing. A mailbox made for a
-    placement that then fails, or is stopped, is ended by a task of the server's own, so neither the placement's
-    budget nor a cancel leaves it on the exchange."""
+    `install_failed`, whatever becomes of the mailbox, and the exchange's breaker counts nothing. A placement that
+    fails, runs out of time or is stopped leaves no mailbox: the call that makes it is a task of the server's own, which
+    goes on to its answer, and one that it made is then ended (`_end_unused`)."""
     step[0] = "install_failed"
-    box = ""
-
-    async def credential() -> None:
-        await _credential(app, tok, wait_s=left())
-        step[0] = "mailbox"
-
-    async def mailbox() -> None:
-        nonlocal box
-        box = await _new_mailbox(app, kind, min(CALL_TIMEOUT_S, left()), beside=written)
-
-    written = asyncio.ensure_future(credential())
+    writing = app.reconciler.start("write of the nodes' credential", _credential(app, tok, wait_s=left()), awaited=True)
+    making = app.reconciler.start("record's mailbox", _new_mailbox(app, kind, min(CALL_TIMEOUT_S, left()),
+                                                                   beside=writing), awaited=True)
     try:
-        for failed in await asyncio.gather(written, mailbox(), return_exceptions=True):
-            if failed is not None:   # (the credential's first)
-                raise failed
-        return box
-    except BaseException as exc:
-        if box:
-            ending = app.reconciler.start_or_none("end of an unused mailbox", discard(app, Prepared(Placement(box))),
-                                                  key=box, context=detached_context())
-            if ending is not None and isinstance(exc, Exception):   # (a cancel waits for nothing)
-                await asyncio.wait({ending}, timeout=DISCARD_S)
+        await writing
+        step[0] = "mailbox"
+        return await asyncio.shield(making)
+    except BaseException:
+        app.reconciler.start_or_none("end of an unused mailbox", _end_unused(app, making), context=detached_context())
         raise
+
+
+async def _end_unused(app: AppCtx, making: asyncio.Task[str]) -> None:
+    """The mailbox `making` makes ended on the exchange, if it makes one: its placement is over."""
+    await asyncio.wait({making})
+    if not making.cancelled() and making.exception() is None:
+        await discard(app, Prepared(Placement(making.result())))
 
 
 async def _install(app: AppCtx, deadline: float) -> str | None:

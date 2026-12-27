@@ -82,6 +82,7 @@ START_HEAR_S = 2.5                # …and between two ticks only listens this o
 #                                   mailbox on the exchange, never a renewal nor the login node (`hear_starting`)
 HEAR_AGAIN_S = 2.0                # a swarm's mailbox read this recently is not read again for that, whoever asks
 HEAR_WAIT_S = 4.0                 # what a `status` waits for such a read (which goes on after it)
+READ_MAX_S = 60.0                 # one read of a swarm's mailbox, however long its messages keep coming
 COORDINATOR_LAPSE_S = 900.0       # D14: the coordinator is gone after this long with no call…
 ACTIVE_GRACE_S = 900.0            # …and a worker is active (D20) with a call this recent, or a command running
 NODE_WAIT_S = 20.0                # a node command's sync-wait, well below a harness's 180 s per call
@@ -1014,8 +1015,9 @@ async def _tick_one(app: AppCtx, row: dict[str, Any], now: float) -> None:
     led = _led(app)
     sid = row["id"]
     t = _terms(row)
-    try:
-        await _hear_started(app, row, now)   # through the exchange: no login shape needed
+    try:   # through the exchange: no login shape needed (nor a wait for what listens already: `hear_starting`)
+        if not app.reconciler.running(_HEARING, sid):
+            await _hear_started(app, row, now)
     except Exception:  # noqa: BLE001 - not heard this look: the next one, or the job's directory
         pass
     if row["state"] == "open" or row.get("stop") in ("drain_due", "draining"):
@@ -1086,31 +1088,55 @@ def _missing(led: Ledger, sid: str) -> set[int]:
     return {int(n["idx"]) for n in led.swarm_nodes(sid) if not n.get("counterpart") and n["state"] != "refused"}
 
 
-async def _hear_started(app: AppCtx, row: dict[str, Any], now: float) -> None:
+async def _hear_started(app: AppCtx, row: dict[str, Any], now: float, *, wait_s: float | None = None) -> None:
     """The counterparts this owner has no id for, from their one "started" message in the swarm's mailbox on the
     exchange — any process reads it, a restarted or a taking-over one too, and no login shape is needed: so renewals
     begin even while the login node is out (`_discover`, the job's directory, is the second path). A read takes a
     message off the exchange, so each is kept on its node's row the moment it is read (`said`) and confirmed from
-    there, on this look and the later ones (`_adopt`): a lost answer, a read cut short, a restart lose nothing."""
-    led = _led(app)
-    sid = row["id"]
-    if not _missing(led, sid):
+    there, on this look and the later ones (`_adopt`): a lost answer, a read cut short, a restart lose nothing.
+    `wait_s`: how long this look waits for the read, which may go on after it (`_read_mailbox`)."""
+    if not _missing(_led(app), row["id"]):
         return
-    samples: list[tuple[dict[str, Any], float]] = []
-    if row.get("mailbox"):
+    if row.get("mailbox") and (reading := _read_mailbox(app, row)) is not None:
+        # (by default a little longer than a read that hangs lasts: the next look then makes a new one)
+        await asyncio.wait({reading}, timeout=CALL_TIMEOUT_S + 1.0 if wait_s is None else wait_s)
+    await _adopt(app, row, [], now)
+
+
+_READING = "read of a swarm's mailbox"        # their kinds among the server's background work (reconciler)
+_HEARING = "listening for a swarm's nodes"
+
+
+def _read_mailbox(app: AppCtx, row: dict[str, Any]) -> asyncio.Task[None] | None:
+    """The read of the swarm's mailbox for its nodes' "started": the one that is on, else a new one. The tick and
+    `hear_starting` share it, and nobody who waits for it cuts it off.
+
+    It ends once the mailbox is empty, never between two messages: the exchange takes the next message out before it is
+    asked for, so a read that stops while they come can lose one, and a node says only once that it started. The nodes
+    of a large job can so keep a read going, for READ_MAX_S at most. One that has brought nothing for CALL_TIMEOUT_S
+    hangs, and is given up."""
+    sid = str(row["id"])
+    if (on := next(iter(app.reconciler.running(_READING, sid)), None)) is not None:
+        return on
+
+    async def read() -> None:
+        led, clock = _led(app), asyncio.get_running_loop().time
+        samples: list[tuple[dict[str, Any], float]] = []
+        take, end = _box_keep(app, led, row, _now(), samples), clock() + READ_MAX_S
         try:
-            await asyncio.wait_for(_maybe(exchange_of(app).read_started(str(row["mailbox"]),
-                                                                        _box_keep(app, led, row, now, samples))),
-                                   CALL_TIMEOUT_S)
+            async with asyncio.timeout(CALL_TIMEOUT_S) as limit:
+                def keep(m: Any) -> None:
+                    take(m)
+                    limit.reschedule(min(end, clock() + CALL_TIMEOUT_S))
+
+                await _maybe(exchange_of(app).read_started(str(row["mailbox"]), keep))
         except Exception:  # noqa: BLE001 - what it read is kept; the rest waits on the exchange for the next look
             pass
         finally:   # its counterparts' samples it took off the exchange: kept (telemetry on), never lost to this read
             _keep_samples(led, row, samples)
-    app.swarm_heard[sid] = time.monotonic()
-    await _adopt(app, row, [], now)
+            app.swarm_heard[sid] = time.monotonic()
 
-
-_HEARING = "listening for a swarm's nodes"   # its kind among the server's background work (reconciler)
+    return app.reconciler.start_or_none(_READING, read(), key=sid, context=sched_channel.detached_context())
 
 
 def _starting(app: AppCtx, led: Ledger, row: dict[str, Any] | None) -> bool:
@@ -1124,26 +1150,30 @@ async def hear_starting(app: AppCtx, sid: str, *, wait_s: float | None = None) -
     """The nodes of swarm `sid` that started since the last look, without waiting for the tick: `_hear_started` alone,
     so no lease, bill or login node is touched. Nothing to do where none is starting (`_starting`).
 
-    The loop, a `status` and every wait share one read a swarm, and none follows another within HEAR_AGAIN_S. The read
-    is a task of the server's own, and `wait_s` bounds the caller only: a read cut off can take a message off the
-    exchange and lose it, and a node says only once that it started. So it goes on after a caller that has waited long
-    enough, or was stopped, and what it finds is on the ledger for the next one."""
+    The loop, a `status` and every wait share it, and none reads again within HEAR_AGAIN_S of the last read. It is a
+    task of the server's own, and `wait_s` bounds the caller only: it goes on after one that has waited long enough, or
+    was stopped, and what it finds is on the ledger for the next. While messages keep coming it takes the nodes it has
+    heard of every START_HEAR_S."""
     led = _led(app)
     row = led.swarm(sid)
     if row is None or not _starting(app, led, row):
         return
-    reading = next(iter(app.reconciler.running(_HEARING, sid)), None)
-    if reading is None:
-        if time.monotonic() - app.swarm_heard.get(sid, -math.inf) < HEAR_AGAIN_S:
+    hearing = next(iter(app.reconciler.running(_HEARING, sid)), None)
+    if hearing is None:
+        if (not app.reconciler.running(_READING, sid)
+                and time.monotonic() - app.swarm_heard.get(sid, -math.inf) < HEAR_AGAIN_S):
             return
 
-        async def read() -> None:
+        async def hear() -> None:
             with contextlib.suppress(Exception):   # not heard this look, as in the tick: the next one
-                await _hear_started(on_its_facility(app, row), row, _now())
+                while _starting(app, led, led.swarm(sid)):
+                    await _hear_started(on_its_facility(app, row), row, _now(), wait_s=START_HEAR_S)
+                    if not app.reconciler.running(_READING, sid):
+                        return
 
-        reading = app.reconciler.start_or_none(_HEARING, read(), key=sid, context=sched_channel.detached_context())
-    if reading is not None:
-        await asyncio.wait({reading}, timeout=wait_s)
+        hearing = app.reconciler.start_or_none(_HEARING, hear(), key=sid, context=sched_channel.detached_context())
+    if hearing is not None:
+        await asyncio.wait({hearing}, timeout=wait_s)
 
 
 def _box_keep(app: AppCtx, led: Ledger, row: dict[str, Any], now: float,
@@ -1398,7 +1428,8 @@ async def _until_next_tick(app: AppCtx) -> None:
         try:
             led = _led(app)
             starting = [str(row["id"]) for row in led.swarms(states=("open",)) if _starting(app, led, row)]
-            await asyncio.gather(*(hear_starting(app, sid, wait_s=left) for sid in starting))
+            # (one that takes long holds up the others' next look by START_HEAR_S at most)
+            await asyncio.gather(*(hear_starting(app, sid, wait_s=min(START_HEAR_S, left)) for sid in starting))
         except Exception:  # noqa: BLE001 - not heard now: a later look, or the tick
             pass
 
