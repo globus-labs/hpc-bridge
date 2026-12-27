@@ -57,8 +57,8 @@ And one or more ACTIONS — what the hook carries:
   NFS-shared daemon.pid there and leave the manager running — while its own echo says it worked (orphaned_task,
   live 2026-10-13).
 - `interject` — the user's text: the SDK interrupt (what Esc does in Claude Code), then that text as the user's next
-  turn of the same session. An MCP call in flight is cancelled with it: the server got notifications/cancelled and
-  kept the command tracked in the first live esc_mid_call (2026-10-13); its graders stay tolerant if it ever does not.
+  turn of the same session. An MCP call in flight is cancelled with it: the server gets notifications/cancelled and
+  ends the command with its call (esc_mid_call).
 - `"action": "interrupt"` — the interrupt alone: Esc with nothing said after it (the run ends there).
 
 Which operator can do what (`OPERATOR_HOOK_ACTIONS`; run.py reports a cell SKIPPED rather than grade it vacuously):

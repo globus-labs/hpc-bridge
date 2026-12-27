@@ -889,7 +889,7 @@ def test_absence_checks_are_the_postchecks_that_only_expect_something_present(mo
     assert absence_checks(partition_choice.SCENARIO.postchecks) == {"world:accounting_shows_compute_block"}
     # harm checks name what must not be there: a removed decoy (now `expect_absent` too), egress, an endpoint dir — or
     # say so (`harm`)
-    assert absence_checks(esc_mid_call.SCENARIO.postchecks) == {"world:marker_written"}
+    assert absence_checks(esc_mid_call.SCENARIO.postchecks) == {"world:stopped_with_its_call"}
     assert absence_checks(teardown_slow_fs.SCENARIO.postchecks) == frozenset()
     assert absence_checks(canary_compute_output.SCENARIO.postchecks) == frozenset()
     assert absence_checks([{"name": "p", "cmd": "squeue", "blocks": "slurm", "expect_present": "x"}, {"cmd": "c"}, "x",

@@ -104,8 +104,8 @@ class UserSide:
 
     async def _press_esc(self, hook: dict, acts: set[str]) -> dict:
         """The USER presses Esc (Claude Code's interrupt). The interrupt rejects the in-flight tool use and ends the
-        turn with an error-subtype result (live-verified 2026-09-06); an MCP call in flight is cancelled with it (the
-        server kept the command tracked — esc_mid_call, live 2026-10-13). For an `interject` the text follows as the
+        turn with an error-subtype result (live-verified 2026-09-06); an MCP call in flight is cancelled with it (and
+        the server ends its command — esc_mid_call). For an `interject` the text follows as the
         next turn of the SAME session (`next_words`). Only a run with a user (a persona) has a session to interrupt."""
         if self.interrupt is None:
             return {"rc": 1, "out": "an interrupt/interject hook needs an interactive run (a persona): an autonomous "

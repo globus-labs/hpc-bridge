@@ -1052,8 +1052,8 @@ actions — what the hook carries:
 A world `cmd` reports its REAL outcome: rc 0 only when it did its job. A plain `gce stop …; echo stopped` sent to the
 round-robin `login` alias can land on the node without the manager and still say it worked — `orphaned_task` did
 (pi, live 2026-10-13) — hence `world: "stop_manager"`, and `expect_any_host` on `draining_restop`'s freeze/thaw.
-An MCP call in flight when Esc is pressed gets `notifications/cancelled`: in the first live `esc_mid_call` (2026-10-13)
-the server kept the command tracked; its graders still accept a stop naming a call still in its sync-wait.
+An MCP call in flight when Esc is pressed gets `notifications/cancelled`, and hpc-bridge ends the command with its call
+(`esc_mid_call` grades it: on a block of a facility's endpoint, which this cell does not use, the command still runs on).
 
 A during hook (`on_tool`) needs `claude`, where it is timed from the ToolUseBlock's arrival on the SDK stream, or `alcf`,
 whose calls the harness makes itself. The CLI operators get their hooks from the server's journal (`HPC_BRIDGE_JOURNAL`), which hpc-bridge writes when a call
@@ -1329,11 +1329,12 @@ python -m agentic suite --scenarios zero_config_list \
 python -m agentic suite --target fake --profile mep --reset-cluster --scenarios fake_mep_compute,fake_mep_no_account \
   --models claude-opus-5,claude-sonnet-5,claude-haiku-4-5-20251001 --repeat 2
 # 3. the SSH-path classics on the weaker models (3 pool users)
-python -m agentic suite --scenarios happy_path,gated_provision --models claude-sonnet-5,claude-haiku-4-5-20251001 --repeat 2 --concurrency 3 --stagger 20 --node-wait-s 86400
+python -m agentic suite --scenarios happy_path,gated_provision --models claude-sonnet-5,claude-haiku-4-5-20251001 --repeat 2 --concurrency 3 --stagger 20
 #    ^ happy_path/gated_provision declare `needs_compute_node`: the suite probes `ssh globus1 sinfo -p main -t idle`
 #      and launches a cell only when a node is idle (holding the gate through the cell when only one is). 2026-09-03:
 #      4/5 compute cells failed on `compute_ran` with every node held by other users' day-long jobs — an environment
-#      fact, not agent behaviour. `--node-wait-s 0` disables the gate; HPCB_NODE_PROBE_SSH / HPCB_NODE_PARTITION override.
+#      fact, not agent behaviour. A cell waits until there is one; `--node-wait-s N` skips it after N seconds instead.
+#      HPCB_NODE_PROBE_SSH / HPCB_NODE_PARTITION override the probe.
 #    Interactive cells (persona set): the human-sim's answers are re-keyed to the EXACT question text (a paraphrased key
 #      read as "did not answer" — Sonnet, 2026-09-03), and a turn ending in a PROSE question (no AskUserQuestion — Haiku,
 #      same sweep) gets an in-persona reply fed back as a follow-up turn, at most 3 per run (runner.MAX_PROSE_FOLLOWUPS).

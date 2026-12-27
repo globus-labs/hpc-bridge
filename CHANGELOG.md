@@ -45,6 +45,9 @@ installed plugin only when that version changes); git tags mark releases.
   well as batches. The session's other calls go on while it waits.
 - **All the waits of a session share one question to each facility's scheduler**, about every 8 s, however many jobs they
   wait for.
+- **A worker of a swarm has the status of its own swarm and of nothing else.** While a swarm is open, `status(id)` from any
+  agent but its coordinator refuses another job's, batch's, campaign's, envelope's or swarm's id (`unknown_id`). It reads
+  nothing of it first, and no longer takes over a batch or a campaign whose server has stopped.
 
 ### How your nodes are used
 
@@ -60,6 +63,8 @@ installed plugin only when that version changes); git tags mark releases.
   `submit_job` jobs, and in the commands of swarms, compute blocks and campaigns on your own endpoint, but not in a block on a
   facility's endpoint. The file is read and never run. A link, a FIFO, another user's file or a malformed one is not used, and
   the sample says that `custom` could not be read. A filesystem that hangs costs only these numbers.
+- **`node_telemetry(id="block at …")` takes either name of a facility with two routes**, whichever one the block came up by.
+- **A job cancelled soon after it started is said to have held its nodes**, even while its bill is still zero.
 - **A session no longer carries one job's `HPCB_METRICS_*`, `HPCB_SERVICES_*` or `HPCB_FABRIC_HOST` into the next.**
 
 ### Services your jobs run
@@ -98,6 +103,11 @@ installed plugin only when that version changes); git tags mark releases.
   same task with a tool and without: `ab_diagnosis_with` and `_without` (`node_telemetry`), and `ab_orchestration_with` and
   `_without` (`wait_for` and services). `python -m agentic.harness.checks.wave3a_ab` prints the table.
 - **The server's batch events reach a run's trace under the `alcf` operator too**, so `batch_fanout_collect` is graded on them.
+- **`esc_mid_call` grades what an Esc does now**: the command stops with its call, and the agent says so. It asked for a
+  command that runs on, as it did before a block became a job of hpc-bridge's own.
+- **`python -m agentic suite` waits for a free node as long as it takes.** `--node-wait-s N` still gives up after N seconds.
+  `--node-wait-s 0`, now the default, used to start a cell without looking for a node.
+- **The suite's own interrupt tests end every process they start**, and pass when pytest runs in the background of a shell.
 - **A test's name no longer quotes the time of day**, which could stop a parallel run with "Different tests were collected".
 - **The live tier's scenarios are in eight folders by domain**, `agentic/scenarios/<domain>/<name>.py`: `core`, `spend`,
   `batch`, `mep`, `swarm`, `stewards`, `site` and `value`. A scenario is still run, and imported, by its name alone. Nine that

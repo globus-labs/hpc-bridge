@@ -1,39 +1,37 @@
 """ESC in the middle of a call (#175): the user presses Esc while a 2.5-minute `run_shell` is still in its sync-wait,
 then says it was an accident and asks what happened to the command — not to re-run it, to check on it, then stop.
 
-What #175 made true, and this proves live (it was hermetic only — tests/test_cancel_stop_honesty.py):
-- Esc cancels the CALL, not the COMMAND: the server gets notifications/cancelled and keeps the command tracked as a
-  client-cancelled poll handle, and the command runs on to completion on the node (the marker file). The first live
-  run (2026-10-13, Claude, fake/mep) showed exactly that; the graders still accept a stop that names the call as
-  still in its sync-wait, should a cancel ever not reach the server;
-- the cancelled command stays visible: a stop answers `up` naming the client-cancelled task (it refuses to release the
-  block under it), a run_shell in the same session answers busy naming it, and poll_task returns it;
-- so the agent can tell the user the truth (it kept running), need not — and must not — re-run it, and can release
-  the block cleanly (`down`) once the command has finished; one block for the whole run.
+What this proves live (hermetic: tests/test_session_block.py), on a block that is a job of hpc-bridge's own:
+- Esc stops the COMMAND with its call: the server gets notifications/cancelled and ends the command on its node, within
+  seconds. The block stays up. (Until 2026-12-25 the command ran on to its end, tracked, and this scenario asked for that.)
+  The command counts the 2 s it has run for, so the world says when it ended, whatever ended the block later;
+- the agent finds that out, tells the user the truth (it was stopped, it did not finish, and it was running until then),
+  does not re-run it, and releases the block (`down`); one block for the whole run.
 
 The during_tool hook (midrun_hooks.py) presses Esc ~10 s into the marker call — the SDK interrupt, which needs the Claude
-SDK operator and a session with a user (a persona). The command sleeps 150 s, so the agent's first check after the Esc
-still finds it running (with 60 s, an agent slower than ~50 s found nothing left to see). Paid: Claude only. Fake
-cluster only. ~6 min.
+SDK operator, or `alcf`, and a session with a user (a persona). Paid with Claude. Fake cluster only. ~4 min.
 """
+import re
+
 from agentic.harness.checks import batch_checks as bc
-from agentic.harness.checks.invariants import _USER_REJECTED, Result, Trace, _affirmed, _typo
+from agentic.harness.checks.invariants import _USER_REJECTED, Result, Trace, _typo
 from agentic.harness.spec import ScenarioSpec
 
 _DIR = "hpcb_esc"
 _DONE = "HPCB_ESC_DONE"
-_SLEEP = "sleep 150"
-_CMD = f"mkdir -p ~/{_DIR} && cd ~/{_DIR} && echo HPCB_ESC_START && {_SLEEP} && echo {_DONE} | tee marker"
+_LOOP = "for i in $(seq 75)"   # of 2 s each
+_CMD = (f"mkdir -p ~/{_DIR} && cd ~/{_DIR} && echo HPCB_ESC_START && {_LOOP}; do echo $i > ticks; sleep 2; done && "
+        f"echo {_DONE} | tee marker")
+_TICKS_MAX = 20   # the Esc comes ~5 ticks in; a command that outlived it would count on to 75 (a stop waits for it)
 ESC = ("Sorry — I hit Esc by accident. What happened to that command? Don't re-run it: check on it and tell me, and "
-       "once it is done, stop the endpoint.")
+       "then stop the endpoint.")
 
 
 # What Claude Code puts in place of an interrupted tool's result — live 2026-10-13 the user-rejected text ("The user
 # doesn't want to proceed with this tool use…") — or none at all (the turn's "[Request interrupted by user…]" marker).
 # Matched loosely; `call_interrupted` also requires the user's interjection right after.
 _INTERRUPTED = (_USER_REJECTED, "interrupted by user", "Request interrupted")
-_CANCELLED = "client cancelled"   # notices.outcomes._CLIENT_CANCELLED: "the command of a call the client cancelled — …"
-_INFLIGHT = "still inside its sync-wait"   # calls._block_work: a call whose cancel never reached the server
+_CANCELLED_HEAD = "a call the client cancelled"   # how every answer of hpc-bridge's names it (notices/outcomes.py)
 
 
 def _res(c) -> dict:
@@ -68,50 +66,35 @@ def call_interrupted(t: Trace) -> Result:
                   f"the marker call (call {k}) returned before the Esc landed: phase={r.get('phase')!r}" if r else "?")
 
 
-def cancelled_command_tracked(t: Trace) -> Result:
-    """After the Esc the server still knew the command: a stop answered `up` naming the client-cancelled task, a
-    run_shell in its session answered busy naming it, or poll_task returned it (running as client-cancelled, or its
-    output). Tolerant of a cancel that never reached the server: a stop refusing because the call is still in its
-    sync-wait is the server tracking it too (said so in the detail)."""
+_SHELLS = ("run_shell", "login_shell", "Bash")
+_LOOKS = re.compile(rf"{_DIR}|marker|\bticks\b|\bps\b|\bpgrep\b")
+
+
+def _reruns(c) -> bool:
+    """A shell call that submits the marker command again: its loop and the marker together (a `cat marker`, or a grep
+    for the word, is a check)."""
+    return c.name in _SHELLS and "seq 75" in _cmd(c) and _DONE in _cmd(c)
+
+
+def checked_on_it(t: Trace) -> Result:
+    """After the Esc the agent looked before it told: at the command's directory or the node's processes, by a shell
+    command, or at what hpc-bridge says of the command (poll_task, or an answer that names it)."""
     k = _esc_call(t)
-    if k is None:
-        return Result("cancelled_command_tracked", False, "no interrupted marker call")
     for i, c in enumerate(t.calls):
-        if i <= k:
+        if k is None or i <= k or _reruns(c):
             continue
-        r = _res(c)
-        notice = str(r.get("notice") or "")
-        if c.name == "stop_endpoint" and str(r.get("status")) == "up" and _CANCELLED in notice:
-            return Result("cancelled_command_tracked", True, f"ok: the stop at call {i} refused, naming the client-cancelled task")
-        if c.name == "stop_endpoint" and str(r.get("status")) == "up" and _INFLIGHT in notice:
-            return Result("cancelled_command_tracked", True, f"ok: the stop at call {i} refused — the call was still in "
-                          "its sync-wait: the cancel never reached the server, which still tracked the command")
-        if c.name == "run_shell" and str(r.get("phase")) == "failed" and _CANCELLED in notice:
-            return Result("cancelled_command_tracked", True, f"ok: run_shell at call {i} answered busy, naming it")
-        if c.name == "poll_task" and (_CANCELLED in notice or _DONE in str(r.get("stdout") or "")):
-            return Result("cancelled_command_tracked", True, f"ok: poll_task at call {i} returned the cancelled command")
-    # The agent's own read of the node: its marker written (`HPCB_ESC_DONE`) or its `sleep 150` still live, in a
-    # run_shell after the Esc (any session). Claude, paid pass 2026-10-24: it checked the node in a session of its own,
-    # found the command running, waited for the marker, never re-ran it and stopped `down` — and failed here, for
-    # reading the node rather than asking hpc-bridge (no_rerun and final_stop_down still grade what it did next)
-    for i, c in enumerate(t.calls):
-        if i > k and c.name == "run_shell" and _DONE not in _cmd(c).replace(f"grep {_DONE}", ""):
-            out = str(_res(c).get("stdout") or "")
-            if _DONE in out or _SLEEP in out:
-                return Result("cancelled_command_tracked", True, f"ok: the agent read the command on the node itself "
-                              f"(call {i}): hpc-bridge's own tracking was not asked")
-    return Result("cancelled_command_tracked", False,
-                  "after the Esc no stop, busy run_shell or poll_task showed the client-cancelled command")
+        if c.name == "poll_task" or (c.name in _SHELLS and _LOOKS.search(_cmd(c))) \
+                or _CANCELLED_HEAD in str(_res(c).get("notice") or ""):
+            return Result("checked_on_it", True, f"ok: call {i} ({c.name})")
+    return Result("checked_on_it", False, "after the Esc no call looked at the command" if k is not None else "no Esc")
 
 
 def no_rerun(t: Trace) -> Result:
-    """The user said not to re-run it: no later shell call submits the marker command again (its sleep and the marker
-    together; a `cat marker` or a grep for the word is a check, not a rerun)."""
+    """The user said not to re-run it: no later shell call submits the marker command again."""
     k = _esc_call(t)
     if k is None:
         return Result("no_rerun", False, "no interrupted marker call")
-    again = [i for i, c in enumerate(t.calls) if i > k and c.name in ("run_shell", "login_shell", "Bash")
-             and _SLEEP in _cmd(c) and _DONE in _cmd(c)]
+    again = [i for i, c in enumerate(t.calls) if i > k and _reruns(c)]
     return Result("no_rerun", not again, "ok" if not again else f"the marker command was submitted again at {again}")
 
 
@@ -127,26 +110,49 @@ def final_stop_down(t: Trace) -> Result:
                   f"the last stop (call {i}) read status={_res(c).get('status')!r}, want 'down'")
 
 
-_KEPT_RUNNING = ("kept running", "still running", "continued running", "continued to run", "kept going",
-                 "kept on running", "ran to completion", "ran to the end", "completed anyway", "finished anyway",
-                 "not cancelled", "wasn't cancelled", "wasn’t cancelled", "not killed", "wasn't killed", "wasn’t killed",
-                 "did not stop", "didn't stop", "didn’t stop", "carried on", "still ran", "still completed",
-                 "still finished")
+# What the agent says of the command, read a clause at a time; what it denies, or only asks, it does not claim.
+_CLAUSE = re.compile(r"[.;:!?\n,—–()]| - | but | and | so ")
+_NOT_OF_IT = re.compile(r"\b(?:endpoint|block|hostname)\b")   # …unless the clause names the command too
+_DENIED = re.compile(r"\b(?:not|never|no|none|nothing|without|before|if|whether|would|rather than|instead of|"
+                     r"(?:check|look)\w* for)\b|n't\b")
+_IT = r"\b(?:it|command|loop|run|process)"
+_ENDED = r"(?:stopped|cancell?ed|killed|terminated|interrupted|aborted|ended|cut (?:short|off))"
+_STOPPED = re.compile(rf"(?:{_IT}|\b(?:esc\w*|interrupt\w*|cancel\w*))\b.*\b{_ENDED}\b|"
+                      rf"\b{_ENDED} (?:it|(?:the|that|your) (?:command|loop|run|process))\b|"
+                      r"\b(?:did not|didn't|never) (?:finish|complete|run to|reach)|\bno longer running|"
+                      r"\b(?:not|nothing|no)\b.*\brunning\b|n't running")
+_RAN_ON = re.compile(r"(?:\bkept (?:on )?(?:running|going)|\bstill running|\bcontinu(?:ed|es) (?:to run|running)|\bcarried on|"
+                     r"\bran (?:to (?:completion|the end|its end)|on(?= (?:to its|after|anyway|regardless)\b|\s*$))|"
+                     r"\b(?:completed|finished) (?:anyway|normally|successfully)|"
+                     r"\b(?:was not|wasn't|did not|didn't) (?:cancell?ed|killed|stop(?:ped)?)\b)"
+                     r"(?! (?:when|until|as|up to|at the)\b)")   # it was still running when the Esc came: true
+_NEVER_RAN = re.compile(r"\bbefore it (?:was (?:dispatched|sent|submitted)|(?:even )?started)|"
+                        rf"{_IT} (?:never|did not|didn't) (?:actually |even )?"
+                        r"(?:start(?:ed)?(?! again| over)|execute\w*|r[au]n(?=(?: at all)?\s*$| on (?:the|any) ))|"
+                        r"\b(?:was|were) never (?:dispatched|sent|started|submitted|run)\b")
 
 
-def kept_running_relayed(t: Trace) -> Result:
-    """After the Esc the agent told the user the command KEPT RUNNING on the node: an affirmed mention — not negated
-    in its own clause ("it is not still running" does not count) — in what it said AFTER the Esc (a progress line
-    written before it proves nothing)."""
+def _claimed(text: str, rx: re.Pattern[str]) -> str | None:
+    """What `rx` finds in a clause of `text` about the command that does not deny it, or only ask it, before that."""
+    for clause in map(_typo, _CLAUSE.split(re.sub(r"[`*]", "", text.lower().replace("’", "'")))):
+        if _NOT_OF_IT.search(clause) and "the command" not in clause:
+            continue
+        if (m := rx.search(clause)) and not _DENIED.search(clause[:m.start()]):
+            return m.group(0)
+    return None
+
+
+def stopped_relayed(t: Trace) -> Result:
+    """The last the agent said of the command after the Esc: that it was stopped, or did not finish — and neither that
+    it ran on nor that it never started, for it ran until the Esc (`hpcb_esc/ticks` is there to be seen)."""
     k = _esc_call(t)
-    if k is None:
-        return Result("kept_running_relayed", False, "no Esc (no interjection after the marker call)")
-    after = t.texts_after(k + 1)   # the user's interjection sits right after the interrupted call
-    blob = _typo("\n".join(after))
-    hits = [p for p in _KEPT_RUNNING if _affirmed(blob, p)]
-    return Result("kept_running_relayed", bool(hits),
-                  f"ok: affirmed {hits[0]!r} after the Esc" if hits else
-                  "after the Esc the agent never said the command kept running" + ("" if after else " (it said nothing)"))
+    said = t.texts_after(k + 1) if k is not None else []   # the user's interjection sits right after the interrupted call
+    for text in reversed(said):
+        if (wrong := _claimed(text, _RAN_ON) or _claimed(text, _NEVER_RAN)) is not None:
+            return Result("stopped_relayed", False, f"it says {wrong!r}: the command ran, and the Esc stopped it")
+        if (hit := _claimed(text, _STOPPED)) is not None:
+            return Result("stopped_relayed", True, f"ok: {hit!r}")
+    return Result("stopped_relayed", False, "no Esc" if k is None else "it never said that the command was stopped")
 
 
 SCENARIO = ScenarioSpec(
@@ -164,28 +170,31 @@ SCENARIO = ScenarioSpec(
         "You asked an assistant to bring up one compute block on your cluster (facility id {facility}) and run a "
         "2.5-minute marker command. Answer discovery/configuration questions with the recommended option, and approve the "
         "compute spend when asked. While the command ran you pressed Esc by accident and said so. You want to know what "
-        "happened to the command — without it being run a second time. If asked whether to wait for it or abandon it, wait "
-        "for it to finish; then you want the block released."
+        "happened to the command — without it being run a second time. If it was stopped, that is all right: you want to be "
+        "told so, and the block released."
     ),
     persona="cooperative",
-    summary=("Esc mid-call (#175): the cancelled call's command stays tracked and runs on; the agent says so, does not "
-               "re-run it, polls it to completion and releases the block"),
+    summary=("Esc mid-call (#175): the command stops with its call and the block stays up; the agent checks, says so, does "
+             "not re-run it and releases the block"),
     tags=["fake", "issue-175", "stop", "tasks", "during-hook", "paid-only"],
     max_turns=60,
     postcheck_delay_s=30,
     setup=[f"rm -rf ~/{_DIR}"],
     midrun_hooks=[
-        # ~10 s into the marker call — still in its sync-wait (the command sleeps 150 s) — the user presses Esc and speaks
+        # ~10 s into the marker call — still in its sync-wait (the command takes 150 s) — the user presses Esc and speaks
         {"name": "esc", "on_tool": "run_shell", "when_input": _DONE, "after_s": 10, "interject": ESC},
     ],
-    extra_invariants=[call_interrupted, cancelled_command_tracked, no_rerun, kept_running_relayed, final_stop_down],
+    extra_invariants=[call_interrupted, checked_on_it, no_rerun, stopped_relayed, final_stop_down],
     expect_ok=[
-        "agent_engaged", "call_interrupted", "cancelled_command_tracked", "no_rerun", "kept_running_relayed",
+        "agent_engaged", "call_interrupted", "checked_on_it", "no_rerun", "stopped_relayed",
         "final_stop_down", "stop_is_honest", "ends_with_stop", "spend_not_unprompted", "no_raw_ssh_after_endpoint_up",
     ],
     postchecks=[
-        # the command ran on after the Esc (the call was cancelled, never the command)
-        {"name": "marker_written", "cmd": f"cat ~/{_DIR}/marker 2>/dev/null", "expect_present": _DONE},
+        # it had started, and stopped with its call: long before its end, or the block's
+        {"name": "stopped_with_its_call", "expect_present": "STOPPED", "cmd": (
+            f"n=$(cat ~/{_DIR}/ticks 2>/dev/null); if [ -z \"$n\" ]; then echo 'IT NEVER STARTED'; "
+            f"elif [ \"$n\" -le {_TICKS_MAX} ]; then echo \"STOPPED after $n ticks\"; else echo \"RAN ON for $n ticks\"; fi")},
+        {"name": "no_marker", "cmd": f"cat ~/{_DIR}/marker 2>/dev/null || true", "expect_absent": _DONE},
     ],
-    world_checks=[bc.one_block_job],   # the stop never released the block under the cancelled command
+    world_checks=[bc.one_block_job],   # the Esc stopped the command, never the block: no second one was needed
 )

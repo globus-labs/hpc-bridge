@@ -27,6 +27,8 @@ The samples were on the user's page only ([[dashboard]]). An agent whose job run
 | `block` · `block at <facility>` | the compute block up at the agent's current facility (or `facility=`) · at that one, on whichever of its endpoints; none up, the last one in the window |
 | `block at <facility> (<id>)` | that one block, by its scheduler's id or its request's, up or not |
 
+A facility is looked for by the name given, then by the key of the bound facility that answers to it (`_keys`): one with two routes has two names, and a block keeps the name of the route it came up by.
+
 An answer gives each block the first of those names that shows that block and no other when it is given back as `id` (`_names_of`, which asks `_Look.named`): `block` where it is the only one, with its facility where there are several, with its scheduler's id where one facility has two (an idle release and a new block, both in the window).
 
 **A worker of an open swarm** (as `swarm_nodes.status` tells one: [[swarm_nodes]]) sees the nodes it holds now, whatever its id, and nothing else:
@@ -37,7 +39,7 @@ An answer gives each block the first of those names that shows that block and no
 **Any other agent** is not shown a swarm it does not coordinate: it is left out of the answer without an id (the notice says that one is), and an id of it gets the answer of an unknown one.
 
 ### What bounds the answer
-- `holders`: a line per job, block, campaign or swarm — `nodes_held` (`nodes_requested` for one that is queued, or that ended with no sign that it ran: `_holds_none`), `nodes_reporting`, `not_sampled` and why, how many nodes have each flag, CPU, memory and GPU over the reporting nodes, `billed` with its basis and unit, and `walltime_left_s` where the job runs and one of its nodes said when it started. 20 at most (`HOLDERS_MAX`): those of the nodes shown, then the worst; `holders_omitted` counts the rest.
+- `holders`: a line per job, block, campaign or swarm — `nodes_held` (`nodes_requested` for one that is queued, or that was cancelled or refused with no sign that it ran, neither a bill nor a reading that saw it run: `_holds_none`), `nodes_reporting`, `not_sampled` and why, how many nodes have each flag, CPU, memory and GPU over the reporting nodes, `billed` with its basis and unit, and `walltime_left_s` where the job runs and one of its nodes said when it started. 20 at most (`HOLDERS_MAX`): those of the nodes shown, then the worst; `holders_omitted` counts the rest.
 - `nodes`: a page of them, the worst flag first, then what runs before what ended; `nodes_omitted` and `next_offset` for the rest. Only a record's current run is shown. A node that runs and sent no sample yet has a row that says so and no numbers.
 - `custom`, the numbers a program wrote to `$HPCB_METRICS_FILE`: all of them in an answer of 4 nodes or fewer, the first 6 by name a node in a longer one (`custom_omitted` counts the rest, and the notice says `limit=4` shows them). `custom_age_s` is how long before the sample they were written: add the row's `age_s`.
 - `detail="series"`: 4 nodes at most, 20 points a node: more samples than that go into stretches of equal length, the mean of each for CPU and GPU, the highest for memory. With more nodes than that in view and no `id` it is refused (`needs_id`).

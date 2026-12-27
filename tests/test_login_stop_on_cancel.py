@@ -826,7 +826,8 @@ async def test_a_stop_with_no_verdict_within_its_bound_is_said_unknown(monkeypat
 
 
 async def test_a_cancelled_compute_call_is_not_stopped():
-    # a billed block's command still runs on (#175, esc_mid_call): only the login shape's stops with its call
+    # on a facility endpoint's block the command still runs on (#175): the login shape's stops with its call, and so does
+    # one on a block that is a job of hpc-bridge's own (tests/test_session_block.py, esc_mid_call)
     app, runner = _blocking_app()
     rt = _shape_runtime(app, "compute")
     rt.spend_confirmed = True

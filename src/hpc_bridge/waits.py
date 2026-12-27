@@ -523,6 +523,14 @@ def _own(app: AppCtx, agent: Agent) -> _Own | None:
     return _Own(agent, frozenset(held)) if held else None
 
 
+def outside(app: AppCtx, agent: Agent, ident: str) -> bool:
+    """Whether `ident` is none of what a swarm's worker may ask about, so that its status is refused before anything of
+    it is read or taken over (`core._status`). Never so for any other agent."""
+    own = _own(app, agent)
+    led = ledger_session.ledger_if_any(app)
+    return own is not None and (led is None or not own.has(app, led, ident))
+
+
 _ID_SHOWN = 80
 
 
