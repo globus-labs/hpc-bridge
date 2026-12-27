@@ -262,7 +262,8 @@ async def test_with_telemetry_its_samples_go_into_the_same_mailbox_between_its_e
     """The telemetry role (vault `Planned/Node telemetry.md`): with counterpart.json's `telemetry_s` (its floor lowered
     in the copy), the shipped steward pushes a `sample` once a period into the record's mailbox — each taking the next
     seq, between its heartbeats, none after its exit — and each passes hpc-bridge's own check (telemetry.clean_sample).
-    On Linux its node's numbers are read; elsewhere they are said unknown. Its other events are as without it."""
+    On Linux its node's numbers are read; elsewhere they are said unknown. Its other events are as without it. Its
+    job's own numbers go with each: the file job.sh names (`HPCB_METRICS_FILE`), not one its environment names."""
     from hpc_bridge import telemetry
     from hpc_bridge.exchange import AcademyExchange
 
@@ -270,10 +271,13 @@ async def test_with_telemetry_its_samples_go_into_the_same_mailbox_between_its_e
     url = await ex.start()
     maker, reader = AcademyExchange(url, None), AcademyExchange(url, None)
     home, job = _home(tmp_path, url, {"TELEMETRY_MIN_S = 30.0": "TELEMETRY_MIN_S = 0.2"}, cfg={"telemetry_s": 0.4})
+    (job / "metrics").mkdir()
+    (job / "metrics" / f"{os.uname().nodename}.json").write_text('{"loss": -0.25, "step": 1200, "bad name": 1}')
+    (tmp_path / "another-job.json").write_text('{"loss": 99}')
     proc = None
     try:
         box = await maker.new_mailbox()
-        proc = _start(tmp_path, home, job, box, SLURM_JOB)
+        proc = _start(tmp_path, home, job, box, SLURM_JOB | {"HPCB_METRICS_FILE": str(tmp_path / "another-job.json")})
         await _up(tmp_path, proc, job)
         got: list[dict] = []
         await _gather(ex, reader, box, got, lambda g: sum(e["kind"] == "sample" for e in g) >= 3,
@@ -294,8 +298,11 @@ async def test_with_telemetry_its_samples_go_into_the_same_mailbox_between_its_e
             assert "node" not in first["unknown"] and first["ncpu"] and first["mem_total_mb"], first
         else:
             assert "node" in first["unknown"], first
+        for k in kept:
+            assert k["custom"] == {"loss": -0.25, "step": 1200.0} and "custom" in k["unknown"], k   # (the bad name)
+            assert 0 <= k["custom_age_s"] < 3600, k
         log = _log(tmp_path)
-        assert "a sample:" not in log and "Traceback" not in log, log[-3000:]
+        assert "a sample:" not in log and "Traceback" not in log and "bad name" not in log, log[-3000:]
     finally:
         await _close(proc, (maker, reader), ex)
 
