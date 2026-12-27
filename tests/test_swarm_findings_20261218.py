@@ -31,6 +31,7 @@ import time
 
 import pytest
 
+from hpc_bridge.models import SwarmTerms
 from tests.swarm_world import pbs_world
 from tests.test_swarm_phase2 import COORD, W1, W2, _fake_globus, _ledger, _user_confirms
 from tests.test_swarm_phase3 import _as, _ask, _assign, _clocked, _on, _open, _running
@@ -45,7 +46,10 @@ def _flat(text: str | None) -> str:
 
 
 def _hhmm(t: float) -> str:
-    return time.strftime("%H:%M", time.localtime(t))
+    """A clock time as every notice gives it: with its zone, and its date when that is not today's."""
+    from hpc_bridge.notices.phrases import _wall_clock
+
+    return _wall_clock(t)
 
 
 # ================================================================================================================
@@ -148,6 +152,31 @@ async def test_the_status_names_both_spend_figures_each_with_its_source(tmp_path
         assert (worker.clock_node_hours, worker.accounting_node_hours) == (None, None), worker   # the coordinator's
     finally:
         _reset_all(w)
+
+
+def test_a_swarms_clock_times_name_their_zone_and_the_date_of_another_day(monkeypatch):
+    """A bare "14:05" was read against the facility's own clock, which is often in another zone, and one from yesterday
+    as today's: a swarm's times are worded as every other notice's."""
+    from hpc_bridge import swarm_nodes as sn
+
+    monkeypatch.setenv("TZ", "UTC")
+    time.tzset()
+    try:
+        now = 1797868800.0                                                     # 2026-12-21 16:00 UTC
+        monkeypatch.setattr(time, "time", lambda: now)
+        real = time.localtime
+        monkeypatch.setattr(time, "localtime", lambda t=None: real(now if t is None else t))
+        env = {"unit": "node-hours"}
+        for at, said in ((now - 300, "15:55 UTC"), (now - 86400, "Dec 20 16:00 UTC")):
+            words = sn._bill_words(sn.Bill(0.5, 0.5, 0.1, at), {"charged": 0.1}, env)
+            assert f"accounting, read {said}, says 0.1 so far" in words, words
+        monkeypatch.setattr(sn, "_now", lambda: now)
+        terms = SwarmTerms.model_construct(walltime="02:00:00")
+        words = sn._queued_words({"state": "open"}, {"state": "queued"}, terms, now + 3600)
+        assert "its deadline is 17:00 UTC (it counts" in words, words
+    finally:
+        monkeypatch.undo()
+        time.tzset()
 
 
 def test_the_bill_s_words_never_give_two_unexplained_numbers():

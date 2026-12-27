@@ -21,7 +21,6 @@ import posixpath
 import re
 import secrets
 import shlex
-import time
 from typing import Any, Literal, NamedTuple
 
 from . import governance, ledger_session, live_work, meter, node_install, sched_channel, sched_jobs, scheduler_ops
@@ -40,6 +39,7 @@ from .models import (
     SwarmTerms,
     SwarmWorker,
 )
+from .notices.phrases import _wall_clock
 from .swarm_sched import (
     CALL_TIMEOUT_S,
     START_UP_WORDS,
@@ -806,10 +806,6 @@ def _bill(row: dict[str, Any], job: dict[str, Any] | None, nodes: int, now: floa
     return Bill(nh(b.amount), nh(b.clock), reading, read_at, b.basis, b.amount)
 
 
-def _clock_time(t: float) -> str:
-    return time.strftime("%H:%M", time.localtime(t))
-
-
 def _bill_words(bill: Bill, job: dict[str, Any] | None, env: dict[str, Any] | None) -> str:
     """The bill as the notice says it: one figure and its source, or both with theirs — never two unexplained
     numbers. The billed figure (the larger, while the job runs) is the one its envelope's `spent` counts, in its own
@@ -820,7 +816,7 @@ def _bill_words(bill: Bill, job: dict[str, Any] | None, env: dict[str, Any] | No
     units = bill.units if bill.units is not None else float((job or {}).get("charged") or 0.0)
     spent = "its envelope's `spent`" + ("" if unit == sched_channel.NODE_HOURS
                                         else f": {sched_channel.fig(units)} {unit}")
-    at = _clock_time(bill.read_at) if bill.read_at is not None else None
+    at = _wall_clock(bill.read_at) if bill.read_at is not None else None
     when = f", read {at}," if at else ""
     if bill.clock is None:
         if bill.reading is None:
@@ -854,7 +850,7 @@ def _queued_words(row: dict[str, Any], job: dict[str, Any] | None, t: SwarmTerms
     if left <= 0:
         return (" Its deadline has passed with its job still queued: hpc-bridge ends the swarm and its job on its next "
                 "look.")
-    return (f" Its job is still queued and its deadline is {_clock_time(deadline)} (it counts from the user's sign-in, "
+    return (f" Its job is still queued and its deadline is {_wall_clock(deadline)} (it counts from the user's sign-in, "
             f"queue wait included): if it starts now it gets {span(left)} of its {t.walltime} walltime, less its "
             "counterparts' start-up.")
 

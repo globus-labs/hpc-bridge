@@ -92,11 +92,6 @@ class CanaryResult:
     # When the worker's answer actually arrived (time.monotonic) — it can predate this call when the answer came in
     # while nobody was waiting; warmth is dated from it, not from when it was read.
     answered_at: float | None = None
-    # When this same block (the same scheduler job) first answered a check, when that is earlier than `answered_at`
-    # (time.monotonic): an answer set aside as too old to prove a worker is live now still proves the block was up
-    # then — unless the job was requeued since, which warmth judges by `answered_at` (the modelling review of 2026-12,
-    # M2 C3). Only the check sent in the same call as the set-aside carries it. None: no earlier answer of this job.
-    up_since: float | None = None
     # Globus Auth refused to refresh the stored login (login.login_expired): nothing can be sent until the user logs
     # in again — not a queue wait, not the config.
     login_expired: bool = False
@@ -848,6 +843,8 @@ class GlobusRunner:
         self._generation = 0
         self._retired: list[tuple[Any, float]] = []   # (Executor, when it was let go: monotonic)
         self._canary_sent_wall: float | None = None   # the current check's send, on this machine's wall clock
+        # the look `stale_answer` took of the check still out, and when, for the `canary` right after it (`_first_look`)
+        self._looked_first: tuple[Any, Look | None, float] | None = None
         self._carried: dict[Any, str] = {}
         self._ex_lock = threading.Lock()
 
@@ -1189,10 +1186,10 @@ class GlobusRunner:
         now = time.monotonic()
         answered = self._canary_done_at or now
         if self._looked_answer(check):
-            got = self._rest_answer(check, answered)
-            if got.ok and self._stale_at(answered, now):   # made long ago: no proof the block is up now
-                return CanaryResult(ok=False, error=STREAM_UNKNOWN, task_id=got.task_id)
-            return got
+            if id(check) in self._rest_ok and self._stale_at(answered, now):
+                # made long ago: no proof the block is up now. Left unread, for the next call's `stale_answer`
+                return CanaryResult(ok=False, error=STREAM_UNKNOWN, task_id=getattr(check, "task_id", None))
+            return self._rest_answer(check, answered)
         self._canary_fut = None
         if check.cancelled():
             return CanaryResult(ok=False, error="canary task was cancelled")
@@ -1276,6 +1273,56 @@ class GlobusRunner:
     def _stale_at(answered: float, now: float) -> bool:
         return now - answered > _CANARY_FRESH_S
 
+    async def _first_look(self, fut: Any) -> tuple[Look | None, float]:
+        """What the service has for `fut`, a check an earlier call left out whose answer the result stream never brought
+        (`look_up`; None: not looked up, or not readable), and the moment this call judges its answer's age by. However
+        long the check has been out: one past `_CANARY_MAX_WAIT_S` was sent again unread, and the answer the service
+        held for it was lost."""
+        seen = None
+        if self._unanswered(fut):
+            if stream_broke(fut):
+                self.renew("the result stream failed on this machine's side", fut)
+            seen = await self.look_up(fut, force=True)
+            self._took_look(fut, seen, time.monotonic())
+        return seen, time.monotonic()
+
+    async def stale_answer(self, *, any_age: bool = False) -> CanaryResult | None:
+        """The answer a worker gave a check of an earlier call, when it is too old to say that the block is up now
+        (`_stale`; `any_age`: whatever its age, for a caller about to close this runner). It still says that a block
+        came up, and when: a billed shape's caller reads it here, once, before it asks for a new check
+        (warmth._settle_unread), because `canary` sends the new one in its place. None: no check out, not answered yet,
+        a failure, or an answer still fresh, all of which are `canary`'s to read, by the look taken here (`_first_look`)
+        and at the same moment: an answer is never fresh to the one and stale to the other. Never sends anything."""
+        fut, self._looked_first = self._canary_fut, None
+        if fut is None:
+            return None
+        looked, now = await self._first_look(fut)
+        if not (self._answered_ok(fut) and (any_age or self._stale(now))):
+            self._looked_first = (fut, looked, now)
+            return None
+        answered = self._canary_done_at or now
+        if self._looked_answer(fut):
+            return self._rest_answer(fut, answered)
+        self._canary_fut = None
+        return _canary_result(fut.result(), answered)
+
+    @property
+    def check_sent_at(self) -> float | None:
+        """When the last check was sent (time.monotonic)."""
+        return self._canary_sent_mono
+
+    @property
+    def slept_since_check(self) -> float:
+        """How long this machine has slept since the last check was sent: what its wall clock ran on past its monotonic
+        one. An answer read from the service is dated that much too early for a time noted before the sleep."""
+        if self._canary_sent_wall is None or self._canary_sent_mono is None:
+            return 0.0
+        return max(0.0, (time.time() - self._canary_sent_wall) - (time.monotonic() - self._canary_sent_mono))
+
+    def _answered_ok(self, fut: Any) -> bool:
+        """A worker answered the check `fut`, not read yet: the stream brought its answer, or a look found it."""
+        return id(fut) in self._rest_ok or (id(fut) not in self._rest_failed and _answered(fut))
+
     async def canary(self, timeout: float = 8.0) -> CanaryResult:
         """Confirm a WORKER answers a trivial task within `timeout`.
 
@@ -1292,7 +1339,8 @@ class GlobusRunner:
         "allocating nodes…"). So a check an earlier call left out is looked up at the service by its task id first, and
         one still out when this call's wait ends is looked up then (`look_up`, at most every `LOOK_EVERY_S`): its answer
         there is the check's (`via_rest`), dated by when the service says it was made — and, like any answer, one older
-        than `_CANARY_FRESH_S` only says the block was up then: a new check is sent (review round 1, P1). A result the
+        than `_CANARY_FRESH_S` only says the block was up then: a new check is sent (review round 1, P1). A billed
+        shape's caller has read that one by then (`stale_answer`). A result the
         stream lost renews the Executor. A check whose future the SDK failed on the client's side alone
         (`stream_broke`) is looked up the same way, never handed back as the check's failure; while no look can read
         it, whether it was answered is not known (`STREAM_UNKNOWN`), never a timeout."""
@@ -1302,22 +1350,16 @@ class GlobusRunner:
 
         now = time.monotonic()
         fut = self._canary_fut
-        early: CanaryResult | None = None   # a stale success, set aside for the check this call sends next
         seen: Look | None = None   # what THIS call's look by task id read of the check out
         past = (fut is not None and self._canary_submitted_at is not None
                 and now - self._canary_submitted_at > _CANARY_MAX_WAIT_S)
-        if fut is not None and not past and self._unanswered(fut):
-            # a check an earlier call left out: the service may have its answer though the stream never brought it
-            if stream_broke(fut):
-                self.renew("the result stream failed on this machine's side", fut)
-            seen = await self.look_up(fut, force=True)
-            self._took_look(fut, seen, now)
-        if fut is not None and id(fut) in self._rest_failed:
-            return self._rest_answer(fut, now)
+        read, self._looked_first = self._looked_first, None
+        if fut is not None:   # the service may have its answer though the stream never brought it
+            seen, now = read[1:] if read is not None and read[0] is fut else await self._first_look(fut)
         if fut is not None and self._looked_answer(fut):
-            if not self._stale(now):
+            if id(fut) in self._rest_failed or not self._stale(now):
                 return self._rest_answer(fut, self._canary_done_at or now)
-            early = self._rest_answer(fut, self._canary_done_at or now)   # it says the block was up then: ask again
+            self._rest_answer(fut, self._canary_done_at or now)   # it says the block was up then: ask again
             fut = None
         elif fut is not None and stream_broke(fut):
             if not past:
@@ -1326,12 +1368,9 @@ class GlobusRunner:
         elif fut is not None:
             if fut.done():
                 # a FAILURE is handed back once whatever its age (its text is the diagnosis — a no-account verdict
-                # is terminal); a stale SUCCESS proves nothing about now and is replaced — but if the check this call
-                # sends is answered by the same job, it says the block was up since then (`up_since`). Only that
-                # check: one still queued when this call stops waiting, answered later, is dated by its own answer.
+                # is terminal); a stale SUCCESS proves nothing about now and is replaced (where a block bills, what it
+                # says of the block that gave it is read first: `stale_answer`).
                 if fut.cancelled() or (self._stale(now) and fut.exception() is None):
-                    if not fut.cancelled() and self._canary_done_at is not None:
-                        early = _canary_result(fut.result(), self._canary_done_at)
                     fut = self._canary_fut = None
             elif past:
                 fut = self._canary_fut = None  # waited long enough: the endpoint may have lost it; ask once more
@@ -1371,7 +1410,7 @@ class GlobusRunner:
                     self._canary_fut = None
                 return _failed_canary(task_exc)
             # still out after the wait: the service may have its answer though the stream never brought it
-            return self._missed(await self._after_wait(fut, seen, early, sent_now, wait), wait, timeout)
+            return self._missed(await self._after_wait(fut, seen, sent_now, wait), wait, timeout)
         except CancelledError:  # the TASK was cancelled (a close); this coroutine's own cancel is asyncio's: it goes on
             if self._canary_fut is fut:
                 self._canary_fut = None
@@ -1379,25 +1418,25 @@ class GlobusRunner:
         except Exception as exc:  # noqa: BLE001 - the task failed or the dispatch path broke
             if stream_broke(fut):   # the SDK's result stream failed, not the check: look it up by task id instead
                 self.renew("the result stream failed on this machine's side", fut)
-                return self._missed(await self._after_wait(fut, seen, early, sent_now, wait), wait, timeout)
+                return self._missed(await self._after_wait(fut, seen, sent_now, wait), wait, timeout)
             if self._canary_fut is fut:
                 self._canary_fut = None
             return _failed_canary(exc)
         answered = self._canary_done_at or time.monotonic()
         if self._looked_answer(fut):
-            return self._with_early(self._rest_answer(fut, answered), early)
+            return self._rest_answer(fut, answered)
         if self._canary_fut is fut:
             self._canary_fut = None
-        return self._with_early(_canary_result(res, answered), early)
+        return _canary_result(res, answered)
 
-    async def _after_wait(self, fut: Any, seen: Look | None, early: CanaryResult | None,
-                          sent_now: bool, wait_s: float | None = None) -> CanaryResult:
+    async def _after_wait(self, fut: Any, seen: Look | None, sent_now: bool,
+                          wait_s: float | None = None) -> CanaryResult:
         """A check still unanswered when this call's wait (`wait_s`) ended (its future pending, or failed by the SDK on
         the client's side): looked up at the service by task id (`look_up`; a check sent by this call at once, an
         earlier one within its `LOOK_EVERY_S`). Its answer there is the check's — a success only while fresh (`_stale`:
-        one made long before this look is no proof the block is up now, so it is set aside and the next call asks
-        again). An answer the result stream brought meanwhile is this call's too. Else it is still out (`_still_out`,
-        saying how long this call waited)."""
+        one made long before this look is no proof the block is up now, so it stays unread for the next call, which
+        reads what it says and asks again: `stale_answer`). An answer the result stream brought meanwhile is this
+        call's too. Else it is still out (`_still_out`, saying how long this call waited)."""
         look = await self.look_up(fut, force=sent_now and id(fut) not in self._looked)
         later = time.monotonic()
         self._took_look(fut, look, later)
@@ -1406,9 +1445,8 @@ class GlobusRunner:
         if self._looked_answer(fut):
             if self._stale(later):
                 # (only where no earlier look of this call read it: the answer is old, the block's state now unknown)
-                self._rest_answer(fut, self._canary_done_at or later)
                 return CanaryResult(ok=False, error=STREAM_UNKNOWN, task_id=getattr(fut, "task_id", None))
-            return self._with_early(self._rest_answer(fut, self._canary_done_at or later), early)
+            return self._rest_answer(fut, self._canary_done_at or later)
         current: Any = self._canary_fut
         if fut.done() and not fut.cancelled() and not stream_broke(fut) and current is fut:
             # the result stream brought it after the wait, while this call looked it up: a late answer this call saw,
@@ -1416,7 +1454,7 @@ class GlobusRunner:
             self._canary_fut = None
             if (exc := fut.exception()) is not None:
                 return _failed_canary(exc)
-            return self._with_early(_canary_result(fut.result(), self._canary_done_at or later), early)
+            return _canary_result(fut.result(), self._canary_done_at or later)
         return replace(self._still_out(fut, look or seen, later), wait_s=wait_s)
 
     def _missed(self, result: CanaryResult, wait: float, base: float) -> CanaryResult:
@@ -1431,21 +1469,19 @@ class GlobusRunner:
                     self._wait_learnt = half if half > base + 0.01 else None
         return result
 
-    @staticmethod
-    def _with_early(result: CanaryResult, early: CanaryResult | None) -> CanaryResult:
-        """`result`, dated back to a stale success of the same scheduler job set aside by this call (`up_since`)."""
-        if early is not None and result.ok and early.worker_job and early.worker_job == result.worker_job:
-            return replace(result, up_since=early.answered_at)   # the same block answered then too
-        return result
-
     def canary_answer(self) -> CanaryResult | None:
         """The answer of a canary that resolved after its caller stopped waiting (a timeout) and that nobody has read
-        yet — the block it ran on (its job, its account) — or None. Never waits and never submits: a facility stop
-        names that block instead of calling it a check still queued (#178)."""
+        yet, whether the result stream brought it or a look by task id found it — the block it ran on (its job, its
+        account) — or None. Never waits and never submits: a facility stop names that block instead of calling it a
+        check still queued (#178)."""
         fut = self._canary_fut
-        if fut is None or not fut.done() or fut.cancelled() or fut.exception() is not None:
+        if fut is None or not self._answered_ok(fut):
             return None
-        return _canary_result(fut.result(), self._canary_done_at or time.monotonic())
+        answered = self._canary_done_at or time.monotonic()
+        if id(fut) not in self._rest_ok:
+            return _canary_result(fut.result(), answered)
+        return replace(_canary_result(self._rest_ok[id(fut)], answered), via_rest=True, service="success",
+                       task_id=getattr(fut, "task_id", None))   # (as `_rest_answer` says it: by the service's clock)
 
     def task_client(self) -> Any:
         """The SDK Client that looks this runner's tasks up by id (`get_task`, `get_batch_result`) — kept from the last
@@ -1455,8 +1491,9 @@ class GlobusRunner:
     @property
     def canary_pending(self) -> bool:
         """A canary of ours was submitted and has not resolved: a task still queued on the endpoint, for which a
-        facility endpoint starts (or keeps) a billed block — whatever happens to this runner (#178)."""
-        return self._canary_fut is not None and not self._canary_fut.done()
+        facility endpoint starts (or keeps) a billed block — whatever happens to this runner (#178). One the service has
+        answered is not, though the result stream never said so."""
+        return self._canary_fut is not None and self._unanswered(self._canary_fut)
 
     def close(self) -> None:
         if self._ex is not None:
@@ -1467,6 +1504,7 @@ class GlobusRunner:
             self._ex.shutdown(wait=False, cancel_futures=True)
             self._ex = None
         self._canary_fut, self._canary_done_at, self._canary_submitted_at = None, None, None
+        self._looked_first = None
         self._rest_ok.clear()
         self._rest_failed.clear()
         self._renew_due = False

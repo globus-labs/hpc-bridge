@@ -126,6 +126,14 @@ def test_a_stop_that_nothing_confirmed_is_never_shown_as_stopped(tmp_path: Path,
     assert (r["spend"]["at_most"], r["spend"]["at_least"]) == (state == "draining", False)
 
 
+def test_a_block_that_came_and_went_between_two_calls_ended_and_was_not_stopped(tmp_path: Path) -> None:
+    b = Bundle(tmp_path)
+    b.call("ensure_endpoint_up", {"facility": "north", "confirm_spend": True}, {"status": "provisioning", "block_state": "provisioning"}, 10, 15)
+    b.call("ensure_endpoint_up", {"facility": "north"}, {"status": "needs_confirmation", "block_state": "cold", "notice": "block job 111 came up while no call was waiting"}, 400, 405)
+    r = b.read()
+    assert tracks(r, "block")[0]["end"] == "found gone" and r["compute"] == {"state": "stopped", "label": "1 block · ended", "lost": 0}
+
+
 def test_a_spend_nobody_stated_is_not_known_and_never_a_zero(tmp_path: Path) -> None:
     def spend(name: str, *answers: dict, end: str = "down") -> dict | None:
         b = Bundle(tmp_path, name)
@@ -186,7 +194,7 @@ def test_the_blocks_a_batch_ran_on_are_shown_though_no_other_call_named_them(tmp
     assert spans(first) == [("running", 30, 130)] and first["end"] == "ended"   # its first task's start; its end from the cluster's own log
     assert spans(second) == [("running", 120, 155)] and second["end"] == "stopped"
     assert spans(tracks(r, "batch")[0]) == [("queued", 10, 30), ("running", 30, 150)]
-    assert r["compute"]["label"] == "2 blocks · stopped"
+    assert r["compute"]["label"] == "2 blocks · ended"
     assert [m["what"] for m in r["marks"]] == ["Job 7 cancelled on n1"]
 
 

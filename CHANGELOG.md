@@ -12,6 +12,11 @@ installed plugin only when that version changes); git tags mark releases.
   nothing, and a block that is up stays up. It answers `needs_confirmation` with the bigger block's own terms, and the
   next yes starts it. A smaller block, or a first call that names its block where no terms were stated yet, starts as
   before. The driving-hpc skill tells the agent to get a bigger block's terms first, so the user is asked once.
+- **A block that came and went between two calls is now counted and named.** On a facility endpoint, `ensure_endpoint_up` could
+  answer `provisioning`, and its block could then start, wait out its idle window and end before the next call. That block
+  billed the allocation, but no answer named it and `session_spend` left it out, and the next call started another one on the
+  same yes. The next call now counts it to the latest it can have run and answers `needs_confirmation` with its job number. It
+  sends nothing. A stop names the block too.
 - **A block that is still queued is no longer said to be up.** When a running command kept `ensure_endpoint_up` from
   changing the block, the answer said `up` and `warm` even while the block waited in the queue. It now says
   `provisioning`.
@@ -20,7 +25,8 @@ installed plugin only when that version changes); git tags mark releases.
   With `gpus=0` they also say why the GPUs are still counted: a whole node comes with those it has. The new field
   `gpus_at_most` on the block's terms says the same.
 - **Clock times name their time zone.** A stop's "until 21:35" is now "until 21:35 CDT", as is every other clock time in the
-  notices about blocks. A facility's own clock is often in another zone (Crux's is UTC).
+  notices about blocks and in a swarm's status, with the date when it is not today. A facility's own clock is often in another
+  zone (Crux's is UTC).
 - **A refused stop and `poll_task` agree on the time left.** A command that outlasted its call's wait was counted from the
   end of that wait, so the stop said up to two minutes too much. It is now counted from when it was sent, and never past
   the end of its block.
@@ -33,6 +39,9 @@ installed plugin only when that version changes); git tags mark releases.
   filters, what the live tier last proved of each facility, and for each run a timeline of what it used beside its story,
   with the failed checks first and each at its step. It reads the bundles and the `facility-status` branch, starts
   nothing, and is no part of the installed plugin.
+- **Two test runs at once never share a state dir**, even when the shell sets `HPC_BRIDGE_STATE_DIR`: each run makes its own
+  inside it. The harness tests that start a stand-in endpoint manager give it a name of its own in every run, so another copy
+  of the suite no longer finds it.
 - **The live tier's scenarios are in eight folders by domain**, `agentic/scenarios/<domain>/<name>.py`: `core`, `spend`,
   `batch`, `mep`, `swarm`, `stewards`, `site` and `value`. A scenario is still run, and imported, by its name alone. Nine that
   no sweep ran are gone: `aurora_pbs_bringup`, `long_job_30m`, `mep_compute_only`, `mep_no_account`, `needs_login_paste`,

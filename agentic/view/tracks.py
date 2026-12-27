@@ -388,7 +388,7 @@ class Used:
             state = "gone" if checked else "draining"
             how = "gone after the run" if checked else some or "stop not confirmed"
         else:
-            state, how = "stopped", "stopped" if any(x.kind == "block" for x in billed) else "ended"
+            state, how = "stopped", "stopped" if all(x.end == "stopped" for x in billed) else "ended"
         if lost := sum(any(s["state"] == "lost" for s in node.stretches) for node in nodes):
             how += f", {lost} {'node' if lost == 1 else 'nodes'} lost"
         return {"state": state, "label": f"{', '.join(counts)} · {how}", "lost": lost}
