@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import math
 import os
 import signal
 import subprocess
@@ -196,6 +197,26 @@ def test_gate_gives_up_after_max_wait_and_launches_unguarded_on_probe_failure(mo
     assert _admit(gate) and clock["t"] == 1000.0 and "launching unguarded" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("option, starts", [((), True), (("--node-wait-s", "0"), True), (("--node-wait-s", "3600"), False)])
+def test_a_cell_waits_for_a_node_as_long_as_it_takes_unless_told_how_long(monkeypatch, tmp_path, capsys, option, starts):
+    # a long A/B on two nodes lost 6 of its 20 runs to the hour that was the default (2026-12-27)
+    s = _suite(monkeypatch, tmp_path, Job("ok", "m"), specs={"ok": ScenarioSpec(name="ok", needs_compute_node=True)}, args=option)
+    s.announce()
+    s.gate, clock = _gate(monkeypatch, [0] * int(4 * 3600 / suite.NODE_POLL_S) + [1], tmp_path)
+    assert _admit(s.gate, max_wait_s=s.node_wait_s) is starts
+    assert clock["t"] - 1000.0 == (4 * 3600 if starts else 3600)
+    out = capsys.readouterr().out
+    assert ("until they are free" in out) is starts and ("up to 3600s" in out) is not starts and "inf" not in out, out
+
+
+def test_a_cell_still_waiting_for_a_node_when_the_suite_halts_says_so(monkeypatch, tmp_path):
+    monkeypatch.setattr(suite, "idle_nodes", lambda target: 0)
+    s = _suite(monkeypatch, tmp_path, Job("ok", "m"), specs={"ok": ScenarioSpec(name="ok", needs_compute_node=True)})
+    s.halt.set()
+    [r] = asyncio.run(s.run())
+    assert (r.outcome, r.result, s.node_wait_s) == (SKIPPED, "SKIPPED (rate-limit halt)", math.inf)
+
+
 def test_gate_counts_another_suites_launches(monkeypatch, tmp_path):
     # three suites at once (one per operator) each saw "3 idle" and oversubscribed the fake cluster (2026-10-13). Two gates
     # over one claims directory are two suites on one host: the second counts the first's launches
@@ -289,15 +310,15 @@ _ENDINGS = {
 
 
 def _suite(monkeypatch, tmp_path, *jobs: Job, cell: str | None = None, specs: dict[str, ScenarioSpec] | None = None,
-           concurrency: int = 10) -> suite.Suite:
+           concurrency: int = 10, args: tuple[str, ...] = ()) -> suite.Suite:
     """A suite of `jobs` whose cells run `cell` (a Python program; its argument is the scenario), claiming in tmp_path."""
     program = tmp_path / "cell.py"
     program.write_text(cell or f"import sys\nline, rc = {_ENDINGS!r}[sys.argv[1]]\nprint('probe…'); print(line)\nsys.exit(rc)\n")
     monkeypatch.setattr(suite, "CELL_ARGV", [sys.executable, str(program)])
     monkeypatch.setattr(suite, "PoolClaims", lambda: PoolClaims(tmp_path / "claims"))
     monkeypatch.setattr(suite, "NodeLaunches", lambda name, window_s: NodeLaunches(name, tmp_path / "claims", window_s=window_s))
-    args = _args("--stagger", "0", "--concurrency", str(concurrency))
-    return suite.Suite(args, _fake(monkeypatch), {j.scenario: (specs or {}).get(j.scenario, ScenarioSpec(name=j.scenario)) for j in jobs},
+    parsed = _args("--stagger", "0", "--concurrency", str(concurrency), *args)
+    return suite.Suite(parsed, _fake(monkeypatch), {j.scenario: (specs or {}).get(j.scenario, ScenarioSpec(name=j.scenario)) for j in jobs},
                        list(jobs))
 
 
@@ -379,7 +400,8 @@ def test_cells_of_a_serial_group_never_overlap_and_wait_out_the_cooldown(monkeyp
 def test_a_cell_with_no_node_in_time_is_skipped_and_the_rest_run(monkeypatch, tmp_path):
     monkeypatch.setattr(suite, "idle_nodes", lambda target: 0)
     s = _suite(monkeypatch, tmp_path, Job("ok", "m"), Job("failed", "m"), specs={"ok": ScenarioSpec(name="ok", needs_compute_node=2)})
-    s.node_wait_s = 0   # after it decided which scenarios wait
+    s.node_wait_s = 0.5   # its first look finds none, and so does the one after that
+    monkeypatch.setattr(suite, "NODE_POLL_S", 0.6)
     results = asyncio.run(s.run())
     assert [(r.outcome, r.user is None) for r in results] == [(SKIPPED, True), (FAILED, False)]
     assert "no idle compute node" in results[0].result
@@ -517,9 +539,12 @@ def test_a_suite_with_nothing_this_target_can_run_starts_nothing(monkeypatch, ca
 
 # ---- the whole program, and an interrupt ------------------------------------------------------------------------------------
 
+# (What a background shell starts ignores SIGINT, and Python then leaves it so. Its own handler, not SIG_DFL, is the one
+# that asyncio.run turns into a cancel.)
 _SUITE_ON_STUBS = """
-import asyncio, os, sys
+import asyncio, os, signal, sys
 from agentic.cli import suite
+signal.signal(signal.SIGINT, signal.default_int_handler)
 suite.CELL_ARGV = [sys.executable, sys.argv[1]]
 if os.environ["HPCB_TEST_SLOW_START"] == "yes":   # the cell runs already, and the suite has not got hold of it yet
     start = asyncio.create_subprocess_exec
@@ -531,7 +556,8 @@ if os.environ["HPCB_TEST_SLOW_START"] == "yes":   # the cell runs already, and t
 sys.exit(suite.main(sys.argv[2:]))
 """
 
-# Says it runs, and what stops it; `CELL_ENDS=no`: does not end when told to.
+# Says it runs, and what stops it; `CELL_ENDS=no`: does not end when told to. It ends with the suite that started it, so a
+# test that fails before it knows its cells leaves none.
 _CELL = """
 import os, signal, sys, time
 def note(what): open(os.environ["HPCB_TEST_LOG"], "a").write(f"{what} {os.getpid()}\\n")
@@ -543,14 +569,16 @@ def stopped(*_):
         print("RESULT: INTERRUPTED")
         sys.exit(1)
 signal.signal(signal.SIGTERM, stopped)
+suite = os.getppid()
 note("running")
-while True:
+while os.getppid() == suite:
     time.sleep(0.1)
 """
 
 
-def _start_suite(tmp_path, *, cells_end: bool, slow_start: bool = False) -> tuple[subprocess.Popen, list[int]]:
-    """A real suite of two such cells, once both run; its ssh is a stub that logs what it was asked. And the cells' pids."""
+def _start_suite(tmp_path, *, cells_end: bool, slow_start: bool = False, background: bool = False) -> subprocess.Popen:
+    """A real suite of two such cells, once both run; its ssh is a stub that logs what it was asked. `background`: started
+    as by a shell's `&`, which has it ignore SIGINT."""
     (tmp_path / "bin").mkdir()
     ssh = tmp_path / "bin" / "ssh"
     ssh.write_text('#!/bin/sh\nprintf "ssh %s\\n" "$*" | tr "\\n" " " >> "$HPCB_TEST_LOG"; echo >> "$HPCB_TEST_LOG"\n')
@@ -559,15 +587,31 @@ def _start_suite(tmp_path, *, cells_end: bool, slow_start: bool = False) -> tupl
     env = {**os.environ, "PATH": f"{tmp_path / 'bin'}:{os.environ['PATH']}", "HPCB_TEST_LOG": str(tmp_path / "log"),
            "HPCB_TEST_CELL_ENDS": "yes" if cells_end else "no", "HPCB_TEST_SLOW_START": "yes" if slow_start else "no",
            "HPCB_POOL_CLAIMS_DIR": str(tmp_path / "claims")}
-    p = subprocess.Popen([sys.executable, "-c", _SUITE_ON_STUBS, str(tmp_path / "cell.py"), "--target", "fake", "--no-cluster-up",
-                          "--no-build", "--scenarios", "zero_config_list", "--repeat", "2", "--stagger", "0"],
-                         cwd=REPO, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    ours = signal.signal(signal.SIGINT, signal.SIG_IGN) if background else None   # (a child inherits what is ignored)
+    try:
+        p = subprocess.Popen([sys.executable, "-c", _SUITE_ON_STUBS, str(tmp_path / "cell.py"), "--target", "fake",
+                              "--no-cluster-up", "--no-build", "--scenarios", "zero_config_list", "--repeat", "2",
+                              "--stagger", "0"],
+                             cwd=REPO, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    finally:
+        if background:
+            signal.signal(signal.SIGINT, ours)
     try:
         _until(tmp_path, "running", p)
     except BaseException:
-        p.kill()
+        _end(tmp_path, p)
         raise
-    return p, [int(line.split()[1]) for line in _logged(tmp_path, "running")]
+    return p
+
+
+def _end(tmp_path, p: subprocess.Popen) -> None:
+    """The suite, and each cell of it that did not end by itself."""
+    p.kill()
+    over = {line.split()[1] for line in _logged(tmp_path, "torn-down")}
+    for line in _logged(tmp_path, "running"):
+        if (pid := line.split()[1]) not in over:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(int(pid), signal.SIGKILL)
 
 
 def _logged(tmp_path, what: str) -> list[str]:
@@ -582,15 +626,15 @@ def _until(tmp_path, what: str, p: subprocess.Popen, *, times: int = 2) -> None:
         time.sleep(0.05)
 
 
-@pytest.mark.parametrize("slow_start", [False, True], ids=["running", "starting"])
+@pytest.mark.parametrize("how", [{}, {"slow_start": True}, {"background": True}], ids=["running", "starting", "background"])
 @pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM])
-def test_an_interrupt_lets_the_cells_tear_themselves_down(tmp_path, signum, slow_start):
-    p, _ = _start_suite(tmp_path, cells_end=True, slow_start=slow_start)
+def test_an_interrupt_lets_the_cells_tear_themselves_down(tmp_path, signum, how):
+    p = _start_suite(tmp_path, cells_end=True, **how)
     try:
         p.send_signal(signum)
         out, _ = p.communicate(timeout=30)
     finally:
-        p.kill()
+        _end(tmp_path, p)
     assert p.returncode == 130 and "interrupted — waiting for the running cells" in out, out
     assert len(_logged(tmp_path, "torn-down")) == 2 and "Traceback" not in out
     assert not _logged(tmp_path, "ssh") and "🧹" not in out   # nothing left for the suite to clean
@@ -598,17 +642,14 @@ def test_an_interrupt_lets_the_cells_tear_themselves_down(tmp_path, signum, slow
 
 @pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM])
 def test_a_second_interrupt_goes_straight_to_the_clean_up_of_the_cells_own_endpoints(tmp_path, signum):
-    p, cells = _start_suite(tmp_path, cells_end=False)
+    p = _start_suite(tmp_path, cells_end=False)
     try:
         p.send_signal(signum)
         _until(tmp_path, "told", p)          # it waits for them now, up to CELL_STOP_GRACE_S
         p.send_signal(signum)
         out, _ = p.communicate(timeout=30)
     finally:
-        p.kill()
-        for pid in cells:
-            with contextlib.suppress(ProcessLookupError):
-                os.kill(pid, signal.SIGKILL)
+        _end(tmp_path, p)
     assert p.returncode == 130 and out.count("🧹 cleanup") == 2 and "Traceback" not in out, out
     asked = _logged(tmp_path, "ssh")
     for user in ("hpcbridge-test-00@", "hpcbridge-test-01@"):   # its endpoint's id, its jobs, the delete, its jobs again

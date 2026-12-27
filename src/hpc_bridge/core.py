@@ -339,6 +339,10 @@ async def _status(app: AppCtx, id: str | None = None, detail: str = "summary", o
             except UnknownFacility:   # not connected: only its records are known
                 return out
         return await commands._with_footprint(app, out, wait=False)
+    if waits.outside(app, agent, id):   # before all else: a status reads what it answers for, and may take it over
+        return BatchStatus(phase="refused", reason="unknown_id", notice=(
+            "Refused, nothing was read or waited for: nothing of yours has this id. While its swarm is open, a worker "
+            "has the status of its own swarm and of nothing else; ask its coordinator about the rest."))
     # the wait comes first, on its own: what answers below may count as a call in flight, which a teardown waits for
     ended = (await waits.for_status(app, agent, id, wait_s, home=_home_of)
              if detail in work_queue.DETAILS or not str(id).startswith("batch-") else waits.Ended())

@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import math
 import os
 import signal
 import subprocess
@@ -283,7 +284,7 @@ class NodeGate:
             return "launch", idle, recent
 
     async def admit(self, label: str, need: int, warm_user: str | None, halt: asyncio.Event, max_wait_s: float) -> bool:
-        """Wait until the cell may start; False when `max_wait_s` passed, or the suite halted, first."""
+        """Wait until the cell may start; False when `max_wait_s` passed (math.inf: never), or the suite halted, first."""
         t0 = time.monotonic()
         noted = -600.0
         while not halt.is_set():
@@ -304,10 +305,14 @@ class NodeGate:
                 return False
             if waited - noted >= 600:
                 say(f"⏳ nodes  {label}: {idle} idle minus {recent} claimed < {need} needed — waiting "
-                    f"({int(waited)}s of {max_wait_s}s)")
+                    f"({int(waited)}s so far, {_wait_words(max_wait_s)})")
                 noted = waited
             await asyncio.sleep(NODE_POLL_S)
         return False
+
+
+def _wait_words(max_wait_s: float) -> str:
+    return "until they are free" if math.isinf(max_wait_s) else f"up to {max_wait_s:g}s"
 
 
 class Stagger:
@@ -441,7 +446,7 @@ class Suite:
         self.target = target
         self.specs = specs
         self.jobs = jobs
-        self.node_wait_s: int = args.node_wait_s
+        self.node_wait_s: float = args.node_wait_s or math.inf
         self.claims = PoolClaims()
         self.slots = asyncio.Semaphore(min(args.concurrency, len(POOL)))
         self.stagger = Stagger(args.stagger)
@@ -449,7 +454,7 @@ class Suite:
         self.locks = serial_locks(specs)
         self.left = {name: sum(job.scenario == name for job in jobs) for name in self.locks}   # cells still to run
         self.gate = NodeGate(target)
-        self.gated = {name for name, s in specs.items() if s.needs_nodes > 0 and self.node_wait_s > 0}
+        self.gated = {name for name, s in specs.items() if s.needs_nodes > 0}
         self.inflight: dict[str, str] = {}   # run id -> its pool user: the cells to clean up after, if it comes to that
 
     def announce(self) -> None:
@@ -460,7 +465,7 @@ class Suite:
         if self.locks:
             say("serial scenarios (one cell at a time): " + ", ".join(self._serial_words(name) for name in sorted(self.locks)))
         if self.gated:
-            say(f"compute-node scenarios (launch only when the partition has capacity; wait up to {self.node_wait_s}s): "
+            say(f"compute-node scenarios (launch only when the partition has the nodes; wait {_wait_words(self.node_wait_s)}): "
                 + ", ".join(self._gate_words(name) for name in sorted(self.gated)))
 
     def _serial_words(self, name: str) -> str:
@@ -491,8 +496,9 @@ class Suite:
         s = self.specs[job.scenario]
         if job.scenario in self.gated and not await self.gate.admit(job.name, s.needs_nodes, s.warm_block_user, self.halt,
                                                                     self.node_wait_s):
-            say(f"⏭ skip   {job.name} — no capacity for {s.needs_nodes} node(s) within {self.node_wait_s}s")
-            return CellResult(job, None, SKIPPED, f"SKIPPED (no idle compute node within {self.node_wait_s}s)")
+            why = "rate-limit halt" if self.halt.is_set() else f"no idle compute node within {self.node_wait_s:g}s"
+            say(f"⏭ skip   {job.name} — {why} (it needs {s.needs_nodes})")
+            return CellResult(job, None, SKIPPED, f"SKIPPED ({why})")
         return await self._in_turn(job)
 
     async def _in_turn(self, job: Job) -> CellResult:
@@ -783,9 +789,9 @@ def parser() -> argparse.ArgumentParser:
                     help="fake: the cluster profile (agentic/fakecluster/profiles/<name>) — default | site | …")
     ap.add_argument("--no-cluster-up", action="store_true", help="fake: do not run fakecluster/bin/up.sh first")
     ap.add_argument("--reset-cluster", action="store_true", help="fake: wipe the cluster (down.sh --wipe) before up")
-    ap.add_argument("--node-wait-s", type=int, default=3600,
-                    help="scenarios with needs_compute_node: wait up to this long for an idle node before skipping the "
-                         "cell (0 = launch regardless). Probe: ssh $HPCB_NODE_PROBE_SSH sinfo -p $HPCB_NODE_PARTITION")
+    ap.add_argument("--node-wait-s", type=int, default=0,
+                    help="scenarios with needs_compute_node: skip a cell that found no idle node for this long (default 0: "
+                         "wait until there is one). Probe: ssh $HPCB_NODE_PROBE_SSH sinfo -p $HPCB_NODE_PARTITION")
     return ap
 
 

@@ -911,6 +911,30 @@ async def test_a_swarms_worker_learns_nothing_of_an_id_that_is_not_its_own(tmp_p
 
 
 @needs_bash
+@pytest.mark.slow
+async def test_a_swarms_worker_gets_the_status_of_its_own_swarm_and_of_nothing_else(tmp_path, monkeypatch, rests, ticks):
+    """With a wait and without, one refusal at once for an id that exists and one that does not, for every kind: no more
+    is read of it than whose it is."""
+    w, sid = await _a_swarm(tmp_path, monkeypatch, agents=2)
+    env, [job] = _jobs(Core(w.app), w.app.here.key)
+    await _on(w, W1, (await _assign(w, sid, "alice")).handle, "true")      # (its first command makes the node its own)
+    theirs = str(_ledger().swarm(sid)["job_id"])
+    said = set()
+    for ident in (job, env, theirs, "job-ffffffffffff", "env-ffffffffffff", "batch-ffffffffffff", "camp-ffffffffffff",
+                  "swm-ffffffffffff", "hnd-ffffffffffff.1", "compute-1"):
+        for wait_s in (0, 90):
+            out = await _done(_waiting(_as(w.app, W1, "status", id=ident, wait_s=wait_s)))
+            assert (out.phase, out.reason) == ("refused", "unknown_id"), (ident, out)
+            said.add(out.model_dump_json(exclude={"session_spend"}).replace(ident, "X"))
+    assert len(said) == 1 and (rests.n, ticks.calls) == (0, []), said
+
+    own = await _as(w.app, W1, "status", id=sid)
+    assert own.reason is None and own.swarm.swarm_id == sid and len(own.swarm.nodes) == 1, own
+    for ident in (job, env, theirs, sid):                 # …and its coordinator, asked the same, is told
+        assert (await _as(w.app, COORD, "status", id=ident)).reason != "unknown_id", ident
+
+
+@needs_bash
 async def test_an_agent_of_another_conversation_is_not_told_that_a_swarm_is_there(tmp_path, monkeypatch, rests):
     """In a process of its own (in the coordinator's it is a worker of the swarm)."""
     w, sid = await _a_swarm(tmp_path, monkeypatch, agents=2)
@@ -964,6 +988,19 @@ async def test_a_wait_takes_over_no_batch_whose_server_is_gone(rests):
     assert out.woke == [batch] and out.notice is None, out   # (not "nothing more happens to it": its status sees to it)
 
 
+@pytest.mark.parametrize("wait_s", [0, 90])
+async def test_a_workers_status_takes_over_no_batch_whose_server_is_gone(wait_s, rests, monkeypatch):
+    app, _rt, _runner = await _batch_app(workers=3)
+    batch = (await _start(app, n=6)).batch_id
+    app, _rt, _runner = await _restart(app)
+    record = _record(app.ledger)
+    with monkeypatch.context() as m:
+        m.setattr("hpc_bridge.swarm._role", lambda _app, _agent: ("swarm_worker", "swm-0123456789ab"))
+        out = await _done(_waiting(Core(app).call(Agent(id="conv-1")).status(batch, wait_s=wait_s)))
+    assert out.reason == "unknown_id" and _record(app.ledger) == record and batch not in app.batches, out
+    assert (await Core(app).call().status(batch)).phase == "needs_confirmation"      # any other agent's does
+
+
 async def test_a_wait_takes_over_no_batch_with_nothing_connected_either(rests):
     app, _rt, _runner = await _batch_app(workers=3)
     batch = (await _start(app, n=6)).batch_id
@@ -997,6 +1034,19 @@ async def test_a_wait_takes_over_no_campaign_whose_server_is_gone(world, rests):
     record = _record(led)
     [item] = (await _done(_waiting(Core(app).call().wait_for([c.campaign_id], 90)))).items
     assert "takes it over" in item.note and _record(led) == record, item
+
+
+@needs_bash
+@pytest.mark.parametrize("wait_s", [0, 90])
+async def test_a_workers_status_takes_over_no_campaign_whose_server_is_gone(wait_s, world, rests, monkeypatch):
+    c = (await _opened(world.app, {**POOL, "max_blocks": 1})).campaign
+    batch = (await _rows(world.app, c.campaign_id, 2)).batch_id
+    app = _next_server(world)
+    record = _record(app.ledger)
+    monkeypatch.setattr("hpc_bridge.swarm._role", lambda _app, _agent: ("swarm_worker", "swm-0123456789ab"))
+    for ident in (c.campaign_id, batch):
+        out = await _done(_waiting(Core(app).call(Agent(id="conv-1")).status(ident, wait_s=wait_s)))
+        assert out.reason == "unknown_id" and _record(app.ledger) == record and not app.campaigns, out
 
 
 @needs_bash
