@@ -56,7 +56,6 @@ READ_BUDGET_S = 10.0     # one pass of those reads, at most
 READ_BOXES_MAX = 200     # …of at most this many mailboxes (newest first): a stale backlog never grows a pass
 READ_BACKOFF_MAX_S = 900.0   # a mailbox whose reads keep failing is read at most this seldom
 REFRESH_S = 2.5          # an agent's look at its nodes (telemetry_view) waits for newer samples at most this long
-REFRESH_READ_S = 2.3     # …its reads ending a little before, so what they took is in its answer
 FRESH_S = 12.0           # …and reads no mailbox that was read this lately
 KEEP_S = 7 * 86400.0     # no sample older than this is kept
 PRUNE_EVERY_S = 3600.0   # samples past KEEP_S (and past ledger.SAMPLES_MAX rows) dropped this often, whatever is live
@@ -443,9 +442,10 @@ async def refresh(app: AppCtx, led: Ledger, only: Collection[_Key] | None = None
     now, REFRESH_S in all, and how many of them were not (their reads failed or wait after failures, or took longer:
     0, all are fresh). What it does not do again: a mailbox read within FRESH_S is not read, and one that is being read
     — by the minute's pass, or for another call — is waited for, never read twice. The reads run as a task of the
-    server's own: a caller cancelled here ends neither them nor another caller's wait, and each mailbox is released
-    when its read ends, however it ends. It reads the exchange and writes the ledger, as every read does; never under
-    app.lock. Raises only where the ledger cannot be read."""
+    server's own, with the time a pass gives them: the wait ends at REFRESH_S and they go on. (One cut short loses what
+    the exchange has already sent it, a job's `exit` among it.) So a caller cancelled here ends neither them nor
+    another caller's wait, and each mailbox is released when its read ends, however it ends. It reads the exchange and
+    writes the ledger, as every read does; never under app.lock. Raises only where the ledger cannot be read."""
     from . import sched_channel, stewards
 
     if not on(app):
@@ -460,7 +460,7 @@ async def refresh(app: AppCtx, led: Ledger, only: Collection[_Key] | None = None
     if mine := {k: b for k, b in want.items() if k not in reading}:
         claims = _claim(app, mine)   # before the task's first step: a call right after this one waits for these
         asked += claims.values()
-        work = _read_boxes(app, mine, claims, budget_s=REFRESH_READ_S)
+        work = _read_boxes(app, mine, claims, budget_s=READ_BUDGET_S)
         task = app.reconciler.start_or_none("telemetry refresh", work, context=sched_channel.detached_context())
         if task is None:   # the server is closing: read nothing, leave nothing claimed
             _release(app, claims)

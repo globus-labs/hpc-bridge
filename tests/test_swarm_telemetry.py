@@ -583,8 +583,37 @@ async def test_a_worker_given_a_used_node_sees_nothing_of_whoever_had_it(tmp_pat
     assert "custom" not in n and "oom_kills" not in n and "flags" not in n and len(n["series"]["age_s"]) == 1
     w.clock.advance(60)
     kept({**was, "job_oom_kills": 3, "custom": {"step": 1.0}})
-    [n] = (await _asked(w, "conv-worker-0009"))["nodes"]
+    out = await _asked(w, "conv-worker-0009")
+    [n] = out["nodes"]
     assert (n["oom_kills"], n["custom"], n["flags"]) == (1, {"step": 1.0}, ["oom_kill"])
+    assert "around the time the node was given to you" not in out.get("notice", "")
+
+
+async def test_a_kill_around_a_node_s_hand_over_is_said_to_be_nobody_s_for_sure(tmp_path, monkeypatch):
+    """The count rose between the last sample before the node was given and the first after: it is shown, since it may
+    be the new worker's own process, and said to be as likely the last one's."""
+    w, sid, _ = await _watched(tmp_path, monkeypatch)
+    node = next(n for n in w.exchange.nodes.values() if n.node == 0)
+    seq = max(s["seq"] for s in _ledger().samples_of(node.id, 0))
+
+    def kept(kills):
+        nonlocal seq
+        seq += 1
+        _ledger().add_samples("job", _job_of(sid), [({"agent": node.id, "seq": seq, "t": w.clock.t, "host": HOSTS[0],
+                                                      "node": 0, **BUSY, "job_oom_kills": kills}, w.clock.t)])
+
+    kept(0)
+    w.clock.advance(50)
+    _ledger()._con.execute("update swarm_handle set agent_id = ?, assigned_at = ? where swarm_id = ? and idx = 0",
+                           ("conv-worker-0009", w.clock.t, sid))
+    w.clock.advance(10)
+    kept(1)
+    for _ in range(7):                                                   # …and still, once that sample is not shown
+        out = await _asked(w, "conv-worker-0009")
+        assert out["nodes"][0]["oom_kills"] == 1 and HOSTS[0] in out.get("notice", "")
+        assert "killed for memory around the time the node was given to you" in out["notice"]
+        w.clock.advance(60)
+        kept(1)
 
 
 async def test_a_node_given_to_another_worker_while_the_mailbox_is_read_is_not_shown(tmp_path, monkeypatch):

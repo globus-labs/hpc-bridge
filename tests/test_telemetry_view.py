@@ -159,6 +159,12 @@ async def test_hours_that_are_no_span_are_refused(s, hours):
     assert s.asked == []
 
 
+async def test_a_span_too_short_for_the_flags_is_raised_and_said(s):
+    _sampled(s, _job(s), [BUSY], last=50)
+    out = await _ask(s, id=JOB, hours=0.01)
+    assert out.nodes[0].flags == [] and out.hours == telemetry_view.HOURS_MIN and "hours was raised to 0.1" in out.notice
+
+
 async def test_what_is_out_of_bounds_is_cut_and_said(s):
     _job(s)
     _sampled(s, JOB, [BUSY] * 3)
@@ -308,6 +314,13 @@ async def test_block_is_the_compute_block_of_the_current_facility_or_the_one_nam
     assert s.asked == [{("block", here)}, {("block", there)}]
     out = await _ask(s)                                                          # two at once: each says where
     assert {h.id for h in out.holders} == {"block at alpha", "block at beta"} == {n.holder for n in out.nodes}
+    for h in out.holders:                                                        # …and its id is one the tool takes
+        [again] = (await _ask(s, id=h.id)).holders
+        assert again.facility == h.facility and again.scheduler_id == h.scheduler_id
+    assert (await _ask(s, id="block at alpha", facility="beta")).reason == "other_facility"
+    s.led.end_blocks("ep-beta", ["blk-1"], how="released", now=T0 - HOUR * 2)
+    [h] = [h for h in (await _ask(s, hours=0.2)).holders if h.phase == "running"]
+    assert h.id == "block at alpha"                                              # alone, but not the current one's
 
 
 async def test_block_with_none_up_shows_the_last_there_was_or_says_there_is_none(s):
@@ -384,6 +397,7 @@ async def test_a_job_still_queued_holds_no_node_yet_and_bills_nothing(s):
     [h] = out.holders
     assert (h.phase, h.nodes_reporting, h.not_sampled, h.rate_per_hour, h.walltime_left_s) == (
         "queued", None, None, None, None) and out.nodes == []
+    assert (h.nodes_held, h.nodes_requested) == (None, 2) and "looks further back" not in out.notice
 
 
 async def test_a_job_that_samples_before_the_meter_read_its_start_runs(s):

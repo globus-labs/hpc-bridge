@@ -3288,6 +3288,12 @@ class Ledger:
                                               "min(at, coalesce(t, at)) < ? order by seq desc limit 1", (agent, at)))
         return got[0] if got else None
 
+    def sample_from(self, agent: str, at: float) -> dict[str, Any] | None:
+        """A steward's first sample taken at or after `at` (as `sample_before` tells it)."""
+        got = self._samples(self._con.execute("select * from node_sample where agent = ? and "
+                                              "min(at, coalesce(t, at)) >= ? order by seq limit 1", (agent, at)))
+        return got[0] if got else None
+
     def close_box(self, kind: str, ref: str, now: float | None = None) -> None:
         """The record's mailbox and its stewards' were terminated on the exchange."""
         at = time.time() if now is None else now

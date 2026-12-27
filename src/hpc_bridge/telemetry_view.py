@@ -30,6 +30,7 @@ from .swarm_sched import _coordinator
 from .telemetry import Holding, Point
 
 HOURS_MAX = telemetry.KEEP_S / 3600.0   # no sample is kept longer
+HOURS_MIN = 0.1          # the flags read a node's last IDLE_N samples, one a minute
 LIMIT_MAX = 50           # nodes in one answer, at most
 HOLDERS_MAX = 20         # records in one answer: those its nodes are of, and more up to this many
 SERIES_NODES = 4         # nodes in one answer with their series
@@ -37,6 +38,8 @@ SERIES_POINTS = 20       # points a node's series has
 CUSTOM_WHOLE_NODES = 4   # an answer of at most this many nodes has all of each one's own numbers (24 at most)…
 CUSTOM_EACH = 6          # …a longer one this many a node: 50 nodes' 24 each would be most of the answer
 _ID_SHOWN = 80           # of a name we do not know, said back
+
+_BLOCK_AT = "block at "  # the id of a compute block at a facility other than the current one
 
 # when a swarm's node counts as its worker's (Ledger.bind_handle)
 _BINDS = "A node given to you is yours from your first command on it."
@@ -115,7 +118,8 @@ async def answer(app: AppCtx, agent: Agent, *, id: str | None = None, facility: 
         look = _Look(app, led, agent, ask)
         unread = await _refreshed(app, led, look.scope())
         # what may be seen is decided again now: while it waited, a worker's node may have gone to another worker
-        return _view(led, ask, look.scope(), unread, telemetry._now())
+        here = None if app.here.implicit else app.here.key
+        return _view(led, ask, look.scope(), unread, telemetry._now(), here=here)
     except _Refused as exc:
         return TelemetryView(phase="refused", reason=exc.reason, notice=exc.notice)
     except (LedgerError, sqlite3.Error) as exc:
@@ -142,6 +146,10 @@ def _asked(ident: str | None, facility: str | None, hours: float, detail: str, o
     if not telemetry._real(hours) or hours <= 0:
         raise _Refused("bad_hours", f"hours is how far back to look: a number above 0, {HOURS_MAX:.0f} at most.")
     clamped = []
+    if hours < HOURS_MIN:
+        hours = HOURS_MIN
+        clamped.append(f"hours was raised to {HOURS_MIN:g}: a node is sampled once a minute, and its flags read the last "
+                       f"{telemetry.IDLE_N}.")
     if hours > HOURS_MAX:
         hours = HOURS_MAX
         clamped.append(f"hours was cut to {HOURS_MAX:.0f}: samples are kept that long.")
@@ -272,7 +280,11 @@ class _Look:
     def _of_id(self, ident: str) -> _Scope:
         kind = ident.partition("-")[0]
         if ident == "block":
-            return self._this_block()
+            return self._this_block(self.ask.facility)
+        if ident.startswith(_BLOCK_AT):   # as an answer names one that is not the current facility's (`_names_of`)
+            at = ident.removeprefix(_BLOCK_AT).partition(" (")[0]
+            self._at(ident, at)
+            return self._this_block(at)
         if kind == "job":
             return self._job(ident)
         if kind == "swm":
@@ -352,9 +364,8 @@ class _Look:
         return replace(scope, notes=(f"{ident} runs on the compute block: all of the block is shown.",)) \
             if scope.only else scope
 
-    def _this_block(self) -> _Scope:
-        """"block": the compute block of the facility the call named, else of the agent's current one."""
-        name = self.ask.facility
+    def _this_block(self, name: str | None) -> _Scope:
+        """The compute block of the facility named, else of the agent's current one."""
         ctx = self.app.here if name is None else self._bound(name)
         if ctx is not None and ctx.implicit:
             raise _Refused("no_facility", "No facility is connected, so there is no compute block to show: "
@@ -391,7 +402,7 @@ class _Row:
     h: Holding
 
 
-def _view(led: Ledger, ask: _Ask, scope: _Scope, unread: str, now: float) -> TelemetryView:
+def _view(led: Ledger, ask: _Ask, scope: _Scope, unread: str, now: float, *, here: str | None) -> TelemetryView:
     start = now - ask.hours * 3600.0
     notes = [*ask.clamped, *scope.notes, unread]
     holders: list[dict[str, Any]] = []
@@ -416,7 +427,7 @@ def _view(led: Ledger, ask: _Ask, scope: _Scope, unread: str, now: float) -> Tel
     left = len(rows) - len(page)
     after = ask.offset + len(page)
     shown = _holders_shown(holders, rows, page)
-    names = _names_of(holders, shown, scope)
+    names = _names_of(holders, shown, scope, here)
     whole = len(page) <= CUSTOM_WHOLE_NODES
     nodes = [_node(r.h, now, holder=names[r.holder] if len(shown) > 1 else None, most=None if whole else CUSTOM_EACH,
                    series=_full(led, scope, r.h, start, now) if ask.series else None) for r in page]
@@ -428,7 +439,10 @@ def _view(led: Ledger, ask: _Ask, scope: _Scope, unread: str, now: float) -> Tel
     if any(n.custom_omitted for n in nodes):
         notes.append(f"Of each node's own numbers (custom) the first {CUSTOM_EACH} by name are here: limit="
                      f"{CUSTOM_WHOLE_NODES} or less shows them all.")
-    if not rows and not any(hd["live"] for hd in holders):
+    if hosts := [r.h.host or "a node" for r in page if _killed_around(led, scope, r.h)]:
+        notes.append(f"On {', '.join(hosts)} a process was killed for memory around the time the node was given to you: "
+                     "it may have been the last holder's.")
+    if not rows and not any(hd["live"] or hd["phase"] == "queued" for hd in holders):
         notes.append(f"No sample of it in the last {_back(ask.hours)}: hours= looks further back.")
     if len(shown) < len(holders):
         notes.append("status() lists what is left out here.")
@@ -471,17 +485,28 @@ def _seen(led: Ledger, scope: _Scope, holdings: Iterable[Holding], now: float) -
     return out
 
 
+def _kills(sample: Mapping[str, Any] | None) -> float:
+    count = ((sample or {}).get("body") or {}).get("job_oom_kills")
+    return count if telemetry._real(count) else 0
+
+
+def _killed_around(led: Ledger, scope: _Scope, h: Holding) -> bool:
+    """A worker's node: the kills counted rose between the last sample before it was given and the first one after, so
+    whose process it was cannot be told."""
+    at = (scope.given or {}).get((h.ref, int((h.node or {}).get("idx") or 0)))
+    return at is not None and _kills(led.sample_from(str(h.agent), at)) > _kills(led.sample_before(str(h.agent), at))
+
+
 def _since(led: Ledger, h: Holding, given: float, now: float) -> Holding | None:
     """A worker's node, with nothing of whoever held it before: only the samples taken since it was `given`, the OOM
     kills counted since, and no numbers a program wrote before. None: not sampled since."""
-    earlier = led.sample_before(str(h.agent), given)
-    kills = (earlier or {}).get("body", {}).get("job_oom_kills")
+    kills = _kills(led.sample_before(str(h.agent), given))
     points = []
     for p in h.points:
         if _taken(p) < given:
             continue
         raw = dict(p.raw)
-        if telemetry._real(kills) and telemetry._real(count := raw.get("job_oom_kills")):
+        if telemetry._real(count := raw.get("job_oom_kills")):
             raw["job_oom_kills"] = max(0, count - kills)
         age = raw.get("custom_age_s")
         if not telemetry._real(age) or _taken(p) - age < given:
@@ -517,9 +542,11 @@ def _holders_shown(holders: Sequence[Mapping[str, Any]], rows: Sequence[_Row], p
     return shown + rest[:max(0, HOLDERS_MAX - len(shown))]
 
 
-def _names_of(holders: Sequence[Mapping[str, Any]], shown: Sequence[int], scope: _Scope) -> dict[int, str]:
-    """Each record's id in the answer. A compute block has none of its own: "block", with its facility and its
-    scheduler's id where one name would stand for two."""
+def _names_of(holders: Sequence[Mapping[str, Any]], shown: Sequence[int], scope: _Scope,
+              here: str | None) -> dict[int, str]:
+    """Each record's id in the answer. A compute block has none of its own: "block" where it is the only one and at the
+    current facility (`here`), else with its facility, as `_of_id` takes it, and with its scheduler's id where one
+    facility has two."""
     out: dict[int, str] = {}
     blocks = [i for i in shown if holders[i]["kind"] == "block"]
     where = Counter(holders[i]["fac"] for i in blocks)
@@ -527,10 +554,10 @@ def _names_of(holders: Sequence[Mapping[str, Any]], shown: Sequence[int], scope:
         hd = holders[i]
         if hd["kind"] != "block":
             out[i] = str(hd["swarm"]["id"]) if scope.given is not None and hd["swarm"] else str(hd["ref"])
-        elif len(blocks) == 1:
+        elif len(blocks) == 1 and hd["fac"] == here:
             out[i] = "block"
         else:
-            out[i] = f"block at {hd['fac']}" + (
+            out[i] = f"{_BLOCK_AT}{hd['fac']}" + (
                 f" ({hd['native'] or hd['ref'].split('/', 1)[-1]})" if where[hd["fac"]] > 1 else "")
     return out
 
@@ -559,7 +586,7 @@ def _now_of(h: Holding) -> tuple[float | None, float | None, bool, bool]:
 
 def _holder(hd: Mapping[str, Any], name: str, nodes: Sequence[Holding], scope: _Scope, now: float) -> TelemetryHolder:
     part = scope.nodes.get(str(hd["ref"]))
-    live = bool(hd["live"])
+    live, queued = bool(hd["live"]), hd["phase"] == "queued"
     reporting = [h for h in nodes if telemetry.reports(h, now)]
     held = len(part) if part is not None else hd["nodesHeld"]
     missing = (len(part) - len(nodes) if live else 0) if part is not None else int(hd["notSampled"])
@@ -574,7 +601,9 @@ def _holder(hd: Mapping[str, Any], name: str, nodes: Sequence[Holding], scope: _
     out = TelemetryHolder(
         id=name, kind="swarm" if worker else hd["kind"], facility=_known(hd["fac"]), partition=_known(hd["part"]),
         phase=hd["phase"] or None, outcome=hd["outcome"] or None,
-        nodes_held=held if isinstance(held, int) else None, nodes_reporting=len(reporting) if live else None,
+        nodes_held=held if isinstance(held, int) and not queued else None,
+        nodes_requested=held if isinstance(held, int) and queued else None,
+        nodes_reporting=len(reporting) if live else None,
         not_sampled=missing or None, not_sampled_why=why if missing else None,
         flag_counts=dict(Counter(f.key for h in nodes for f in h.flags)),
         cpu_pct_mean=_pct1(sum(cpu) / len(cpu)) if cpu else None, mem_pct_max=_pct1(max(mem, default=None)),

@@ -531,6 +531,29 @@ async def test_a_whole_refresh_against_an_exchange_that_does_not_answer_is_over_
 
 
 @ONLY_ON
+async def test_a_look_that_ends_leaves_its_read_the_time_of_any_other(w, monkeypatch):
+    """The exchange has sent what a read takes before the read hands it on: one cut short by the look's own 2.5 s lost
+    a job's `exit` for good. The call goes on without it; the read has the budget of the minute's pass."""
+    _two_live_jobs(w)
+    given: list[float] = []
+    go = asyncio.Event()
+
+    async def slow(app, kind, ref, *, budget_s):
+        given.append(budget_s)
+        await go.wait()
+        w.led.read_result(kind, ref, ok=True, now=w.clock.t)
+        return "read"
+
+    monkeypatch.setattr(stewards, "read_how", slow)
+    monkeypatch.setattr(telemetry, "REFRESH_S", 0.2)
+    assert await telemetry.refresh(w.app, w.led, {A}) == 1
+    assert given == [stewards.READ_S] and stewards.READ_S > 2.5       # as `read_once` gives it
+    go.set()
+    await _until(lambda: not stewards.local(w.app).reading)
+    assert await telemetry.refresh(w.app, w.led, {A}) == 0 and len(given) == 1   # what it brought is there
+
+
+@ONLY_ON
 async def test_the_minute_s_pass_and_a_look_never_read_one_mailbox_at_once(w, slow_reads):
     look = asyncio.ensure_future(telemetry.refresh(w.app, w.led, {A}))
     await _until(lambda: slow_reads.read == [A])

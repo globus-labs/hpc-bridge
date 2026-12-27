@@ -9,7 +9,7 @@ The samples were on the user's page only ([[dashboard]]). An agent whose job run
 ## How it works
 `answer(app, agent, id=, facility=, hours=, detail=, offset=, limit=)`, in this order:
 
-1. **The arguments** (`_asked`): `hours` above 0 (else refused, `bad_hours`), 168 at most (the days samples are kept); `limit` 1–50; `offset` 0 or more. What was cut is said in the notice.
+1. **The arguments** (`_asked`): `hours` above 0 (else refused, `bad_hours`), 0.1 at least (the flags read a node's last 5 samples, one a minute) and 168 at most (the days samples are kept); `limit` 1–50; `offset` 0 or more. What was cut is said in the notice.
 2. **What the call may see** (`_Look.scope`), below.
 3. **A refresh** of only the mailboxes that bring what was asked for ([[telemetry]] `refresh`: 2.5 s at most, never under `app.lock`, one read of a mailbox at a time in the process, and none read less than 12 s ago). Whatever it does, the answer comes from the ledger: a read that fails or is late is a sentence in the notice, and `newest_sample_age_s` says how old the newest sample is. With the stewards or the telemetry off nothing is read, and the notice says which setting turns it on ([[config]] `TELEMETRY_IS_OFF_WORDS`).
 4. **What it may see, decided again**: while the refresh waited, a worker's node may have gone to another worker.
@@ -24,17 +24,17 @@ The samples were on the user's page only ([[dashboard]]). An agent whose job run
 | `batch-…` | the nodes it runs on: its campaign's, or the facility's compute block's |
 | `camp-…` · `swm-…` | the campaign's blocks · the swarm's one job |
 | `hnd-…` | that node of its swarm |
-| `block` | the compute block up at the agent's current facility (or `facility=`); none up, the last one in the window |
+| `block` · `block at <facility>` | the compute block up at the agent's current facility (or `facility=`) · at that one; none up, the last one in the window. An answer names a block the second way where it is not the current facility's, or is one of several |
 
 **A worker of an open swarm** (as `swarm_nodes.status` tells one: [[swarm_nodes]]) sees the nodes it holds now, whatever its id, and nothing else:
 - every other id — another worker's handle, the swarm's job, another job of the session, one that does not exist — gets the same `unknown_id` answer, word for word, and no mailbox is read for it; so no answer tells it that something exists. The tool passes no id to `ToolCall._on` for the same reason ([[core]]): that would answer "that id is on another facility".
-- it sees nothing of the job (its id, its scheduler id, its bill), and of its node only what was sampled since the node was given to it: OOM kills counted before, and numbers a program wrote before, are the previous holder's (`_since`).
+- it sees nothing of the job (its id, its scheduler id, its bill), and of its node only what was sampled since the node was given to it: OOM kills counted before, and numbers a program wrote before, are the previous holder's (`_since`). A kill counted between the last sample before the hand-over and the first after it may be either's: it is shown, and the notice says so (`_killed_around`).
 - a node is its own from its first command on it (`Ledger.bind_handle`); the answer says so.
 
 **Any other agent** is not shown a swarm it does not coordinate: it is left out of the answer without an id (the notice says that one is), and an id of it gets the answer of an unknown one.
 
 ### What bounds the answer
-- `holders`: a line per job, block, campaign or swarm — `nodes_held`, `nodes_reporting`, `not_sampled` and why, how many nodes have each flag, CPU, memory and GPU over the reporting nodes, `billed` with its basis and unit, and `walltime_left_s` where the job runs and one of its nodes said when it started. 20 at most (`HOLDERS_MAX`): those of the nodes shown, then the worst; `holders_omitted` counts the rest.
+- `holders`: a line per job, block, campaign or swarm — `nodes_held` (a queued one's are `nodes_requested`: it holds none yet), `nodes_reporting`, `not_sampled` and why, how many nodes have each flag, CPU, memory and GPU over the reporting nodes, `billed` with its basis and unit, and `walltime_left_s` where the job runs and one of its nodes said when it started. 20 at most (`HOLDERS_MAX`): those of the nodes shown, then the worst; `holders_omitted` counts the rest.
 - `nodes`: a page of them, the worst flag first, then what runs before what ended; `nodes_omitted` and `next_offset` for the rest. Only a record's current run is shown. A node that runs and sent no sample yet has a row that says so and no numbers.
 - `custom`, the numbers a program wrote to `$HPCB_METRICS_FILE`: all of them in an answer of 4 nodes or fewer, the first 6 by name a node in a longer one (`custom_omitted` counts the rest, and the notice says `limit=4` shows them). `custom_age_s` is how long before the sample they were written: add the row's `age_s`.
 - `detail="series"`: 4 nodes at most, 20 points a node: more samples than that go into stretches of equal length, the mean of each for CPU and GPU, the highest for memory. With more nodes than that in view and no `id` it is refused (`needs_id`).
@@ -42,7 +42,7 @@ The samples were on the user's page only ([[dashboard]]). An agent whose job run
 - Empty fields are not sent ([[models]] `_OmitsEmpty`).
 
 > [!note] What is left as it is
-> Which of the job and the node a CPU or memory figure speaks of is judged from a node's newest 5 samples (the page judges the whole window). A worker's OOM count starts at its node's last sample before it was given, so where that sample is no longer kept (1440 a node, about a day) it counts from the job's start.
+> Which of the job and the node a CPU or memory figure speaks of is judged from a node's newest 5 samples (the page judges the whole window). A worker's OOM count starts at its node's last sample before it was given, so where that sample is no longer kept (1440 a node, about a day) it counts from the job's start, and the notice says that the kills may be the last holder's. The two clocks are compared as they are: a node whose clock runs ahead dates its last sample before a hand-over after it, and that one sample then passes for the new holder's. The ledger is read on the event loop: about 0.3 s for 2,000 nodes' samples of an hour.
 
 ## See also
 [[telemetry]] · [[dashboard]] · [[models]] · [[ledger]] · [[swarm_nodes]] · [[agents]] · [[The MCP tools]] · [[Node telemetry]]
