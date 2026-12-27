@@ -338,7 +338,7 @@ def _reads(app: AppCtx, led: Ledger, waiting: set[_Key]) -> dict[_Key, _Box]:
     """Every mailbox this process may read now: its live records' (`_to_read`, through stewards.read_how), the swarms'
     it owns (`_swarms_to_read`: their counterparts' samples, through swarm_nodes.read_box, keyed ("swarm", its id)) and
     the node jobs' (`_node_jobs_to_read`, through node_job.read_box); those that wait after failures go in `waiting`.
-    With stewards off (HPC_BRIDGE_STEWARDS=0) the last two only: a server that starts none reads none."""
+    With stewards off the last two only: a server that starts none reads none."""
     from . import node_job, stewards, swarm_nodes
 
     out: dict[_Key, _Box] = {}

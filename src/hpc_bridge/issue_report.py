@@ -1292,8 +1292,9 @@ def _session_values(app: AppCtx, known: Known) -> None:
 
 # The ledger columns that hold a private value, by the `Known` set each feeds. The ledger keeps what the agent is shown:
 # a swarm node's host (status("swm-…")), a block's job and account after it ended, a batch's blocks and each row's
-# node, a steward's node and job, the jobs an envelope counts that hpc-bridge did not start (review RV3, F2; PR #418
-# review r1, R1). A JSON column is read by `_LEDGER_JSON`. tests/test_report_issue_r7.py walks the ledger's schema:
+# node, a steward's node and job, the node and the address a service is reached at (status(detail="services")), the
+# jobs an envelope counts that hpc-bridge did not start (review RV3, F2; PR #418 review r1, R1). A JSON column is read
+# by `_LEDGER_JSON`. tests/test_report_issue_r7.py walks the ledger's schema:
 # EVERY text column is either read here (or by `_LEDGER_FACILITIES` / the blocks' entries) or listed in that test as
 # not private, with its reason, so a column a later build adds is classified before it ships.
 _LEDGER_PRIVATE: dict[str, tuple[tuple[str, str], ...]] = {
@@ -1303,8 +1304,9 @@ _LEDGER_PRIVATE: dict[str, tuple[tuple[str, str], ...]] = {
                 ("steward", "native"), ("task", "job_id"), ("task", "sent_job"), ("batch", "blocks_seen"),
                 ("campaign", "blocks_seen"), ("envelope", "unledgered"), ("envelope", "excluded"),
                 ("meter_reading", "unledgered")),
-    "hosts": (("swarm_node", "host"), ("steward", "host"), ("node_sample", "host"), ("task", "host"),
-              ("task", "sent_host"), ("batch", "owner_host"), ("block", "owner_host"), ("campaign", "owner_host"),
+    "hosts": (("swarm_node", "host"), ("steward", "host"), ("node_sample", "host"), ("node_service", "host"),
+              ("node_service", "fabric_host"), ("task", "host"), ("task", "sent_host"),
+              ("batch", "owner_host"), ("block", "owner_host"), ("campaign", "owner_host"),
               ("envelope", "owner_host"), ("swarm", "owner_host")),
     "ids": (("swarm", "identity"), ("swarm_confirm", "identity")),   # the user's Globus identity
 }
