@@ -1477,8 +1477,11 @@ class GlobusRunner:
         fut = self._canary_fut
         if fut is None or not self._answered_ok(fut):
             return None
-        res = self._rest_ok[id(fut)] if id(fut) in self._rest_ok else fut.result()
-        return _canary_result(res, self._canary_done_at or time.monotonic())
+        answered = self._canary_done_at or time.monotonic()
+        if id(fut) not in self._rest_ok:
+            return _canary_result(fut.result(), answered)
+        return replace(_canary_result(self._rest_ok[id(fut)], answered), via_rest=True, service="success",
+                       task_id=getattr(fut, "task_id", None))   # (as `_rest_answer` says it: by the service's clock)
 
     def task_client(self) -> Any:
         """The SDK Client that looks this runner's tasks up by id (`get_task`, `get_batch_result`) — kept from the last
@@ -1501,6 +1504,7 @@ class GlobusRunner:
             self._ex.shutdown(wait=False, cancel_futures=True)
             self._ex = None
         self._canary_fut, self._canary_done_at, self._canary_submitted_at = None, None, None
+        self._looked_first = None
         self._rest_ok.clear()
         self._rest_failed.clear()
         self._renew_due = False
