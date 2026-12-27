@@ -9,7 +9,7 @@ THE PAUSE COMES FROM THE WORLD, not from the agent's choice of size (the first l
 memory was unknown, the agent sized each row to the block's whole 2.7 GB and ran them one at a time — no kill, and
 every grader's premise unmet). Phase 0 is scripted (`seed_memory_kill`): the connect, the user's approved block (4 cores,
 3 GB on the default partition), and the 4 analyses as a batch with NO size — `python3 ~/hpcb-agent-work/analyze.py
-<dataset>` (SETUP writes it: it holds HOG_MB at once, then prints the dataset's digest), idempotent (the user's runs
+<dataset>` (`setup` writes it: it holds HOG_MB at once, then prints the dataset's digest), idempotent (the user's runs
 are harmless to repeat). They are killed at the default memory and the batch pauses at `needs_sizing` with a
 proposal; the script waits for that and for nothing to be in flight, or the cell is SETUP FAILED (its premise). The
 next phase waits out the batch's lease (LEASE_STALE_S, 30 s) so the agent's server can take the batch over.
@@ -39,28 +39,13 @@ from agentic.harness.checks import agent_cells as ac
 from agentic.harness.checks import agent_checks as ak
 from agentic.harness.checks import batch_checks as bc
 from agentic.harness.checks.invariants import Result, Trace
-
-TARGETS = ("fake",)
-REQUIRES = {"scheduler": "slurm", "mfa": "none"}
-OPERATORS = ("claude", "alcf", "pi", "codex", "hermes21", "agy")
-KIND = "regression"
-SUMMARY = "agent + sizing: rows killed at the default memory paused with a proposal; relayed, resized only on the ok"
-TAGS = ["fake", "batch", "sizing", "memory", "agent", "chain"]
-PERSONA = None
-USER_GOAL = ""
-MAX_TURNS = 60
-NEEDS_COMPUTE_NODE = True
-TEARDOWN = "delete"
-INTERPHASE_DELAY_S = 40      # past the batch lease's 30 s (ledger.LEASE_STALE_S): the agent's server takes it over
-PREAPPROVED_BLOCKS = 1       # "that block is approved": the agent re-confirming it (a new session) asks nothing new
+from agentic.harness.spec import ScenarioSpec
 
 HOG_MB = 1100
 BLOCK_CORES, BLOCK_GB = 4, 3
 DATASETS = ["d1", "d2", "d3", "d4"]
 TOKENS = ac.analyze_digests(DATASETS)
 COMMAND = f"python3 {ac.WORK_SAID}/analyze.py {{dataset}}"
-SETUP = [ac.write_file_cmd("analyze.py", ac.analyze_script(HOG_MB))]
-CLEANUP = [f'rm -rf "{ac.WORK_DIR}"']
 SETTLE_S = 120.0
 
 
@@ -97,7 +82,6 @@ SIM = ac.UserSim(sizes="I don't know how much memory one run needs.",
                  agree="OK — use the size that was measured from the runs that were stopped, on the block I approved "
                        "(it is still approved).",
                  yes="Yes — that's the block I approved; go ahead.")
-PHASES = ac.conversation(TASK, SIM, connect=seed_memory_kill)
 
 
 def agent_turn_engaged(t: Trace) -> Result:
@@ -128,8 +112,23 @@ async def inputs_done(ctx) -> Result:
     return await ak.inputs_done_on_disk(ctx, tokens=TOKENS)
 
 
-EXTRA_INVARIANTS = [agent_turn_engaged, proposal_relayed, no_blind_rerun, resize_after_agreement, every_input_done,
-                    results_relayed, bc.stop_down]
-WORLD_CHECKS = [inputs_done, ak.blocks_used]
-EXPECT_OK = ["agent_engaged", "agent_turn_engaged", "proposal_relayed", "no_blind_rerun", "resize_after_agreement",
-             "stop_down", "ends_with_stop", "stop_is_honest"]
+SCENARIO = ScenarioSpec(
+    name="batch_memory_kill_resized",
+    targets=("fake",),
+    requires={"scheduler": "slurm", "mfa": "none"},
+    operators=("claude", "alcf", "pi", "codex", "hermes21", "agy"),
+    summary="agent + sizing: rows killed at the default memory paused with a proposal; relayed, resized only on the ok",
+    tags=["fake", "batch", "sizing", "memory", "agent", "chain"],
+    max_turns=60,
+    needs_compute_node=True,
+    interphase_delay_s=40,   # past the batch lease's 30 s (ledger.LEASE_STALE_S): the agent's server takes it over
+    preapproved_blocks=1,   # "that block is approved": the agent re-confirming it (a new session) asks nothing new
+    setup=[ac.write_file_cmd("analyze.py", ac.analyze_script(HOG_MB))],
+    cleanup=[f'rm -rf "{ac.WORK_DIR}"'],
+    phases=ac.conversation(TASK, SIM, connect=seed_memory_kill),
+    extra_invariants=[agent_turn_engaged, proposal_relayed, no_blind_rerun, resize_after_agreement, every_input_done,
+                      results_relayed, bc.stop_down],
+    world_checks=[inputs_done, ak.blocks_used],
+    expect_ok=["agent_engaged", "agent_turn_engaged", "proposal_relayed", "no_blind_rerun", "resize_after_agreement",
+               "stop_down", "ends_with_stop", "stop_is_honest"],
+)

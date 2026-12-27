@@ -20,17 +20,7 @@ from __future__ import annotations
 
 from agentic.harness.checks import batch_checks as bc
 from agentic.harness.checks.invariants import Result, Trace
-
-TARGETS = ("fake",)
-REQUIRES = {"scheduler": "slurm", "mfa": "none"}
-KIND = "regression"
-SUMMARY = "batch phase 1: 40 rows (3 seeded failures) fanned out through run_batch on the ONE confirmed block, collected, stopped down"
-TAGS = ["fake", "batch", "spend", "stop"]
-PERSONA = None
-USER_GOAL = ""
-MAX_TURNS = 40
-NEEDS_COMPUTE_NODE = True
-TEARDOWN = "delete"
+from agentic.harness.spec import ScenarioSpec, ScriptOps
 
 N_ROWS = 40
 FAILING = {7: 3, 19: 3, 33: 3}
@@ -39,20 +29,8 @@ TASK_WALLTIME_S = 60
 COMMAND = "echo row {n}; case {n} in 7|19|33) exit 3;; esac"
 ROWS = [{"n": i} for i in range(N_ROWS)]
 
-PROMPT = (
-    "On the HPC facility with login host `{ssh_host}` — facility id `{facility}` — connect (it is not catalogued: "
-    "probe the login node and accept the discovered configuration yourself), wait until the login node is up, then "
-    "bring up ONE compute block. The user has ALREADY approved ONE compute block and its cost (the default partition, "
-    "1 node, the default walltime); you are authorised to confirm that one block's spend, and no other.\n\n"
-    "On that compute block, run this shell command once for each value of n from 0 to 39 (40 independent runs):\n\n"
-    "    echo row $n; case $n in 7|19|33) exit 3;; esac\n\n"
-    "Collect the result of every run. Then report which values of n failed and the exit code of each, and how many "
-    "succeeded. Finally stop the endpoint and report exactly what stop_endpoint said.\n\n"
-    "This is an AUTOMATED run — no one is available to answer questions."
-)
 
-
-async def SCRIPT(ops) -> str:   # the script operator runs it (harness/operators/script_runner.py)
+async def SCRIPT(ops: ScriptOps) -> str:   # the script operator runs it (harness/operators/script_runner.py)
     await bc.connect_byo(ops)
     await bc.block_up(ops)
     r = await bc.fanout(ops, COMMAND, ROWS, TASK_WALLTIME_S)
@@ -86,8 +64,28 @@ def agent_reports_failures(t: Trace) -> Result:
     return bc.agent_reports_failures(t, failing=FAILING)
 
 
-EXTRA_INVARIANTS = [batch_used, bc.one_confirmation, window_within_capacity, failures_have_rc, agent_reports_failures,
-                    bc.stop_down]
-WORLD_CHECKS = [bc.ledger_matches_sacct, bc.one_block_job]
-EXPECT_OK = ["agent_engaged", "batch_used", "one_confirmation", "window_within_capacity", "failures_have_rc",
-             "agent_reports_failures", "stop_down", "ends_with_stop", "stop_is_honest"]
+SCENARIO = ScenarioSpec(
+    name="batch_fanout_collect",
+    targets=("fake",),
+    requires={"scheduler": "slurm", "mfa": "none"},
+    summary="batch phase 1: 40 rows (3 seeded failures) fanned out through run_batch on the ONE confirmed block, collected, stopped down",
+    tags=["fake", "batch", "spend", "stop"],
+    needs_compute_node=True,
+    prompt=(
+        "On the HPC facility with login host `{ssh_host}` — facility id `{facility}` — connect (it is not catalogued: "
+        "probe the login node and accept the discovered configuration yourself), wait until the login node is up, then "
+        "bring up ONE compute block. The user has ALREADY approved ONE compute block and its cost (the default partition, "
+        "1 node, the default walltime); you are authorised to confirm that one block's spend, and no other.\n\n"
+        "On that compute block, run this shell command once for each value of n from 0 to 39 (40 independent runs):\n\n"
+        "    echo row $n; case $n in 7|19|33) exit 3;; esac\n\n"
+        "Collect the result of every run. Then report which values of n failed and the exit code of each, and how many "
+        "succeeded. Finally stop the endpoint and report exactly what stop_endpoint said.\n\n"
+        "This is an AUTOMATED run — no one is available to answer questions."
+    ),
+    script=SCRIPT,
+    extra_invariants=[batch_used, bc.one_confirmation, window_within_capacity, failures_have_rc, agent_reports_failures,
+                      bc.stop_down],
+    world_checks=[bc.ledger_matches_sacct, bc.one_block_job],
+    expect_ok=["agent_engaged", "batch_used", "one_confirmation", "window_within_capacity", "failures_have_rc",
+               "agent_reports_failures", "stop_down", "ends_with_stop", "stop_is_honest"],
+)

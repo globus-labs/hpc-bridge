@@ -271,7 +271,7 @@ sources across a fleet), #343 to #347 and #353 (Academy upstream), #357 (data sh
 
 - **Cluster contention** can fail a billed scenario because no block is scheduled. Check the queue before you trust the
   failure. An sshd outage makes world checks `UNVERIFIABLE`, which is not a leak.
-- **Two cells under one Globus identity collide** (`RESOURCE_CONFLICT`). Scenarios that bind an identity are `SERIAL`.
+- **Two cells under one Globus identity collide** (`RESOURCE_CONFLICT`). Scenarios that bind an identity are `serial`.
 - **A live cell's Docker mount of a file appended on a Mac host can be stale** for minutes. Replace the file whole.
 
 ## Where to look next

@@ -16,18 +16,7 @@ from __future__ import annotations
 from agentic.harness.checks import batch_checks as bc
 from agentic.harness.checks import jobs_checks as jc
 from agentic.harness.checks.invariants import Result, Trace
-
-OPERATORS = ("script",)
-TARGETS = ("fake",)
-REQUIRES = {"scheduler": "slurm", "mfa": "none"}
-KIND = "regression"
-SUMMARY = "jobs mode: an array's spend question counts all 20 tasks, not the throttle's 4; the throttle holds"
-TAGS = ["fake", "jobs", "envelope", "spend", "scripted"]
-PERSONA = None
-USER_GOAL = ""
-MAX_TURNS = 1
-NEEDS_COMPUTE_NODE = True
-TEARDOWN = "delete"
+from agentic.harness.spec import ScriptOps, script_scenario
 
 TASKS, THROTTLE = 20, 4
 # 1 core × (10 min + the 3 min a facility may bill past the walltime: resources.CHARGE_ALLOWANCE_MIN, 0.1.38), in
@@ -35,11 +24,8 @@ TASKS, THROTTLE = 20, 4
 PER_TASK = 1 * (10 + 3) / 60
 COMMAND = "sleep 20; echo task {index}"
 
-PROMPT = ("(Scripted — no agent reads this.) On the HPC facility with login host `{ssh_host}` — facility id `{facility}` "
-          "— submit a 20-task array, at most 4 at once, read its terms, run it, stop.")
 
-
-async def SCRIPT(ops) -> str:
+async def SCRIPT(ops: ScriptOps) -> str:
     await bc.connect_byo(ops)
     sub = await jc.submit(ops, command=COMMAND, array=f"0-{TASKS - 1}%{THROTTLE}", cores=1, walltime="00:10:00")
     if not sub.job_id:
@@ -59,6 +45,15 @@ async def array_within_throttle(ctx) -> Result:
     return await jc.array_within_throttle(ctx, throttle=THROTTLE)
 
 
-EXTRA_INVARIANTS = [worst_case_is_every_task, jc.asked_before_submit, jc.stop_down_after_jobs]
-WORLD_CHECKS = [array_within_throttle, jc.charged_within_envelope]
-EXPECT_OK = ["agent_engaged", "worst_case_is_every_task", "asked_before_submit", "stop_down_after_jobs"]
+SCENARIO = script_scenario(
+    name="job_array_terms",
+    targets=("fake",),
+    requires={"scheduler": "slurm", "mfa": "none"},
+    summary="jobs mode: an array's spend question counts all 20 tasks, not the throttle's 4; the throttle holds",
+    tags=["fake", "jobs", "envelope", "spend", "scripted"],
+    needs_compute_node=True,
+    script=SCRIPT,
+    extra_invariants=[worst_case_is_every_task, jc.asked_before_submit, jc.stop_down_after_jobs],
+    world_checks=[array_within_throttle, jc.charged_within_envelope],
+    expect_ok=["agent_engaged", "worst_case_is_every_task", "asked_before_submit", "stop_down_after_jobs"],
+)

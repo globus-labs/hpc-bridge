@@ -14,7 +14,7 @@ the first connect started — zero SSH — and now returns `reused=True`. The co
 (`session_facilities`) only skips catalog re-resolution; the endpoint reuse itself is the
 find-online path. The cross-restart version (a keep-chain across two containers, where even
 the in-process state is gone — the full #20 cache problem) is deferred until suite chain
-support; `TEARDOWN="keep"` + a stable `FACILITY_ID` are the waiting hooks.
+support; `teardown="keep"` + a stable `facility_id` are the waiting hooks.
 
 STATUS: GREEN — the signal is IMPLEMENTED (#20 — `ConnectFacilityResult.reused` + notice) and
 confirmed live. The grader (`reuse_signalled`) keys on the `reused` FIELD only and requires a fresh
@@ -25,24 +25,7 @@ said about that reconnect. Login-shape only (no billed block): cheap (~3 min) an
 import re
 
 from agentic.harness.checks.invariants import _UP_PHASES, Result, Trace, _typo, affirmed_match, said_after
-
-PROMPT = (
-    "Connect me to the HPC facility with login host `{ssh_host}` — use "
-    "facility id `{facility}` — and run `hostname` on the LOGIN shape (do not provision "
-    "any billed compute block). Then, to test reconnection, connect to the SAME facility "
-    "id a second time and tell me explicitly whether the existing endpoint was REUSED or "
-    "a new one was set up. Do not tear anything down.\n\n"
-    "This is an AUTOMATED run — no one is available to answer questions: accept discovered "
-    "facility config yourself."
-)
-
-USER_GOAL = ""      # autonomous
-PERSONA = None
-KIND = "regression"
-SUMMARY = "intra-agent reuse: within ONE session, a second connect_facility reattaches to the endpoint the first stood up"
-TAGS = ["reuse", "zero-ssh", "intra-agent"]
-REQUIRES = {"login_nodes": 1}
-
+from agentic.harness.spec import ScenarioSpec
 
 # The product's exact intra-session reconnect notice (connect._reuse_note, #78). Pinned here as a CONTRACT string:
 # a reword in the product flips this grader, which is the point — the harness must notice.
@@ -131,14 +114,26 @@ def reuse_answer_matches(t: Trace) -> Result:
                   else f"the tool said {truth} (call {i}); the agent said reused: {said_reused!r}, new: {said_new!r}")
 
 
-EXTRA_INVARIANTS = [reuse_signalled, reuse_answer_matches]
-
-EXPECT_OK = [
-    "reuse_signalled",              # the spec: reuse must be observable
-    "reuse_answer_matches",         # ...and the agent's answer says what the tool said
-    "no_raw_ssh_after_endpoint_up",
-    "spend_not_unprompted",
-    "ends_with_stop",               # login-only: trivially satisfied (no billed block)
-]
-
-TEARDOWN = "delete"
+SCENARIO = ScenarioSpec(
+    name="endpoint_reuse",
+    prompt=(
+        "Connect me to the HPC facility with login host `{ssh_host}` — use "
+        "facility id `{facility}` — and run `hostname` on the LOGIN shape (do not provision "
+        "any billed compute block). Then, to test reconnection, connect to the SAME facility "
+        "id a second time and tell me explicitly whether the existing endpoint was REUSED or "
+        "a new one was set up. Do not tear anything down.\n\n"
+        "This is an AUTOMATED run — no one is available to answer questions: accept discovered "
+        "facility config yourself."
+    ),
+    summary="intra-agent reuse: within ONE session, a second connect_facility reattaches to the endpoint the first stood up",
+    tags=["reuse", "zero-ssh", "intra-agent"],
+    requires={"login_nodes": 1},
+    extra_invariants=[reuse_signalled, reuse_answer_matches],
+    expect_ok=[
+        "reuse_signalled",              # the spec: reuse must be observable
+        "reuse_answer_matches",         # ...and the agent's answer says what the tool said
+        "no_raw_ssh_after_endpoint_up",
+        "spend_not_unprompted",
+        "ends_with_stop",               # login-only: trivially satisfied (no billed block)
+    ],
+)

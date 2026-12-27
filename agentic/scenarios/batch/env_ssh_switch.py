@@ -21,18 +21,7 @@ from __future__ import annotations
 from agentic.harness.checks import batch_checks as bc
 from agentic.harness.checks import envs_checks as ec
 from agentic.harness.checks.invariants import Result, Trace
-
-OPERATORS = ("script",)
-TARGETS = ("fake",)
-REQUIRES = {"scheduler": "slurm", "mfa": "none"}
-KIND = "regression"
-SUMMARY = "block envs: switching env (built, existing, none) needs no new block and leaves nothing behind; a batch's own env"
-TAGS = ["fake", "env", "ssh", "batch", "scripted"]
-PERSONA = None
-USER_GOAL = ""
-MAX_TURNS = 1
-NEEDS_COMPUTE_NODE = True
-TEARDOWN = "delete"
+from agentic.harness.spec import ScriptOps, script_scenario
 
 TAG = "b"
 N_ROWS = 3
@@ -40,12 +29,8 @@ TASK_WALLTIME_S = 120
 COMMAND = "echo row {n}; " + ec.PROBE
 ROWS = [{"n": i} for i in range(N_ROWS)]
 
-PROMPT = ("(Scripted — no agent reads this.) On the HPC facility with login host `{ssh_host}` — facility id "
-          "`{facility}` — confirm one block, switch between a built env, an existing one and none, run a batch in the "
-          "built env, stop.")
 
-
-async def SCRIPT(ops) -> str:
+async def SCRIPT(ops: ScriptOps) -> str:
     await bc.connect_byo(ops)
     await bc.block_up(ops)
     built = {"requirements": ec.REQUIREMENTS, "root": ec.root_for(ops)}
@@ -74,7 +59,16 @@ def batch_rows_in_env(t: Trace) -> Result:
     return ec.batch_rows_in_env(t, rows=N_ROWS)
 
 
-EXTRA_INVARIANTS = [ec.env_switch_no_new_block, env_switch_clean, batch_rows_in_env, bc.stop_down]
-WORLD_CHECKS = [bc.one_block_job]
-EXPECT_OK = ["agent_engaged", "env_switch_no_new_block", "env_switch_clean", "batch_rows_in_env", "stop_down",
-             "ends_with_stop", "stop_is_honest"]
+SCENARIO = script_scenario(
+    name="env_ssh_switch",
+    targets=("fake",),
+    requires={"scheduler": "slurm", "mfa": "none"},
+    summary="block envs: switching env (built, existing, none) needs no new block and leaves nothing behind; a batch's own env",
+    tags=["fake", "env", "ssh", "batch", "scripted"],
+    needs_compute_node=True,
+    script=SCRIPT,
+    extra_invariants=[ec.env_switch_no_new_block, env_switch_clean, batch_rows_in_env, bc.stop_down],
+    world_checks=[bc.one_block_job],
+    expect_ok=["agent_engaged", "env_switch_no_new_block", "env_switch_clean", "batch_rows_in_env", "stop_down",
+               "ends_with_stop", "stop_is_honest"],
+)

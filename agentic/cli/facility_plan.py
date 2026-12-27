@@ -19,7 +19,7 @@ from typing import Any
 import yaml
 
 from agentic.harness.operators.script_runner import script_refusal
-from agentic.harness.spec import ScenarioSpec, ScriptPhase, as_phase
+from agentic.harness.spec import ScenarioSpec, ScriptPhase
 from agentic.harness.world import midrun_hooks, targets
 from agentic.harness.world.real_facility import OPERATORS, FacilityRun
 from agentic.harness.world.spend_guard import Limits
@@ -78,7 +78,7 @@ class Plan:
 
     @property
     def capabilities(self) -> dict[str, Any]:
-        """What a scenario's REQUIRES is held against. What is not known of a facility is left out, and is not met.
+        """What a scenario's `requires` is held against. What is not known of a facility is left out, and is not met.
         The facility's own endpoint serves compute blocks alone: no login node is reached there."""
         return {"scheduler": self.entry.compute.scheduler, "nodes": self.limits.max_nodes,
                 "login_nodes": 1 if self.route == "personal" else 0,
@@ -253,13 +253,13 @@ def _operator_refusals(plan: Plan) -> Iterator[str]:
 
 def _scenario_refusals(plan: Plan) -> Iterator[str]:
     """Why the scenario does not fit a real facility. What changes the cluster, or this machine, is refused always.
-    Commands that only look are let through when the scenario's TARGETS name `facility`: that says its author wrote
+    Commands that only look are let through when the scenario's `targets` name `facility`: that says its author wrote
     them for a login node that others share."""
     spec, fid = plan.spec, plan.facility.id
     opted_in = targets.FACILITY in spec.targets
 
     def of(*settings: str) -> str:
-        return ", ".join(s.upper() for s in settings if getattr(spec, s))
+        return ", ".join(s for s in settings if getattr(spec, s))
 
     if spec.targets and not opted_in:
         yield f"{spec.name} is for {' and '.join(spec.targets)} only"
@@ -273,30 +273,30 @@ def _scenario_refusals(plan: Plan) -> Iterator[str]:
                    "warm_block_user"):
         yield f"{spec.name} needs a prepared state or login ({found})"
     if not spec.trust_host_key:
-        yield f"{spec.name} needs a host whose key is not known (TRUST_HOST_KEY)"
+        yield f"{spec.name} needs a host whose key is not known (trust_host_key)"
     if spec.facility_id not in (None, plan.entry.id):
         yield f"{spec.name} is about another facility ({spec.facility_id})"
     if spec.teardown != "delete":
-        yield f"{spec.name} leaves its endpoint running (TEARDOWN)"
+        yield f"{spec.name} leaves its endpoint running (teardown)"
     if spec.keep_running:
-        yield f"{spec.name} leaves jobs running (KEEP_RUNNING)"
-    scripts = [p for p in map(as_phase, spec.phases) if isinstance(p, ScriptPhase)]
+        yield f"{spec.name} leaves jobs running (keep_running)"
+    scripts = [p for p in spec.phases if isinstance(p, ScriptPhase)]
     phases_env = {name for p in scripts for name in p.env}
     if "HPC_BRIDGE_REACH" in {*spec.extra_env, *phases_env}:
         yield (f"{spec.name} needs the batch, job, campaign or swarm tools (HPC_BRIDGE_REACH), which a run on a real "
                "facility does not have")
-    for where, names in (("EXTRA_ENV", set(spec.extra_env)), ("PHASES", phases_env)):
+    for where, names in (("extra_env", set(spec.extra_env)), ("phases", phases_env)):
         if other := sorted(names - SERVER_SETTINGS - {"HPC_BRIDGE_REACH"}):
             yield f"{spec.name} sets {', '.join(other)} in the server's environment ({where})"
     if any(p.server != "current" for p in scripts):
-        yield f"{spec.name} starts an older hpc-bridge, which would run outside the spend guard (PHASES)"
+        yield f"{spec.name} starts an older hpc-bridge, which would run outside the spend guard (phases)"
     if any(check.get("on") == "local" for check in spec.postchecks):
-        yield f"{spec.name} runs commands on this machine (POSTCHECKS)"
+        yield f"{spec.name} runs commands on this machine (postchecks)"
     commands = of("postchecks", "world_checks")
     if any("cmd" in midrun_hooks.hook_actions(hook) for hook in spec.midrun_hooks):
-        commands = ", ".join(filter(None, (commands, "MIDRUN_HOOKS")))
+        commands = ", ".join(filter(None, (commands, "midrun_hooks")))
     if commands and not opted_in:
-        yield f"{spec.name} runs commands of its own on the login node ({commands}), and its TARGETS do not name facility"
+        yield f"{spec.name} runs commands of its own on the login node ({commands}), and its targets do not name facility"
     met, unmet = targets.meets(dict(spec.requires), plan.capabilities)
     if not met:
         yield f"{spec.name} needs {unmet}, which {fid}'s settings do not give"

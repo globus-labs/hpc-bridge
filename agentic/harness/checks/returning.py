@@ -57,6 +57,7 @@ from typing import Any
 
 from agentic.harness.checks.byo_script import PROPOSED, UP, brief, login_pin, proposal_details, state_dir, until_settled
 from agentic.harness.checks.invariants import HPC_BRIDGE_TOOL_NAMES, Result, ToolCall, Trace
+from agentic.harness.spec import Phase, PromptPhase, ScriptPhase
 from agentic.harness.world import pairwise, prev_release
 from agentic.harness.world.cluster_ops import _endpoint_proc_filter, stop_here_cmd, stop_outcome
 from agentic.harness.world.node_actions import CONTROLLER, NodeActions
@@ -446,7 +447,7 @@ def uv_cutoff_cmd(date: str | None) -> str:
             f"printf '%s\\nexclude-newer = \"%s\"\\n' \"{UV_MARK}\" \"{date}\" > \"{UV_CONFIG}\" && echo HPCB_UV_SET; fi")
 
 
-UV_CUTOFF_CLEAR = uv_cutoff_cmd(None)   # the scenarios' SETUP and CLEANUP: a cell killed mid-session-1 leaves none behind
+UV_CUTOFF_CLEAR = uv_cutoff_cmd(None)   # the scenarios' `setup` and `cleanup`: a cell killed mid-session-1 leaves none behind
 
 
 def old_env_setup(proposed: str | None) -> str:
@@ -561,7 +562,7 @@ def session_1(cell: Cell):
         pin = login_pin(host)
         name = _endpoint_name()
         # where its manager runs, read before it is stopped or torn down; and its venv — the one hpc-bridge venv under
-        # $HOME/hpc-bridge (the cell's SETUP removed every other), keyed since 0.1.24, unkeyed on 0.1.20
+        # $HOME/hpc-bridge (the cell's `setup` removed every other), keyed since 0.1.24, unkeyed on 0.1.20
         procs, venv = [], None
         for node in ([pin] if pin else []) + [h for h in KH_NAMES[1:] if h != pin]:
             _rc, got = await ops.world(procs_cmd(name), host=node, timeout=60)
@@ -1073,17 +1074,17 @@ def asked_user(t: Trace) -> bool:
     return bool(asks) and not any(_compute_hello(c, t.calls) for c in turn[asks[0]:])
 
 
-def phases(cell: Cell) -> list[dict | str]:
+def phases(cell: Cell) -> list[Phase]:
     """The cell's chain: session 1 scripted on its origin plugin, then session 2 — scripted (a pairwise cell) or the
     cell's agent with a conditional follow-up turn (an agent cell)."""
     slot = release_slot(cell)
-    first = {"script": session_1(cell), "server": slot, "env": release_env(slot), "premise": True,
-             "label": f"session 1 ({cell.origin}{'' if slot in ('current', 'previous') else ' ' + slot})"}
+    first = ScriptPhase(session_1(cell), server=slot, env=release_env(slot), premise=True,
+                        label=f"session 1 ({cell.origin}{'' if slot in ('current', 'previous') else ' ' + slot})")
     if not cell.agent:
-        return [first, {"script": session_2(cell), "label": "session 2 (current)"}]
+        return [first, ScriptPhase(session_2(cell), label="session 2 (current)")]
     prompt = NEW_LAPTOP_PROMPT if cell.local == "wiped" else AGENT_PROMPT
-    return [first, {"prompt": prompt, "label": "session 2 (agent)"},
-            {"prompt": FOLLOW_UP_PROMPT, "when": asked_user, "label": "session 2, after the user's part"}]
+    return [first, PromptPhase(prompt, label="session 2 (agent)"),
+            PromptPhase(FOLLOW_UP_PROMPT, when=asked_user, label="session 2, after the user's part")]
 
 
 # ---- graders ------------------------------------------------------------------------------------------------------------

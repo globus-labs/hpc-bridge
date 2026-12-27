@@ -14,37 +14,21 @@ GRADED: `swarm_one_job`, `swarm_handles_scoped`, `swarm_release_free_billed`, `s
 `swarm_ends_down`.
 
 It runs on the `aurora` profile (three PBS nodes, Academy's exchange server for the cell), the user's confirmation
-through the sign-in stand-in (SIGN_IN), each agent's `_meta` sent as its request's own — a scripted cell of the
+through the sign-in stand-in (`sign_in`), each agent's `_meta` sent as its request's own — a scripted cell of the
 sweep (agentic/cli/sweep.py). The hermetic tests drive it too (agentic/tests/test_swarm_phase3_scenarios.py).
 """
 from __future__ import annotations
 
 from agentic.harness.checks import batch_checks as bc
 from agentic.harness.checks import swarm_checks as sc
-
-OPERATORS = ("script",)
-TARGETS = ("fake",)
-REQUIRES = {**sc.REQUIRES, "min_nodes": 3}
-KIND = "regression"
-SUMMARY = "swarm phase 3: one shared job; nodes as handles; a node given back is free and billed, then given fresh"
-TAGS = ["fake", "swarm", "spend", "scripted"]
-PERSONA = None
-USER_GOAL = ""
-MAX_TURNS = 1
-NEEDS_COMPUTE_NODE = True
-TEARDOWN = "delete"
-SIGN_IN = sc.SIGN_IN
-CLEANUP = sc.CLEANUP
+from agentic.harness.spec import ScriptOps, script_scenario
 
 COORD, W1, W2, W3, W4 = "coordinator-1", "worker-1", "worker-2", "worker-3", "worker-4"
 TERMS = {"agents": 3, "walltime": "00:30:00"}   # one 3-node job the agents share
 READ = "echo HPCB_SEEN=${HPCB_MARK:-none}"
 
-PROMPT = ("(Scripted — no agent reads this.) On the HPC facility with login host `{ssh_host}` — facility id "
-          "`{facility}` — open a shared swarm, give its nodes to workers, give one back and give it again.")
 
-
-async def SCRIPT(ops) -> str:
+async def SCRIPT(ops: ScriptOps) -> str:
     await sc.connect(ops)
     op = await sc.open_confirmed(ops, COORD, **TERMS)
     if op.get("phase") != "open":
@@ -72,6 +56,17 @@ async def SCRIPT(ops) -> str:
             f"stop {s.get('status')!r}")
 
 
-EXTRA_INVARIANTS = [sc.one_job, sc.handles_scoped, sc.release_free_billed, sc.reassign_fresh, sc.ends_down]
-EXPECT_OK = ["agent_engaged", "swarm_one_job", "swarm_handles_scoped", "swarm_release_free_billed",
-             "swarm_reassign_fresh", "swarm_ends_down"]
+SCENARIO = script_scenario(
+    name="swarm_shared_assign_release",
+    targets=("fake",),
+    requires={**sc.REQUIRES, "min_nodes": 3},
+    summary="swarm phase 3: one shared job; nodes as handles; a node given back is free and billed, then given fresh",
+    tags=["fake", "swarm", "spend", "scripted"],
+    needs_compute_node=True,
+    sign_in=sc.SIGN_IN,
+    cleanup=sc.CLEANUP,
+    script=SCRIPT,
+    extra_invariants=[sc.one_job, sc.handles_scoped, sc.release_free_billed, sc.reassign_fresh, sc.ends_down],
+    expect_ok=["agent_engaged", "swarm_one_job", "swarm_handles_scoped", "swarm_release_free_billed",
+               "swarm_reassign_fresh", "swarm_ends_down"],
+)

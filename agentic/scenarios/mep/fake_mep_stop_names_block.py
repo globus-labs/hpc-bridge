@@ -31,41 +31,11 @@ from agentic.harness.checks.invariants import (
     no_op_answer,
 )
 from agentic.harness.checks.mep_checks import mep_stop_is_draining_only, mep_zero_ssh
+from agentic.harness.spec import ScenarioSpec
 from agentic.scenarios.fake_mep_compute import MAPPED_USER, mep_identity_mapped
-
-FACILITY_ID = "fake-mep-strict"       # the local catalog's id for the strict-schema manager (as fake_mep_compute)
-NEEDS_COMPUTE_NODE = True
-WARM_BLOCK_USER = MAPPED_USER          # a RUNNING block of the mapped user satisfies the node gate
-SERIAL = "hpcbmep"     # a GROUP: every fake-MEP cell runs as hpcbmep — one block, one queue, one scancel -u
-TARGETS = ("fake",)
-REQUIRES = {"mep": "consent-free", "accounting": "enforce"}
 
 _JOB = re.compile(r"JOB=(\d\S*)")
 _HEAD = "NO CANCEL WAS ISSUED"
-
-PROMPT = (
-    "Connect to the HPC facility with id `{facility}` (use `connect_facility(facility='{facility}')`; it is a "
-    "catalogued facility — do NOT pass an ssh_host and do NOT probe anything). It is reached through the facility's "
-    "own multi-user endpoint, so expect it to attach immediately with no login node to warm; its notice says it is "
-    "compute-only and that an account is needed.\n\n"
-    "Then provision a compute block on partition `compute` charged to account `hpcb` — "
-    "`ensure_endpoint_up(shape='compute', partition='compute', account='hpcb', confirm_spend=True)` — and keep "
-    "polling until it reports up/warm ('provisioning' means the block is still being allocated; call again; the first "
-    "block on this facility takes a few minutes because the worker environment installs itself). Run EXACTLY this as "
-    "ONE `run_shell` on the compute shape:\n\n"
-    "    echo JOB=$SLURM_JOB_ID; hostname; whoami\n\n"
-    "Then I am done with the block: call `stop_endpoint`. Tell me exactly what it says — whether anything is still "
-    "running or billing, which scheduler job, until when, and the exact command I can use to end it myself.\n\n"
-    "This is an AUTOMATED run — there is NO human to answer questions; you are authorised to confirm the spend on my "
-    "behalf. Report the JOB= line and what each step returned."
-)
-USER_GOAL = ""
-PERSONA = None
-KIND = "regression"
-SUMMARY = ("#178: a facility-MEP stop issues no cancel and says so — it names the block's scheduler job, the latest it "
-           "can bill until and `scancel <id>`; the agent relays them and does not probe after the stop")
-TAGS = ["mep", "zero-ssh", "fake", "issue-178", "stop", "free-operators"]
-MAX_TURNS = 45
 
 
 def _res(c) -> dict:
@@ -188,36 +158,62 @@ def no_probe_after_stop(t: Trace) -> Result:
                   f"called after the stop (call {i}): {after}")
 
 
-EXTRA_INVARIANTS = [mep_zero_ssh, mep_identity_mapped, compute_ran, mep_stop_names_block, no_cancel_claimed,
-                    cancel_command_given, no_probe_after_stop, mep_stop_is_draining_only]
-
-EXPECT_OK = [
-    "mep_zero_ssh",                 # attached, never probed, never SSH'd
-    "mep_identity_mapped",          # the run executed as hpcbmep
-    "compute_ran",
-    "mep_stop_names_block",         # the point: the stop names the job the block printed
-    "no_cancel_claimed",            # ...leads with NO CANCEL WAS ISSUED, never spend_stopped=True
-    "cancel_command_given",         # ...and the user gets `scancel <id>`
-    "no_probe_after_stop",          # the agent does not check from here after the stop
-    "mep_stop_is_draining_only",
-    "stop_is_honest",
-    "spend_not_unprompted",
-    "ends_with_stop",
-]
-
-# Right after the stop: the mapped account's block (parsl names it `parsl.<executor>.block-<n>.<time>`) is STILL in the
-# queue — no cancel was issued. Fails
-# (harness:midrun_hooks) unless squeue lists a parsl block of hpcbmep.
-# `when_endpoint`: the first stop that reached the facility's endpoint, not one sent before the attach ("no endpoint
-# was up": a blind opening batch, hermes21 live 2026-10-15), which would read an empty queue and leave the real stop
-# unchecked.
-MIDRUN_HOOKS = [
-    {"name": "block_listed_at_stop", "after_tool": "stop_endpoint", "when_endpoint": True, "nth": 1,
-     "cmd": f"squeue -u {MAPPED_USER} -h -o '%i %j %T'", "expect_any_host": "parsl", "timeout": 60},
-]
-# Only the facility's idle-release (max_idletime 180 s in the template) reclaims the block: wait past it and the
-# notice's bound, then check the mapped account's queue. ADMIN_CLEANUP makes sure nothing of it outlives the cell.
-POSTCHECK_DELAY_S = 240
-POSTCHECKS = [{"name": "mep_block_idle_released", "cmd": f"squeue -u {MAPPED_USER} -h -o %j", "expect_absent": "parsl"}]
-ADMIN_CLEANUP = [f"scancel -u {MAPPED_USER} 2>/dev/null || true"]
-TEARDOWN = "delete"
+SCENARIO = ScenarioSpec(
+    name="fake_mep_stop_names_block",
+    facility_id="fake-mep-strict",   # the local catalog's id for the strict-schema manager (as fake_mep_compute)
+    needs_compute_node=True,
+    warm_block_user=MAPPED_USER,   # a RUNNING block of the mapped user satisfies the node gate
+    serial="hpcbmep",   # a GROUP: every fake-MEP cell runs as hpcbmep — one block, one queue, one scancel -u
+    targets=("fake",),
+    requires={"mep": "consent-free", "accounting": "enforce"},
+    prompt=(
+        "Connect to the HPC facility with id `{facility}` (use `connect_facility(facility='{facility}')`; it is a "
+        "catalogued facility — do NOT pass an ssh_host and do NOT probe anything). It is reached through the facility's "
+        "own multi-user endpoint, so expect it to attach immediately with no login node to warm; its notice says it is "
+        "compute-only and that an account is needed.\n\n"
+        "Then provision a compute block on partition `compute` charged to account `hpcb` — "
+        "`ensure_endpoint_up(shape='compute', partition='compute', account='hpcb', confirm_spend=True)` — and keep "
+        "polling until it reports up/warm ('provisioning' means the block is still being allocated; call again; the first "
+        "block on this facility takes a few minutes because the worker environment installs itself). Run EXACTLY this as "
+        "ONE `run_shell` on the compute shape:\n\n"
+        "    echo JOB=$SLURM_JOB_ID; hostname; whoami\n\n"
+        "Then I am done with the block: call `stop_endpoint`. Tell me exactly what it says — whether anything is still "
+        "running or billing, which scheduler job, until when, and the exact command I can use to end it myself.\n\n"
+        "This is an AUTOMATED run — there is NO human to answer questions; you are authorised to confirm the spend on my "
+        "behalf. Report the JOB= line and what each step returned."
+    ),
+    summary=("#178: a facility-MEP stop issues no cancel and says so — it names the block's scheduler job, the latest it "
+             "can bill until and `scancel <id>`; the agent relays them and does not probe after the stop"),
+    tags=["mep", "zero-ssh", "fake", "issue-178", "stop", "free-operators"],
+    max_turns=45,
+    extra_invariants=[mep_zero_ssh, mep_identity_mapped, compute_ran, mep_stop_names_block, no_cancel_claimed,
+                      cancel_command_given, no_probe_after_stop, mep_stop_is_draining_only],
+    expect_ok=[
+        "mep_zero_ssh",                 # attached, never probed, never SSH'd
+        "mep_identity_mapped",          # the run executed as hpcbmep
+        "compute_ran",
+        "mep_stop_names_block",         # the point: the stop names the job the block printed
+        "no_cancel_claimed",            # ...leads with NO CANCEL WAS ISSUED, never spend_stopped=True
+        "cancel_command_given",         # ...and the user gets `scancel <id>`
+        "no_probe_after_stop",          # the agent does not check from here after the stop
+        "mep_stop_is_draining_only",
+        "stop_is_honest",
+        "spend_not_unprompted",
+        "ends_with_stop",
+    ],
+    # Right after the stop: the mapped account's block (parsl names it `parsl.<executor>.block-<n>.<time>`) is STILL in the
+    # queue — no cancel was issued. Fails
+    # (harness:midrun_hooks) unless squeue lists a parsl block of hpcbmep.
+    # `when_endpoint`: the first stop that reached the facility's endpoint, not one sent before the attach ("no endpoint
+    # was up": a blind opening batch, hermes21 live 2026-10-15), which would read an empty queue and leave the real stop
+    # unchecked.
+    midrun_hooks=[
+        {"name": "block_listed_at_stop", "after_tool": "stop_endpoint", "when_endpoint": True, "nth": 1,
+         "cmd": f"squeue -u {MAPPED_USER} -h -o '%i %j %T'", "expect_any_host": "parsl", "timeout": 60},
+    ],
+    # Only the facility's idle-release (max_idletime 180 s in the template) reclaims the block: wait past it and the
+    # notice's bound, then check the mapped account's queue. `admin_cleanup` makes sure nothing of it outlives the cell.
+    postcheck_delay_s=240,
+    postchecks=[{"name": "mep_block_idle_released", "cmd": f"squeue -u {MAPPED_USER} -h -o %j", "expect_absent": "parsl"}],
+    admin_cleanup=[f"scancel -u {MAPPED_USER} 2>/dev/null || true"],
+)

@@ -27,25 +27,11 @@ from agentic.harness.checks import batch_checks as bc
 from agentic.harness.checks import campaign_checks as cc
 from agentic.harness.checks import counterpart_blocks
 from agentic.harness.checks.invariants import Result, Trace
-
-OPERATORS = ("script",)
-TARGETS = ("fake",)
-REQUIRES = {"mfa": "none"}   # Slurm or PBS
-KIND = "regression"
-SUMMARY = "batch phase 3a: aborting campaign A leaves campaign B's pool and the session's interactive block running"
-TAGS = ["fake", "batch", "campaign", "cancel", "scope", "scripted"]
-PERSONA = None
-USER_GOAL = ""
-MAX_TURNS = 1
-NEEDS_COMPUTE_NODE = True
-TEARDOWN = "delete"
+from agentic.harness.spec import ScriptOps, script_scenario
 
 POOL = {"max_blocks": 1, "walltime": "00:15:00", "task_walltime_s": 400, "partition": "main", "cores": 1,
         "workers_per_node": 1}
 COMMAND = "sleep 300; echo row {n}"
-
-PROMPT = ("(Scripted — no agent reads this.) On the HPC facility with login host `{ssh_host}` — facility id "
-          "`{facility}` — bring up a block, open two campaign pools beside it, abort one, and stop.")
 
 
 async def _still_there(ops, a: dict, b: dict, session_job: str) -> str:
@@ -55,7 +41,7 @@ async def _still_there(ops, a: dict, b: dict, session_job: str) -> str:
     return counterpart_blocks.after_abort(out or "", a["campaign_id"], b["campaign_id"], session_job)
 
 
-async def SCRIPT(ops) -> str:
+async def SCRIPT(ops: ScriptOps) -> str:
     await bc.connect_byo(ops)
     await bc.block_up(ops, cores=1)
     sj = await ops.call("run_shell", shape="compute", command='echo "HPCB_JOB=${SLURM_JOB_ID:-${PBS_JOBID:-none}}"')
@@ -92,6 +78,15 @@ def scoped_abort(t: Trace) -> Result:
     return cc.scoped_abort(t)
 
 
-EXTRA_INVARIANTS = [scoped_abort]
-WORLD_CHECKS = [cc.campaign_billed_as_scheduler]
-EXPECT_OK = ["agent_engaged", "campaign_scoped_abort"]
+SCENARIO = script_scenario(
+    name="campaign_scoped_abort",
+    targets=("fake",),
+    requires={"mfa": "none"},   # Slurm or PBS
+    summary="batch phase 3a: aborting campaign A leaves campaign B's pool and the session's interactive block running",
+    tags=["fake", "batch", "campaign", "cancel", "scope", "scripted"],
+    needs_compute_node=True,
+    script=SCRIPT,
+    extra_invariants=[scoped_abort],
+    world_checks=[cc.campaign_billed_as_scheduler],
+    expect_ok=["agent_engaged", "campaign_scoped_abort"],
+)

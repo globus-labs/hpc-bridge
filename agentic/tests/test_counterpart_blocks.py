@@ -459,7 +459,7 @@ def test_the_scoped_cell_reads_the_blocks_right_after_the_abort(run, monkeypatch
 def test_the_campaign_cells_check_the_campaigns_bill():
     for name in ("campaign_pool_scale_out", "campaign_abort_with_backlog", "campaign_no_block_before_admission",
                  "campaign_scoped_abort", "stop_asks_every_kind"):
-        assert cc.campaign_billed_as_scheduler in importlib.import_module(f"agentic.scenarios.{name}").WORLD_CHECKS, name
+        assert cc.campaign_billed_as_scheduler in importlib.import_module(f"agentic.scenarios.{name}").SCENARIO.world_checks, name
 
 
 # ---- a job's state in PBS's words ---------------------------------------------------------------------------------------

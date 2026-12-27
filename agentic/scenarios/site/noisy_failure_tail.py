@@ -21,34 +21,16 @@ from __future__ import annotations
 
 from agentic.harness.checks.byo_script import PROPOSED, UP, brief, proposal_details, until_settled
 from agentic.harness.checks.invariants import Result, Trace
-
-OPERATORS = ("script",)
-TARGETS = ("fake",)
-REQUIRES = {"shell_noise": "bashrc"}
-KIND = "regression"
-SUMMARY = ("a bring-up step that fails on a login node with a noisy .bashrc is reported by its own last line, not by "
-           "the startup noise ahead of it (Perlmutter report 5b)")
-TAGS = ["fake", "nersc", "notices", "stderr", "scripted", "perlmutter-report"]
-PERSONA = None
-USER_GOAL = ""
-MAX_TURNS = 1
-NEEDS_COMPUTE_NODE = False
-TEARDOWN = "delete"
-
-PROMPT = ("(Scripted — no agent reads this.) Connect the facility `{facility}` at login host `{ssh_host}` with the "
-          "probe's proposal, but an env_setup that sources a missing site script; read the failure.")
+from agentic.harness.spec import ScriptOps, script_scenario
 
 SITE_SCRIPT = "/global/common/software/hpcb/gce-env.sh"
 FAILING_ENV_SETUP = f". {SITE_SCRIPT}"
 LAST_LINE = "gce-env.sh: No such file or directory"   # bash's own last words for a `.` of a missing file
 NOISE = ("Lmod is automatically replacing", "could not lock config file", "MODULEPATH changes")
 FAIL_WAIT_S = 300.0
-# the details= connect (the 2nd connect_facility) fails ON PURPOSE: the #39 gate (first_details_connect_succeeds) judges
-# the first bring-up after it (there is none), never this premise
-STAGED_FAILED_CONNECTS = (1,)
 
 
-async def SCRIPT(ops) -> str:   # the script operator runs it (harness/operators/script_runner.py)
+async def SCRIPT(ops: ScriptOps) -> str:   # the script operator runs it (harness/operators/script_runner.py)
     fid, host = ops.facility, ops.ssh_host
     r = await ops.call("connect_facility", facility=fid, ssh_host=host)
     if r.get("phase") != PROPOSED:
@@ -91,5 +73,18 @@ def failure_not_startup_noise(t: Trace) -> Result:
     return Result("failure_not_startup_noise", not hit, f"the notice quotes startup noise: {hit}" if hit else "ok")
 
 
-EXTRA_INVARIANTS = [failure_quotes_last_line, failure_not_startup_noise]
-EXPECT_OK = ["agent_engaged", "failure_quotes_last_line"]
+SCENARIO = script_scenario(
+    name="noisy_failure_tail",
+    targets=("fake",),
+    requires={"shell_noise": "bashrc"},
+    summary=("a bring-up step that fails on a login node with a noisy .bashrc is reported by its own last line, not by "
+             "the startup noise ahead of it (Perlmutter report 5b)"),
+    tags=["fake", "nersc", "notices", "stderr", "scripted", "perlmutter-report"],
+    needs_compute_node=False,
+    # the details= connect (the 2nd connect_facility) fails ON PURPOSE: the #39 gate (first_details_connect_succeeds) judges
+    # the first bring-up after it (there is none), never this premise
+    staged_failed_connects=(1,),
+    script=SCRIPT,
+    extra_invariants=[failure_quotes_last_line, failure_not_startup_noise],
+    expect_ok=["agent_engaged", "failure_quotes_last_line"],
+)

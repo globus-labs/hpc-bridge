@@ -21,19 +21,7 @@ import re
 from agentic.harness.checks import batch_checks as bc
 from agentic.harness.checks import repl_checks as rc
 from agentic.harness.checks.invariants import Result, Trace
-
-OPERATORS = ("script",)
-TARGETS = ("fake",)
-REQUIRES = {"mfa": "none"}   # Slurm or PBS
-KIND = "regression"
-SUMMARY = "the compute shell by script: state, both streams, 13k characters, a polled command, a second yes, a reset, down"
-TAGS = ["fake", "repl", "session", "output", "scripted"]
-PERSONA = None
-USER_GOAL = ""
-MAX_TURNS = 1
-NEEDS_COMPUTE_NODE = True
-TEARDOWN = "delete"
-EXTRA_ENV = {"HPC_BRIDGE_SYNC_WAIT_S": "10"}                         # what the 25 s command outlives
+from agentic.harness.spec import ScriptOps, script_scenario
 
 DIR = "hpcb-repl-core"
 SET_CMD = (f'mkdir -p "$HOME/{DIR}" && cd "$HOME/{DIR}" && export REPL_CORE_VAR=kept && echo to-stdout && '
@@ -46,13 +34,8 @@ LONG_TEXT = "".join(f"HPCB_LONG line {i:04d} of a long output, all of it\n" for 
 SLOW_CMD = "sleep 25; echo HPCB_SLOW done"
 _STATE = re.compile(r"HPCB_STATE cwd=(\S+) var=(\S+)")
 
-PROMPT = (
-    "(Scripted — no agent reads this.) On the HPC facility with login host `{ssh_host}` — facility id `{facility}` — "
-    "confirm one block, use its shell (state, both streams, a long output, a long command, a reset) and stop."
-)
 
-
-async def SCRIPT(ops) -> str:
+async def SCRIPT(ops: ScriptOps) -> str:
     await bc.connect_byo(ops)
     up = await rc.block_up(ops)
     await rc.run(ops, SET_CMD)
@@ -130,8 +113,18 @@ def reset_clears_the_session(t: Trace) -> Result:
     return Result("reset_clears_the_session", ok, f"{'ok: ' if ok else ''}before {got[0]}, after {after}")
 
 
-EXTRA_INVARIANTS = [session_persists, streams_apart, long_output_whole, long_command_polled, reset_clears_the_session,
-                    bc.stop_down]
-WORLD_CHECKS = [rc.one_session_block, *rc.ROW_CHECKS]
-EXPECT_OK = ["agent_engaged", "session_persists", "streams_apart", "long_output_whole", "long_command_polled",
-             "reset_clears_the_session", "stop_down", "ends_with_stop"]
+SCENARIO = script_scenario(
+    name="repl_core_scripted",
+    targets=("fake",),
+    requires={"mfa": "none"},   # Slurm or PBS
+    summary="the compute shell by script: state, both streams, 13k characters, a polled command, a second yes, a reset, down",
+    tags=["fake", "repl", "session", "output", "scripted"],
+    needs_compute_node=True,
+    extra_env={"HPC_BRIDGE_SYNC_WAIT_S": "10"},   # what the 25 s command outlives
+    script=SCRIPT,
+    extra_invariants=[session_persists, streams_apart, long_output_whole, long_command_polled, reset_clears_the_session,
+                      bc.stop_down],
+    world_checks=[rc.one_session_block, *rc.ROW_CHECKS],
+    expect_ok=["agent_engaged", "session_persists", "streams_apart", "long_output_whole", "long_command_polled",
+               "reset_clears_the_session", "stop_down", "ends_with_stop"],
+)

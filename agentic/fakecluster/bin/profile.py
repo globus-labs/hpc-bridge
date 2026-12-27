@@ -8,7 +8,7 @@ may declare `base = "<other>"`: it then LAYERS on that profile — files merged 
 setup.d scripts from every layer kept (the entrypoint sources setup.d/<role>.sh then setup.d/<role>-*.sh, sorted).
 `base` may also be a LIST, layered in that order: `base = ["totp", "f2b"]` is f2b layered on totp (see chain()).
 
-  profile.py manifest <name>            -> the MERGED manifest as JSON (targets.py, REQUIRES matching)
+  profile.py manifest <name>            -> the MERGED manifest as JSON (targets.py, `requires` matching)
   profile.py build <name> <outdir>      -> materialise the merged dir at <outdir> (what compose mounts as /etc/hpcb/profile)
                                            and print shell assignments: PROFILE_OVERLAYS (compose -f files, base first),
                                            PROFILE_NODES, PROFILE_LOGIN_HOSTS

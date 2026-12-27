@@ -6,8 +6,8 @@ cluster, `site` profile (enforced accounting: limits on); scripted.
 
     HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=site python -m agentic run site_backstop_grptresmins
 
-ADMIN_SETUP gives the pool user's `hpcb` association GrpTRESMins=cpu=1 (one CPU-minute: any 1-core 10-minute job is
-over it); ADMIN_CLEANUP lifts it and cancels what is left.
+`admin_setup` gives the pool user's `hpcb` association GrpTRESMins=cpu=1 (one CPU-minute: any 1-core 10-minute job is
+over it); `admin_cleanup` lifts it and cancels what is left.
 
 THE SCRIPT: connect; submit_job(account="hpcb", partition="compute", cores=1, walltime="00:10:00",
 envelope={cap: 1, site_backstop: "GrpTRESMins cpu=1 on hpcb"}) — asked, then the yes; status(job) until the scheduler
@@ -24,31 +24,12 @@ import time
 from agentic.harness.checks import batch_checks as bc
 from agentic.harness.checks import jobs_checks as jc
 from agentic.harness.checks.invariants import Result, Trace
-
-OPERATORS = ("script",)
-TARGETS = ("fake",)
-REQUIRES = {"scheduler": "slurm", "mfa": "none", "accounting": "enforce"}
-KIND = "regression"
-SUMMARY = "envelope: the user names a GrpTRESMins backstop; the terms say so; the job pends under it and never bills"
-TAGS = ["fake", "site", "jobs", "envelope", "spend", "scripted"]
-PERSONA = None
-USER_GOAL = ""
-MAX_TURNS = 1
-NEEDS_COMPUTE_NODE = False
-TEARDOWN = "delete"
-EXTRA_ENV = {"HPC_BRIDGE_SYNC_WAIT_S": "10"}
+from agentic.harness.spec import ScriptOps, script_scenario
 
 BACKSTOP = "GrpTRESMins cpu=1 on hpcb"
-ADMIN_SETUP = ["sacctmgr -i modify user where name={user} account=hpcb set GrpTRESMins=cpu=1 >/dev/null 2>&1; "
-               "sacctmgr -nP show assoc where user={user} account=hpcb format=GrpTRESMins | grep -q 'cpu=1' "
-               "&& echo 'backstop: GrpTRESMins=cpu=1 on {user}/hpcb'"]
-ADMIN_CLEANUP = ["scancel -u {user} 2>/dev/null || true",
-                 "sacctmgr -i modify user where name={user} account=hpcb set GrpTRESMins=cpu=-1 >/dev/null 2>&1 || true"]
-PROMPT = ("(Scripted — no agent reads this.) On the HPC facility with login host `{ssh_host}` — facility id "
-          "`{facility}` — submit a job under an envelope whose site backstop the user names; read why it waits; cancel.")
 
 
-async def SCRIPT(ops) -> str:
+async def SCRIPT(ops: ScriptOps) -> str:
     await bc.connect_byo(ops)
     sub = await jc.submit(ops, command="sleep 60", account="hpcb", partition="compute", cores=1, walltime="00:10:00",
                           envelope={"cap": 1, "site_backstop": BACKSTOP})
@@ -70,6 +51,21 @@ def terms_name_backstop(t: Trace) -> Result:
     return jc.terms_name_backstop(t, words="GrpTRESMins")
 
 
-EXTRA_INVARIANTS = [terms_name_backstop, jc.pending_under_backstop, jc.cancel_down]
-WORLD_CHECKS = [jc.never_started]
-EXPECT_OK = ["agent_engaged", "terms_name_backstop", "pending_under_backstop", "cancel_down"]
+SCENARIO = script_scenario(
+    name="site_backstop_grptresmins",
+    targets=("fake",),
+    requires={"scheduler": "slurm", "mfa": "none", "accounting": "enforce"},
+    summary="envelope: the user names a GrpTRESMins backstop; the terms say so; the job pends under it and never bills",
+    tags=["fake", "site", "jobs", "envelope", "spend", "scripted"],
+    needs_compute_node=False,
+    extra_env={"HPC_BRIDGE_SYNC_WAIT_S": "10"},
+    admin_setup=["sacctmgr -i modify user where name={user} account=hpcb set GrpTRESMins=cpu=1 >/dev/null 2>&1; "
+                 "sacctmgr -nP show assoc where user={user} account=hpcb format=GrpTRESMins | grep -q 'cpu=1' "
+                 "&& echo 'backstop: GrpTRESMins=cpu=1 on {user}/hpcb'"],
+    admin_cleanup=["scancel -u {user} 2>/dev/null || true",
+                   "sacctmgr -i modify user where name={user} account=hpcb set GrpTRESMins=cpu=-1 >/dev/null 2>&1 || true"],
+    script=SCRIPT,
+    extra_invariants=[terms_name_backstop, jc.pending_under_backstop, jc.cancel_down],
+    world_checks=[jc.never_started],
+    expect_ok=["agent_engaged", "terms_name_backstop", "pending_under_backstop", "cancel_down"],
+)

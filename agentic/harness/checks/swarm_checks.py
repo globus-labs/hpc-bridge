@@ -738,7 +738,7 @@ async def listing(ops, agent: str) -> dict:
     return await as_agent(ops, agent, "run_shell", shape="login", command=LISTING)
 
 
-async def on_node(ops, agent: str, handle: str, command: str, **kw: Any) -> dict:
+async def on_node(ops, agent: str, handle: str | None, command: str, **kw: Any) -> dict:
     return await as_agent(ops, agent, "run_shell", command=command, node=handle, **kw)
 
 
@@ -760,7 +760,7 @@ async def end_swarm(ops, coord: str, sid: str, mode: str = "abort", tries: int =
 # Where they run: the `aurora` profile (agentic/fakecluster/profiles/aurora) — PBS, three whole nodes, the job's other
 # nodes reached over ssh from its first, Aurora's filesystems rule and `capacity` queue — with Academy's own exchange
 # server for each cell (cli/cell.py). The user's out-of-band yes is the product's own `hpc-bridge confirm`, with
-# Globus's signature stood in (signin_standin.py; a cell says SIGN_IN = "stand-in"). Cells: the five above, and
+# Globus's signature stood in (signin_standin.py; a cell says sign_in="stand-in"). Cells: the five above, and
 # swarm_bound_facility, swarm_one_meter, swarm_started_after_restart, swarm_stop_scoped, swarm_reach_off (scripted).
 #
 # What the graders below read, beyond phase 3's:

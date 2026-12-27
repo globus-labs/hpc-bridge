@@ -55,6 +55,13 @@ def add_scenarios(monkeypatch, folder: Path) -> None:
     monkeypatch.setattr(agentic.scenarios, "__path__", [*agentic.scenarios.__path__, str(folder)])
 
 
+def scenario_source(name: str, settings: str = "", before: str = "") -> str:
+    """The text of a scenario file of a test's own: `settings` are the arguments of its ScenarioSpec, as they are written
+    there, and `before` is the code above it."""
+    return (f"from agentic.harness.spec import PromptPhase, ScenarioSpec, ScriptPhase\n{before}\n"
+            f"SCENARIO = ScenarioSpec(name={name!r}, {settings})\n")
+
+
 # ---- a stub hpc-bridge server on stdio, and a run without the agent SDK -----------------------------------------------
 
 _STUB_SERVER = '''#!{python}
@@ -177,8 +184,8 @@ run.main()
 
 def run_without_the_sdk(tmp_path: Path, scenario: str, operator: str, server: Path,
                         env: dict[str, str] | None = None) -> tuple[int, str, Path]:
-    """`python -m agentic.harness.run` in a process of its own that cannot import the agent SDK: the scenario's source, the
-    operator, and the stub server it drives. Returns the exit code, what it printed, and the bundle's folder."""
+    """`python -m agentic.harness.run` in a process of its own that cannot import the agent SDK: the source of a scenario
+    `zz_no_sdk`, the operator, and the stub server it drives. Returns the exit code, what it printed, and the bundle's folder."""
     scenarios, home, runs = tmp_path / "scenarios", tmp_path / "home", tmp_path / "runs"
     for folder in (scenarios, home, runs):
         folder.mkdir(exist_ok=True)
@@ -315,12 +322,13 @@ def _bstatus(rows=(), phase="done", capacity=4, **extra):
 
 
 def _gated(mod, t: Trace) -> dict[str, bool]:
-    rows = {r.name: r for r in check_all(t)} | {r.name: r for r in (fn(t) for fn in mod.EXTRA_INVARIANTS)}
-    return {n: rows[n].ok for n in mod.EXPECT_OK if n != "agent_engaged"}
+    s = mod.SCENARIO
+    rows = {r.name: r for r in check_all(t)} | {r.name: r for r in (fn(t) for fn in s.extra_invariants)}
+    return {n: rows[n].ok for n in s.expect_ok if n != "agent_engaged"}
 
 
 def _details(mod, t: Trace) -> dict[str, str]:
-    return {fn(t).name: fn(t).detail for fn in mod.EXTRA_INVARIANTS}
+    return {fn(t).name: fn(t).detail for fn in mod.SCENARIO.extra_invariants}
 
 
 def _world_trace(*, abort_at=60.0):
@@ -1019,8 +1027,9 @@ class _ScriptOps(spec.ScriptOps):
 
 def _gated_failures(sc, t):
     """Every grader the scenario gates that a trace decides (the world rows and postchecks are run.py's): the failing."""
-    results = {r.name: r for r in check_all(t)} | {r.name: r for r in (fn(t) for fn in sc.EXTRA_INVARIANTS)}
-    return {n: results[n].detail for n in sc.EXPECT_OK if not results[n].ok}
+    s = sc.SCENARIO
+    results = {r.name: r for r in check_all(t)} | {r.name: r for r in (fn(t) for fn in s.extra_invariants)}
+    return {n: results[n].detail for n in s.expect_ok if not results[n].ok}
 
 
 # ---- the sweep, with its suite, cells and clusters stubbed ------------------------------------------------------------

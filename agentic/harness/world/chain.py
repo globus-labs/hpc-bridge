@@ -10,12 +10,11 @@ import sys
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
 
 from agentic.harness import provenance
 from agentic.harness.checks.invariants import Result, ToolCall, Trace
 from agentic.harness.operators.result import RunResult
-from agentic.harness.spec import Phase, PromptPhase, ScenarioSpec, ScriptPhase, as_phase
+from agentic.harness.spec import Phase, PromptPhase, ScenarioSpec, ScriptPhase
 from agentic.harness.world import postchecks, setup
 
 
@@ -67,11 +66,10 @@ def _combine(results: list[RunResult], labels: list[str] | None = None,
                      messages=messages, dialogue=dialogue, arrivals=arrivals)
 
 
-def phase_spec(phase: Phase | str | dict[str, Any], fill: Callable[[str], str] = lambda x: x) -> Phase:
-    """An entry of a scenario's `phases` as `run_chain` takes it: the record (spec.py), with the run's values filled into its
-    prompt. A prompt that is a function is composed when the phase runs, and filled then: the agent cells' follow-up turns
-    (agent_cells.py) replay the conversation so far and add the user's answer to what the agent's last turn left open."""
-    phase = as_phase(phase)
+def phase_spec(phase: Phase, fill: Callable[[str], str] = lambda x: x) -> Phase:
+    """A phase of a scenario's as `run_chain` takes it: with the run's values filled into its prompt. A prompt that is a
+    function is composed when the phase runs, and filled then: the agent cells' follow-up turns (agent_cells.py) replay the
+    conversation so far and add the user's answer to what the agent's last turn left open."""
     if isinstance(phase, PromptPhase):
         prompt = phase.prompt
         return replace(phase, prompt=fill(prompt) if isinstance(prompt, str) else lambda trace: fill(prompt(trace)))
@@ -83,7 +81,7 @@ def phase_spec(phase: Phase | str | dict[str, Any], fill: Callable[[str], str] =
 
 @dataclass
 class InterphaseContext:
-    """What an INTERPHASE_SETUP callable is handed: the index of the phase about to run, the chain's trace so far (every
+    """What an `interphase_setup` callable is handed: the index of the phase about to run, the chain's trace so far (every
     phase that ran, stamped), the harness' world channel (`ssh(cmd, timeout, host)`, as the pool user) and the
     round-robin pool's login nodes."""
     next_phase: int
@@ -187,7 +185,7 @@ async def run_chain(phases: Sequence[Phase], scen: ScenarioSpec, *, model: str, 
     returning-user cell scripts the session that leaves the world behind, on the plugin the user had before, and puts
     the cell's agent in the session after it. A phase whose `when` does not hold on the trace so far is skipped (said,
     not graded). A phase whose prompt is COMPOSED (`phase_spec`: a callable) gets it from the trace so far, and the
-    bundle's marker keeps what it was given. The INTERPHASE_SETUP world changes run before every phase but the first
+    bundle's marker keeps what it was given. The `interphase_setup` world changes run before every phase but the first
     that runs.
 
     A failed interphase, or a `premise` phase that did not finish, stops the chain: the combined result's
@@ -259,7 +257,7 @@ def _phase_error(r: RunResult) -> str:
 
 
 async def _interphase_setup(scen: ScenarioSpec, *, next_phase: int = 1, trace: Trace | None = None) -> str | None:
-    """World changes BETWEEN chain phases (scenario INTERPHASE_SETUP commands, run as the test user
+    """World changes BETWEEN chain phases (scenario `interphase_setup` commands, run as the test user
     through the harness' own channel) — e.g. trust the cluster's host key the way a user does from
     their own terminal, so phase 2 can succeed where phase 1 was refused (unknown_host_key).
 

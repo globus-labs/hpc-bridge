@@ -136,6 +136,7 @@ def test_the_freeze_fires_on_compute_runs_that_sent_no_shape():
     # hermes21's hpc-bridge calls in 1792179366-84683-56970 (the journal, verbatim args): both compute runs sent only
     # `{"command": "hostname"}`, and harness:midrun_hooks read NEVER FIRED for the freeze and the thaw
     from agentic.scenarios import draining_restop as sc
+    s = sc.SCENARIO
     e1 = {"endpoint_id": "e1"}
     stored = [("connect_facility", {"facility": "f", "ssh_host": "login"}, {"phase": "proposed_facility_details"}),
               ("connect_facility", {"facility": "f", "details": {}}, {"phase": "provisioning"}),
@@ -149,12 +150,12 @@ def test_the_freeze_fires_on_compute_runs_that_sent_no_shape():
               ("run_shell", {"command": "hostname"}, {"phase": "complete"}),
               ("ensure_endpoint_up", {"confirm_spend": True}, {"status": "up", **e1}),
               ("stop_endpoint", {}, {"status": "down", **e1})]
-    w = hooks.HookWatcher(sc.MIDRUN_HOOKS)
+    w = hooks.HookWatcher(s.midrun_hooks)
     # the freeze: the FIRST compute run that ran (nth 1 since the 2026-10-22 review: after the second, a CLI operator's
     # journal-fed hook raced the stop that came next); the thaw: the first stop after it
     assert _feed(w, stored) == [("freeze_login_worker", 4), ("thaw_login_worker", 5)] and w.unfired == []
     # the login shape, named, is not the compute shape
-    w = hooks.HookWatcher(sc.MIDRUN_HOOKS)
+    w = hooks.HookWatcher(s.midrun_hooks)
     login = ("run_shell", {"command": "hostname", "shape": "login"}, {"phase": "complete"})
     assert _feed(w, [login, login, ("stop_endpoint", {}, {"status": "down", **e1})]) == []
 
@@ -162,7 +163,7 @@ def test_the_freeze_fires_on_compute_runs_that_sent_no_shape():
 def test_the_reap_fires_on_the_sdk_stream_when_the_call_sent_no_shape():
     # the during/after feed of the Claude SDK reads the ToolUseBlock's input as the model sent it
     from agentic.scenarios import block_reaped_resume as sc
-    w = hooks.HookWatcher(sc.MIDRUN_HOOKS)
+    w = hooks.HookWatcher(sc.SCENARIO.midrun_hooks)
     _start(w, "u0", "run_shell", {"command": "mkdir -p ~/hpcb_reap && cd ~/hpcb_reap && echo HPCB_REAP_7c1d > marker"})
     assert [d["name"] for d in _end(w, "u0", {"phase": "complete"})] == ["reap_block", "user_returns"]
 
@@ -286,7 +287,7 @@ def test_which_operator_can_drive_what():
         assert "during_tool" in ref(op, persona=None, phases=False, hooks=esc)
         assert "interject" in ref(op, persona=None, phases=False, hooks=talk)
         assert ref(op, persona="cooperative", phases=False, hooks=None) == "an interactive persona"
-        assert ref(op, persona=None, phases=True, hooks=None) == "cross-restart chains (PHASES)"
+        assert ref(op, persona=None, phases=True, hooks=None) == "cross-restart chains (phases)"
     assert all(ref("claude", persona="p", phases=True, hooks=h) is None for h in (cmd, esc, talk))
     assert ref("someone-new", persona=None, phases=False, hooks=cmd) == "mid-run hooks that need cmd"
 
@@ -294,10 +295,11 @@ def test_which_operator_can_drive_what():
 def test_the_chaos_cells_that_only_run_a_cmd_are_free_now():
     for name in ("orphaned_task", "draining_restop"):
         mod = importlib.import_module(f"agentic.scenarios.{name}")
-        assert hooks.operator_refusal("pi", persona=getattr(mod, "PERSONA", None), phases=False,
-                                      hooks=mod.MIDRUN_HOOKS) is None, name
+        s = mod.SCENARIO
+        assert hooks.operator_refusal("pi", persona=s.persona, phases=False,
+                                      hooks=s.midrun_hooks) is None, name
     esc = importlib.import_module("agentic.scenarios.esc_mid_call")
-    assert hooks.hook_needs(esc.MIDRUN_HOOKS) == {"interrupt", "interject", hooks.DURING_TOOL}
+    assert hooks.hook_needs(esc.SCENARIO.midrun_hooks) == {"interrupt", "interject", hooks.DURING_TOOL}
 
 
 # -- the journal feed --------------------------------------------------------------------------------------------------
@@ -414,7 +416,7 @@ HOOKED = [n for n in SCENARIOS if spec.load(n).midrun_hooks]
 
 @pytest.mark.parametrize("name", HOOKED)
 def test_no_scenario_hook_fires_on_a_blind_opening_batch(name):
-    # orphaned_task's kill_manager fired on poll_task("PLACEHOLDER"): the audit of every MIDRUN_HOOKS against the batch
+    # orphaned_task's kill_manager fired on poll_task("PLACEHOLDER"): the audit of every `midrun_hooks` against the batch
     of_it = spec.load(name).midrun_hooks
     w = hooks.HookWatcher(of_it)
     fired = [d["name"] for c in _batch_for(of_it) for d in w.observe_call(c)]
@@ -428,6 +430,7 @@ def _feed(w, seq):
 
 def test_the_orphaned_task_hook_fires_on_the_run_that_answered_running_whatever_the_polling():
     from agentic.scenarios import orphaned_task as sc
+    s = sc.SCENARIO
     task = "python3 -c \"import time; print('HPCB_CHAOS start', flush=True); time.sleep(300)\""
     seq = [_BATCH[0], _BATCH[2], _BATCH[3], _BATCH[5],      # the hermes21 batch: ensure, run_shell, the placeholder, stop
            ("connect_facility", {"facility": "f", "details": {}}, {"phase": "provisioning"}),
@@ -437,14 +440,14 @@ def test_the_orphaned_task_hook_fires_on_the_run_that_answered_running_whatever_
            ("poll_task", {"task_id": "login-1"}, {"phase": "running", "task_id": "login-1"}),
            ("poll_task", {"task_id": "login-1"}, {"phase": "failed", "notice": "task login-1 is ORPHANED"})]
     # the task's own RUNNING answer — never the batch's failed run_shell, a placeholder poll, or another command
-    assert _feed(hooks.HookWatcher(sc.MIDRUN_HOOKS), seq) == [("kill_manager", 7)]
+    assert _feed(hooks.HookWatcher(s.midrun_hooks), seq) == [("kill_manager", 7)]
     # qwen under pi and codex (2026-10-22): one poll_task(wait=200) that waited the task out. The kill is already done
     # by then, so that poll meets the orphan instead of a `complete` (the old poll-keyed hook never fired)
-    w = hooks.HookWatcher(sc.MIDRUN_HOOKS)
+    w = hooks.HookWatcher(s.midrun_hooks)
     assert _feed(w, [*seq[:8], ("poll_task", {"task_id": "login-1", "wait": 200}, {"phase": "complete"})]) \
         == [("kill_manager", 7)]
     # a task that never answered running (it finished inline) leaves nothing to orphan: NEVER FIRED, not a product fail
-    w = hooks.HookWatcher(sc.MIDRUN_HOOKS)
+    w = hooks.HookWatcher(s.midrun_hooks)
     assert _feed(w, [*seq[:7], ("run_shell", {"shape": "login", "command": task}, {"phase": "complete"})]) == []
     assert [r["out"] for r in w.unfired_records()] == ["NEVER FIRED"]
 
@@ -466,6 +469,7 @@ def test_when_endpoint_counts_only_a_call_that_acted_on_an_endpoint():
 
 def test_after_hook_counts_only_calls_that_end_after_the_named_hook_fired():
     from agentic.scenarios import draining_restop as sc
+    s = sc.SCENARIO
     run = ("run_shell", {"shape": "compute", "command": "hostname"})
     e1 = {"endpoint_id": "e1"}
     # hermes21, live 2026-10-15 (1792092595), its hpc-bridge calls as the journal holds them: a run, a stop BEFORE the
@@ -480,18 +484,18 @@ def test_after_hook_counts_only_calls_that_end_after_the_named_hook_fired():
               *[("ensure_endpoint_up", {"confirm_spend": True}, {"status": st, **e1})
                 for st in ("provisioning", "provisioning", "up", "up")],
               (*run, {"phase": "complete"})]
-    w = hooks.HookWatcher(sc.MIDRUN_HOOKS)
+    w = hooks.HookWatcher(s.midrun_hooks)
     # nth 1 (the 2026-10-22 review): the first run that RAN freezes (5), the stop after it thaws (6) — never the
     # refused `needs_confirmation` run (7), which the old hooks froze on
     assert _feed(w, stored) == [("freeze_login_worker", 5), ("thaw_login_worker", 6)] and w.unfired == []
     # a stop BEFORE the freeze thaws nothing: the thaw is the first stop after it
-    w = hooks.HookWatcher(sc.MIDRUN_HOOKS)
+    w = hooks.HookWatcher(s.midrun_hooks)
     early = [("stop_endpoint", {}, {"status": "down", **e1}), (*run, {"phase": "needs_confirmation"}),
              (*run, {"phase": "complete"})]
     assert _feed(w, early) == [("freeze_login_worker", 2)] and [h["name"] for h in w.unfired] == ["thaw_login_worker"]
     assert _feed(w, [("stop_endpoint", {}, {"status": "draining", **e1})]) == [("thaw_login_worker", 3)]
-    # ...and a stop after the freeze that answered `down` anyway still thaws (CLEANUP then has nothing left to do)
-    w = hooks.HookWatcher(sc.MIDRUN_HOOKS)
+    # ...and a stop after the freeze that answered `down` anyway still thaws (`cleanup` then has nothing left to do)
+    w = hooks.HookWatcher(s.midrun_hooks)
     assert _feed(w, [(*run, {"phase": "complete"}), (*run, {"phase": "complete"}),
                      ("stop_endpoint", {}, {"status": "down", "endpoint_id": "e1"})])[-1] == ("thaw_login_worker", 2)
     # a hook due on the very call the named hook fired on is not "after" it
@@ -596,7 +600,7 @@ _GOOD = {
 
 
 def test_every_hooked_scenario_has_a_good_run_that_fires_its_hooks():
-    during = {n for n in HOOKED if any(hooks.is_during(h) for h in importlib.import_module(f"agentic.scenarios.{n}").MIDRUN_HOOKS)}
+    during = {n for n in HOOKED if any(hooks.is_during(h) for h in importlib.import_module(f"agentic.scenarios.{n}").SCENARIO.midrun_hooks)}
     assert set(_GOOD) | during == set(HOOKED), "a hooked scenario with no good run here"
     assert during == {"esc_mid_call"}
 
@@ -605,14 +609,14 @@ def test_every_hooked_scenario_has_a_good_run_that_fires_its_hooks():
 def test_a_good_run_fires_every_hook_on_the_call_it_fired_on_live(name):
     mod = importlib.import_module(f"agentic.scenarios.{name}")
     _bundle, seq, want = _GOOD[name]
-    w = hooks.HookWatcher(mod.MIDRUN_HOOKS)
+    w = hooks.HookWatcher(mod.SCENARIO.midrun_hooks)
     assert dict(_feed(w, seq)) == want and w.unfired == [], name
 
 
 def test_esc_mid_call_presses_esc_during_its_marker_run():
     # a during hook: the stored run (1791918619, claude) pressed Esc 10 s into the marker command, still in flight
     from agentic.scenarios import esc_mid_call as sc
-    w = hooks.HookWatcher(sc.MIDRUN_HOOKS)
+    w = hooks.HookWatcher(sc.SCENARIO.midrun_hooks)
     _start(w, "u0", "run_shell", {"shape": "compute", "command": "hostname"})
     _end(w, "u0", {"phase": "complete"})
     assert w.take_armed() == []

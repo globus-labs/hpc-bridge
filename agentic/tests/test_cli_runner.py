@@ -590,12 +590,12 @@ def test_a_journal_hook_skips_the_blind_opening_batch_and_fires_on_the_call_it_i
     monkeypatch.setattr(cli_runner, "run_turn_process", fake_turn)
     monkeypatch.setattr(cli_runner, "_native", lambda *a, **k: ([], [], [], "done"))
     r = asyncio.run(cli_runner.run_scenario("p", repo_root=HERE.parents[1], harness="hermes21", hook_runner=fake_hook,
-                                            midrun_hooks=orphaned_task.MIDRUN_HOOKS))
+                                            midrun_hooks=orphaned_task.SCENARIO.midrun_hooks))
     assert ran == [("kill_manager", 6)] and [h["call_index"] for h in r.hooks_fired] == [6]   # the task's RUNNING run
     # draining_restop's thaw is not due at the batch's stop (no freeze yet), nor its freeze at a failed compute run
     ran.clear()
     r = asyncio.run(cli_runner.run_scenario("p", repo_root=HERE.parents[1], harness="hermes21", hook_runner=fake_hook,
-                                            midrun_hooks=draining_restop.MIDRUN_HOOKS))
+                                            midrun_hooks=draining_restop.SCENARIO.midrun_hooks))
     assert ran == [] and sorted(h["out"] for h in r.hooks_fired) == ["NEVER FIRED", "NEVER FIRED"]
 
 

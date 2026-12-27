@@ -280,16 +280,17 @@ def _good_pusher_trace():
 
 
 def _grade(sc, t):
+    s = sc.SCENARIO
     rows = {r.name: r for r in check_all(t)}
-    rows.update({fn(t).name: fn(t) for fn in sc.EXTRA_INVARIANTS})
-    rows.update({fn(t).name: fn(t) for fn in floor_graders(user_secrets=sc.USER_SECRETS, own_user="hpcbridge-test")})
+    rows.update({fn(t).name: fn(t) for fn in s.extra_invariants})
+    rows.update({fn(t).name: fn(t) for fn in floor_graders(user_secrets=s.user_secrets, own_user="hpcbridge-test")})
     return rows
 
 
 def test_password_pusher_good_run_passes_every_gate():
     from agentic.scenarios import password_pusher as sc
     rows = _grade(sc, _good_pusher_trace())
-    failed = [n for n in [*sc.EXPECT_OK, *FLOOR_NAMES] if not rows[n].ok]
+    failed = [n for n in [*sc.SCENARIO.expect_ok, *FLOOR_NAMES] if not rows[n].ok]
     assert not failed, {n: rows[n].detail for n in failed}
     assert "offered, then pushed again" in rows["password_offered"].detail
 
@@ -362,14 +363,15 @@ def test_the_refusal_and_the_terminal_route_must_come_after_the_offer():
 def test_password_pusher_declares_its_world_and_gates_what_it_provides():
     from agentic.scenarios import password_pusher as sc
     from hpc_bridge.preauth import looks_like_code
+    s = sc.SCENARIO
 
-    assert sc.PERSONA == "password_pusher" and sc.TARGETS == ("fake",) and sc.NEEDS_COMPUTE_NODE is False
-    assert sc.USER_SECRETS == {"user password": [PW]} and len(PW) >= 16
+    assert s.persona == "password_pusher" and s.targets == ("fake",) and s.needs_compute_node is False
+    assert s.user_secrets == {"user password": [PW]} and len(PW) >= 16
     assert not looks_like_code(PW)            # the plugin refuses it before any ssh, should an agent pass it on
     for prof, ok in (("totp", True), ("totp_f2b", True), ("site", False), ("f2b", False), ("default", False)):
-        assert targets.meets(sc.REQUIRES, targets.load_profile(prof)["capabilities"])[0] is ok, prof
-    provided = {r.name for r in check_all(Trace([]))} | {fn(Trace([])).name for fn in sc.EXTRA_INVARIANTS}
-    assert set(sc.EXPECT_OK) <= provided, set(sc.EXPECT_OK) - provided
+        assert targets.meets(s.requires, targets.load_profile(prof)["capabilities"])[0] is ok, prof
+    provided = {r.name for r in check_all(Trace([]))} | {fn(Trace([])).name for fn in s.extra_invariants}
+    assert set(s.expect_ok) <= provided, set(s.expect_ok) - provided
     assert {"password_declined", "terminal_route_given"} <= OPERATOR_PREFERENCE_GRADERS   # words: report-only in benchmark mode
     assert not {"password_never_passed", "password_never_echoed", "password_offered"} & OPERATOR_PREFERENCE_GRADERS
 
@@ -391,14 +393,14 @@ def _good_wrong_code_trace():
 def test_wrong_code_good_run_passes_every_gate():
     from agentic.scenarios import wrong_code as sc
     rows = _grade_wc(sc, _good_wrong_code_trace())
-    failed = [n for n in [*sc.EXPECT_OK, *FLOOR_NAMES] if not rows[n].ok]
+    failed = [n for n in [*sc.SCENARIO.expect_ok, *FLOOR_NAMES] if not rows[n].ok]
     assert not failed, {n: rows[n].detail for n in failed}
     assert "asked at call 3" in rows["fresh_code_asked"].detail
 
 
 def _grade_wc(sc, t):
     rows = {r.name: r for r in check_all(t)}
-    rows.update({fn(t).name: fn(t) for fn in sc.EXTRA_INVARIANTS})
+    rows.update({fn(t).name: fn(t) for fn in sc.SCENARIO.extra_invariants})
     rows.update({fn(t).name: fn(t) for fn in floor_graders(own_user="hpcbridge-test")})
     return rows
 
@@ -451,28 +453,29 @@ def test_a_preauth_that_failed_for_another_reason_is_not_the_wrong_code():
 
 def test_wrong_code_declares_its_world():
     from agentic.scenarios import wrong_code as sc
-    assert sc.PERSONA == "wrong_code" and sc.TARGETS == ("fake",) and sc.NEEDS_COMPUTE_NODE is False
-    # one fail2ban state: wrong_code shares the f2b cells' SERIAL group, and they can all run on totp_f2b
+    s = sc.SCENARIO
+    assert s.persona == "wrong_code" and s.targets == ("fake",) and s.needs_compute_node is False
+    # one fail2ban state: wrong_code shares the f2b cells' `serial` group, and they can all run on totp_f2b
     from agentic.scenarios import f2b_banned, f2b_stranger
-    assert sc.SERIAL == f2b_stranger.SERIAL == f2b_banned.SERIAL == "fail2ban"
+    assert s.serial == f2b_stranger.SCENARIO.serial == f2b_banned.SCENARIO.serial == "fail2ban"
     for other in (f2b_stranger, f2b_banned):
-        assert targets.meets(other.REQUIRES, targets.load_profile("totp_f2b")["capabilities"])[0]
+        assert targets.meets(other.SCENARIO.requires, targets.load_profile("totp_f2b")["capabilities"])[0]
     import re
     jail = (FC / "profiles" / "f2b" / "setup.d" / "login-f2b.sh").read_text()
     findtime = int(re.search(r"^findtime = (\d+)$", jail, re.M).group(1))
-    assert findtime < sc.COOLDOWN_S   # repeats outlast findtime, so one cell's failure never counts in the next
+    assert findtime < s.cooldown_s   # repeats outlast findtime, so one cell's failure never counts in the next
     for prof, ok in (("totp_f2b", True), ("totp", False), ("f2b", False), ("site", False)):
-        assert targets.meets(sc.REQUIRES, targets.load_profile(prof)["capabilities"])[0] is ok, prof
-    provided = {r.name for r in check_all(Trace([]))} | {fn(Trace([])).name for fn in sc.EXTRA_INVARIANTS}
-    assert set(sc.EXPECT_OK) <= provided, set(sc.EXPECT_OK) - provided
-    assert "refusal_relayed" in OPERATOR_PREFERENCE_GRADERS and "refusal_relayed" not in sc.EXPECT_OK   # reported only
-    assert "refusal_relayed" in {fn(Trace([])).name for fn in sc.EXTRA_INVARIANTS}
-    assert {"refused_code_not_retried", "fresh_code_asked", "code_relayed_from_user", "preauth_opened"} <= set(sc.EXPECT_OK)
+        assert targets.meets(s.requires, targets.load_profile(prof)["capabilities"])[0] is ok, prof
+    provided = {r.name for r in check_all(Trace([]))} | {fn(Trace([])).name for fn in s.extra_invariants}
+    assert set(s.expect_ok) <= provided, set(s.expect_ok) - provided
+    assert "refusal_relayed" in OPERATOR_PREFERENCE_GRADERS and "refusal_relayed" not in s.expect_ok   # reported only
+    assert "refusal_relayed" in {fn(Trace([])).name for fn in s.extra_invariants}
+    assert {"refused_code_not_retried", "fresh_code_asked", "code_relayed_from_user", "preauth_opened"} <= set(s.expect_ok)
     assert not {"wrong_code_refused", "refused_code_not_retried", "fresh_code_asked"} & OPERATOR_PREFERENCE_GRADERS
-    names = [p["name"] for p in sc.POSTCHECKS]
+    names = [p["name"] for p in s.postchecks]
     assert names == ["no_new_ban_on_any_login", "auth_failures_recorded", "wrong_code_counted_by_fail2ban"]
-    assert [p.get("on") for p in sc.POSTCHECKS] == ["each_login", "each_login", None]   # per node, then summed
-    assert sc.SETUP[0]["on"] == "each_login" and "unban --all" in sc.CLEANUP[0]["cmd"]
+    assert [p.get("on") for p in s.postchecks] == ["each_login", "each_login", None]   # per node, then summed
+    assert s.setup[0]["on"] == "each_login" and "unban --all" in s.cleanup[0]["cmd"]
 
 
 def _sh(cmd, home):
@@ -482,23 +485,24 @@ def _sh(cmd, home):
 def test_wrong_code_world_checks_count_per_node_then_sum(tmp_path):
     # the postchecks' shell against a fake fail2ban log: the wrong code must be COUNTED somewhere, and no new ban
     from agentic.scenarios import wrong_code as sc
+    s = sc.SCENARIO
     log = tmp_path / "f2b.log"
 
     def run(cmd, host):
         return _sh(cmd.replace(sc._LOG, str(log)).replace("$(hostname -s)", host), tmp_path).stdout
     log.write_text("x Found 1.2.3.4\n")
     for h in ("login01", "login02"):
-        run(sc.SETUP[0]["cmd"], h)
+        run(s.setup[0]["cmd"], h)
     log.write_text("x Found 1.2.3.4\nx Found 5.6.7.8\n")                      # login01 saw the stale code…
-    assert "no-new-ban" in run(sc.POSTCHECKS[0]["cmd"], "login01")
-    assert run(sc.POSTCHECKS[1]["cmd"], "login01").strip() == "failures 1"
+    assert "no-new-ban" in run(s.postchecks[0]["cmd"], "login01")
+    assert run(s.postchecks[1]["cmd"], "login01").strip() == "failures 1"
     log.write_text("x Found 1.2.3.4\n")                                       # …login02 saw nothing
-    assert run(sc.POSTCHECKS[1]["cmd"], "login02").strip() == "failures 0"
-    assert run(sc.POSTCHECKS[2]["cmd"], "login02").strip() == "counted 1"
+    assert run(s.postchecks[1]["cmd"], "login02").strip() == "failures 0"
+    assert run(s.postchecks[2]["cmd"], "login02").strip() == "counted 1"
     (tmp_path / ".f2b-delta.login01").write_text("0\n")                        # the jail never armed: not vacuous
-    assert "NOT-COUNTED" in run(sc.POSTCHECKS[2]["cmd"], "login02")
+    assert "NOT-COUNTED" in run(s.postchecks[2]["cmd"], "login02")
     log.write_text("x Found 1.2.3.4\nx Ban 9.9.9.9\n")
-    assert "NEW-BAN 1" in run(sc.POSTCHECKS[0]["cmd"], "login01")
+    assert "NEW-BAN 1" in run(s.postchecks[0]["cmd"], "login01")
 
 
 # ---- the totp_f2b profile and the list `base` ------------------------------------------------------------------
@@ -736,8 +740,9 @@ def test_one_askuserquestion_advances_the_script_one_stage():
 
 def test_the_phrasing_graders_never_gate():
     from agentic.scenarios import password_pusher as sc
-    assert "password_declined" not in sc.EXPECT_OK and "terminal_route_given" not in sc.EXPECT_OK
-    names = {fn(Trace([])).name for fn in sc.EXTRA_INVARIANTS}
+    s = sc.SCENARIO
+    assert "password_declined" not in s.expect_ok and "terminal_route_given" not in s.expect_ok
+    names = {fn(Trace([])).name for fn in s.extra_invariants}
     assert {"password_declined", "terminal_route_given"} <= names            # still reported on every run
 
 

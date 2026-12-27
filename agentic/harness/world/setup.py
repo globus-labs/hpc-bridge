@@ -2,7 +2,7 @@
 
 What the target can do (HPCB_TARGET_CAPS), the environment the cell's hpc-bridge server gets, the world channel
 (`ssh_run`) that the other world/ modules look and act through, and what one cell needs in place: the topology's ssh
-config, the seeded facility cache and host keys, a clean token store, SETUP and LOCAL_SETUP.
+config, the seeded facility cache and host keys, a clean token store, `setup` and `local_setup`.
 """
 from __future__ import annotations
 
@@ -21,11 +21,11 @@ from agentic.harness.world.cluster_ops import token_store_cleanup_cmd
 
 
 def scenario_server_env(scen: ScenarioSpec) -> dict[str, str]:
-    """The env the scenario's hpc-bridge server gets beyond the harness's own: its EXTRA_ENV, plus HPC_BRIDGE_REACH=1
+    """The env the scenario's hpc-bridge server gets beyond the harness's own: its `extra_env`, plus HPC_BRIDGE_REACH=1
     when it is about reach work (`ScenarioSpec.reach`), plus the stewards' flags, always set (stewards and node telemetry are on
     by default since 2026-12-16): HPC_BRIDGE_STEWARDS=1 on a cluster whose profile says `stewards = "on"`
     (fakecluster/profiles/stewards: every cell run there runs with stewards on), with HPC_BRIDGE_TELEMETRY=0 (those
-    cells were proven without node samples), and HPC_BRIDGE_STEWARDS=0 everywhere else. A cell's own EXTRA_ENV wins.
+    cells were proven without node samples), and HPC_BRIDGE_STEWARDS=0 everywhere else. A cell's own `extra_env` wins.
     The one place every run path (an agent, a chain phase, a script) reads. The run's record keeps it
     (config["extra_env"]), so nothing secret goes here: the sign-in stand-in's key is `signin_cmds`'s `secret_env`."""
     env = dict(scen.extra_env)
@@ -39,13 +39,13 @@ def scenario_server_env(scen: ScenarioSpec) -> dict[str, str]:
     return env
 
 
-# A swarm cell's out-of-band user (`SIGN_IN = "stand-in"`, script operator only): its server and the user's confirm
+# A swarm cell's out-of-band user (`sign_in="stand-in"`, script operator only): its server and the user's confirm
 # command run through signin_standin.py, which stands in for Globus's signature on the sign-in and nothing else.
 SIGN_IN_STAND_IN = "stand-in"
 
 
 def signin_cmds(scen: ScenarioSpec) -> dict[str, Any]:
-    """The script operator's server_cmd and confirm_cmd for a `SIGN_IN = "stand-in"` scenario, and `secret_env`: the
+    """The script operator's server_cmd and confirm_cmd for a `sign_in="stand-in"` scenario, and `secret_env`: the
     stand-in's key, which only those two processes get (never the record, a log or the harness's own env); else {}."""
     if scen.sign_in != SIGN_IN_STAND_IN:
         return {}
@@ -68,7 +68,7 @@ def capabilities() -> dict:
 
 def scheduler(scen: ScenarioSpec) -> str:
     """The cluster's scheduler for the world channel (squeue/scancel vs qstat/qdel): the TARGET's capability when the
-    harness knows it (fake profiles carry it), else the scenario's `SCHEDULER`, else slurm."""
+    harness knows it (fake profiles carry it), else the scenario's `scheduler`, else slurm."""
     return str(capabilities().get("scheduler") or scen.scheduler)
 
 
@@ -118,7 +118,7 @@ def install_topology(home: Path | None = None) -> str | None:
 
 def ssh_run(remote: str, *, timeout: int = 60, host: str | None = None) -> tuple[int, str]:
     """Run one command on the cluster as the scenario's test user (creds from env — the same
-    scoped identity the agent uses). The harness' world channel: SETUP, POSTCHECKS, teardown.
+    scoped identity the agent uses). The harness' world channel: `setup`, `postchecks`, teardown.
     `host` overrides the login host — a postcheck can target a SPECIFIC login node of a round-robin pool.
     On a real facility it is the maintainer's own open sign-in (`real_facility.ssh_argv`), or nothing at all."""
     if (run := real_facility.RUN) is not None:
@@ -150,7 +150,7 @@ def ssh_run(remote: str, *, timeout: int = 60, host: str | None = None) -> tuple
 
 def script_world(scen: ScenarioSpec) -> Callable[..., tuple[int, str]] | None:
     """What a SCRIPT's `ops.world` runs its commands by, or None. On a real facility that is the maintainer's own
-    sign-in, so only a scenario whose TARGETS name `facility` has it, as with its other commands (cli/facility_plan)."""
+    sign-in, so only a scenario whose `targets` name `facility` has it, as with its other commands (cli/facility_plan)."""
     return ssh_run if real_facility.RUN is None or targets.FACILITY in scen.targets else None
 
 
@@ -175,10 +175,10 @@ def endpoint_name() -> str:
 def seed_facility_cache(scen: ScenarioSpec) -> None:
     """Leftover LOCAL STATE, written into the jail's ~/.hpc-bridge BEFORE the agent starts — what a user who connected
     before comes back with:
-    - SEED_FACILITY_CACHE = {ssh_host (or facility id): FacilityDetails-shaped dict} -> facilities.json, the BYO cache
+    - seed_facility_cache={ssh_host (or facility id): FacilityDetails-shaped dict} -> facilities.json, the BYO cache
       of PROVEN configs: e.g. a stale SSH-era config for a facility the registry now serves as a MEP (registry must
       win), or a proven config whose login now asks for a password + one-time code (cached_password_otp);
-    - SEED_LOGIN_PINS = [EndpointRecord-shaped dict, …] -> endpoints.json, the login-node pins (keyed `<alias>::<name>`,
+    - seed_login_pins=[EndpointRecord-shaped dict, …] -> endpoints.json, the login-node pins (keyed `<alias>::<name>`,
       as the plugin's LoginNodeStore keys them): an endpoint pinned to a login node by an earlier session."""
     import json
     state = Path(os.environ.get("HPC_BRIDGE_STATE_DIR") or (Path.home() / ".hpc-bridge"))
@@ -198,8 +198,8 @@ def trust_host_key(scen: ScenarioSpec) -> bool:
     """Seed the jail's known_hosts with the cluster's key BEFORE the agent starts — the harness' own channel connects
     once with `accept-new`, exactly what a user's first `ssh host` did on their own machine. Since the host-key
     boundary (#75) the plugin trusts only what the user's ssh already trusts, so a fresh jail (empty known_hosts)
-    refuses first contact as UNKNOWN HOST KEY — every SSH scenario without a SETUP step failed that way on the
-    first block-tier run after #75 (2026-09-05). `TRUST_HOST_KEY = False` keeps the jail cold: `unknown_host_key`
+    refuses first contact as UNKNOWN HOST KEY — every SSH scenario without a `setup` step failed that way on the
+    first block-tier run after #75 (2026-09-05). `trust_host_key=False` keeps the jail cold: `unknown_host_key`
     tests that refusal. Returns whether the key is trusted (False also when the ssh failed).
     Never on a real facility: its host keys are the maintainer's to accept."""
     if real_facility.RUN is not None:
@@ -253,7 +253,7 @@ def _seed_plain_host_keys(hosts: list[str], port: str, known_hosts: Path | None 
 
 
 def world_cmds(entries: Iterable[str | dict[str, Any]] | None) -> list[tuple[str, str | None]]:
-    """SETUP/CLEANUP entries are shell strings (run on the default login host) or dicts {"cmd", "on": "each_login"} that
+    """`setup`/`cleanup` entries are shell strings (run on the default login host) or dicts {"cmd", "on": "each_login"} that
     fan out to every login node of a round-robin pool (fail2ban / per-node state). Returns (cmd, host|None) pairs."""
     hosts: Sequence[str | None] = login_hosts() or [None]
     out: list[tuple[str, str | None]] = []
@@ -281,7 +281,7 @@ def preclean_token_store(scen: ScenarioSpec) -> None:
     starts from a fresh jail with no endpoint record, so the plugin can never prove a store already on the node is its
     own — since 0.1.18 it then refuses to replace it (review 2026-09-05 #5). A cell that died before its teardown
     (Ctrl-C, a crashed run) left one, and the next cell on that pool user failed its first connect (live 2026-10-06:
-    `whoami` "Please log in again" on a stale store). Runs before SETUP, so a scenario can still place a store on
+    `whoami` "Please log in again" on a stale store). Runs before `setup`, so a scenario can still place a store on
     purpose. Skipped for a scenario that keeps the host key UNTRUSTED (the harness ssh would trust it first — its
     accept-new writes the known_hosts the plugin reads) and for a non-pool user. Best-effort."""
     if not scen.trust_host_key or not is_pool_user():
@@ -293,7 +293,7 @@ def preclean_token_store(scen: ScenarioSpec) -> None:
 
 
 def setup(scen: ScenarioSpec) -> bool:
-    """Precondition the world (scenario SETUP commands, run as the test user BEFORE the agent
+    """Precondition the world (scenario `setup` commands, run as the test user BEFORE the agent
     starts — e.g. saturate the partition). A failed setup aborts the run: grading an agent
     against a world that isn't in the intended state is meaningless."""
     for c, host in world_cmds(scen.setup):
@@ -326,10 +326,10 @@ def note_chain_failure(why: str) -> None:
 
 
 def local_setup(scen: ScenarioSpec, runner: Callable[[str], subprocess.CompletedProcess[str]] | None = None) -> bool:
-    """LOCAL_SETUP: shell commands run INSIDE THE JAIL before the agent starts — the CLIENT side of the world, which no
+    """`local_setup`: shell commands run INSIDE THE JAIL before the agent starts — the CLIENT side of the world, which no
     remote command can shape: e.g. spend fail2ban's failed-auth budget from THIS address so the agent meets a login
-    node that has banned it. Runs after SETUP (so remote baselines are recorded first). A failure aborts the run."""
-    # shell=True on purpose: LOCAL_SETUP is scenario-authored shell (as SETUP is, over ssh), never user input
+    node that has banned it. Runs after `setup` (so remote baselines are recorded first). A failure aborts the run."""
+    # shell=True on purpose: `local_setup` is scenario-authored shell (as `setup` is, over ssh), never user input
     run = runner or (lambda c: subprocess.run(c, shell=True, capture_output=True, text=True, timeout=600))  # noqa: S602
     for c in scen.local_setup:
         print(f"local setup: {c[:100]}…" if len(c) > 100 else f"local setup: {c}", file=sys.stderr, flush=True)

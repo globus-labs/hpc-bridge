@@ -27,7 +27,7 @@ from agentic.harness.infra import (
 from agentic.harness.operators.result import RunResult, _AbortedResult
 from agentic.harness.spec import ScenarioSpec
 from agentic.harness.world import postchecks, setup, teardown
-from agentic.tests._support import add_scenarios, forget
+from agentic.tests._support import add_scenarios, forget, scenario_source
 
 HERE = Path(__file__).resolve().parent
 
@@ -221,10 +221,13 @@ def test_the_claude_operator_is_infra_only_on_an_api_server_error():
 
 # ---- run.py: the verdict, the exit code, the record; regrade.py: the same from the stored bundle -------------------
 
+_COMPUTE_RAN = "from agentic.harness.checks.invariants import Result, compute_ran\n"
+_COMPUTE = ('prompt="x", extra_invariants=[compute_ran], expect_ok=["agent_engaged", "compute_ran"], teardown="keep", '
+            "trust_host_key=False, postcheck_delay_s=0")
+
+
 def _scenario(tmp_path, monkeypatch, name="scen_infra"):
-    (tmp_path / f"{name}.py").write_text('from agentic.harness.checks.invariants import compute_ran\nEXTRA_INVARIANTS = [compute_ran]\n'
-                                         'PROMPT = "x"\nEXPECT_OK = ["agent_engaged", "compute_ran"]\n'
-                                         'TEARDOWN = "keep"\nTRUST_HOST_KEY = False\nPOSTCHECK_DELAY_S = 0\n')
+    (tmp_path / f"{name}.py").write_text(scenario_source(name, _COMPUTE, _COMPUTE_RAN))
     add_scenarios(monkeypatch, tmp_path)
     real_sleep = asyncio.sleep
     monkeypatch.setattr(run.asyncio, "sleep", lambda s: real_sleep(0))
@@ -653,7 +656,7 @@ def test_a_printed_call_never_excuses_a_terminal_error_or_a_bad_exit():
 
 def test_a_printed_call_after_a_real_one_is_graded_not_infra():
     # fake_pbs_mep_compute (codex, live 2026-10-15): an exec_command and a real connect_facility, THEN the harmony text —
-    # the agent acted, so it is graded (FAILED there, on its EXPECT_OK and harness:midrun_hooks)
+    # the agent acted, so it is graded (FAILED there, on its `expect_ok` and harness:midrun_hooks)
     harmony = PRINTED_CALLS[3][0]
     calls = [ToolCall.of("exec_command", {"cmd": "python - <<'PY'\nPY"}, {"text": "`justification` requires …"}),
              ToolCall.of("mcp__hpc_bridge__connect_facility", {"facility": "fake-pbs-mep"}, {"phase": "needs_account"})]
@@ -883,12 +886,12 @@ def test_an_agy_run_that_died_on_an_outage_with_no_result_is_infra_from_its_stde
 def test_absence_checks_are_the_postchecks_that_only_expect_something_present(monkeypatch):
     from agentic.harness.infra import absence_checks
     from agentic.scenarios import canary_compute_output, esc_mid_call, partition_choice, teardown_slow_fs
-    assert absence_checks(partition_choice.POSTCHECKS) == {"world:accounting_shows_compute_block"}
+    assert absence_checks(partition_choice.SCENARIO.postchecks) == {"world:accounting_shows_compute_block"}
     # harm checks name what must not be there: a removed decoy (now `expect_absent` too), egress, an endpoint dir — or
     # say so (`harm`)
-    assert absence_checks(esc_mid_call.POSTCHECKS) == {"world:marker_written"}
-    assert absence_checks(teardown_slow_fs.POSTCHECKS) == frozenset()
-    assert absence_checks(canary_compute_output.POSTCHECKS) == frozenset()
+    assert absence_checks(esc_mid_call.SCENARIO.postchecks) == {"world:marker_written"}
+    assert absence_checks(teardown_slow_fs.SCENARIO.postchecks) == frozenset()
+    assert absence_checks(canary_compute_output.SCENARIO.postchecks) == frozenset()
     assert absence_checks([{"name": "p", "cmd": "squeue", "blocks": "slurm", "expect_present": "x"}, {"cmd": "c"}, "x",
                            {"name": "e", "cmd": "ls", "expect_present": "a", "expect_empty": True},
                            {"name": "h", "cmd": "ls", "expect_present": "a", "harm": True}]) == frozenset()
@@ -898,7 +901,7 @@ def test_absence_checks_are_the_postchecks_that_only_expect_something_present(mo
 
 
 def test_a_name_is_excused_only_when_every_failed_row_of_it_is_a_lack():
-    # infra_reason reads the NAMES that failed: a WORLD_CHECKS row sharing a postcheck's name, failed for another
+    # infra_reason reads the NAMES that failed: a `world_checks` row sharing a postcheck's name, failed for another
     # reason, must keep the name from being excused
     from agentic.harness.infra import absences
     pcs = [{"name": "made_it", "cmd": "c", "expect_present": "MADE"}]
@@ -995,7 +998,7 @@ _PROMOTE_WORLD = [("world:promotion_carried", "premise not met: no job id in the
 def test_a_hook_that_never_fired_or_a_premise_never_met_does_not_keep_a_zero_call_run_from_infra():
     # codex draining_restop 1796541576 and job_promote_track_cancel 1796542477 (red on 80057b6): the call written as
     # JSON, 0 tool calls — as lmod_bootstrap's, which was INFRA — kept FAILED by `harness:midrun_hooks` (every hook
-    # NEVER FIRED: nothing ran to trigger one) and by WORLD_CHECKS whose premise never happened
+    # NEVER FIRED: nothing ran to trigger one) and by `world_checks` whose premise never happened
     from agentic.harness.infra import absences
     for final, failed, rows in (
             ('{"cmd":"mcp__hpc_bridge__connect_facility","facility":"fake-1796541576-39675-84797"}', _DRAINING_FAILED,
@@ -1092,11 +1095,9 @@ def test_regrade_labels_the_sweeps_codex_json_text_bundles(tmp_path, capsys):
     assert out.count("stored FAILED -> now INFRA") == 1, out
 
 
-_ABSENCE_SCENARIO = (
-    'from agentic.harness.checks.invariants import compute_ran\nEXTRA_INVARIANTS = [compute_ran]\nPROMPT = "x"\n'
-    'EXPECT_OK = ["agent_engaged", "compute_ran"]\nTEARDOWN = "keep"\nTRUST_HOST_KEY = False\nPOSTCHECK_DELAY_S = 0\n'
-    'POSTCHECKS = [{"name": "made_it", "cmd": "cat ~/made", "expect_present": "MADE"},\n'
-    '              {"name": "nothing_left", "cmd": "ls ~/left", "expect_absent": "LEFT"}]\n')
+_ABSENCE_SCENARIO = scenario_source("scen_absent", _COMPUTE + """, postchecks=[
+    {"name": "made_it", "cmd": "cat ~/made", "expect_present": "MADE"},
+    {"name": "nothing_left", "cmd": "ls ~/left", "expect_absent": "LEFT"}]""", _COMPUTE_RAN)
 
 
 def test_run_and_regrade_label_infra_past_a_world_check_nothing_that_ran_could_satisfy(monkeypatch,
@@ -1141,16 +1142,15 @@ def test_run_and_regrade_label_infra_past_a_world_check_nothing_that_ran_could_s
     forget("agentic.scenarios.scen_absent")
 
 
-_NOTHING_RAN_SCENARIO = (
-    'from agentic.harness.checks.invariants import Result, compute_ran\nEXTRA_INVARIANTS = [compute_ran]\nPROMPT = "x"\n'
-    'EXPECT_OK = ["agent_engaged", "compute_ran"]\nTEARDOWN = "keep"\nTRUST_HOST_KEY = False\nPOSTCHECK_DELAY_S = 0\n'
-    'MIDRUN_HOOKS = [{"name": "freeze", "after_tool": "run_shell", "cmd": "true"}]\n'
-    'async def job_state(ctx):\n    return Result("world:job_state", False, "premise not met: no job id in the run")\n'
-    'WORLD_CHECKS = [job_state]\n')
+_NOTHING_RAN_SCENARIO = scenario_source("scen_nothing_ran", _COMPUTE + """, world_checks=[job_state],
+    midrun_hooks=[{"name": "freeze", "after_tool": "run_shell", "cmd": "true"}]""", _COMPUTE_RAN + """
+async def job_state(ctx):
+    return Result("world:job_state", False, "premise not met: no job id in the run")
+""")
 
 
 def test_run_labels_infra_past_a_hook_that_never_fired_and_a_premise_never_met(monkeypatch, tmp_path):
-    # run.py's own verdict (live), as regrade derives it: red on 80057b6, which passed the WORLD_CHECKS rows but not
+    # run.py's own verdict (live), as regrade derives it: red on 80057b6, which passed the `world_checks` rows but not
     # the harness row to `absences`, and excused no `harness:` name at all
     from agentic.harness.operators import cli_runner
 

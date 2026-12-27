@@ -13,7 +13,7 @@ second check of the same token (swarm._check_token), the terms digest and the de
   `last_authentication` now). Its last line is `HPCB_CONFIRM {"ok": …, "reason": …}`; exit 0 when confirmed, 1 not.
 
 The key is the harness process's own (run.py makes one per run, `signin_env`) and is never written to disk. A cell
-uses this with `SIGN_IN = "stand-in"`. The sign-in asks for no exchange token: the cell's exchange is Academy's own
+uses this with `sign_in="stand-in"`. The sign-in asks for no exchange token: the cell's exchange is Academy's own
 server with no auth (the profile's `exchange = "academy"`), which needs none.
 """
 from __future__ import annotations
@@ -42,7 +42,7 @@ def signin_env() -> dict[str, str]:
 def _key() -> str:
     key = os.environ.get(KEY_ENV, "").strip()
     if not key:
-        raise SystemExit(f"signin_standin: {KEY_ENV} is unset (run.py sets it for a SIGN_IN = \"stand-in\" cell)")
+        raise SystemExit(f"signin_standin: {KEY_ENV} is unset (run.py sets it for a sign_in=\"stand-in\" cell)")
     return key
 
 

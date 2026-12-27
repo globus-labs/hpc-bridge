@@ -575,7 +575,7 @@ async def block_idled_out_on_time(ctx, *, idle_s: float, late_s: float = 150.0, 
 # ---- step 6 (Planned/Stewards.md §15): rotation, one shared steward process per node, an agent run again -------------
 # The rotation cell's server mints a TEST-ONLY stand-in exchange token living TOKEN_S (HPC_BRIDGE_STEWARD_TEST_TOKEN_S),
 # every token clock scaled to it (stewards._scale: a rotation every ~100 s), and its exchange refuses a stand-in once
-# expired (fakecluster/exchange_expiry.py, EXCHANGE_EXPIRY). The shared-process cell lets a one-core slice carry its
+# expired (fakecluster/exchange_expiry.py, `exchange_expiry`). The shared-process cell lets a one-core slice carry its
 # node's steward process (HPC_BRIDGE_STEWARD_TEST_HOST_GB=0: the carrier floor lowered to nothing).
 
 TOKEN_S = 240                 # the stand-in token's life: placement's token lapses 240 s after it is written

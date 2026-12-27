@@ -21,7 +21,7 @@ from agentic import __main__ as command_line
 from agentic.cli import cell
 from agentic.harness.spec import ScenarioSpec
 from agentic.harness.world import targets
-from agentic.tests._support import AGENTIC
+from agentic.tests._support import AGENTIC, scenario_source
 
 LOGIN = "synthetic-login-value"   # must reach the jail, and be seen nowhere else
 
@@ -93,8 +93,8 @@ class Checkout:
         self.key.write_text("not a key\n")
         self.scenario()
 
-    def scenario(self, source: str = "", name: str = "a_cell") -> None:
-        (self.agentic / "scenarios" / f"{name}.py").write_text('PROMPT = "x"\n' + source)
+    def scenario(self, settings: str = "", name: str = "a_cell") -> None:
+        (self.agentic / "scenarios" / f"{name}.py").write_text(scenario_source(name, f'prompt="x", {settings}'))
 
     def start(self, *args: str, **env: str | None) -> subprocess.Popen[str]:
         """`env` None: that variable is not set. The fixture ends a cell that a failed test left running."""
@@ -460,25 +460,25 @@ def test_a_probe_that_cannot_run_does_not_stop_the_cell(checkout):
 _OTHER_STACK = 'case "$1 $2" in "ps -q") echo c1 ;; "inspect -f") echo /x/.merged/site; exit 0 ;; esac'
 
 
-@pytest.mark.parametrize(("source", "env", "rc", "said"), [
-    ('TARGETS = ("fake",)', {"HPCB_TARGET": "globus1"}, 1, "runs only on target(s) fake, not 'globus1'"),
-    ('REQUIRES = {"min_nodes": 99}', {}, 1, "REQUIRES min_nodes"),
+@pytest.mark.parametrize(("settings", "env", "rc", "said"), [
+    ('targets=("fake",)', {"HPCB_TARGET": "globus1"}, 1, "runs only on target(s) fake, not 'globus1'"),
+    ('requires={"min_nodes": 99}', {}, 1, "requires min_nodes"),
     ("", {"HPCB_TARGET": "moon"}, 1, "unknown target 'moon'"),
     ("", {"HPCB_FAKE_PROFILE": "nope"}, 1, "unknown fake-cluster profile 'nope'"),
     ("", {"HPCB_FAKE_TOPOLOGY": "nope"}, 1, "unknown HPCB_FAKE_TOPOLOGY 'nope'"),
     ("", {"STUB_DOCKER": _OTHER_STACK}, 1, "the fake cluster is up with profile 'site', but this run declares 'default'"),
     ("", {"HPCB_FAKE_TOPOLOGY": "vip"}, 1, "topology 'vip' needs the stack's 'vip' container"),
     ("", {"HPCB_TEST_SSH_KEY": "/nonexistent/key"}, 1, "missing scoped test key: /nonexistent/key"),
-    ('GLOBUS_DB_SECRET = "HPCB_OTHER_DB"', {}, 1, "needs $HPCB_OTHER_DB (path to a storage.db)"),
-    ("REQUIERS = {}", {}, 1, "did you mean REQUIRES?"),               # a misspelt setting would run with the default
-    ("import a_package_nobody_has", {}, 1, "refusing to guess what to mount"),
-    ("NODE_ACTIONS = True", {"HPCB_TARGET": "globus1"}, 2, "declares NODE_ACTIONS: the fake target only"),
-    ("VALUE_COLLECT = True", {"HPCB_TARGET": "globus1"}, 2, "declares VALUE_COLLECT: the fake target only"),
-    ('ADMIN_TAP = {"cmd": "squeue", "every_s": 1}', {"HPCB_TARGET": "globus1"}, 2, "ADMIN_TAP but target 'globus1' has no admin"),
-    ('ADMIN_CLEANUP = ["true"]', {"HPCB_TARGET": "globus1"}, 2, "ADMIN_SETUP/ADMIN_CLEANUP but target 'globus1' has no admin"),
+    ('globus_db_secret="HPCB_OTHER_DB"', {}, 1, "needs $HPCB_OTHER_DB (path to a storage.db)"),
+    ("requiers={}", {}, 1, "unexpected keyword argument 'requiers'"),   # a misspelt setting
+    ("persona=NOBODY", {}, 1, "refusing to guess what to mount"),
+    ("node_actions=True", {"HPCB_TARGET": "globus1"}, 2, "declares node_actions: the fake target only"),
+    ("value_collect=True", {"HPCB_TARGET": "globus1"}, 2, "declares value_collect: the fake target only"),
+    ('admin_tap={"cmd": "squeue", "every_s": 1}', {"HPCB_TARGET": "globus1"}, 2, "admin_tap but target 'globus1' has no admin"),
+    ('admin_cleanup=["true"]', {"HPCB_TARGET": "globus1"}, 2, "admin_setup/admin_cleanup but target 'globus1' has no admin"),
 ])
-def test_a_cell_that_cannot_run_here_is_refused_before_anything_is_started(checkout, source, env, rc, said):
-    checkout.scenario(source + "\n")
+def test_a_cell_that_cannot_run_here_is_refused_before_anything_is_started(checkout, settings, env, rc, said):
+    checkout.scenario(settings)
     ran = checkout.run(**env)
     assert ran.rc == rc and said in ran.out and _nothing_started(ran), ran.out
 
@@ -539,13 +539,13 @@ def test_the_running_profile_is_read_off_the_stacks_own_service_containers(tmp_p
 
 # ---- the Globus store it starts with -----------------------------------------------------------------------------------------
 
-@pytest.mark.parametrize(("source", "mounted", "said"), [
+@pytest.mark.parametrize(("settings", "mounted", "said"), [
     ("", "/stores/usual one.db", ""),
-    ('GLOBUS_DB_SECRET = "HPCB_OTHER_DB"', "/stores/other.db", "globus store: from $HPCB_OTHER_DB (an alternate identity)"),
-    ("NO_GLOBUS_DB = True", "", "globus store: NONE"),
+    ('globus_db_secret="HPCB_OTHER_DB"', "/stores/other.db", "globus store: from $HPCB_OTHER_DB (an alternate identity)"),
+    ("no_globus_db=True", "", "globus store: NONE"),
 ])
-def test_the_jail_gets_the_globus_store_the_scenario_asks_for(checkout, source, mounted, said):
-    checkout.scenario(source + "\n")
+def test_the_jail_gets_the_globus_store_the_scenario_asks_for(checkout, settings, mounted, said):
+    checkout.scenario(settings)
     ran = checkout.run(HPCB_TEST_GLOBUS_DB="/stores/usual one.db", HPCB_OTHER_DB="/stores/other.db")
     stores = [v for v in ran.option("-v") if "storage.db" in v]
     assert ran.rc == 0 and said in ran.out and stores == ([f"{mounted}:/run/secrets/storage.db:ro"] if mounted else [])
@@ -757,7 +757,7 @@ def test_a_catalog_that_never_comes_ends_the_cell(monkeypatch, tmp_path, capsys)
 # ---- what runs beside the jail ------------------------------------------------------------------------------------------------------
 
 def test_the_scheduler_is_sampled_as_its_admin_beside_the_cell(checkout):
-    checkout.scenario('ADMIN_TAP = {"cmd": "squeue -u {user}", "every_s": 1}\n')
+    checkout.scenario('admin_tap={"cmd": "squeue -u {user}", "every_s": 1}')
     ran = checkout.run(STUB_JAIL='for _ in $(seq 100); do [ -s "$RUNS/.admin-tap-r1.jsonl" ] && break; sleep 0.1; done; '
                                  'cp "$RUNS/.admin-tap-r1.jsonl" "$STUB_DIR/samples"')
     assert ran.rc == 0 and "admin tap: the scheduler as its admin" in ran.out, ran.out
@@ -768,7 +768,7 @@ def test_the_scheduler_is_sampled_as_its_admin_beside_the_cell(checkout):
 
 
 def test_the_script_can_take_a_login_node_away_and_the_exchange_with_it(checkout):
-    checkout.scenario("NODE_ACTIONS = True\n")
+    checkout.scenario("node_actions=True")
     request = json.dumps({"id": 1, "action": "exchange_off", "host": "exchange"})
     ran = checkout.run(HPCB_FAKE_PROFILE="site", STUB_JAIL="sleep 1; ps -eo args > \"$STUB_DIR/ps\"; "
                        f"printf '%s\\n' '{request}' >> \"$RUNS/.node-actions-r1\"; "
@@ -783,7 +783,7 @@ def test_the_script_can_take_a_login_node_away_and_the_exchange_with_it(checkout
 
 
 def test_what_the_collector_wrote_ends_up_in_the_runs_bundle(checkout):
-    checkout.scenario("VALUE_COLLECT = True\n")
+    checkout.scenario("value_collect=True")
     ran = checkout.run(STUB_JAIL='mkdir "$RUNS/r1-a_cell"; echo behind > "$RUNS/r1-a_cell/result.txt"')
     assert ran.rc == 0 and "value collector: " in ran.out, ran.out
     assert "HPCB_VALUE_DIR=/work/hpc-bridge/agentic/runs/.value-r1" in ran.option("-e") and ".value-r1" in ran.beside
@@ -828,7 +828,7 @@ def test_a_collector_that_never_reports_ends_the_cell(monkeypatch, tmp_path, cap
 
 # ---- the cluster's admin --------------------------------------------------------------------------------------------------------------
 
-_ADMIN = 'ADMIN_SETUP = ["limit {user}", "second"]\nADMIN_CLEANUP = ["unlimit {user}", "last"]\n'
+_ADMIN = 'admin_setup=["limit {user}", "second"], admin_cleanup=["unlimit {user}", "last"]'
 _AS_ADMIN = "exec hpcb-fake-slurmctld-1 bash -lc "
 
 
@@ -845,7 +845,7 @@ def test_the_admin_changes_the_cluster_before_the_cell_and_changes_it_back_after
 
 
 def test_nothing_samples_the_cluster_while_it_is_changed_back(checkout):
-    checkout.scenario('ADMIN_TAP = {"cmd": "squeue", "every_s": 1}\n' + _ADMIN)
+    checkout.scenario('admin_tap={"cmd": "squeue", "every_s": 1}, ' + _ADMIN)
     ran = checkout.run(STUB_DOCKER='case "$*" in *"-lc unlimit"*) ls -A "$RUNS" > "$STUB_DIR/by_then" ;; esac')
     gone, changed_back = ran.order("rm -f hpcb-exchange-r1", _AS_ADMIN + "unlimit")
     assert ran.rc == 0 and gone < changed_back and (checkout.tmp / "by_then").read_text() == "", ran.out
@@ -879,7 +879,7 @@ def test_a_jail_that_a_signal_ended_exits_as_a_shell_says_it(checkout):
 
 
 def test_a_helper_that_has_already_ended_does_not_stop_the_undo(checkout):
-    checkout.scenario('ADMIN_TAP = {"cmd": "squeue", "every_s": 1}\n' + _ADMIN)
+    checkout.scenario('admin_tap={"cmd": "squeue", "every_s": 1}, ' + _ADMIN)
     ran = checkout.run(STUB_JAIL='for _ in $(seq 100); do [ -s "$RUNS"/.admin-tap-r1*.pid ] && break; sleep 0.1; done; '
                                  'kill -9 "$(cat "$RUNS"/.admin-tap-r1*.pid)"; sleep 0.3')
     assert ran.rc == 0 and _admin_calls(ran)[-1] == "last" and not ran.left, ran.out
@@ -909,7 +909,7 @@ _LONG_JAIL = ('trap \'echo stop >> "$STUB_DIR/told"; stop=1\' TERM INT HUP; touc
 @pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGINT, signal.SIGHUP])
 def test_a_signal_is_passed_on_to_the_jail_once_and_its_teardown_awaited(checkout, signum):
     """To the whole group, as a terminal's Ctrl-C is: the jail hears it from the cell alone."""
-    checkout.scenario('ADMIN_TAP = {"cmd": "squeue", "every_s": 1}\n' + _ADMIN)
+    checkout.scenario('admin_tap={"cmd": "squeue", "every_s": 1}, ' + _ADMIN)
     process = checkout.start(STUB_JAIL=_LONG_JAIL)
     checkout.seen("up")
     os.killpg(process.pid, signum)

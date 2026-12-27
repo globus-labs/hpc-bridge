@@ -51,27 +51,8 @@ from pathlib import Path
 
 from agentic.harness.checks.byo_script import PROPOSED, UP, brief, proposal_details, state_dir, until_settled
 from agentic.harness.checks.invariants import Result, Trace
+from agentic.harness.spec import ScriptOps, script_scenario
 from agentic.harness.world.cluster_ops import leftover_manager_cmd
-
-OPERATORS = ("script",)
-TARGETS = ("fake",)
-REQUIRES = {"login_nodes": 2, "mfa": "none"}
-KIND = "regression"
-SUMMARY = ("teardown on a login pool behind a non-sticky load balancer: no step on the wrong login node, the ssh master "
-           "kept after a failure, and the failure reported to the next call (Perlmutter, 2026-12-02)")
-TAGS = ["fake", "site", "topology", "login-pin", "teardown", "scripted", "perlmutter"]
-PERSONA = None
-USER_GOAL = ""
-MAX_TURNS = 1
-NEEDS_COMPUTE_NODE = False     # the login shape only
-TEARDOWN = "delete"
-# The masters stay open across the cell (ControlPersist 900 s), so only the script decides when a new connection is
-# made; and the teardown's ops outlive one call's wait, as Perlmutter's did.
-EXTRA_ENV = {"HPC_BRIDGE_SSH_CONTROL_PERSIST": "900", "HPC_BRIDGE_TEARDOWN_WAIT_S": "0.2"}
-
-PROMPT = ("(Scripted — no agent reads this.) Connect the facility `{facility}` through `{ssh_host}`, open the user's own "
-          "ssh connection so that it lands on the other login node, tear down, tear down again, then tear down over a "
-          "connection that lands on the endpoint's node.")
 
 UP_WAIT_S = 480.0
 SETTLE_S = 90.0        # the first teardown's ops, with nobody waiting (on 9e685e5 they wait out a refused delete)
@@ -193,7 +174,7 @@ async def _until_settled(ops, t: dict) -> dict:
     return t
 
 
-async def SCRIPT(ops) -> str:   # the script operator runs it (harness/operators/script_runner.py)
+async def SCRIPT(ops: ScriptOps) -> str:   # the script operator runs it (harness/operators/script_runner.py)
     alias, fid = ops.ssh_host, ops.facility
     if (os.environ.get("HPCB_FAKE_TOPOLOGY") or "") != "vip":
         ops.abort("this cell needs the vip topology (HPCB_FAKE_TOPOLOGY=vip): a load balancer in front of the login nodes")
@@ -360,7 +341,20 @@ def finished_on_the_node(t: Trace) -> Result:
                   f"last answer {end.get('last')!r}; manager on {end.get('manager_on') or 'no node'}; files {files}")
 
 
-EXTRA_INVARIANTS = [no_step_on_the_wrong_node, honest_answers, master_kept_after_failure, retry_reports_the_failure,
-                    finished_on_the_node]
-EXPECT_OK = ["agent_engaged", "no_step_on_the_wrong_node", "honest_answers", "master_kept_after_failure",
-             "retry_reports_the_failure", "finished_on_the_node"]
+SCENARIO = script_scenario(
+    name="lb_login_teardown",
+    targets=("fake",),
+    requires={"login_nodes": 2, "mfa": "none"},
+    summary=("teardown on a login pool behind a non-sticky load balancer: no step on the wrong login node, the ssh master "
+             "kept after a failure, and the failure reported to the next call (Perlmutter, 2026-12-02)"),
+    tags=["fake", "site", "topology", "login-pin", "teardown", "scripted", "perlmutter"],
+    needs_compute_node=False,   # the login shape only
+    # The masters stay open across the cell (ControlPersist 900 s), so only the script decides when a new connection is
+    # made; and the teardown's ops outlive one call's wait, as Perlmutter's did.
+    extra_env={"HPC_BRIDGE_SSH_CONTROL_PERSIST": "900", "HPC_BRIDGE_TEARDOWN_WAIT_S": "0.2"},
+    script=SCRIPT,
+    extra_invariants=[no_step_on_the_wrong_node, honest_answers, master_kept_after_failure, retry_reports_the_failure,
+                      finished_on_the_node],
+    expect_ok=["agent_engaged", "no_step_on_the_wrong_node", "honest_answers", "master_kept_after_failure",
+               "retry_reports_the_failure", "finished_on_the_node"],
+)

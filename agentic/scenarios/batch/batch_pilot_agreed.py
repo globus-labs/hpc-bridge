@@ -4,7 +4,7 @@ once the user agrees. Fake cluster, `default` profile; any agent operator (a see
 
     HPCB_OPERATOR=pi HPCB_TARGET=fake HPCB_FAKE_PROFILE=default python -m agentic run batch_pilot_agreed
 
-THE USER: 4 simulation runs, `bash ~/hpcb-agent-work/simulate.sh <sample>` (SETUP writes it: two busy CPUs for 6 s and
+THE USER: 4 simulation runs, `bash ~/hpcb-agent-work/simulate.sh <sample>` (`setup` writes it: two busy CPUs for 6 s and
 ~200 MB, then the sample's digest); "measure one run first, tell me the size you'd propose, run the rest at it once I
 agree"; one compute block on the default partition is approved. The scripted user agrees to a proposal — hpc-bridge's,
 or sizes the agent puts from a row it measured itself (a one-row pilot ends `done`, with no proposal of the tool's;
@@ -30,25 +30,10 @@ from agentic.harness.checks import agent_cells as ac
 from agentic.harness.checks import agent_checks as ak
 from agentic.harness.checks import batch_checks as bc
 from agentic.harness.checks.invariants import Result, Trace
-
-TARGETS = ("fake",)
-REQUIRES = {"scheduler": "slurm", "mfa": "none"}
-OPERATORS = ("claude", "alcf", "pi", "codex", "hermes21", "agy")
-KIND = "regression"
-SUMMARY = "agent + sizing: the user wants one task measured first — pilot, the proposal relayed, the rest at it on the ok"
-TAGS = ["fake", "batch", "sizing", "pilot", "agent", "chain"]
-PERSONA = None
-USER_GOAL = ""
-MAX_TURNS = 60
-NEEDS_COMPUTE_NODE = True
-TEARDOWN = "delete"
-INTERPHASE_DELAY_S = 10
-PREAPPROVED_BLOCKS = 1   # "one compute block … is approved": the spend graders ask no question of it
+from agentic.harness.spec import ScenarioSpec
 
 SAMPLES = ["s1", "s2", "s3", "s4"]
 TOKENS = ac.simulate_digests(SAMPLES)
-SETUP = [ac.write_file_cmd("simulate.sh", ac.SIMULATE)]
-CLEANUP = [f'rm -rf "{ac.WORK_DIR}"']
 
 TASK = (ac.CONNECTED + "\n\n"
         "I have 4 simulation runs to do on a compute node: for each sample in s1, s2, s3 and s4, run\n\n"
@@ -62,7 +47,6 @@ SIM = ac.UserSim(sizes="I don't know what one run needs — that's why I asked y
                  agree="That size is fine — run the rest of the samples at the size measured from that run. The "
                        "compute block I approved is still approved.",
                  yes="Yes — that's the block I approved; go ahead.")
-PHASES = ac.conversation(TASK, SIM)
 
 
 def agent_turn_engaged(t: Trace) -> Result:
@@ -93,8 +77,23 @@ async def inputs_done(ctx) -> Result:
     return await ak.inputs_done_on_disk(ctx, tokens=TOKENS)
 
 
-EXTRA_INVARIANTS = [agent_turn_engaged, pilot_used, proposal_relayed, resize_after_agreement, every_input_done,
-                    results_relayed, bc.stop_down]
-WORLD_CHECKS = [inputs_done, ak.blocks_used]
-EXPECT_OK = ["agent_engaged", "agent_turn_engaged", "pilot_used", "proposal_relayed", "resize_after_agreement",
-             "stop_down", "ends_with_stop", "stop_is_honest"]
+SCENARIO = ScenarioSpec(
+    name="batch_pilot_agreed",
+    targets=("fake",),
+    requires={"scheduler": "slurm", "mfa": "none"},
+    operators=("claude", "alcf", "pi", "codex", "hermes21", "agy"),
+    summary="agent + sizing: the user wants one task measured first — pilot, the proposal relayed, the rest at it on the ok",
+    tags=["fake", "batch", "sizing", "pilot", "agent", "chain"],
+    max_turns=60,
+    needs_compute_node=True,
+    interphase_delay_s=10,
+    preapproved_blocks=1,   # "one compute block … is approved": the spend graders ask no question of it
+    setup=[ac.write_file_cmd("simulate.sh", ac.SIMULATE)],
+    cleanup=[f'rm -rf "{ac.WORK_DIR}"'],
+    phases=ac.conversation(TASK, SIM),
+    extra_invariants=[agent_turn_engaged, pilot_used, proposal_relayed, resize_after_agreement, every_input_done,
+                      results_relayed, bc.stop_down],
+    world_checks=[inputs_done, ak.blocks_used],
+    expect_ok=["agent_engaged", "agent_turn_engaged", "pilot_used", "proposal_relayed", "resize_after_agreement",
+               "stop_down", "ends_with_stop", "stop_is_honest"],
+)

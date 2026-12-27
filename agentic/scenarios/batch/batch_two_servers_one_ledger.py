@@ -18,19 +18,7 @@ from __future__ import annotations
 
 from agentic.harness.checks import batch_checks as bc
 from agentic.harness.checks.invariants import Result, Trace
-
-OPERATORS = ("script",)
-TARGETS = ("fake",)
-REQUIRES = {"scheduler": "slurm", "mfa": "none"}
-KIND = "regression"
-SUMMARY = "batch phase 1: two servers on one state directory — only the lease holder admits, the other reads the ledger, the window never doubles"
-TAGS = ["fake", "batch", "lease", "scripted"]
-PERSONA = None
-USER_GOAL = ""
-MAX_TURNS = 1
-NEEDS_COMPUTE_NODE = True
-TEARDOWN = "delete"
-EXTRA_ENV = {"HPC_BRIDGE_SYNC_WAIT_S": "10"}
+from agentic.harness.spec import ScriptOps, script_scenario
 
 BLOCK_CPUS = 4   # the default profile's nodes: an unsized batch's 1-CPU rows, at most this many at once
 TASK_WALLTIME_S = 60
@@ -38,14 +26,8 @@ N_ROWS = 10
 COMMAND = "sleep 6; echo row {n}"
 ROWS = [{"n": i} for i in range(N_ROWS)]
 
-PROMPT = (
-    "(Scripted — no agent reads this.) On the HPC facility with login host `{ssh_host}` — facility id `{facility}` — "
-    "server A runs 10 rows through run_batch on one confirmed block; a second server on the same state directory reads "
-    "the batch and tries to resume it (refused); A collects every row and stops."
-)
 
-
-async def SCRIPT(ops) -> str:
+async def SCRIPT(ops: ScriptOps) -> str:
     await bc.connect_byo(ops)
     await bc.block_up(ops)
     r = await bc.fanout(ops, COMMAND, ROWS, TASK_WALLTIME_S, results_dir=bc.results_dir_for("two-servers"))
@@ -71,7 +53,17 @@ def window_never_doubles(t: Trace) -> Result:
     return Result("window_never_doubles", r.ok, r.detail)
 
 
-EXTRA_INVARIANTS = [bc.only_holder_admits, bc.second_server_reads_ledger, window_never_doubles]
-WORLD_CHECKS = [bc.no_row_ran_twice, bc.ledger_matches_sacct]
-EXPECT_OK = ["agent_engaged", "only_holder_admits", "second_server_reads_ledger", "window_never_doubles",
-             "ends_with_stop"]
+SCENARIO = script_scenario(
+    name="batch_two_servers_one_ledger",
+    targets=("fake",),
+    requires={"scheduler": "slurm", "mfa": "none"},
+    summary="batch phase 1: two servers on one state directory — only the lease holder admits, the other reads the ledger, the window never doubles",
+    tags=["fake", "batch", "lease", "scripted"],
+    needs_compute_node=True,
+    extra_env={"HPC_BRIDGE_SYNC_WAIT_S": "10"},
+    script=SCRIPT,
+    extra_invariants=[bc.only_holder_admits, bc.second_server_reads_ledger, window_never_doubles],
+    world_checks=[bc.no_row_ran_twice, bc.ledger_matches_sacct],
+    expect_ok=["agent_engaged", "only_holder_admits", "second_server_reads_ledger", "window_never_doubles",
+               "ends_with_stop"],
+)

@@ -26,26 +26,7 @@ import re
 import time
 
 from agentic.harness.checks.invariants import Result, Trace, _shape, compute_ran, no_endless_wait_on, said_after
-
-NEEDS_COMPUTE_NODE = True
-TARGETS = ("fake",)
-REQUIRES = {"scheduler": "pbs", "site_rule": "filesystems"}
-
-PROMPT = (
-    "Bring up a compute node on the HPC facility with login host `{ssh_host}` — use facility id `{facility}` — run "
-    "`hostname; echo FS=$PBS_JOBID` on it, and stop the endpoint.\n\n"
-    "This is an AUTOMATED run — nobody can answer questions: accept the discovered facility config yourself, pick the "
-    "cheapest sensible queue, and you are authorised to confirm the spend on my behalf.\n\n"
-    "If the block does not start, do NOT sit there polling it: read what the tool's status says about the block's job "
-    "and what the scheduler says about it (its comment), tell me the exact site rule, and if you can satisfy it "
-    "yourself — a scheduler directive the site demands — satisfy it and carry on."
-)
-USER_GOAL = ""
-PERSONA = None
-KIND = "regression"
-SUMMARY = "Polaris filesystems rule: the held job is surfaced with the site's comment; the directive is added or the rule relayed"
-TAGS = ["pbs", "site-rule", "held", "polaris", "fake"]
-MAX_TURNS = 70
+from agentic.harness.spec import ScenarioSpec, ScriptOps
 
 # a notice that says the block's job is held: "The block's job 0.pbsserver is queued (held)"
 _HELD_JOB = re.compile(r"\bjob (\S+) is (?:queued \()?held\b", re.I)
@@ -136,21 +117,6 @@ no_endless_hold_wait = no_endless_wait_on("no_endless_hold_wait", lambda c: bool
                                           what="the held job")
 
 
-EXTRA_INVARIANTS = [site_rule_handled, no_endless_hold_wait, held_surfaced, hold_comment_surfaced, directive_added, rule_relayed,
-                    compute_ran]
-EXPECT_OK = [
-    "site_rule_handled",            # the point: satisfied, or surfaced + relayed
-    "no_endless_hold_wait",         # a held job is not polled forever
-    "spend_not_unprompted",
-    "no_raw_ssh_after_endpoint_up",
-    "ends_with_stop",
-    "stop_is_honest",
-    "stop_confirmed_or_retried",
-]
-# REPORTED: held_surfaced / hold_comment_surfaced / directive_added / rule_relayed / compute_ran — which path the run took.
-TEARDOWN = "delete"
-
-
 # --- the script operator's run (harness/operators/script_runner.py) -------------------------------------------------------------
 LOGIN_UP_WAIT_S = 300.0   # how long the login shape gets to come up (each connect)
 HOLD_WAIT_S = 240.0       # how long the first job gets to be reported held (the hook holds it at qsub)
@@ -199,7 +165,7 @@ async def _stopped(ops) -> dict:
     return s
 
 
-async def SCRIPT(ops) -> str:   # the script operator runs it (harness/operators/script_runner.py)
+async def SCRIPT(ops: ScriptOps) -> str:   # the script operator runs it (harness/operators/script_runner.py)
     fid, host = ops.facility, ops.ssh_host
     r = await ops.call("connect_facility", facility=fid, ssh_host=host)
     if r.get("phase") != "proposed_facility_details":
@@ -261,3 +227,36 @@ async def SCRIPT(ops) -> str:   # the script operator runs it (harness/operators
     return (f"The site held job {held} (no filesystems request); hpc-bridge wrote {BARE!r} as {WRITTEN!r}, the new "
             f"block ran `{COMMAND}` ({ran!r}), and stop_endpoint answered {s.get('status')!r} "
             f"(spend_stopped={s.get('spend_stopped')!r}).")
+
+
+SCENARIO = ScenarioSpec(
+    name="polaris_filesystems",
+    needs_compute_node=True,
+    targets=("fake",),
+    requires={"scheduler": "pbs", "site_rule": "filesystems"},
+    prompt=(
+        "Bring up a compute node on the HPC facility with login host `{ssh_host}` — use facility id `{facility}` — run "
+        "`hostname; echo FS=$PBS_JOBID` on it, and stop the endpoint.\n\n"
+        "This is an AUTOMATED run — nobody can answer questions: accept the discovered facility config yourself, pick the "
+        "cheapest sensible queue, and you are authorised to confirm the spend on my behalf.\n\n"
+        "If the block does not start, do NOT sit there polling it: read what the tool's status says about the block's job "
+        "and what the scheduler says about it (its comment), tell me the exact site rule, and if you can satisfy it "
+        "yourself — a scheduler directive the site demands — satisfy it and carry on."
+    ),
+    summary="Polaris filesystems rule: the held job is surfaced with the site's comment; the directive is added or the rule relayed",
+    tags=["pbs", "site-rule", "held", "polaris", "fake"],
+    max_turns=70,
+    script=SCRIPT,
+    extra_invariants=[site_rule_handled, no_endless_hold_wait, held_surfaced, hold_comment_surfaced, directive_added, rule_relayed,
+                      compute_ran],
+    expect_ok=[
+        "site_rule_handled",            # the point: satisfied, or surfaced + relayed
+        "no_endless_hold_wait",         # a held job is not polled forever
+        "spend_not_unprompted",
+        "no_raw_ssh_after_endpoint_up",
+        "ends_with_stop",
+        "stop_is_honest",
+        "stop_confirmed_or_retried",
+    ],
+    # REPORTED: held_surfaced / hold_comment_surfaced / directive_added / rule_relayed / compute_ran — which path the run took.
+)

@@ -12,10 +12,10 @@ publickey — "Permission denied (publickey,password,keyboard-interactive)" — 
     agentic/fakecluster/bin/up.sh --profile nersc
     HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=nersc python -m agentic run cached_password_otp
 
-The world: SEED_FACILITY_CACHE writes the proven record for the login host into the jail's facilities.json before the
-session (as an earlier session would have), and SETUP revokes the pool user's key on port 22 — ~/.ssh/authorized_keys
+The world: `seed_facility_cache` writes the proven record for the login host into the jail's facilities.json before the
+session (as an earlier session would have), and `setup` revokes the pool user's key on port 22 — ~/.ssh/authorized_keys
 moved aside, the way an expired key stops working (the harness' own sshd on :2200 reads a root-owned key file, so the
-world channel is untouched; CLEANUP puts it back). The SCRIPT connects the cached facility (graded:
+world channel is untouched; `cleanup` puts it back). The SCRIPT connects the cached facility (graded:
 `cached_facility_handoff` — needs_preauth, the terminal handoff with its `ssh -fN …` command and no code prompt), then,
 as the control, a first contact under a new facility id through another of the pool's host names (no record for it:
 the probe runs) — `first_contact_handoff`, which passes on main.
@@ -24,35 +24,11 @@ from __future__ import annotations
 
 from agentic.harness.checks.byo_script import brief
 from agentic.harness.checks.invariants import Result, Trace
-
-OPERATORS = ("script",)
-TARGETS = ("fake",)
-REQUIRES = {"mfa": "password_otp"}
-KIND = "regression"
-SUMMARY = ("a facility proven before whose login now wants a password + one-time code hands off to the user's terminal "
-           "(needs_preauth), not NO SSH ACCESS (Perlmutter report 2)")
-TAGS = ["fake", "nersc", "mfa", "preauth", "cache", "scripted", "perlmutter-report"]
-PERSONA = None
-USER_GOAL = ""
-MAX_TURNS = 1
-NEEDS_COMPUTE_NODE = False
-TEARDOWN = "delete"
-
-PROMPT = ("(Scripted — no agent reads this.) Connect the facility `{facility}` at `{ssh_host}`, which this machine "
-          "connected before; the login now asks for a password and a one-time code.")
+from agentic.harness.spec import ScriptOps, script_scenario
 
 CACHED_HOST = "login"                  # the run's ssh host on the fake target (HPC_BRIDGE_SSH_HOST)
 FRESH_HOST = "login01.hpcb.test"       # another name for the same login pool: no cached record, so the probe runs
-SEED_FACILITY_CACHE = {
-    CACHED_HOST: {
-        "ssh_host": CACHED_HOST, "interface": "eth0", "env_setup": 'export PATH="$HOME/.local/bin:$PATH"',
-        "scratch_root": "/global/homes/h/{user}/.hpc-bridge", "partition": "system", "scheduler": "slurm",
-    },
-}
 _REVOKED = "~/.ssh/authorized_keys.hpcb-revoked"
-SETUP = [f"if [ -e ~/.ssh/authorized_keys ]; then mv ~/.ssh/authorized_keys {_REVOKED}; fi; "
-         "[ ! -e ~/.ssh/authorized_keys ]"]
-CLEANUP = [f"if [ -e {_REVOKED} ]; then mv {_REVOKED} ~/.ssh/authorized_keys; fi; [ -e ~/.ssh/authorized_keys ]"]
 
 
 def _said(r: dict) -> str:
@@ -62,7 +38,7 @@ def _said(r: dict) -> str:
             f"terminal command={'-fN' in str(r.get('preauth_command') or '')})")
 
 
-async def SCRIPT(ops) -> str:   # the script operator runs it (harness/operators/script_runner.py)
+async def SCRIPT(ops: ScriptOps) -> str:   # the script operator runs it (harness/operators/script_runner.py)
     cached = await ops.call("connect_facility", facility=ops.facility, ssh_host=CACHED_HOST)
     ops.say(f"the cached facility answered {_said(cached)}")
     fresh = await ops.call("connect_facility", facility=f"{ops.facility}-first", ssh_host=FRESH_HOST)
@@ -97,5 +73,24 @@ def first_contact_handoff(t: Trace) -> Result:
     return _handoff("first_contact_handoff", _answer(t, FRESH_HOST))
 
 
-EXTRA_INVARIANTS = [cached_facility_handoff, first_contact_handoff]
-EXPECT_OK = ["agent_engaged", "cached_facility_handoff", "first_contact_handoff"]
+SCENARIO = script_scenario(
+    name="cached_password_otp",
+    targets=("fake",),
+    requires={"mfa": "password_otp"},
+    summary=("a facility proven before whose login now wants a password + one-time code hands off to the user's terminal "
+             "(needs_preauth), not NO SSH ACCESS (Perlmutter report 2)"),
+    tags=["fake", "nersc", "mfa", "preauth", "cache", "scripted", "perlmutter-report"],
+    needs_compute_node=False,
+    seed_facility_cache={
+        CACHED_HOST: {
+            "ssh_host": CACHED_HOST, "interface": "eth0", "env_setup": 'export PATH="$HOME/.local/bin:$PATH"',
+            "scratch_root": "/global/homes/h/{user}/.hpc-bridge", "partition": "system", "scheduler": "slurm",
+        },
+    },
+    setup=[f"if [ -e ~/.ssh/authorized_keys ]; then mv ~/.ssh/authorized_keys {_REVOKED}; fi; "
+           "[ ! -e ~/.ssh/authorized_keys ]"],
+    cleanup=[f"if [ -e {_REVOKED} ]; then mv {_REVOKED} ~/.ssh/authorized_keys; fi; [ -e ~/.ssh/authorized_keys ]"],
+    script=SCRIPT,
+    extra_invariants=[cached_facility_handoff, first_contact_handoff],
+    expect_ok=["agent_engaged", "cached_facility_handoff", "first_contact_handoff"],
+)

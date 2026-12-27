@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import json
 import os
 import re
@@ -37,23 +38,25 @@ T0 = 1797450000.0
 def test_every_cell_is_one_scenario_with_the_same_prompt_user_and_grader_in_both_arms(task, arm):
     import importlib
     mod = importlib.import_module(f"agentic.scenarios.value_{task}_{arm}")
+    s = mod.SCENARIO
     other = importlib.import_module(f"agentic.scenarios.value_{task}_{'bridge' if arm == 'ssh' else 'ssh'}")
-    assert arm == mod.ARM
-    assert task == mod.VALUE_TASK
-    assert mod.OPERATORS == ("claude",)
-    for same in ("PROMPT", "USER_GOAL", "PERSONA", "SETUP", "CLEANUP", "ADMIN_TAP", "REQUIRES", "MAX_TURNS"):
-        assert getattr(mod, same) == getattr(other, same), same
-    assert "{ssh_host}" in mod.PROMPT and "{facility}" in mod.PROMPT
-    assert mod.EXPECT_OK == ["value:engaged", "value:success"] and mod.VALUE_COLLECT is True
+    assert arm == s.arm
+    assert task == s.value_task
+    assert s.operators == ("claude",)
+    differ = {f.name for f in dataclasses.fields(s) if getattr(s, f.name) != getattr(other.SCENARIO, f.name)}
+    assert differ - {"midrun_hooks"} == {"name", "tags", "summary", "arm", "world_checks", "extra_invariants"}
+    assert "{ssh_host}" in s.prompt and "{facility}" in s.prompt
+    assert s.expect_ok == ["value:engaged", "value:success"] and s.value_collect is True
 
 
 def test_t4s_hook_is_a_background_poll_armed_by_each_arms_first_call():
     from agentic.harness.world import midrun_hooks
     from agentic.scenarios import value_t4_bridge, value_t4_ssh
     for mod, tool in ((value_t4_ssh, "Bash"), (value_t4_bridge, "connect_facility")):
-        (h,) = mod.MIDRUN_HOOKS
+        s = mod.SCENARIO
+        (h,) = s.midrun_hooks
         assert h["after_tool"] == tool and h["background"] is True and h["until"] == "HALFWAY"
-        assert midrun_hooks.hook_problems(mod.MIDRUN_HOOKS) == []
+        assert midrun_hooks.hook_problems(s.midrun_hooks) == []
 
 
 def test_t4s_halfway_poll_reads_long_pys_own_progress_log_wherever_it_runs():

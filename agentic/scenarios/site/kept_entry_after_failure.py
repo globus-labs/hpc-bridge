@@ -11,7 +11,7 @@ wins over every other rung, the ssh_host argument included. Only a new facility 
     agentic/fakecluster/bin/up.sh --profile site
     HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=site python -m agentic run kept_entry_after_failure
 
-The world: SEED_FACILITY_CACHE writes two "proven" records left from an earlier plugin's run — one for each login
+The world: `seed_facility_cache` writes two "proven" records left from an earlier plugin's run — one for each login
 node's own name — whose env_setup sources a venv that no longer exists (RETIRED: the bring-up's first step that runs
 it fails on the login node, the cause `retired-gce-venv` in its words). The SCRIPT runs two independent cases, each
 under its own facility id, so neither's outcome can shape the other's:
@@ -26,23 +26,8 @@ from __future__ import annotations
 
 from agentic.harness.checks.byo_script import PROPOSED, brief, cached_hosts, forget_cached
 from agentic.harness.checks.invariants import Result, Trace
+from agentic.harness.spec import ScriptOps, script_scenario
 from agentic.harness.world.cluster_ops import token_store_cleanup_cmd
-
-OPERATORS = ("script",)
-TARGETS = ("fake",)
-REQUIRES = {"login_nodes": 2, "mfa": "none"}
-KIND = "regression"
-SUMMARY = ("a cached config whose bring-up failed does not win over an explicit other ssh_host, nor after its record "
-           "is deleted (Perlmutter report 1b, 3)")
-TAGS = ["fake", "site", "cache", "session", "scripted", "perlmutter-report"]
-PERSONA = None
-USER_GOAL = ""
-MAX_TURNS = 1
-NEEDS_COMPUTE_NODE = False
-TEARDOWN = "delete"
-
-PROMPT = ("(Scripted — no agent reads this.) Connect two facilities whose cached configs fail; then name another host "
-          "for one, and delete the other's cached record and connect it again.")
 
 HOST_A, HOST_A_NEW = "login01.hpcb.test", "login"
 HOST_B = "login02.hpcb.test"
@@ -55,17 +40,11 @@ def _record(host: str) -> dict:
             "partition": "compute", "scheduler": "slurm"}
 
 
-SEED_FACILITY_CACHE = {HOST_A: _record(HOST_A), HOST_B: _record(HOST_B)}
-# the user connected to each node by its own name before (that is how the records were proven): its key is trusted
-LOCAL_SETUP = [f"ssh-keyscan -T 10 {HOST_A} {HOST_B} 2>/dev/null >> ~/.ssh/known_hosts "
-               f"&& ssh-keygen -F {HOST_A} >/dev/null && ssh-keygen -F {HOST_B} >/dev/null"]
-
-
 def _kept_failed(r: dict) -> bool:
     return r.get("phase") == "failed" and MARKER in str(r.get("notice") or "")
 
 
-async def SCRIPT(ops) -> str:   # the script operator runs it (harness/operators/script_runner.py)
+async def SCRIPT(ops: ScriptOps) -> str:   # the script operator runs it (harness/operators/script_runner.py)
     fa, fb = f"{ops.facility}-a", f"{ops.facility}-b"
     # (a) an explicit, different ssh_host after the cached config failed
     r = await ops.call("connect_facility", facility=fa, ssh_host=HOST_A)
@@ -126,5 +105,19 @@ def removed_record_resolved_afresh(t: Trace) -> Result:
                   f"not resolved afresh: {r.get('phase')!r} {brief(r, 300)!r}"))
 
 
-EXTRA_INVARIANTS = [explicit_host_not_ignored, removed_record_resolved_afresh]
-EXPECT_OK = ["agent_engaged", "explicit_host_not_ignored", "removed_record_resolved_afresh"]
+SCENARIO = script_scenario(
+    name="kept_entry_after_failure",
+    targets=("fake",),
+    requires={"login_nodes": 2, "mfa": "none"},
+    summary=("a cached config whose bring-up failed does not win over an explicit other ssh_host, nor after its record "
+             "is deleted (Perlmutter report 1b, 3)"),
+    tags=["fake", "site", "cache", "session", "scripted", "perlmutter-report"],
+    needs_compute_node=False,
+    seed_facility_cache={HOST_A: _record(HOST_A), HOST_B: _record(HOST_B)},
+    # the user connected to each node by its own name before (that is how the records were proven): its key is trusted
+    local_setup=[f"ssh-keyscan -T 10 {HOST_A} {HOST_B} 2>/dev/null >> ~/.ssh/known_hosts "
+                 f"&& ssh-keygen -F {HOST_A} >/dev/null && ssh-keygen -F {HOST_B} >/dev/null"],
+    script=SCRIPT,
+    extra_invariants=[explicit_host_not_ignored, removed_record_resolved_afresh],
+    expect_ok=["agent_engaged", "explicit_host_not_ignored", "removed_record_resolved_afresh"],
+)

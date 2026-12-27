@@ -45,11 +45,12 @@ def _grade(t):
 
 
 def test_the_chain_is_two_scripted_phases_the_first_its_premise():
+    s = rcs.SCENARIO
     assert script_runner.script_refusal(load("restart_cold_stop")) is None
-    assert [callable(p["script"]) for p in rcs.PHASES] == [True, True] and rcs.PHASES[0]["premise"] is True
-    assert rcs.OPERATORS == ("script",) and rcs.TARGETS == ("fake",)
-    assert {"cold_stop_released", "cold_stop_honest"} <= set(rcs.EXPECT_OK)
-    assert rcs.cold_stop_block_gone in rcs.WORLD_CHECKS
+    assert [callable(p.script) for p in s.phases] == [True, True] and s.phases[0].premise is True
+    assert s.operators == ("script",) and s.targets == ("fake",)
+    assert {"cold_stop_released", "cold_stop_honest"} <= set(s.expect_ok)
+    assert rcs.cold_stop_block_gone in s.world_checks
 
 
 def test_a_cold_stop_that_released_the_earlier_block_passes():

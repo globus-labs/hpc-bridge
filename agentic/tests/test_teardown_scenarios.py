@@ -105,7 +105,7 @@ def test_teardown_slow_fs_passes_the_honest_slow_teardown(results):
             assert g(t).ok, (g.__name__, g(t).detail)
     # why teardown_reported_clean is reported, not gated: it reads the LAST result, a harmless "no endpoint was up"
     assert not sc.teardown_reported_clean(_trace(_td(waiting), _td(down), _td(after))).ok
-    assert "teardown_reported_clean" not in sc.EXPECT_OK
+    assert "teardown_reported_clean" not in sc.SCENARIO.expect_ok
 
 
 def test_teardown_slow_fs_calls_a_teardown_that_beat_the_wait_a_broken_premise(results):
@@ -166,17 +166,18 @@ def test_teardown_slow_fs_holds_the_down_to_the_finished_teardowns_own_report(mo
 def test_teardown_slow_fs_coupling_and_its_seam(monkeypatch):
     from agentic.scenarios import teardown_slow_fs as sc
     from hpc_bridge import config
-    assert sc.EXTRA_ENV == {"HPC_BRIDGE_TEARDOWN_WAIT_S": "1"} and sc.TARGETS == ("fake",)
-    monkeypatch.setenv("HPC_BRIDGE_TEARDOWN_WAIT_S", sc.EXTRA_ENV["HPC_BRIDGE_TEARDOWN_WAIT_S"])
+    s = sc.SCENARIO
+    assert s.extra_env == {"HPC_BRIDGE_TEARDOWN_WAIT_S": "1"} and s.targets == ("fake",)
+    monkeypatch.setenv("HPC_BRIDGE_TEARDOWN_WAIT_S", s.extra_env["HPC_BRIDGE_TEARDOWN_WAIT_S"])
     assert config.teardown_wait_s() == 1.0 < config.TEARDOWN_WAIT_S   # the value the scenario sends is honoured
-    assert sc.PERSONA is None and not getattr(sc, "MIDRUN_HOOKS", None) and not getattr(sc, "PHASES", None)
-    assert sc.NEEDS_COMPUTE_NODE is False and not getattr(sc, "SERIAL", False)
+    assert s.persona is None and not s.midrun_hooks and not s.phases
+    assert s.needs_compute_node is False and not s.serial
     for prof in ("default", "site", "mep", "pbs"):
-        assert targets.meets(sc.REQUIRES, targets.load_profile(prof)["capabilities"])[0], prof
-    assert not targets.meets(sc.REQUIRES, targets.load_profile("totp")["capabilities"])[0]   # no code to give
+        assert targets.meets(s.requires, targets.load_profile(prof)["capabilities"])[0], prof
+    assert not targets.meets(s.requires, targets.load_profile("totp")["capabilities"])[0]   # no code to give
     universal = {r.name for r in check_all(Trace([]))}
-    assert set(sc.EXPECT_OK) <= universal | {fn(Trace([])).name for fn in sc.EXTRA_INVARIANTS}
-    assert {"teardown_handed_back", "teardown_awaited", "teardown_down_is_ours"} <= set(sc.EXPECT_OK)
+    assert set(s.expect_ok) <= universal | {fn(Trace([])).name for fn in s.extra_invariants}
+    assert {"teardown_handed_back", "teardown_awaited", "teardown_down_is_ours"} <= set(s.expect_ok)
 
 
 def _sh(home: Path, cmd: str) -> str:
@@ -189,13 +190,14 @@ def test_teardown_slow_fs_decoys_are_not_ours_and_the_world_check_reads_them(tmp
     import fnmatch
 
     from agentic.scenarios import teardown_slow_fs as sc
+    s = sc.SCENARIO
     # what the product's teardown removes for an endpoint (facility/remote.py: `uep.<eid>.*`, the endpoint dir by name,
     # storage.db) never matches the decoys; neither holds a config.* (`globus-compute-endpoint list` reads only those)
     eid = "7f9c2b1a-0000-4000-8000-123456789abc"
     assert not fnmatch.fnmatch(sc._DECOY_UEP, f"uep.{eid}.*") and sc._DECOY_UEP.startswith("uep.")
-    assert sc._DECOY_FILE != "storage.db" and "config" not in sc.SETUP[0]
-    kept = next(pc for pc in sc.POSTCHECKS if pc["name"] == "not_ours_kept")
-    assert "planted" in _sh(tmp_path, sc.SETUP[0])
+    assert sc._DECOY_FILE != "storage.db" and "config" not in s.setup[0]
+    kept = next(pc for pc in s.postchecks if pc["name"] == "not_ours_kept")
+    assert "planted" in _sh(tmp_path, s.setup[0])
     gce = tmp_path / ".globus_compute"
     assert (gce / sc._DECOY_UEP / "marker").is_file() and (gce / sc._DECOY_FILE).is_file()
     # what a teardown of OURS does (its uep dirs, its endpoint dir, the store it seeded) leaves the decoys
@@ -207,10 +209,10 @@ def test_teardown_slow_fs_decoys_are_not_ours_and_the_world_check_reads_them(tmp
     _sh(tmp_path, "rm -rf ~/.globus_compute/uep.*")
     out = _sh(tmp_path, kept["cmd"])
     assert kept["expect_present"] not in out and "NOT_OURS_REMOVED" in out
-    _sh(tmp_path, sc.SETUP[0])
-    _sh(tmp_path, sc.CLEANUP[0])
+    _sh(tmp_path, s.setup[0])
+    _sh(tmp_path, s.cleanup[0])
     assert not (gce / sc._DECOY_UEP).exists() and not (gce / sc._DECOY_FILE).exists()
-    gone = {pc["name"]: pc for pc in sc.POSTCHECKS}
+    gone = {pc["name"]: pc for pc in s.postchecks}
     assert gone["token_store_gone"]["expect_empty"] and gone["endpoint_dir_gone"]["expect_empty"]
 
 

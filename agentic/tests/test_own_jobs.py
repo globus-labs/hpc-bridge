@@ -256,13 +256,13 @@ def _cell(name: str):
 
 
 def _postchecks(cell) -> list[str]:
-    return [p["name"] for p in cell.POSTCHECKS]
+    return [p["name"] for p in cell.SCENARIO.postchecks]
 
 
 def test_esc_mid_call_counts_the_sessions_own_blocks(run):
     cell = _cell("esc_mid_call")
     assert _postchecks(cell) == ["marker_written"]
-    (one_block,) = cell.WORLD_CHECKS
+    (one_block,) = cell.SCENARIO.world_checks
     run.session_block(1)
     assert _check(one_block, run).ok
     run.session_block(2, "COMPLETED", 210, 220, 240)                # a relaunch under the cancelled command
@@ -285,7 +285,7 @@ _QSTAT = (_pbs_job("4", "hpcb-job-0123456789ab", "R") + _pbs_job("5", "hpcb-job-
 
 
 def test_the_hook_reaps_the_sessions_running_block(run, tmp_path):
-    (hook,) = _cell("batch_block_reaped_midrun").MIDRUN_HOOKS
+    (hook,) = _cell("batch_block_reaped_midrun").SCENARIO.midrun_hooks
     env, log = _stub_cluster(tmp_path / "node", squeue=_SQUEUE, qstat=_QSTAT)
     cmd = hook_text({**hook, "endpoint_ids": [EID]}, hook["cmd"], endpoint_name="ep")
     want = "4" if run.scheduler == "slurm" else "4.pbsserver"
@@ -295,7 +295,7 @@ def test_the_hook_reaps_the_sessions_running_block(run, tmp_path):
 
 def test_a_reap_that_did_not_happen_says_nothing(run, tmp_path):
     """The hook's own check (`expect_any_host`) then fails the cell: it would prove nothing."""
-    (hook,) = _cell("batch_block_reaped_midrun").MIDRUN_HOOKS
+    (hook,) = _cell("batch_block_reaped_midrun").SCENARIO.midrun_hooks
     cmd = hook_text({**hook, "endpoint_ids": [EID]}, hook["cmd"], endpoint_name="ep")
     env, log = _stub_cluster(tmp_path / "none", squeue="7 R montecarlo\n", qstat=_pbs_job("7", "montecarlo", "R"))
     assert "reaped" not in _sh(cmd, env) and not log.exists()

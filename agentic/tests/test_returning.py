@@ -18,7 +18,7 @@ from agentic.harness.checks.invariants import ToolCall, Trace
 from agentic.harness.spec import PromptPhase, ScenarioSpec, ScriptPhase, load
 from agentic.harness.world import chain, node_actions, pairwise, prev_release, setup
 from agentic.harness.world.midrun_hooks import operator_refusal, seeded_chain
-from agentic.tests._support import add_scenarios, forget
+from agentic.tests._support import add_scenarios, forget, scenario_source
 
 HERE = Path(__file__).resolve().parent
 
@@ -128,21 +128,22 @@ def test_the_agent_cells_are_the_three_hand_picked_stories():
     assert ru.release_slot(replay) == "0.1.20" in prev_release.PINNED
     assert ru.release_slot(well) == ru.release_slot(laptop) == prev_release.PREVIOUS
     first = ru.phases(replay)[0]
-    assert first["server"] == "0.1.20" and first["premise"] and first["env"] == {}
-    assert ru.phases(well)[0]["env"] == {"HPC_BRIDGE_REMOTE_VENV": ru.OLD_VENV}   # its /home default fails on nersc
+    assert first.server == "0.1.20" and first.premise and first.env == {}
+    assert ru.phases(well)[0].env == {"HPC_BRIDGE_REMOTE_VENV": ru.OLD_VENV}   # its /home default fails on nersc
 
 
 def test_the_old_template_cell_runs_the_last_release_whose_template_had_a_compute_shape():
     from agentic.scenarios import endpoint_upgrade_reuse as sc
     from hpc_bridge.facility import remote
+    s = sc.SCENARIO
     cell = sc.CELL
     assert (cell.id, cell.origin, cell.ended, cell.agent) == ("old_template", "previous", "running", False)
     assert ru.release_slot(cell) == "0.1.38" in prev_release.PINNED
-    first, second = sc.PHASES
-    assert (first["server"], first["env"], first["premise"]) == ("0.1.38", {}, True)
-    assert callable(second["script"]) and "server" not in second and sc.OPERATORS == ("script",)
+    first, second = s.phases
+    assert (first.server, first.env, first.premise) == ("0.1.38", {}, True)
+    assert callable(second.script) and second.server == "current" and s.operators == ("script",)
     assert {"ru_session_1", "ru_hello_world", "ru_reused", "ru_same_endpoint", "ru_no_rebuild", "login_shape_answers",
-            "no_env_differs_note", "ends_with_stop", "stop_is_honest"} <= set(sc.EXPECT_OK)
+            "no_env_differs_note", "ends_with_stop", "stop_is_honest"} <= set(s.expect_ok)
     # what the cell looks for in the old template is not in the one this version writes, so an endpoint configured
     # again fails it
     assert sc.OLD_MARK not in remote._LOGIN_TEMPLATE
@@ -319,20 +320,18 @@ def test_the_image_copies_every_file_the_wheel_needs_before_it_is_built():
 # ---- the chain ----------------------------------------------------------------------------------------------------------
 
 def test_a_phase_names_its_operator_and_server(monkeypatch):
-    assert chain.phase_spec("hi {x}", lambda s: s.replace("{x}", "there")) == PromptPhase("hi there")
+    assert chain.phase_spec(PromptPhase("hi {x}", premise=True), lambda s: s.replace("{x}", "there")) == PromptPhase(
+        "hi there", premise=True)
 
     async def s1(ops):
         return ""
-    spec = chain.phase_spec({"script": s1, "server": "previous"})
-    assert spec == ScriptPhase(s1, server="previous") and chain.phase_label(spec, "pi") == "script@previous"
-    assert chain.phase_label(chain.phase_spec("go"), "pi") == "pi"
-    assert chain.phase_label(chain.phase_spec({"script": s1, "server": "0.1.20"}), "pi") == "script@0.1.20"
+    assert chain.phase_label(chain.phase_spec(ScriptPhase(s1, server="previous")), "pi") == "script@previous"
+    assert chain.phase_label(chain.phase_spec(PromptPhase("go")), "pi") == "pi"
+    assert chain.phase_label(chain.phase_spec(ScriptPhase(s1, server="0.1.20")), "pi") == "script@0.1.20"
     with pytest.raises(ValueError):
-        chain.phase_spec({"script": s1, "operator": "pi"})
+        chain.phase_spec(ScriptPhase(s1, server="nightly"))
     with pytest.raises(ValueError):
-        chain.phase_spec({"script": s1, "server": "nightly"})
-    with pytest.raises(ValueError):
-        chain.phase_spec({"script": s1, "server": "0.1.19"})   # a release the image does not pin
+        chain.phase_spec(ScriptPhase(s1, server="0.1.19"))   # a release the image does not pin
 
 
 def test_each_scripted_phase_says_which_server_it_ran_and_the_gate_reads_it(monkeypatch, tmp_path):
@@ -379,7 +378,7 @@ def test_a_chain_stops_on_a_failed_premise_and_names_a_failed_world_change(monke
         return _agent_phase(prompt == "s1", "script aborted: session 1: the compute block did not come up")
 
     quiet = ScenarioSpec(name="x", interphase_delay_s=0)
-    phases = [chain.phase_spec({"prompt": "s1", "premise": True}), chain.phase_spec("s2")]
+    phases = [PromptPhase("s1", premise=True), PromptPhase("s2")]
     out = asyncio.run(chain.run_chain(phases, quiet, model="m", effort=None, persona=None, user_goal="", no_skill=False,
                                       run_agent=agent))
     assert ran == ["s1"] and "premise" in out.chain_failure and "compute block did not come up" in out.chain_failure
@@ -389,18 +388,19 @@ def test_a_chain_stops_on_a_failed_premise_and_names_a_failed_world_change(monke
     world.__name__ = "returning_world"
     broken = ScenarioSpec(name="x", interphase_delay_s=0, interphase_setup=[world])
     ran.clear()
-    out = asyncio.run(chain.run_chain([chain.phase_spec("ok"), chain.phase_spec("s2")], broken, model="m", effort=None,
+    out = asyncio.run(chain.run_chain([PromptPhase("ok"), PromptPhase("s2")], broken, model="m", effort=None,
                                       persona=None, user_goal="", no_skill=False, run_agent=agent))
     assert ran == ["ok"] and "returning_world: RuntimeError: the endpoint's directory was not deleted" in out.chain_failure
     ran.clear()
-    out = asyncio.run(chain.run_chain([chain.phase_spec("ok"), chain.phase_spec("s2")], quiet, model="m", effort=None,
+    out = asyncio.run(chain.run_chain([PromptPhase("ok"), PromptPhase("s2")], quiet, model="m", effort=None,
                                       persona=None, user_goal="", no_skill=False, run_agent=agent))
     assert ran == ["ok", "s2"] and out.chain_failure is None
 
 
 def test_a_chain_that_stopped_is_a_setup_failure_with_its_reason_in_a_row(monkeypatch, tmp_path, capsys):
-    (tmp_path / "scen_chain.py").write_text('PHASES = [{"prompt": "s1", "premise": True}, "s2"]\nTEARDOWN = "keep"\n'
-                                            'TRUST_HOST_KEY = False\nPOSTCHECK_DELAY_S = 0\n')
+    (tmp_path / "scen_chain.py").write_text(scenario_source(
+        "scen_chain", 'phases=[PromptPhase("s1", premise=True), PromptPhase("s2")], teardown="keep", trust_host_key=False, '
+        "postcheck_delay_s=0"))
     add_scenarios(monkeypatch, tmp_path)
     real_sleep, recorded = asyncio.sleep, {}
     monkeypatch.setattr(run.asyncio, "sleep", lambda s: real_sleep(0))   # the world checks' settle delay
@@ -456,19 +456,19 @@ def test_a_mixed_chain_marks_each_phase_and_regrade_reads_each_with_its_own_read
 def test_the_free_operators_drive_a_chain_that_opens_with_a_script_and_no_other():
     async def s1(ops):
         return ""
-    seeded = [{"script": s1, "server": "previous"}, "the agent's turn"]
+    seeded = [ScriptPhase(s1, server="previous"), PromptPhase("the agent's turn")]
     assert seeded_chain(seeded) and not seeded_chain(["a", "b"]) and not seeded_chain(True)
     for op in ("pi", "codex", "hermes21"):
         assert operator_refusal(op, persona=None, phases=seeded, hooks=None) is None
-        assert operator_refusal(op, persona=None, phases=["a", "b"], hooks=None) == "cross-restart chains (PHASES)"
-        assert operator_refusal(op, persona=None, phases=True, hooks=None) == "cross-restart chains (PHASES)"
-    assert operator_refusal("someone-new", persona=None, phases=seeded, hooks=None) == "cross-restart chains (PHASES)"
+        assert operator_refusal(op, persona=None, phases=["a", "b"], hooks=None) == "cross-restart chains (phases)"
+        assert operator_refusal(op, persona=None, phases=True, hooks=None) == "cross-restart chains (phases)"
+    assert operator_refusal("someone-new", persona=None, phases=seeded, hooks=None) == "cross-restart chains (phases)"
     assert operator_refusal("claude", persona=None, phases=seeded, hooks=None) is None
     from agentic.harness.operators import script_runner
     from agentic.scenarios import returning_all_well
     assert script_runner.script_refusal(load("returning_user")) is None              # every phase brings its script
     assert script_runner.script_refusal(load("returning_all_well")) is not None      # an agent phase: not the script's
-    assert operator_refusal("pi", persona=None, phases=returning_all_well.PHASES, hooks=None) is None
+    assert operator_refusal("pi", persona=None, phases=returning_all_well.SCENARIO.phases, hooks=None) is None
 
 
 def test_a_server_with_no_journal_has_its_steps_as_the_record():
@@ -858,7 +858,8 @@ def test_session_1_runs_the_release_in_the_index_it_saw(tmp_path):
     assert "HPCB_UV_TAKEN" in sh(cmd) and "HPCB_UV_CLEARED" in sh(ru.UV_CUTOFF_CLEAR)
     assert conf.read_text() == 'index-url = "https://example.org/simple"\n'
     from agentic.scenarios import returning_user
-    assert ru.UV_CUTOFF_CLEAR in returning_user.SETUP and ru.UV_CUTOFF_CLEAR in returning_user.CLEANUP
+    s = returning_user.SCENARIO
+    assert ru.UV_CUTOFF_CLEAR in s.setup and ru.UV_CUTOFF_CLEAR in s.cleanup
     # 0.1.24 proposes a line that only activates the venv it builds: no override; 0.1.20's builds: overridden
     short = {"phase": "proposed_facility_details", "proposed_details": {
         "ssh_host": "login", "interface": "eth0", "env_setup": 'export PATH="$HOME/x/bin:$PATH"', "scratch_root": "/s",

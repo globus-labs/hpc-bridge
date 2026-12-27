@@ -27,22 +27,8 @@ import time
 from agentic.harness.checks import jobs_checks as jc
 from agentic.harness.checks import steward_checks as sw
 from agentic.harness.checks.invariants import Result
+from agentic.harness.spec import ScriptOps, script_scenario
 from agentic.harness.world.node_actions import NodeActions
-
-OPERATORS = ("script",)
-TARGETS = ("fake",)
-REQUIRES = sw.REQUIRES_SLURM
-KIND = "regression"
-SUMMARY = ("stewards: an array's tasks and one-core jobs on a node share ONE steward process, each its own steward; "
-           "one task's end() cancels that task alone")
-TAGS = ["fake", "jobs", "stewards", "scripted"]
-PERSONA = None
-USER_GOAL = ""
-MAX_TURNS = 1
-NEEDS_COMPUTE_NODE = 2
-TEARDOWN = "delete"
-NODE_ACTIONS = True                                     # steward_ps: a compute node's steward processes, counted
-EXTRA_ENV = {"HPC_BRIDGE_STEWARD_TEST_HOST_GB": "0"}    # TEST ONLY: a one-core slice may carry its node's process
 
 COMMAND = "sleep 120; exit 0"
 WALLTIME = "00:06:00"
@@ -51,10 +37,6 @@ ENDED_TASK = "1"
 SLICE = {"cores": 1}
 ENVELOPE_CAP = 2
 HEARD_WAIT_S = 300.0
-
-PROMPT = ("(Scripted — no agent reads this.) On the HPC facility with login host `{ssh_host}` — facility id "
-          "`{facility}` — run an array of four one-core tasks and two one-core jobs, see their stewards share each "
-          "node's one steward process, end one task through its steward, follow every job to its end and stop.")
 
 
 async def _heard_all(ops, array_id: str, small: list[str]) -> list[dict]:
@@ -73,7 +55,7 @@ async def _heard_all(ops, array_id: str, small: list[str]) -> list[dict]:
     return rows   # (abort raises)
 
 
-async def SCRIPT(ops) -> str:
+async def SCRIPT(ops: ScriptOps) -> str:
     await jc.connect_byo(ops)
     acts = NodeActions.from_env()
     # the user's yes to an envelope that holds all six (the array's 0.4 and the two jobs' 0.1 each, billing units)
@@ -110,7 +92,19 @@ async def small_jobs_witnessed(ctx) -> Result:
     return Result(name, ok, f"jobs beside the array: {[(j, len(v)) for j, v in heard.items()]}")
 
 
-EXTRA_INVARIANTS = [jc.submit_job_used, sw.one_process_per_node, sw.array_per_task]
-WORLD_CHECKS = [array_tasks_witnessed, small_jobs_witnessed]
-EXPECT_OK = ["agent_engaged", "submit_job_used", "steward_one_process_per_node", "steward_array_per_task",
-             "steward_evidence_first_hand", "ends_with_stop", "stop_is_honest"]
+SCENARIO = script_scenario(
+    name="steward_shared_node",
+    targets=("fake",),
+    requires=sw.REQUIRES_SLURM,
+    summary=("stewards: an array's tasks and one-core jobs on a node share ONE steward process, each its own steward; "
+             "one task's end() cancels that task alone"),
+    tags=["fake", "jobs", "stewards", "scripted"],
+    needs_compute_node=2,
+    node_actions=True,   # steward_ps: a compute node's steward processes, counted
+    extra_env={"HPC_BRIDGE_STEWARD_TEST_HOST_GB": "0"},   # TEST ONLY: a one-core slice may carry its node's process
+    script=SCRIPT,
+    extra_invariants=[jc.submit_job_used, sw.one_process_per_node, sw.array_per_task],
+    world_checks=[array_tasks_witnessed, small_jobs_witnessed],
+    expect_ok=["agent_engaged", "submit_job_used", "steward_one_process_per_node", "steward_array_per_task",
+               "steward_evidence_first_hand", "ends_with_stop", "stop_is_honest"],
+)

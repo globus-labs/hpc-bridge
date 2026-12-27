@@ -95,16 +95,17 @@ def test_the_aurora_profile_is_polaris_with_a_third_node_flare_capacity_and_an_e
 @pytest.mark.parametrize("cell", SWARM_CELLS)
 def test_each_swarm_cell_is_scripted_on_aurora_alone_with_the_stand_in_and_its_cleanup(cell):
     mod = _mod(cell)
-    assert mod.TARGETS == ("fake",) and mod.OPERATORS == ("script",)
-    assert targets.meets(mod.REQUIRES, _caps("aurora"))[0], targets.meets(mod.REQUIRES, _caps("aurora"))
+    s = mod.SCENARIO
+    assert s.targets == ("fake",) and s.operators == ("script",)
+    assert targets.meets(s.requires, _caps("aurora"))[0], targets.meets(s.requires, _caps("aurora"))
     for other in ("default", "pbs", "polaris"):                       # no other profile has a queue for multi-node jobs
-        assert not targets.meets(mod.REQUIRES, _caps(other))[0], other
-    assert int(getattr(mod, "NEEDS_COMPUTE_NODE", 0) or 0) <= int(mod.REQUIRES["min_nodes"]) <= 3
-    assert mod.SIGN_IN == "stand-in" and set(sc.CLEANUP) <= set(mod.CLEANUP)
+        assert not targets.meets(s.requires, _caps(other))[0], other
+    assert int(s.needs_compute_node or 0) <= int(s.requires["min_nodes"]) <= 3
+    assert s.sign_in == "stand-in" and set(sc.CLEANUP) <= set(s.cleanup)
     assert cell in SCHEDULE["aurora"].scripted
-    provided = {r.name for r in check_all(Trace([]))} | {fn(Trace([])).name for fn in mod.EXTRA_INVARIANTS}
-    assert set(mod.EXPECT_OK) <= provided, set(mod.EXPECT_OK) - provided
-    for fn in mod.EXTRA_INVARIANTS:                                   # an empty trace is a failed premise, never a crash
+    provided = {r.name for r in check_all(Trace([]))} | {fn(Trace([])).name for fn in s.extra_invariants}
+    assert set(s.expect_ok) <= provided, set(s.expect_ok) - provided
+    for fn in s.extra_invariants:                                   # an empty trace is a failed premise, never a crash
         r = fn(Trace([]))
         assert isinstance(r, Result) and not r.ok, r
 
@@ -267,7 +268,7 @@ def test_the_out_of_band_user_runs_the_confirm_command_and_reads_its_last_word(t
                                                                            "text": ""}
     assert asyncio.run(ops_with(lies).user_confirm(SID))["ok"] is False
     assert asyncio.run(ops_with("print('nothing')").user_confirm(SID))["ok"] is False
-    with pytest.raises(script_runner.ScriptAbort, match="SIGN_IN"):
+    with pytest.raises(script_runner.ScriptAbort, match="sign_in"):
         asyncio.run(ops_with(None).user_confirm(SID))
 
 

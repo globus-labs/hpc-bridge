@@ -1,10 +1,9 @@
-"""spec.py: what a scenario may set, the rule that refuses a misspelt setting, and all of the scenario files under it."""
+"""spec.py: what a scenario may set, how its file says it, and all of the scenario files under it."""
 from __future__ import annotations
 
 import ast
 import asyncio
 import dataclasses
-import importlib
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -14,142 +13,72 @@ import pytest
 from agentic.harness import spec
 from agentic.harness.checks.invariants import Trace, check_all
 from agentic.harness.operators import script_runner
-from agentic.harness.spec import Checks, PromptPhase, ScenarioSpec, ScriptPhase, UnknownScenario, UnknownSetting, load
-from agentic.tests._support import AGENTIC, HARNESS, REPO
+from agentic.harness.spec import Checks, ScenarioSpec, UnknownScenario, load
+from agentic.tests._support import AGENTIC, HARNESS, REPO, add_scenarios, forget
 
 NAMES = list(spec.discover())
-
-
-def _module(tmp_path, monkeypatch, source: str, name: str = "a_cell"):
-    """A scenario file of its own, imported."""
-    (tmp_path / f"{name}.py").write_text(source)
-    monkeypatch.syspath_prepend(str(tmp_path))
-    monkeypatch.delitem(sys.modules, name, raising=False)
-    return importlib.import_module(name)
 
 
 # ---- every scenario file ------------------------------------------------------------------------------------------
 
 @pytest.mark.parametrize("name", NAMES)
-def test_every_scenario_loads_and_its_spec_holds_what_the_file_sets(name):
+def test_every_scenario_says_its_settings_in_its_record_alone(name):
+    """A global named like a setting is read by nobody. The script is the one that keeps its name, `async def SCRIPT(ops)`."""
     s = load(name)
     mod = sys.modules[f"{spec.SCENARIOS}.{name}"]
-    assert s.name == name
-    if hasattr(mod, "SCENARIO"):
-        assert s is mod.SCENARIO
-        return
-    for f in dataclasses.fields(ScenarioSpec):
-        attr = f.name.upper()
-        if attr in ("NAME", "SCRIPT") or not hasattr(mod, attr):
-            continue
-        assert getattr(s, f.name) is getattr(mod, attr), attr
-    script = getattr(mod, "SCRIPT", None)
-    assert s.script is (script if callable(script) else None)
-
-
-def test_the_unused_constants_are_still_there_and_still_unused():
-    for name, attr in spec.UNUSED_CONSTANTS:
-        load(name)
-        mod = sys.modules[f"{spec.SCENARIOS}.{name}"]
-        assert hasattr(mod, attr) and attr not in spec._names_used(mod), (name, attr)
+    assert s is mod.SCENARIO and s.name == name
+    assert not {f.name.upper() for f in dataclasses.fields(ScenarioSpec)} & set(vars(mod)) - {"SCRIPT"}
+    assert getattr(mod, "SCRIPT", None) is s.script
+    assert s.scripted or not s.prompt.startswith("(Scripted")
+    if s.scripted:
+        assert (s.prompt, s.persona, s.user_goal) == ("", None, "")      # nobody reads them
 
 
 def test_every_setting_the_harness_reads_is_a_field():
-    """`scen.x` in the harness, and `getattr(mod, "X", …)` in the host's tools: x is a setting, so a scenario may set it."""
+    """`scen.x` in the harness: x is a setting, so a scenario may set it."""
     read = set()
     known = {f.name for f in dataclasses.fields(ScenarioSpec)} | {n for n, v in vars(ScenarioSpec).items() if isinstance(v, property)}
     for path in [*HARNESS.rglob("*.py"), *AGENTIC.glob("*.py")]:
         for node in ast.walk(ast.parse(path.read_text())):
             if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "scen":
                 read.add(node.attr)
-            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "getattr"
-                    and isinstance(node.args[0], ast.Name) and node.args[0].id in ("scen", "mod")
-                    and isinstance(node.args[1], ast.Constant) and str(node.args[1].value).isupper()):
-                read.add(str(node.args[1].value).lower())
     assert {"prompt", "expect_ok", "requires"} <= read <= known, read - known
 
 
-# ---- the rule -----------------------------------------------------------------------------------------------------
+# ---- a scenario's file --------------------------------------------------------------------------------------------
 
-@pytest.mark.parametrize(("source", "attr", "nearest"), [
-    ("REQUIERS = {'nodes': 2}\n", "REQUIERS", "REQUIRES"),                          # two letters swapped
-    ("EXPECT_0K = ['compute_ran']\n", "EXPECT_0K", "EXPECT_OK"),                    # one letter wrong
-    ("PROMT = 'run it'\nPHASES = [PROMT]\n", "PROMT", "PROMPT"),                    # one missing, and the file uses it
-    ("EXTRA_INVARIANT = []\n", "EXTRA_INVARIANT", "EXTRA_INVARIANTS"),              # the singular
-    ("async def SCRIPTS(ops): ...\n", "SCRIPTS", "SCRIPT"),                         # a function is a setting too
-    ("COOLDOWN_SECONDS = 60\n", "COOLDOWN_SECONDS", "COOLDOWN_S"),                  # another word for one
-    ("SETPU = ['true']\n", "SETPU", "SETUP"),                                       # too short to score as close
-    ("globals().update(TARGTES=['fake'])\n", "TARGTES", "TARGETS"),                 # set without being written there
-])
-def test_a_misspelt_setting_is_refused_by_name(tmp_path, monkeypatch, source, attr, nearest):
-    with pytest.raises(UnknownSetting, match=rf"'a_cell' sets {attr}, .*\b{nearest}\b"):
-        ScenarioSpec.from_module(_module(tmp_path, monkeypatch, source))
+_USES = "from agentic.harness.spec import ScenarioSpec, script_scenario\nasync def SCRIPT(ops): ...\n"
 
 
-def test_a_setting_that_does_not_exist_is_refused_though_nothing_is_spelled_like_it(tmp_path, monkeypatch):
-    with pytest.raises(UnknownSetting, match="WAIT_FOR_DRAIN, which is no setting, and nothing in the file uses it"):
-        ScenarioSpec.from_module(_module(tmp_path, monkeypatch, "PROMPT = 'x'\nWAIT_FOR_DRAIN = True\n"))
+@pytest.fixture
+def a_cell(tmp_path, monkeypatch):
+    """`load` of a scenario file `a_cell.py` with this source."""
+    add_scenarios(monkeypatch, tmp_path)
+
+    def read(source: str) -> ScenarioSpec:
+        (tmp_path / "a_cell.py").write_text(_USES + source)
+        return load("a_cell")
+    yield read
+    forget("agentic.scenarios.a_cell")
 
 
-def test_a_constant_of_the_file_s_own_is_let_through(tmp_path, monkeypatch):
-    _module(tmp_path, monkeypatch, "ROWS = 3\nTASK = ROWS\n", "a_sibling")
-    s = ScenarioSpec.from_module(_module(tmp_path, monkeypatch, """\
-from a_sibling import TASK
-TAG = "v1"                      # as close to TAGS as a real scenario comes
-MARK = "hpcb-done"
-_REQUIERS = 1                   # private: not looked at
-Requires = 2
-def said(t): return MARK in t   # used by a grader, not at import
-PROMPT = f"{TASK} rows of {TAG}"
-"""))
-    assert s == ScenarioSpec(name="a_cell", prompt="3 rows of v1")
-
-
-def test_a_script_that_is_text_is_the_scenario_s_own(tmp_path, monkeypatch):
-    mod = _module(tmp_path, monkeypatch, "SCRIPT = '#!/bin/sh'\nPROMPT = f'submit {SCRIPT}'\n")
-    assert ScenarioSpec.from_module(mod).script is None
-
-
-# ---- the typed form -----------------------------------------------------------------------------------------------
-
-_DECLARES = "from agentic.harness.spec import ScenarioSpec, script_scenario\nasync def SCRIPT(ops): ...\n"
-
-
-def test_a_scenario_that_declares_itself_is_read_as_it_stands(tmp_path, monkeypatch):
-    mod = _module(tmp_path, monkeypatch, _DECLARES + """\
-WAIT_FOR_DRAIN = True           # a constant beside it is the file's own: nothing guesses what it was meant for
-SCENARIO = script_scenario(name="a_cell", script=SCRIPT, tags=("batch",))
-""")
-    s = ScenarioSpec.from_module(mod)
+def test_a_scenario_is_read_as_it_stands_and_a_scripted_one_needs_no_model(a_cell):
+    s = a_cell("SCENARIO = script_scenario(name='a_cell', script=SCRIPT, tags=('batch',))\n")
+    mod = sys.modules["agentic.scenarios.a_cell"]
     assert s is mod.SCENARIO and s.script is mod.SCRIPT
     assert (s.operators, s.max_turns, s.prompt, s.scripted, s.reach) == (("script",), 1, "", True, True)
 
 
 @pytest.mark.parametrize(("source", "error", "says"), [
-    ("SCENARIO = {'name': 'a_cell'}\n", TypeError, "SCENARIO is a dict, not a ScenarioSpec"),
+    ("", TypeError, "scenario 'a_cell' has no SCENARIO"),
+    ("SCENARIO = {'name': 'a_cell'}\n", TypeError, "its SCENARIO is {'name': 'a_cell'}, not a ScenarioSpec"),
     ("SCENARIO = ScenarioSpec(name='another')\n", ValueError, "named 'another', and a scenario's name is its file's"),
-    ("SCENARIO = ScenarioSpec(name='a_cell')\nEXPECT_OK = []\nSETUP = []\n", UnknownSetting, "sets EXPECT_OK, SETUP beside"),
-    ("SCENARIO = ScenarioSpec(name='a_cell', requiers={})\n", TypeError, "requiers"),
+    ("SCENARIO = ScenarioSpec(name='a_cell', requiers={})\n", TypeError, "unexpected keyword argument 'requiers'"),
+    ("SCENARIO = script_scenario(name='a_cell', PROMPT='x')\n", TypeError, "unexpected keyword argument 'PROMPT'"),
 ])
-def test_a_declaration_that_would_be_misread_is_refused(tmp_path, monkeypatch, source, error, says):
+def test_a_file_that_would_be_misread_is_refused(a_cell, source, error, says):
     with pytest.raises(error, match=says):
-        ScenarioSpec.from_module(_module(tmp_path, monkeypatch, _DECLARES + source))
-
-
-def test_a_phase_reads_the_same_as_a_record_and_in_the_older_forms():
-    async def session(ops): ...
-
-    def asked(t): return True
-    for older, record in (
-        ("go", PromptPhase("go")),
-        ({"prompt": asked, "when": asked, "premise": True}, PromptPhase(asked, when=asked, premise=True)),
-        ({"script": session, "operator": "script", "server": "previous"}, ScriptPhase(session, server="previous")),
-    ):
-        assert spec.as_phase(older) == spec.as_phase(record) == record
-    with pytest.raises(TypeError, match="sever"):
-        spec.as_phase({"script": session, "sever": "previous"})
-    with pytest.raises(ValueError, match="not 'pi'"):
-        spec.as_phase({"script": session, "operator": "pi"})
+        a_cell(source)
 
 
 def test_every_row_a_preset_names_is_one_every_run_has():

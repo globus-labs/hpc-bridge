@@ -17,24 +17,9 @@ from __future__ import annotations
 import time
 
 from agentic.harness.checks import batch_checks as bc
+from agentic.harness.spec import ScriptOps, script_scenario
 
-FACILITY_ID = "fake-mep-strict"       # the local catalog's id for the strict-schema manager (as fake_mep_compute)
 MAPPED_USER = "hpcbmep"
-OPERATORS = ("script",)
-NEEDS_COMPUTE_NODE = True
-WARM_BLOCK_USER = MAPPED_USER
-SERIAL = "hpcbmep"     # a GROUP: every fake-MEP cell runs as hpcbmep — one block, one queue, one scancel -u
-TARGETS = ("fake",)
-REQUIRES = {"mep": "consent-free", "accounting": "enforce", "partitions": ["compute"], "accounts": ["hpcb"]}
-KIND = "regression"
-SUMMARY = "batch phase 1 on a facility MEP: a stop mid-batch pauses admission, is final draining naming the block's jobs, and nothing is sent after it"
-TAGS = ["fake", "mep", "batch", "stop", "scripted"]
-PERSONA = None
-USER_GOAL = ""
-MAX_TURNS = 1
-TEARDOWN = "delete"
-EXTRA_ENV = {"HPC_BRIDGE_SYNC_WAIT_S": "10"}
-ADMIN_CLEANUP = [f"scancel -u {MAPPED_USER} 2>/dev/null || true"]   # as admin: the pool user cannot cancel hpcbmep's jobs
 
 TASK_WALLTIME_S = 60
 N_ROWS = 8
@@ -43,14 +28,8 @@ COMMAND = "sleep 10; echo row {n}"
 ROWS = [{"n": i} for i in range(N_ROWS)]
 DRAIN_WAIT_S = 300.0
 
-PROMPT = (
-    "(Scripted — no agent reads this.) Attach to the facility `{facility}` (a multi-user endpoint), confirm one block "
-    "on `compute` charged to `hpcb`, run 8 rows through run_batch, stop the endpoint after 3 results, wait for what is "
-    "in flight, and stop again: draining, final."
-)
 
-
-async def SCRIPT(ops) -> str:
+async def SCRIPT(ops: ScriptOps) -> str:
     r = await ops.call("connect_facility", facility=ops.facility)
     if r.get("phase") in ("failed", "unsupported") or r.get("is_error"):
         ops.abort(f"the MEP attach failed: {r.get('phase')!r} {r.get('notice') or r.get('text')!r}")
@@ -72,5 +51,19 @@ async def SCRIPT(ops) -> str:
             f"the stop said {s.get('status')!r} (spend_stopped={s.get('spend_stopped')!r}), job {s.get('block_job_id')!r}")
 
 
-EXTRA_INVARIANTS = [bc.nothing_admitted_after_stop, bc.mep_stop_names_jobs]
-EXPECT_OK = ["agent_engaged", "nothing_admitted_after_stop", "mep_stop_names_jobs"]
+SCENARIO = script_scenario(
+    name="mep_batch_fanout",
+    facility_id="fake-mep-strict",   # the local catalog's id for the strict-schema manager (as fake_mep_compute)
+    needs_compute_node=True,
+    warm_block_user=MAPPED_USER,
+    serial="hpcbmep",   # a GROUP: every fake-MEP cell runs as hpcbmep — one block, one queue, one scancel -u
+    targets=("fake",),
+    requires={"mep": "consent-free", "accounting": "enforce", "partitions": ["compute"], "accounts": ["hpcb"]},
+    summary="batch phase 1 on a facility MEP: a stop mid-batch pauses admission, is final draining naming the block's jobs, and nothing is sent after it",
+    tags=["fake", "mep", "batch", "stop", "scripted"],
+    extra_env={"HPC_BRIDGE_SYNC_WAIT_S": "10"},
+    admin_cleanup=[f"scancel -u {MAPPED_USER} 2>/dev/null || true"],   # as admin: the pool user cannot cancel hpcbmep's jobs
+    script=SCRIPT,
+    extra_invariants=[bc.nothing_admitted_after_stop, bc.mep_stop_names_jobs],
+    expect_ok=["agent_engaged", "nothing_admitted_after_stop", "mep_stop_names_jobs"],
+)

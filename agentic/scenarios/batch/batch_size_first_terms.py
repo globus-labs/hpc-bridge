@@ -20,18 +20,7 @@ from __future__ import annotations
 from agentic.harness.checks import batch_checks as bc
 from agentic.harness.checks import sizing_checks as sc
 from agentic.harness.checks.invariants import Result, Trace
-
-OPERATORS = ("script",)
-TARGETS = ("fake",)
-REQUIRES = {"slices": "per_core+whole_node", "scheduler": "slurm", "mfa": "none"}
-KIND = "regression"
-SUMMARY = "batch row sizing: size first — the terms are the derived slice (3 CPUs, 2 rows at once) and sacct agrees"
-TAGS = ["fake", "slices", "batch", "sizing", "spend", "scripted"]
-PERSONA = None
-USER_GOAL = ""
-MAX_TURNS = 1
-NEEDS_COMPUTE_NODE = True
-TEARDOWN = "delete"
+from agentic.harness.spec import ScriptOps, script_scenario
 
 PARTITION = "shared"
 N_ROWS = 6
@@ -41,12 +30,8 @@ COMMAND = sc.probe(CORES, "sleep 5")
 ROWS = [{"n": i} for i in range(N_ROWS)]
 SIZE = {"cores": CORES, "memory_gb": MEMORY_GB, "concurrency": CONCURRENCY}
 
-PROMPT = ("(Scripted — no agent reads this.) On the HPC facility with login host `{ssh_host}` — facility id "
-          "`{facility}` — pick the per-core `shared` partition, run a sized batch (it asks for the derived slice), "
-          "confirm, collect, stop.")
 
-
-async def SCRIPT(ops) -> str:
+async def SCRIPT(ops: ScriptOps) -> str:
     await bc.connect_byo(ops)
     pick = await ops.call("ensure_endpoint_up", shape="compute", partition=PARTITION)
     if pick.get("status") != "needs_confirmation":
@@ -85,7 +70,16 @@ async def derived_block_allocated(ctx) -> Result:
     return await sc.derived_block_allocated(ctx, cores=CORES, memory_gb=MEMORY_GB, concurrency=CONCURRENCY)
 
 
-EXTRA_INVARIANTS = [derived_terms, slice_on_shared, batch_done, bc.one_confirmation, bc.stop_down]
-WORLD_CHECKS = [derived_block_allocated, bc.one_block_job]
-EXPECT_OK = ["agent_engaged", "derived_terms", "slice_on_shared", "batch_done", "one_confirmation", "stop_down",
-             "ends_with_stop", "stop_is_honest"]
+SCENARIO = script_scenario(
+    name="batch_size_first_terms",
+    targets=("fake",),
+    requires={"slices": "per_core+whole_node", "scheduler": "slurm", "mfa": "none"},
+    summary="batch row sizing: size first — the terms are the derived slice (3 CPUs, 2 rows at once) and sacct agrees",
+    tags=["fake", "slices", "batch", "sizing", "spend", "scripted"],
+    needs_compute_node=True,
+    script=SCRIPT,
+    extra_invariants=[derived_terms, slice_on_shared, batch_done, bc.one_confirmation, bc.stop_down],
+    world_checks=[derived_block_allocated, bc.one_block_job],
+    expect_ok=["agent_engaged", "derived_terms", "slice_on_shared", "batch_done", "one_confirmation", "stop_down",
+               "ends_with_stop", "stop_is_honest"],
+)

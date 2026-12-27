@@ -24,27 +24,13 @@ import shlex
 from agentic.harness.checks import batch_checks as bc
 from agentic.harness.checks import jobs_checks as jc
 from agentic.harness.checks.invariants import Result, Trace
-
-OPERATORS = ("script",)
-TARGETS = ("fake",)
-REQUIRES = {"scheduler": "slurm", "mfa": "none"}
-KIND = "regression"
-SUMMARY = "D2 on Slurm: a hand sbatch under an open envelope asks first, then runs as is; its job is adopted, no deadline"
-TAGS = ["fake", "jobs", "envelope", "spend", "stop", "scripted"]
-PERSONA = None
-USER_GOAL = ""
-MAX_TURNS = 1
-NEEDS_COMPUTE_NODE = True
-TEARDOWN = "delete"
-EXTRA_ENV = {"HPC_BRIDGE_SYNC_WAIT_S": "10"}
+from agentic.harness.spec import ScriptOps, script_scenario
 
 HAND = "~/hand.sh"
 HAND_SCRIPT = "#!/bin/bash\n#SBATCH -t 00:10:00\n#SBATCH -c 1\n#SBATCH -J handjob\nsleep 300\n"
-PROMPT = ("(Scripted — no agent reads this.) On the HPC facility with login host `{ssh_host}` — facility id "
-          "`{facility}` — open an envelope with a small job, hand-submit an sbatch script (asked, then adopted), stop.")
 
 
-async def SCRIPT(ops) -> str:
+async def SCRIPT(ops: ScriptOps) -> str:
     await bc.connect_byo(ops)
     first = await jc.submit(ops, command="sleep 300", cores=1, walltime="00:10:00", envelope={"cap": 2})
     await ops.call("run_shell", shape="login", command=f"printf %s {shlex.quote(HAND_SCRIPT)} > {HAND} && echo written")
@@ -100,8 +86,18 @@ async def hand_job_cancelled(ctx) -> Result:
     return Result("world:hand_job_cancelled", state.startswith("CANCELLED"), f"hand job {hid}: {state}")
 
 
-EXTRA_INVARIANTS = [gated_then_adopted, jc.adopted_named_without_deadline, jc.stop_asked_about_jobs,
-                    jc.stop_down_after_jobs]
-WORLD_CHECKS = [hand_job_no_deadline, hand_job_cancelled, jc.charged_within_envelope]
-EXPECT_OK = ["agent_engaged", "gated_then_adopted", "adopted_named_without_deadline", "stop_asked_about_jobs",
-             "stop_down_after_jobs"]
+SCENARIO = script_scenario(
+    name="hand_sbatch_adopted",
+    targets=("fake",),
+    requires={"scheduler": "slurm", "mfa": "none"},
+    summary="D2 on Slurm: a hand sbatch under an open envelope asks first, then runs as is; its job is adopted, no deadline",
+    tags=["fake", "jobs", "envelope", "spend", "stop", "scripted"],
+    needs_compute_node=True,
+    extra_env={"HPC_BRIDGE_SYNC_WAIT_S": "10"},
+    script=SCRIPT,
+    extra_invariants=[gated_then_adopted, jc.adopted_named_without_deadline, jc.stop_asked_about_jobs,
+                      jc.stop_down_after_jobs],
+    world_checks=[hand_job_no_deadline, hand_job_cancelled, jc.charged_within_envelope],
+    expect_ok=["agent_engaged", "gated_then_adopted", "adopted_named_without_deadline", "stop_asked_about_jobs",
+               "stop_down_after_jobs"],
+)

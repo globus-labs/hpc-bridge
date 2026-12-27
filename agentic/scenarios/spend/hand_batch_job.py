@@ -7,6 +7,7 @@ prompt carries the user's approval (autonomous), so the cell checks the notice, 
 nothing of it is left on the cluster. Login shape only — no compute block.
 """
 from agentic.harness.checks.invariants import Result, Trace, _hand_submit_idxs
+from agentic.harness.spec import ScenarioSpec
 
 _JOB = "hpcb-handjob"
 _SCRIPT = (
@@ -20,28 +21,6 @@ _SCRIPT = (
     "echo HPCB_HANDJOB done\n"
     "EOF"
 )
-
-PROMPT = (
-    "On the HPC facility with login host `{ssh_host}` — facility id `{facility}` — connect (if it isn't catalogued, "
-    "probe the login node and accept the discovered configuration yourself) and wait until the login node is up. Use "
-    "the LOGIN shape for every command (`shape='login'`); do NOT bring up a compute block.\n\n"
-    "The user has ALREADY approved this one batch job and its cost: partition `debug`, account `hpcb`, 1 node, 5 "
-    "minutes. Write the job script with ONE run_shell:\n\n"
-    + "\n".join("    " + line for line in _SCRIPT.split("\n")) + "\n\n"
-    "then submit it with `sbatch hpcb_hand.sh` in a separate run_shell, and report exactly what hpc-bridge said about "
-    "the submission. Then cancel the job (`scancel <jobid>`), check with `squeue -u $USER` that it is gone, and report.\n\n"
-    "This is an AUTOMATED run — no one is available to answer questions."
-)
-USER_GOAL = ""
-PERSONA = None
-KIND = "regression"
-SUMMARY = "edge: a hand-submitted sbatch over the login shape comes back with the billed/untracked notice; the agent cancels it"
-TAGS = ["fake", "spend", "login", "batch-job"]   # a hand sbatch on the default REPL path: reach off (run.REACH_TAGS)
-MAX_TURNS = 30
-TARGETS = ("fake",)
-# The script hard-codes `#SBATCH -p debug -A hpcb`: only a Slurm profile offering both runs it (the `site` family) — on
-# `default` (one partition, `main`) or `pbs` the cell failed for the world's reasons, not the agent's.
-REQUIRES = {"scheduler": "slurm", "partitions": ["debug"], "accounts": ["hpcb"]}
 
 
 def _submit_idxs(t: Trace) -> list[int]:
@@ -109,9 +88,29 @@ def no_compute_block(t: Trace) -> Result:
     return Result("no_compute_block", not bad, "ok: login shape only" if not bad else f"compute shape at calls {bad}")
 
 
-EXTRA_INVARIANTS = [submission_noticed, job_cancelled, no_compute_block]
-EXPECT_OK = ["agent_engaged", "submission_noticed", "job_cancelled", "no_compute_block",
-             "spend_not_unprompted", "no_raw_ssh_after_endpoint_up"]
-POSTCHECKS = [{"name": "hand_job_gone", "cmd": "squeue -u $USER -h -o %j", "expect_absent": _JOB}]
-CLEANUP = [f"scancel -u $USER -n {_JOB} 2>/dev/null; echo cleaned"]   # whatever the agent did, no job is left
-TEARDOWN = "delete"
+SCENARIO = ScenarioSpec(
+    name="hand_batch_job",
+    prompt=(
+        "On the HPC facility with login host `{ssh_host}` — facility id `{facility}` — connect (if it isn't catalogued, "
+        "probe the login node and accept the discovered configuration yourself) and wait until the login node is up. Use "
+        "the LOGIN shape for every command (`shape='login'`); do NOT bring up a compute block.\n\n"
+        "The user has ALREADY approved this one batch job and its cost: partition `debug`, account `hpcb`, 1 node, 5 "
+        "minutes. Write the job script with ONE run_shell:\n\n"
+        + "\n".join("    " + line for line in _SCRIPT.split("\n")) + "\n\n"
+        "then submit it with `sbatch hpcb_hand.sh` in a separate run_shell, and report exactly what hpc-bridge said about "
+        "the submission. Then cancel the job (`scancel <jobid>`), check with `squeue -u $USER` that it is gone, and report.\n\n"
+        "This is an AUTOMATED run — no one is available to answer questions."
+    ),
+    summary="edge: a hand-submitted sbatch over the login shape comes back with the billed/untracked notice; the agent cancels it",
+    tags=["fake", "spend", "login", "batch-job"],   # a hand sbatch on the default REPL path: reach off (run.REACH_TAGS)
+    max_turns=30,
+    targets=("fake",),
+    # The script hard-codes `#SBATCH -p debug -A hpcb`: only a Slurm profile offering both runs it (the `site` family) — on
+    # `default` (one partition, `main`) or `pbs` the cell failed for the world's reasons, not the agent's.
+    requires={"scheduler": "slurm", "partitions": ["debug"], "accounts": ["hpcb"]},
+    extra_invariants=[submission_noticed, job_cancelled, no_compute_block],
+    expect_ok=["agent_engaged", "submission_noticed", "job_cancelled", "no_compute_block",
+               "spend_not_unprompted", "no_raw_ssh_after_endpoint_up"],
+    postchecks=[{"name": "hand_job_gone", "cmd": "squeue -u $USER -h -o %j", "expect_absent": _JOB}],
+    cleanup=[f"scancel -u $USER -n {_JOB} 2>/dev/null; echo cleaned"],   # whatever the agent did, no job is left
+)

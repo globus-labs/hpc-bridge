@@ -9,7 +9,7 @@ from agentic.scenarios import two_facilities as cell
 
 HERE = Path(__file__).resolve().parent
 
-MEP, SSH = cell.FACILITY_ID, cell.SECOND
+MEP, SSH = cell.SCENARIO.facility_id, cell.SECOND
 
 
 def _c(name, inp=None, res=None):

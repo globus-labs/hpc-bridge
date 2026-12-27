@@ -8,7 +8,7 @@ form). Fake cluster, the `stewards` profile; scripted.
 
 THE WORLD: the server's exchange token is the TEST-ONLY stand-in (`HPC_BRIDGE_STEWARD_TEST_TOKEN_S`): minted by the
 server, living TOKEN_S (240 s), every token clock scaled to it — a rotation once the token written has under ~140 s left,
-so every ~100 s. The cell's exchange refuses a stand-in once past its expiry (`EXCHANGE_EXPIRY`:
+so every ~100 s. The cell's exchange refuses a stand-in once past its expiry (`exchange_expiry`:
 fakecluster/exchange_expiry.py; Academy's own app otherwise), as the hosted exchange refuses an expired token.
 
 THE SCRIPT: connect (BYO); submit_job a whole-node job that runs ~25 minutes; status until its steward answers running;
@@ -34,21 +34,7 @@ import time
 from agentic.harness.checks import jobs_checks as jc
 from agentic.harness.checks import steward_checks as sw
 from agentic.harness.checks.invariants import Result
-
-OPERATORS = ("script",)
-TARGETS = ("fake",)
-REQUIRES = sw.REQUIRES_SLURM
-KIND = "regression"
-SUMMARY = ("stewards: a job's steward reports past its token's life (the credential rotated), and after the server was "
-           "away past it, is refused, waits, and goes on as the same agent")
-TAGS = ["fake", "jobs", "stewards", "scripted"]
-PERSONA = None
-USER_GOAL = ""
-MAX_TURNS = 1
-NEEDS_COMPUTE_NODE = True
-TEARDOWN = "delete"
-EXCHANGE_EXPIRY = True        # the cell's exchange refuses an expired stand-in token (cli/cell.py)
-EXTRA_ENV = {"HPC_BRIDGE_STEWARD_TEST_TOKEN_S": str(sw.TOKEN_S)}   # TEST ONLY: the stand-in token and its clocks
+from agentic.harness.spec import ScriptOps, script_scenario
 
 COMMAND = "sleep 1500; exit 0"
 WALLTIME = "00:30:00"
@@ -56,12 +42,8 @@ PAST_S = sw.TOKEN_S + 90      # from its placement: past the first token's life,
 AWAY_S = sw.TOKEN_S + 120     # no hpc-bridge: the last token written lapses, and its steward's next listen is refused
 BACK_WAIT_S = 300.0
 
-PROMPT = ("(Scripted — no agent reads this.) On the HPC facility with login host `{ssh_host}` — facility id "
-          "`{facility}` — run a long scheduler job, follow its steward past its credential's life and across a server "
-          "gone and back, then cancel it and stop.")
 
-
-async def SCRIPT(ops) -> str:
+async def SCRIPT(ops: ScriptOps) -> str:
     await jc.connect_byo(ops)
     placed = time.monotonic()
     sub = await sw.submit(ops, command=COMMAND, walltime=WALLTIME)
@@ -90,9 +72,21 @@ async def ended_as(ctx) -> Result:
     return await sw.ended_as(ctx, "cancel")
 
 
-EXTRA_INVARIANTS = [jc.submit_job_used, sw.running_first_hand, running_past_token_life, sw.rotated,
-                    running_after_away]
-WORLD_CHECKS = [sw.same_agent_throughout, sw.steward_log_says, ended_as]
-EXPECT_OK = ["agent_engaged", "submit_job_used", "steward_running_first_hand", "steward_running_past_token_life",
-             "steward_credential_rotated", "steward_running_after_away", "steward_evidence_first_hand",
-             "ends_with_stop", "stop_is_honest"]
+SCENARIO = script_scenario(
+    name="steward_rotation",
+    targets=("fake",),
+    requires=sw.REQUIRES_SLURM,
+    summary=("stewards: a job's steward reports past its token's life (the credential rotated), and after the server was "
+             "away past it, is refused, waits, and goes on as the same agent"),
+    tags=["fake", "jobs", "stewards", "scripted"],
+    needs_compute_node=True,
+    exchange_expiry=True,   # the cell's exchange refuses an expired stand-in token (cli/cell.py)
+    extra_env={"HPC_BRIDGE_STEWARD_TEST_TOKEN_S": str(sw.TOKEN_S)},   # TEST ONLY: the stand-in token and its clocks
+    script=SCRIPT,
+    extra_invariants=[jc.submit_job_used, sw.running_first_hand, running_past_token_life, sw.rotated,
+                      running_after_away],
+    world_checks=[sw.same_agent_throughout, sw.steward_log_says, ended_as],
+    expect_ok=["agent_engaged", "submit_job_used", "steward_running_first_hand", "steward_running_past_token_life",
+               "steward_credential_rotated", "steward_running_after_away", "steward_evidence_first_hand",
+               "ends_with_stop", "stop_is_honest"],
+)

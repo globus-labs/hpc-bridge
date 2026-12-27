@@ -632,7 +632,7 @@ def big_output_truncated(t: Trace, *, index: int, full: int) -> Result:
                   + (f"; result limit met at call(s) {over}" if over else ""))
 
 
-# ---- world checks (run.py WORLD_CHECKS: async fn(ctx) after the script, before the teardown) -----------------------
+# ---- world checks (run.py `world_checks`: async fn(ctx) after the script, before the teardown) -----------------------
 
 def target_caps() -> dict:
     """What the cluster this cell runs on declares it can do (cli/cell.py's HPCB_TARGET_CAPS: the profile's

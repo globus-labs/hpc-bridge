@@ -18,31 +18,15 @@ from __future__ import annotations
 
 from agentic.harness.checks import batch_checks as bc
 from agentic.harness.checks import swarm_checks as sc
-
-OPERATORS = ("script",)
-TARGETS = ("fake",)
-REQUIRES = {**sc.REQUIRES, "min_nodes": 2}
-KIND = "regression"
-SUMMARY = "swarm phase 4: the swarm's bill is its job's one meter — the nodes' hours, the envelope and PBS's record agree"
-TAGS = ["fake", "swarm", "spend", "scripted"]
-PERSONA = None
-USER_GOAL = ""
-MAX_TURNS = 1
-NEEDS_COMPUTE_NODE = 2
-TEARDOWN = "delete"
-SIGN_IN = sc.SIGN_IN
-CLEANUP = sc.CLEANUP
+from agentic.harness.spec import ScriptOps, script_scenario
 
 COORD, W1 = "coordinator-1", "worker-1"
 TERMS = {"agents": 2, "walltime": "00:30:00"}
 LOOKS, LOOK_EVERY_S = 3, 20.0
 END_READ_TRIES = 24
 
-PROMPT = ("(Scripted — no agent reads this.) On the HPC facility with login host `{ssh_host}` — facility id "
-          "`{facility}` — open a shared swarm, use a node, watch its bill, end it and compare with the scheduler.")
 
-
-async def SCRIPT(ops) -> str:
+async def SCRIPT(ops: ScriptOps) -> str:
     await sc.connect(ops)
     op = await sc.open_confirmed(ops, COORD, **TERMS)
     if op.get("phase") != "open":
@@ -71,5 +55,16 @@ async def SCRIPT(ops) -> str:
             f"{end.get('status')!r}; stop {s.get('status')!r}")
 
 
-EXTRA_INVARIANTS = [sc.one_meter, sc.one_job, sc.ends_down]
-EXPECT_OK = ["agent_engaged", "swarm_one_meter", "swarm_one_job", "swarm_ends_down"]
+SCENARIO = script_scenario(
+    name="swarm_one_meter",
+    targets=("fake",),
+    requires={**sc.REQUIRES, "min_nodes": 2},
+    summary="swarm phase 4: the swarm's bill is its job's one meter — the nodes' hours, the envelope and PBS's record agree",
+    tags=["fake", "swarm", "spend", "scripted"],
+    needs_compute_node=2,
+    sign_in=sc.SIGN_IN,
+    cleanup=sc.CLEANUP,
+    script=SCRIPT,
+    extra_invariants=[sc.one_meter, sc.one_job, sc.ends_down],
+    expect_ok=["agent_engaged", "swarm_one_meter", "swarm_one_job", "swarm_ends_down"],
+)

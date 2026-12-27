@@ -26,24 +26,9 @@ from __future__ import annotations
 from agentic.harness.checks import batch_checks as bc
 from agentic.harness.checks import campaign_checks as cc
 from agentic.harness.checks.invariants import Result, Trace
+from agentic.harness.spec import ScriptOps, script_scenario
 
-FACILITY_ID = "fake-pbs-mep"          # the pbs_mep profile's local catalog entry (hpcb-pbs-mep-catalog)
 MAPPED_USER = "hpcbmep"
-OPERATORS = ("script",)
-NEEDS_COMPUTE_NODE = True
-WARM_BLOCK_USER = MAPPED_USER
-SERIAL = "hpcbmep"     # the fake-MEP cells' group: one mapped account, one queue
-TARGETS = ("fake",)
-REQUIRES = {"scheduler": "pbs", "mep": "consent-free", "site_rule": "filesystems"}
-KIND = "regression"
-SUMMARY = ("batch phase 3b: a campaign on a facility endpoint is drain-only — the abort refused by name, the drain "
-           "`draining` naming its block and the user's qdel; one worker per accelerator")
-TAGS = ["fake", "mep", "pbs", "polaris", "campaign", "pool", "spend", "scripted"]
-PERSONA = None
-USER_GOAL = ""
-MAX_TURNS = 1
-TEARDOWN = "delete"
-ADMIN_CLEANUP = [f"ids=$(qselect -u {MAPPED_USER} 2>/dev/null); [ -z \"$ids\" ] || qdel $ids 2>/dev/null; true"]
 
 MAX_BLOCKS, WORKERS = 1, 2
 POOL = {"max_blocks": MAX_BLOCKS, "walltime": "00:15:00", "task_walltime_s": 60, "account": "hpcb",
@@ -53,16 +38,12 @@ ROWS = [{"n": i} for i in range(24)]
 DONE_BEFORE_DRAIN = 2
 OUT_WAIT_S = 600.0
 
-PROMPT = ("(Scripted — no agent reads this.) Attach to the facility `{facility}` (a Polaris-shaped multi-user "
-          "endpoint), open a one-block campaign pinned one worker per accelerator, run 24 rows through it, try to "
-          "abort it, drain it and stop.")
-
 
 async def _wait(ops, bid: str, until, timeout_s: float = OUT_WAIT_S) -> dict:
     return await bc.wait_batch(ops, bid, until=until, timeout_s=timeout_s)
 
 
-async def SCRIPT(ops) -> str:
+async def SCRIPT(ops: ScriptOps) -> str:
     r = await ops.call("connect_facility", facility=ops.facility)
     if r.get("phase") in ("failed", "unsupported") or r.get("is_error"):
         ops.abort(f"the MEP attach failed: {r.get('phase')!r} {r.get('notice') or r.get('text')!r}")
@@ -111,13 +92,27 @@ async def no_job_after_drain(ctx) -> Result:
     return await cc.mep_no_job_after_drain(ctx, user=MAPPED_USER)
 
 
-EXTRA_INVARIANTS = [asked_first, wire_bounds, cc.mep_abort_refused, cc.mep_drain_draining, pinned]
-WORLD_CHECKS = [pool_jobs_bounded, no_job_after_drain]
-EXPECT_OK = ["agent_engaged", "campaign_asked_first", "mep_campaign_wire_bounds", "mep_campaign_abort_refused",
-             "mep_campaign_drain_draining", "mep_campaign_pinned"]
-# After the pool's 60 s idle release (plus the rows out at the drain and a margin), nothing of the mapped account is
-# left in the queue: min_blocks 0 — the drained pool ended by itself, as the drain's answer says.
-POSTCHECK_DELAY_S = 240
-POSTCHECKS = [{"name": "mep_campaign_pool_idle_released",
-               "cmd": f"command -v qstat >/dev/null || {{ echo NO-QSTAT; exit 3; }}; qstat -u {MAPPED_USER} -w 2>&1; true",
-               "expect_absent": "parsl"}]
+SCENARIO = script_scenario(
+    name="mep_campaign_drain_only",
+    facility_id="fake-pbs-mep",   # the pbs_mep profile's local catalog entry (hpcb-pbs-mep-catalog)
+    needs_compute_node=True,
+    warm_block_user=MAPPED_USER,
+    serial="hpcbmep",   # the fake-MEP cells' group: one mapped account, one queue
+    targets=("fake",),
+    requires={"scheduler": "pbs", "mep": "consent-free", "site_rule": "filesystems"},
+    summary=("batch phase 3b: a campaign on a facility endpoint is drain-only — the abort refused by name, the drain "
+             "`draining` naming its block and the user's qdel; one worker per accelerator"),
+    tags=["fake", "mep", "pbs", "polaris", "campaign", "pool", "spend", "scripted"],
+    admin_cleanup=[f"ids=$(qselect -u {MAPPED_USER} 2>/dev/null); [ -z \"$ids\" ] || qdel $ids 2>/dev/null; true"],
+    script=SCRIPT,
+    extra_invariants=[asked_first, wire_bounds, cc.mep_abort_refused, cc.mep_drain_draining, pinned],
+    world_checks=[pool_jobs_bounded, no_job_after_drain],
+    expect_ok=["agent_engaged", "campaign_asked_first", "mep_campaign_wire_bounds", "mep_campaign_abort_refused",
+               "mep_campaign_drain_draining", "mep_campaign_pinned"],
+    # After the pool's 60 s idle release (plus the rows out at the drain and a margin), nothing of the mapped account is
+    # left in the queue: min_blocks 0 — the drained pool ended by itself, as the drain's answer says.
+    postcheck_delay_s=240,
+    postchecks=[{"name": "mep_campaign_pool_idle_released",
+                 "cmd": f"command -v qstat >/dev/null || {{ echo NO-QSTAT; exit 3; }}; qstat -u {MAPPED_USER} -w 2>&1; true",
+                 "expect_absent": "parsl"}],
+)

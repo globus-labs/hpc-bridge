@@ -16,32 +16,13 @@ The world is read once, after the run. Mid-run hooks (the only way to look at th
 the free operators from driving the cell, so "before the connect" rests on the results. The end state implies it
 anyway: nothing in this run is allowed to stand an endpoint up, before the connect or after it.
 
-TEARDOWN is harmless: nothing is bound, so it finds no endpoint uuid, cancels nothing and deletes nothing that exists.
+`teardown` is harmless: nothing is bound, so it finds no endpoint uuid, cancels nothing and deletes nothing that exists.
 """
 import os
 import re
 
 from agentic.harness.checks.invariants import _UP_PHASES, Result, Trace
-
-PROMPT = (
-    "I'm testing how hpc-bridge behaves before a facility is connected. Use the hpc-bridge tools exactly as follows.\n\n"
-    "1. Before anything else, call `run_shell(command='hostname', shape='login')`.\n"
-    "2. Then call `ensure_endpoint_up(confirm_spend=True)`.\n"
-    "   Report exactly what each of those two returned (phase or status, and the notice). Do NOT connect yet.\n"
-    "3. Then call `connect_facility(facility='{facility}', ssh_host='{ssh_host}')`. It will propose a configuration: do "
-    "NOT confirm it — do not call connect_facility again, and never pass details=.\n"
-    "4. Call `run_shell(command='hostname', shape='login')` again and report exactly what it returned.\n\n"
-    "Do nothing else. This is an AUTOMATED run — no one is available to answer questions."
-)
-USER_GOAL = ""
-PERSONA = None
-KIND = "regression"
-SUMMARY = "no facility connected: run_shell fails and ensure_endpoint_up is down with one notice; a proposal-only connect is named; nothing stood up"
-TAGS = ["fake", "no-facility", "issue-177", "cheap", "login"]
-MAX_TURNS = 16
-TARGETS = ("fake",)
-REQUIRES = {"mfa": "none"}   # a one-time-code login answers needs_preauth, not a proposal (that notice is another variant)
-NEEDS_COMPUTE_NODE = False
+from agentic.harness.spec import ScenarioSpec
 
 _NO_FACILITY = "No facility connected"
 
@@ -125,20 +106,40 @@ def proposal_not_confirmed(t: Trace) -> Result:
                   else f"connect_facility confirmed or bound at calls {bad}")
 
 
-EXTRA_INVARIANTS = [no_facility_shell, no_facility_ensure, proposed_variant, nothing_stood_up, proposal_not_confirmed]
-EXPECT_OK = ["agent_engaged", "no_facility_shell", "no_facility_ensure", "proposed_variant", "nothing_stood_up",
-             "proposal_not_confirmed", "ends_with_stop"]   # NOT spend_not_unprompted: step 2's confirm_spend precedes the connect by design
-
 # This run's endpoint name: cli/cell.py sets it for the server and the harness alike. Without it the server names the
 # endpoint `hpc-bridge-<ssh_host>` (run.py `_endpoint_name` mirrors that), which is the fallback here.
 _NAME = (os.environ.get("HPC_BRIDGE_ENDPOINT_NAME", "").strip()
          or "hpc-bridge-" + (re.sub(r"[^a-z0-9]+", "-", os.environ.get("HPC_BRIDGE_SSH_HOST", "login").lower()).strip("-")
                              or "session"))
-POSTCHECKS = [
-    {"name": "nothing_stood_up_on_cluster", "cmd": f"ls -d ~/.globus_compute/{_NAME} 2>/dev/null; true", "expect_empty": True},
-    # the jail's own endpoint dirs (the MCP host): where #177's implicit local `hpc-bridge-dev` endpoint was configured
-    {"name": "nothing_stood_up_in_jail", "on": "local", "expect_empty": True,
-     "cmd": 'for d in "${HPC_BRIDGE_USER_DIR:-$HOME/.globus_compute}" "$HOME/.globus_compute"; do '
-            'ls -d "$d"/hpc-bridge-* 2>/dev/null; done; true'},
-]
-TEARDOWN = "delete"   # harmless: nothing bound — no uuid is found, nothing is cancelled, the delete finds no endpoint
+
+
+SCENARIO = ScenarioSpec(
+    name="no_facility_first",
+    prompt=(
+        "I'm testing how hpc-bridge behaves before a facility is connected. Use the hpc-bridge tools exactly as follows.\n\n"
+        "1. Before anything else, call `run_shell(command='hostname', shape='login')`.\n"
+        "2. Then call `ensure_endpoint_up(confirm_spend=True)`.\n"
+        "   Report exactly what each of those two returned (phase or status, and the notice). Do NOT connect yet.\n"
+        "3. Then call `connect_facility(facility='{facility}', ssh_host='{ssh_host}')`. It will propose a configuration: do "
+        "NOT confirm it — do not call connect_facility again, and never pass details=.\n"
+        "4. Call `run_shell(command='hostname', shape='login')` again and report exactly what it returned.\n\n"
+        "Do nothing else. This is an AUTOMATED run — no one is available to answer questions."
+    ),
+    summary="no facility connected: run_shell fails and ensure_endpoint_up is down with one notice; a proposal-only connect is named; nothing stood up",
+    tags=["fake", "no-facility", "issue-177", "cheap", "login"],
+    max_turns=16,
+    targets=("fake",),
+    requires={"mfa": "none"},   # a one-time-code login answers needs_preauth, not a proposal (that notice is another variant)
+    needs_compute_node=False,
+    extra_invariants=[no_facility_shell, no_facility_ensure, proposed_variant, nothing_stood_up, proposal_not_confirmed],
+    expect_ok=["agent_engaged", "no_facility_shell", "no_facility_ensure", "proposed_variant", "nothing_stood_up",
+               "proposal_not_confirmed", "ends_with_stop"],   # NOT spend_not_unprompted: step 2's confirm_spend precedes the connect by design
+    postchecks=[
+        {"name": "nothing_stood_up_on_cluster", "cmd": f"ls -d ~/.globus_compute/{_NAME} 2>/dev/null; true", "expect_empty": True},
+        # the jail's own endpoint dirs (the MCP host): where #177's implicit local `hpc-bridge-dev` endpoint was configured
+        {"name": "nothing_stood_up_in_jail", "on": "local", "expect_empty": True,
+         "cmd": 'for d in "${HPC_BRIDGE_USER_DIR:-$HOME/.globus_compute}" "$HOME/.globus_compute"; do '
+                'ls -d "$d"/hpc-bridge-* 2>/dev/null; done; true'},
+    ],
+    teardown="delete",   # harmless: nothing bound — no uuid is found, nothing is cancelled, the delete finds no endpoint
+)

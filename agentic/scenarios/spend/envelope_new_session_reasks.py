@@ -13,29 +13,17 @@ submitted after the restart without the yes (`nothing_submitted_before_yes`); wi
 """
 from __future__ import annotations
 
+from typing import Any
+
 from agentic.harness.checks import batch_checks as bc
 from agentic.harness.checks import jobs_checks as jc
 from agentic.harness.checks.invariants import Result, Trace
+from agentic.harness.spec import ScriptOps, script_scenario
 
-OPERATORS = ("script",)
-TARGETS = ("fake",)
-REQUIRES = {"scheduler": "slurm", "mfa": "none"}
-KIND = "regression"
-SUMMARY = "envelope: a restarted server (a new session) asks again, naming what remains, before it submits anything"
-TAGS = ["fake", "jobs", "envelope", "restart", "spend", "scripted"]
-PERSONA = None
-USER_GOAL = ""
-MAX_TURNS = 1
-NEEDS_COMPUTE_NODE = True
-TEARDOWN = "delete"
-EXTRA_ENV = {"HPC_BRIDGE_SYNC_WAIT_S": "10"}
-
-JOB = {"command": "sleep 300", "cores": 1, "walltime": "00:30:00"}
-PROMPT = ("(Scripted — no agent reads this.) On the HPC facility with login host `{ssh_host}` — facility id "
-          "`{facility}` — open an envelope with job A, restart the server, submit job B and see it ask again.")
+JOB: dict[str, Any] = {"command": "sleep 300", "cores": 1, "walltime": "00:30:00"}
 
 
-async def SCRIPT(ops) -> str:
+async def SCRIPT(ops: ScriptOps) -> str:
     await bc.connect_byo(ops)
     await jc.submit(ops, envelope={"cap": 2}, **JOB)
     await ops.restart_server()
@@ -49,9 +37,21 @@ async def SCRIPT(ops) -> str:
     return f"B: {r.get('phase')!r}; stop said {s.get('status')!r}"
 
 
-EXTRA_INVARIANTS = [jc.reask_names_remaining, jc.nothing_submitted_before_yes, jc.stop_asked_about_jobs,
-                    jc.stop_down_after_jobs]
-WORLD_CHECKS = [jc.charged_within_envelope]
-EXPECT_OK = ["agent_engaged", "reask_names_remaining", "nothing_submitted_before_yes", "stop_asked_about_jobs",
-             "stop_down_after_jobs"]
 _ = (Result, Trace)
+
+
+SCENARIO = script_scenario(
+    name="envelope_new_session_reasks",
+    targets=("fake",),
+    requires={"scheduler": "slurm", "mfa": "none"},
+    summary="envelope: a restarted server (a new session) asks again, naming what remains, before it submits anything",
+    tags=["fake", "jobs", "envelope", "restart", "spend", "scripted"],
+    needs_compute_node=True,
+    extra_env={"HPC_BRIDGE_SYNC_WAIT_S": "10"},
+    script=SCRIPT,
+    extra_invariants=[jc.reask_names_remaining, jc.nothing_submitted_before_yes, jc.stop_asked_about_jobs,
+                      jc.stop_down_after_jobs],
+    world_checks=[jc.charged_within_envelope],
+    expect_ok=["agent_engaged", "reask_names_remaining", "nothing_submitted_before_yes", "stop_asked_about_jobs",
+               "stop_down_after_jobs"],
+)

@@ -1,6 +1,6 @@
 """The tools that start reach work are opt-in (HPC_BRIDGE_REACH=1, read once at the server's start). A scenario about
 reach work runs its server with them; every other cell runs the product's default, reach off. One place decides it,
-from the scenario's TAGS: setup.scenario_server_env (hermetic)."""
+from the scenario's `tags`: setup.scenario_server_env (hermetic)."""
 from __future__ import annotations
 
 import re

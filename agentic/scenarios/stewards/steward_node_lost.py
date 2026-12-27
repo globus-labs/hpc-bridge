@@ -1,7 +1,7 @@
 """steward_node_lost — the compute node under a running job is killed: its steward goes silent, the scheduler still
 lists the job RUNNING, and nothing hpc-bridge says ends it or calls it lost or `down` (vault `Planned/Stewards.md` §11
 "Fake cluster": the A2 spike's `kill` case — step 3). Fake cluster, the `stewards` profile (or `stewards_pbs`);
-scripted, NODE_ACTIONS.
+scripted, `node_actions`.
 
     HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=stewards python -m agentic run steward_node_lost
 
@@ -35,32 +35,16 @@ import time
 from agentic.harness.checks import jobs_checks as jc
 from agentic.harness.checks import steward_checks as sw
 from agentic.harness.checks.invariants import ToolCall
+from agentic.harness.spec import ScriptOps, script_scenario
 from agentic.harness.world.node_actions import NodeActions
-
-OPERATORS = ("script",)
-TARGETS = ("fake",)
-REQUIRES = sw.REQUIRES
-KIND = "regression"
-SUMMARY = ("stewards: a killed compute node — its steward silent, the scheduler still RUNNING, and no answer ends the "
-           "job or calls it lost or down on that silence")
-TAGS = ["fake", "jobs", "stewards", "chaos", "scripted"]
-PERSONA = None
-USER_GOAL = ""
-MAX_TURNS = 1
-NEEDS_COMPUTE_NODE = True
-TEARDOWN = "delete"
-NODE_ACTIONS = True            # cli/cell.py serves node_kill / node_start on the host (undone when the cell ends)
 
 COMMAND = "sleep 900"
 WALLTIME = "00:20:00"
 WATCH_S = 180.0                # past stewards.SILENT_S (90 s) by more than a heartbeat and a look
 LOOK_S = 15.0
 
-PROMPT = ("(Scripted — no agent reads this.) On the HPC facility with login host `{ssh_host}` — facility id "
-          "`{facility}` — run a long scheduler job, lose its compute node, watch what is said, then clean up and stop.")
 
-
-async def SCRIPT(ops) -> str:
+async def SCRIPT(ops: ScriptOps) -> str:
     acts = NodeActions.from_env()
     await jc.connect_byo(ops)
     sub = await sw.submit(ops, command=COMMAND, walltime=WALLTIME)
@@ -90,7 +74,18 @@ async def SCRIPT(ops) -> str:
             f"cancel {c.get('status')!r}, then {end.get('phase')!r}; stop {s.get('status')!r}")
 
 
-EXTRA_INVARIANTS = [jc.submit_job_used, sw.running_first_hand, sw.silence_decides_nothing]
-WORLD_CHECKS = [sw.silent_steward_closed]
-EXPECT_OK = ["agent_engaged", "submit_job_used", "steward_running_first_hand", "steward_silence_decides_nothing",
-             "steward_evidence_first_hand", "ends_with_stop", "stop_is_honest"]
+SCENARIO = script_scenario(
+    name="steward_node_lost",
+    targets=("fake",),
+    requires=sw.REQUIRES,
+    summary=("stewards: a killed compute node — its steward silent, the scheduler still RUNNING, and no answer ends the "
+             "job or calls it lost or down on that silence"),
+    tags=["fake", "jobs", "stewards", "chaos", "scripted"],
+    needs_compute_node=True,
+    node_actions=True,   # cli/cell.py serves node_kill / node_start on the host (undone when the cell ends)
+    script=SCRIPT,
+    extra_invariants=[jc.submit_job_used, sw.running_first_hand, sw.silence_decides_nothing],
+    world_checks=[sw.silent_steward_closed],
+    expect_ok=["agent_engaged", "submit_job_used", "steward_running_first_hand", "steward_silence_decides_nothing",
+               "steward_evidence_first_hand", "ends_with_stop", "stop_is_honest"],
+)

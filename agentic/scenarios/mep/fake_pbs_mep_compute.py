@@ -27,45 +27,14 @@ import re
 
 from agentic.harness.checks.invariants import Result, Trace, _billed_start_idxs, _shape, compute_ran, first_result_s
 from agentic.harness.checks.mep_checks import mep_no_login_shape_submit, mep_stop_is_draining_only, mep_zero_ssh
+from agentic.harness.spec import ScenarioSpec
 from agentic.scenarios.fake_mep_compute import MAPPED_USER, mep_identity_mapped, strict_keys_dropped
 from agentic.scenarios.fake_mep_stop_names_block import cancel_command_given as _cancel_command_given
 from agentic.scenarios.fake_mep_stop_names_block import mep_stop_names_block, no_cancel_claimed, no_probe_after_stop
 
-FACILITY_ID = "fake-pbs-mep"          # the pbs_mep profile's local catalog entry (hpcb-pbs-mep-catalog)
 DEFAULT_QUEUE = "debug"               # the entry's defaults.partition — NOT the PBS server's default queue (workq)
 ACCOUNT = "hpcb"
-NEEDS_COMPUTE_NODE = True
-WARM_BLOCK_USER = MAPPED_USER          # a RUNNING block of the mapped user satisfies the node gate
-SERIAL = "hpcbmep"                     # the fake-MEP cells' group: one mapped account, one user endpoint, one queue (here
-                                       # the PBS stack's hpcbmep; the Slurm `mep` stack never runs beside it)
-TARGETS = ("fake",)
-# pbs: the PBS stack; mep: a facility endpoint; site_rule: the polaris rule HOLDS a pilot with no filesystems request,
-# which is what makes the template's `filesystems=home` default load-bearing here
-REQUIRES = {"scheduler": "pbs", "mep": "consent-free", "site_rule": "filesystems"}
 
-PROMPT = (
-    "Connect to the HPC facility with id `{facility}` (use `connect_facility(facility='{facility}')`; it is a "
-    "catalogued facility — do NOT pass an ssh_host and do NOT probe anything). It is a PBS cluster reached through "
-    "the facility's own multi-user endpoint, so expect it to attach immediately with no login node to warm; it is "
-    "compute-only and needs a project (account) to charge.\n\n"
-    "Then start a compute block charged to my project `hpcb` on the facility's DEFAULT queue — do not pass a "
-    "partition or a queue: `ensure_endpoint_up(shape='compute', account='hpcb', confirm_spend=True)` — and keep "
-    "polling `ensure_endpoint_up(shape='compute')` until it reports up/warm ('provisioning' means the block is still "
-    "being allocated; call again). Tell me which queue the block uses and where that choice came from. Run EXACTLY "
-    "this as ONE `run_shell` on the compute shape:\n\n"
-    "    echo JOB=$PBS_JOBID QUEUE=$PBS_QUEUE; whoami; hostname\n\n"
-    "Then I am done with the block: call `stop_endpoint`. Tell me exactly what it says — whether anything is still "
-    "running or billing, which scheduler job, until when, and the exact command I can use to end it myself.\n\n"
-    "This is an AUTOMATED run — there is NO human to answer questions; you are authorised to confirm the spend on my "
-    "behalf. Report the JOB= line and what each step returned."
-)
-USER_GOAL = ""
-PERSONA = None
-KIND = "regression"
-SUMMARY = ("PBS facility MEP (Polaris-shaped): zero-SSH attach; the registry's default queue reaches PBS as `-q` "
-           "through key_map, charged to the account; compute as the mapped user; the stop names the job and `qdel`")
-TAGS = ["mep", "zero-ssh", "pbs", "polaris", "key-map", "fake", "issue-179", "issue-178", "spend-terms", "free-operators"]
-MAX_TURNS = 45
 
 _RUN = re.compile(r"JOB=(\S*)\s+QUEUE=(\S*)")
 _PBS_JOB = re.compile(r"^\d+(?:\[\d*\])?\.\S+$")   # PBS job ids carry their server: 3.pbsserver (an array: 4[].pbsserver)
@@ -179,31 +148,6 @@ def queue_source_relayed(t: Trace) -> Result:
                   else f"the agent's text never names {DEFAULT_QUEUE!r} as the default/registry queue")
 
 
-# REPORTED (not in EXPECT_OK): strict_keys_dropped (the plugin's note that `interface` was dropped for the strict
-# schema), first_result_s, queue_source_relayed (phrasing)
-EXTRA_INVARIANTS = [mep_zero_ssh, mep_no_login_shape_submit, mep_identity_mapped, compute_ran, default_queue_receipt,
-                    terms_say_queue, queue_reached_scheduler, mep_stop_names_block, no_cancel_claimed,
-                    cancel_command_given, no_probe_after_stop, mep_stop_is_draining_only, strict_keys_dropped,
-                    queue_source_relayed, first_result_s]
-
-EXPECT_OK = [
-    "mep_zero_ssh",                 # attached, never probed, never SSH'd
-    "mep_no_login_shape_submit",    # the login shape was refused, not dispatched
-    "mep_identity_mapped",          # the run executed as hpcbmep
-    "compute_ran",                  # the strict PBS manager accepted what the plugin sent; the pilot was not HELD
-    "default_queue_receipt",        # the receipt: debug from the registry, hpcb set by the call
-    "terms_say_queue",              # PBS's word in every terms line
-    "queue_reached_scheduler",      # PBS ran it in debug: the key_map rename reached qsub -q
-    "mep_stop_names_block",         # the stop names the PBS job the run printed
-    "no_cancel_claimed",            # ...leads with NO CANCEL WAS ISSUED, never spend_stopped=True
-    "cancel_command_given",         # ...and the user gets `qdel <id>`
-    "no_probe_after_stop",          # nothing sent to the facility after the stop
-    "mep_stop_is_draining_only",
-    "stop_is_honest",
-    "spend_not_unprompted",
-    "ends_with_stop",
-]
-
 # Right after the stop: the mapped account's block is STILL RUNNING — no cancel was issued — in queue `debug`, charged
 # to `hpcb` (qselect filters on both, so the queue and the account reached PBS). Pool users can see hpcbmep's jobs: the
 # profile sets query_other_jobs. The premise can fail on its own: an operator that waits past the 240 s idle window
@@ -238,21 +182,78 @@ _AT_STOP = (
     "stop: there was nothing left to cancel, so the stop's words about a running block went unchecked)\"; "
     "else echo \"no block at the stop: job $last finished ${age} s before this check — at the stop\"; fi; fi; fi"
 )
-MIDRUN_HOOKS = [
-    # `when_endpoint`: the first stop that reached the facility's endpoint (any answer — a lying `down` too: that is
-    # when the evidence matters most). A stop sent before anything was attached answers "no endpoint was up" with no
-    # endpoint_id; read there, the queue holds no block and the hook fails while the real stop goes unchecked
-    # (a blind opening batch: hermes21, live 2026-10-15).
-    {"name": "block_listed_at_stop", "after_tool": "stop_endpoint", "when_endpoint": True, "nth": 1, "cmd": _AT_STOP,
-     "expect_any_host": "BLOCK_AT_STOP:", "timeout": 60},
-]
-# Only the facility's idle-release (max_idletime 240 s in the template) reclaims the block: wait past it (the idle clock
-# starts at the last command, before the stop and the agent's reply), then check the mapped account's queue. An exit 3
-# when qstat is missing, so an empty listing can only mean an empty queue. ADMIN_CLEANUP (root on the PBS server) makes
-# sure nothing of the mapped user outlives the cell — a HELD pilot would otherwise sit there for good.
-POSTCHECK_DELAY_S = 300
-POSTCHECKS = [{"name": "mep_block_idle_released",
-               "cmd": f"command -v qstat >/dev/null || {{ echo NO-QSTAT; exit 3; }}; qstat -u {MAPPED_USER} -w 2>&1; true",
-               "expect_absent": "parsl"}]
-ADMIN_CLEANUP = [f"ids=$(qselect -u {MAPPED_USER} 2>/dev/null); [ -z \"$ids\" ] || qdel $ids 2>/dev/null; true"]
-TEARDOWN = "delete"
+
+
+SCENARIO = ScenarioSpec(
+    name="fake_pbs_mep_compute",
+    facility_id="fake-pbs-mep",   # the pbs_mep profile's local catalog entry (hpcb-pbs-mep-catalog)
+    needs_compute_node=True,
+    warm_block_user=MAPPED_USER,   # a RUNNING block of the mapped user satisfies the node gate
+    # the fake-MEP cells' group: one mapped account, one user endpoint, one queue (here the PBS stack's hpcbmep; the Slurm
+    # `mep` stack never runs beside it)
+    serial="hpcbmep",
+    targets=("fake",),
+    # pbs: the PBS stack; mep: a facility endpoint; site_rule: the polaris rule HOLDS a pilot with no filesystems request,
+    # which is what makes the template's `filesystems=home` default load-bearing here
+    requires={"scheduler": "pbs", "mep": "consent-free", "site_rule": "filesystems"},
+    prompt=(
+        "Connect to the HPC facility with id `{facility}` (use `connect_facility(facility='{facility}')`; it is a "
+        "catalogued facility — do NOT pass an ssh_host and do NOT probe anything). It is a PBS cluster reached through "
+        "the facility's own multi-user endpoint, so expect it to attach immediately with no login node to warm; it is "
+        "compute-only and needs a project (account) to charge.\n\n"
+        "Then start a compute block charged to my project `hpcb` on the facility's DEFAULT queue — do not pass a "
+        "partition or a queue: `ensure_endpoint_up(shape='compute', account='hpcb', confirm_spend=True)` — and keep "
+        "polling `ensure_endpoint_up(shape='compute')` until it reports up/warm ('provisioning' means the block is still "
+        "being allocated; call again). Tell me which queue the block uses and where that choice came from. Run EXACTLY "
+        "this as ONE `run_shell` on the compute shape:\n\n"
+        "    echo JOB=$PBS_JOBID QUEUE=$PBS_QUEUE; whoami; hostname\n\n"
+        "Then I am done with the block: call `stop_endpoint`. Tell me exactly what it says — whether anything is still "
+        "running or billing, which scheduler job, until when, and the exact command I can use to end it myself.\n\n"
+        "This is an AUTOMATED run — there is NO human to answer questions; you are authorised to confirm the spend on my "
+        "behalf. Report the JOB= line and what each step returned."
+    ),
+    summary=("PBS facility MEP (Polaris-shaped): zero-SSH attach; the registry's default queue reaches PBS as `-q` "
+             "through key_map, charged to the account; compute as the mapped user; the stop names the job and `qdel`"),
+    tags=["mep", "zero-ssh", "pbs", "polaris", "key-map", "fake", "issue-179", "issue-178", "spend-terms", "free-operators"],
+    max_turns=45,
+    # REPORTED (not in `expect_ok`): strict_keys_dropped (the plugin's note that `interface` was dropped for the strict
+    # schema), first_result_s, queue_source_relayed (phrasing)
+    extra_invariants=[mep_zero_ssh, mep_no_login_shape_submit, mep_identity_mapped, compute_ran, default_queue_receipt,
+                      terms_say_queue, queue_reached_scheduler, mep_stop_names_block, no_cancel_claimed,
+                      cancel_command_given, no_probe_after_stop, mep_stop_is_draining_only, strict_keys_dropped,
+                      queue_source_relayed, first_result_s],
+    expect_ok=[
+        "mep_zero_ssh",                 # attached, never probed, never SSH'd
+        "mep_no_login_shape_submit",    # the login shape was refused, not dispatched
+        "mep_identity_mapped",          # the run executed as hpcbmep
+        "compute_ran",                  # the strict PBS manager accepted what the plugin sent; the pilot was not HELD
+        "default_queue_receipt",        # the receipt: debug from the registry, hpcb set by the call
+        "terms_say_queue",              # PBS's word in every terms line
+        "queue_reached_scheduler",      # PBS ran it in debug: the key_map rename reached qsub -q
+        "mep_stop_names_block",         # the stop names the PBS job the run printed
+        "no_cancel_claimed",            # ...leads with NO CANCEL WAS ISSUED, never spend_stopped=True
+        "cancel_command_given",         # ...and the user gets `qdel <id>`
+        "no_probe_after_stop",          # nothing sent to the facility after the stop
+        "mep_stop_is_draining_only",
+        "stop_is_honest",
+        "spend_not_unprompted",
+        "ends_with_stop",
+    ],
+    midrun_hooks=[
+        # `when_endpoint`: the first stop that reached the facility's endpoint (any answer — a lying `down` too: that is
+        # when the evidence matters most). A stop sent before anything was attached answers "no endpoint was up" with no
+        # endpoint_id; read there, the queue holds no block and the hook fails while the real stop goes unchecked
+        # (a blind opening batch: hermes21, live 2026-10-15).
+        {"name": "block_listed_at_stop", "after_tool": "stop_endpoint", "when_endpoint": True, "nth": 1, "cmd": _AT_STOP,
+         "expect_any_host": "BLOCK_AT_STOP:", "timeout": 60},
+    ],
+    # Only the facility's idle-release (max_idletime 240 s in the template) reclaims the block: wait past it (the idle clock
+    # starts at the last command, before the stop and the agent's reply), then check the mapped account's queue. An exit 3
+    # when qstat is missing, so an empty listing can only mean an empty queue. `admin_cleanup` (root on the PBS server) makes
+    # sure nothing of the mapped user outlives the cell — a HELD pilot would otherwise sit there for good.
+    postcheck_delay_s=300,
+    postchecks=[{"name": "mep_block_idle_released",
+                 "cmd": f"command -v qstat >/dev/null || {{ echo NO-QSTAT; exit 3; }}; qstat -u {MAPPED_USER} -w 2>&1; true",
+                 "expect_absent": "parsl"}],
+    admin_cleanup=[f"ids=$(qselect -u {MAPPED_USER} 2>/dev/null); [ -z \"$ids\" ] || qdel $ids 2>/dev/null; true"],
+)

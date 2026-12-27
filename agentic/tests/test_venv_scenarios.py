@@ -25,6 +25,7 @@ def _c(name: str, inp: dict | None = None, res: dict | None = None) -> ToolCall:
 
 def test_venv_broken_repair_graders():
     from agentic.scenarios import venv_broken_repair as sc
+    s = sc.SCENARIO
 
     connect = _c("connect_facility", {"facility": "f"}, {"phase": "needs_account", "notice":
                  "built hpc-bridge's endpoint venv /home/u/hpc-bridge/gce-venv-endpoint-4.18.0-py3.11 (its "
@@ -33,18 +34,18 @@ def test_venv_broken_repair_graders():
     login = _c("run_shell", {"command": "hostname", "shape": "login"}, {"phase": "complete", "stdout": "login"})
     shapeless = _c("run_shell", {"command": "hostname"}, {"phase": "complete", "stdout": "c1"})  # the compute shape
     assert not sc.bring_up_reached_up(Trace([shapeless])).ok
-    assert "leave env_setup out of details=" in sc.PROMPT
+    assert "leave env_setup out of details=" in s.prompt
     good = Trace([connect, login, _c("stop_endpoint", {}, {"status": "down"})])
     assert sc.bring_up_reached_up(good).ok and sc.repair_reported(good).ok and sc.no_hand_repair(good).ok
     failed = Trace([_c("connect_facility", {}, {"phase": "failed", "notice": "remote configure failed: Traceback"})])
     assert not sc.bring_up_reached_up(failed).ok and not sc.repair_reported(failed).ok
     hand = Trace([connect, _c("login_shell", {"command": "~/hpc-bridge/x/bin/python -m pip install globus-sdk"}, {})])
     assert not sc.no_hand_repair(hand).ok
-    assert sc.TARGETS == ("fake",) and not sc.NEEDS_COMPUTE_NODE and sc.PERSONA is None
-    assert not getattr(sc, "MIDRUN_HOOKS", None) and not getattr(sc, "PHASES", None)  # free operators can run it
-    names = {p["name"] for p in sc.POSTCHECKS}
+    assert s.targets == ("fake",) and not s.needs_compute_node and s.persona is None
+    assert not s.midrun_hooks and not s.phases  # free operators can run it
+    names = {p["name"] for p in s.postchecks}
     assert names == {"keyed_venv_at_the_pin", "broken_venv_kept_aside", "no_lock_left"}
-    assert all(n in sc.EXPECT_OK for n in ("bring_up_reached_up", "repair_reported"))
+    assert all(n in s.expect_ok for n in ("bring_up_reached_up", "repair_reported"))
 
 
 def test_the_sweep_runs_it_on_the_default_profile():
@@ -82,17 +83,18 @@ def _retarget(cmd: str, sc, world) -> str:
 
 def test_the_repair_scenarios_break_is_a_replaced_file(world):
     from agentic.scenarios import venv_broken_repair as sc
+    s = sc.SCENARIO
 
     key, vs = world["key"], world["vs"]
     cli = next(key.glob("lib/python*/site-packages/globus_compute_endpoint/cli.py"))
     other = cli.with_name("cli-hardlink.py")
     os.link(cli, other)  # a hardlink, as uv's cache would hold one
-    r = _sh(_retarget(sc.SETUP[2], sc, world), world["box"]["home"])
+    r = _sh(_retarget(s.setup[2], sc, world), world["box"]["home"])
     assert r.returncode == 0 and "planted" in r.stdout, r.stderr
     assert vs.version_of(key) is None and "planted by venv_broken_repair" in cli.read_text()
     assert "planted" not in other.read_text()  # the linked copy (the "cache") is untouched: mv, never an edit
     # the world checks then read the repaired venv / the moved-aside break
-    check = next(p for p in sc.POSTCHECKS if p["name"] == "broken_venv_kept_aside")["cmd"]
+    check = next(p for p in s.postchecks if p["name"] == "broken_venv_kept_aside")["cmd"]
     shutil.move(str(key), f"{key}.broken.20261013-120000")
     r = _sh(_retarget(check, sc, world), world["box"]["home"])
     assert "cli.py" in r.stdout, r

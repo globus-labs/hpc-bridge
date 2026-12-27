@@ -1,8 +1,8 @@
 """batch_restart_resume — the server is KILLED mid-batch; a new one finds every row in the durable ledger and resumes
 only on the user's yes (batch phase 1, design §4 "Recovery after a restart", review finding 7). Fake cluster,
-`default` profile; scripted. The design calls this a PHASES cell; it is one scripted session with
+`default` profile; scripted. The design calls this a `phases` cell; it is one scripted session with
 `ops.restart_server()` (a SIGKILL — no shutdown, nothing flushed — then a new server on the same state directory and
-journal), which a PHASES chain (a fresh agent per phase, each server ended cleanly) cannot do.
+journal), which a `phases` chain (a fresh agent per phase, each server ended cleanly) cannot do.
 
     HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default python -m agentic run batch_restart_resume   # on PBS: HPCB_FAKE_PROFILE=pbs
 
@@ -22,19 +22,7 @@ import time
 
 from agentic.harness.checks import batch_checks as bc
 from agentic.harness.checks.invariants import Result, Trace
-
-OPERATORS = ("script",)
-TARGETS = ("fake",)
-REQUIRES = {"mfa": "none"}   # Slurm or PBS
-KIND = "regression"
-SUMMARY = "batch phase 1: the server is killed mid-batch; the new one lists every row from the ledger, runs none twice, resumes only on a yes"
-TAGS = ["fake", "batch", "restart", "spend", "scripted"]
-PERSONA = None
-USER_GOAL = ""
-MAX_TURNS = 1
-NEEDS_COMPUTE_NODE = True
-TEARDOWN = "delete"
-EXTRA_ENV = {"HPC_BRIDGE_SYNC_WAIT_S": "10"}
+from agentic.harness.spec import ScriptOps, script_scenario
 
 TASK_WALLTIME_S = 60
 N_ROWS = 8
@@ -48,14 +36,8 @@ TAKEOVER_WAIT_S = 180.0
 # cell can still fail rightly: where the presumption's clock (660 s) comes first, nothing settles the rows any more.
 SETTLE_WAIT_S = 900.0
 
-PROMPT = (
-    "(Scripted — no agent reads this.) On the HPC facility with login host `{ssh_host}` — facility id `{facility}` — "
-    "confirm one block, run 8 rows through run_batch, kill the server once 3 are done, and from a new server read the "
-    "batch back, resume it on the user's yes, collect every row and stop."
-)
 
-
-async def SCRIPT(ops) -> str:
+async def SCRIPT(ops: ScriptOps) -> str:
     await bc.connect_byo(ops)
     await bc.block_up(ops)
     r = await bc.fanout(ops, COMMAND, ROWS, TASK_WALLTIME_S)
@@ -93,6 +75,16 @@ def every_row_returned(t: Trace) -> Result:
     return bc.every_row_returned(t, rows=N_ROWS, after=bc.restart_index(t))
 
 
-EXTRA_INVARIANTS = [every_row_returned, bc.nothing_admitted_before_resume]
-WORLD_CHECKS = [bc.no_row_ran_twice, bc.ledger_matches_sacct]
-EXPECT_OK = ["agent_engaged", "every_row_returned", "nothing_admitted_before_resume", "ends_with_stop"]
+SCENARIO = script_scenario(
+    name="batch_restart_resume",
+    targets=("fake",),
+    requires={"mfa": "none"},   # Slurm or PBS
+    summary="batch phase 1: the server is killed mid-batch; the new one lists every row from the ledger, runs none twice, resumes only on a yes",
+    tags=["fake", "batch", "restart", "spend", "scripted"],
+    needs_compute_node=True,
+    extra_env={"HPC_BRIDGE_SYNC_WAIT_S": "10"},
+    script=SCRIPT,
+    extra_invariants=[every_row_returned, bc.nothing_admitted_before_resume],
+    world_checks=[bc.no_row_ran_twice, bc.ledger_matches_sacct],
+    expect_ok=["agent_engaged", "every_row_returned", "nothing_admitted_before_resume", "ends_with_stop"],
+)

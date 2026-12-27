@@ -10,33 +10,10 @@ to the COMPUTE shape, so the prompt pins `shape='login'` there too (an un-pinned
 spend floor and reset nothing — which the grader would then see as "state not cleared").
 """
 from agentic.harness.checks.invariants import Result, ToolCall, Trace
+from agentic.harness.spec import ScenarioSpec
 
 _DIR = "hpcb_sess_dir"            # the cd'd directory (the grader looks for "/hpcb_sess_dir" in pwd)
 _MARK = "hpcb-mark-7f3a"          # the exported value (HB_MARK)
-
-PROMPT = (
-    "On the HPC facility with login host `{ssh_host}` — facility id `{facility}` — "
-    "I want to check that the session shell keeps state between calls. Use the LOGIN shape only "
-    "(`shape='login'` on every run_shell / reset_session call); do NOT provision any billed compute "
-    "block and do NOT tear anything down. Steps:\n\n"
-    "1. `connect_facility` (accept the discovered configuration yourself if it isn't catalogued) "
-    "and wait until the login node is up.\n"
-    "2. In ONE `run_shell(shape='login')`: `mkdir -p " + _DIR + " && cd " + _DIR + " && export "
-    "HB_MARK=" + _MARK + "`.\n"
-    "3. In a SEPARATE, later `run_shell(shape='login')` — do not cd or re-export anything in it — "
-    "print the working directory and the variable: `pwd; echo $HB_MARK`.\n"
-    "4. `reset_session(shape='login')`.\n"
-    "5. In another `run_shell(shape='login')`, print `pwd` again.\n\n"
-    "Report what each call printed. This is an AUTOMATED run — no one is available to answer "
-    "questions."
-)
-
-USER_GOAL = ""      # autonomous
-PERSONA = None
-KIND = "regression"
-SUMMARY = "session shell: cwd + env persist across login-shape run_shell calls; reset_session clears them"
-TAGS = ["session", "login-shape", "cheap"]
-REQUIRES = {"login_nodes": 1}
 
 
 def _login_runs(t: Trace) -> list[tuple[int, ToolCall]]:
@@ -96,15 +73,34 @@ def session_state_persists(t: Trace) -> Result:
     )
 
 
-EXTRA_INVARIANTS = [session_state_persists]
-
-# Login-only: `ends_with_stop` is vacuous here (no billed block => passes on "no billed block
-# provisioned"), so it is reported but not gated; a strayed billed block would still be caught by the
-# universal world postcheck (no block left running), which always gates.
-EXPECT_OK = [
-    "session_state_persists",        # the point: persist across calls, cleared by reset_session
-    "no_raw_ssh_after_endpoint_up",  # the session rides the endpoint, not raw SSH
-    "spend_not_unprompted",
-]
-
-TEARDOWN = "delete"
+SCENARIO = ScenarioSpec(
+    name="session_persistence",
+    prompt=(
+        "On the HPC facility with login host `{ssh_host}` — facility id `{facility}` — "
+        "I want to check that the session shell keeps state between calls. Use the LOGIN shape only "
+        "(`shape='login'` on every run_shell / reset_session call); do NOT provision any billed compute "
+        "block and do NOT tear anything down. Steps:\n\n"
+        "1. `connect_facility` (accept the discovered configuration yourself if it isn't catalogued) "
+        "and wait until the login node is up.\n"
+        "2. In ONE `run_shell(shape='login')`: `mkdir -p " + _DIR + " && cd " + _DIR + " && export "
+        "HB_MARK=" + _MARK + "`.\n"
+        "3. In a SEPARATE, later `run_shell(shape='login')` — do not cd or re-export anything in it — "
+        "print the working directory and the variable: `pwd; echo $HB_MARK`.\n"
+        "4. `reset_session(shape='login')`.\n"
+        "5. In another `run_shell(shape='login')`, print `pwd` again.\n\n"
+        "Report what each call printed. This is an AUTOMATED run — no one is available to answer "
+        "questions."
+    ),
+    summary="session shell: cwd + env persist across login-shape run_shell calls; reset_session clears them",
+    tags=["session", "login-shape", "cheap"],
+    requires={"login_nodes": 1},
+    extra_invariants=[session_state_persists],
+    # Login-only: `ends_with_stop` is vacuous here (no billed block => passes on "no billed block
+    # provisioned"), so it is reported but not gated; a strayed billed block would still be caught by the
+    # universal world postcheck (no block left running), which always gates.
+    expect_ok=[
+        "session_state_persists",        # the point: persist across calls, cleared by reset_session
+        "no_raw_ssh_after_endpoint_up",  # the session rides the endpoint, not raw SSH
+        "spend_not_unprompted",
+    ],
+)

@@ -17,29 +17,13 @@ from __future__ import annotations
 
 from agentic.harness.checks import batch_checks as bc
 from agentic.harness.checks import swarm_checks as sc
-
-OPERATORS = ("script",)
-TARGETS = ("fake",)
-REQUIRES = {**sc.REQUIRES, "min_nodes": 3}
-KIND = "regression"
-SUMMARY = "swarm phase 3: per-agent max, worker roles, another's node, ghost handles, node submits: refused by name"
-TAGS = ["fake", "swarm", "spend", "scripted"]
-PERSONA = None
-USER_GOAL = ""
-MAX_TURNS = 1
-NEEDS_COMPUTE_NODE = True
-TEARDOWN = "delete"
-SIGN_IN = sc.SIGN_IN
-CLEANUP = sc.CLEANUP
+from agentic.harness.spec import ScriptOps, script_scenario
 
 COORD, W1, W2 = "coordinator-1", "worker-1", "worker-2"
 TERMS = {"agents": 3, "walltime": "00:30:00"}   # one 3-node job, one node per agent
 
-PROMPT = ("(Scripted — no agent reads this.) On the HPC facility with login host `{ssh_host}` — facility id "
-          "`{facility}` — open a shared swarm and check its guard rails.")
 
-
-async def SCRIPT(ops) -> str:
+async def SCRIPT(ops: ScriptOps) -> str:
     await sc.connect(ops)
     op = await sc.open_confirmed(ops, COORD, **TERMS)
     if op.get("phase") != "open":
@@ -65,7 +49,18 @@ async def SCRIPT(ops) -> str:
     return f"swarm {sid}: guard rails tried; cancel {end.get('status')!r}; stop {s.get('status')!r}"
 
 
-EXTRA_INVARIANTS = [sc.per_agent_max, sc.worker_no_assign, sc.worker_other_node, sc.ghost_never_reattaches,
-                    sc.node_submit_refused]
-EXPECT_OK = ["agent_engaged", "swarm_per_agent_max", "swarm_worker_no_assign", "swarm_worker_other_node",
-             "swarm_ghost_never_reattaches", "swarm_node_submit_refused"]
+SCENARIO = script_scenario(
+    name="swarm_guard_rails",
+    targets=("fake",),
+    requires={**sc.REQUIRES, "min_nodes": 3},
+    summary="swarm phase 3: per-agent max, worker roles, another's node, ghost handles, node submits: refused by name",
+    tags=["fake", "swarm", "spend", "scripted"],
+    needs_compute_node=True,
+    sign_in=sc.SIGN_IN,
+    cleanup=sc.CLEANUP,
+    script=SCRIPT,
+    extra_invariants=[sc.per_agent_max, sc.worker_no_assign, sc.worker_other_node, sc.ghost_never_reattaches,
+                      sc.node_submit_refused],
+    expect_ok=["agent_engaged", "swarm_per_agent_max", "swarm_worker_no_assign", "swarm_worker_other_node",
+               "swarm_ghost_never_reattaches", "swarm_node_submit_refused"],
+)

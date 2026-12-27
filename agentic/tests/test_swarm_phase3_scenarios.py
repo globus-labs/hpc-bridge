@@ -207,9 +207,10 @@ def test_each_cell_against_the_real_tools_passes_every_gated_grader(monkeypatch,
 def test_each_cell_runs_on_aurora_scripted_and_gates_only_graders_it_has(cell):
     caps = targets.load_profile("aurora")["capabilities"]
     mod = _mod(cell)
-    assert mod.TARGETS == ("fake",) and mod.OPERATORS == ("script",)
-    assert targets.meets(mod.REQUIRES, caps)[0] and caps["scheduler"] == "pbs"
-    provided = {r.name for r in check_all(Trace([]))} | {fn(Trace([])).name for fn in mod.EXTRA_INVARIANTS}
-    assert set(mod.EXPECT_OK) <= provided, set(mod.EXPECT_OK) - provided
-    assert hooks.hook_problems(getattr(mod, "MIDRUN_HOOKS", None)) == []
+    s = mod.SCENARIO
+    assert s.targets == ("fake",) and s.operators == ("script",)
+    assert targets.meets(s.requires, caps)[0] and caps["scheduler"] == "pbs"
+    provided = {r.name for r in check_all(Trace([]))} | {fn(Trace([])).name for fn in s.extra_invariants}
+    assert set(s.expect_ok) <= provided, set(s.expect_ok) - provided
+    assert hooks.hook_problems(s.midrun_hooks) == []
     assert cell in SCHEDULE["aurora"].scripted

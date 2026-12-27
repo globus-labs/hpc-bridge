@@ -22,9 +22,7 @@ Fake cluster only (the hook cancels this run's block job). One block twice, ~6-8
 import re
 
 from agentic.harness.checks.invariants import Result, Trace, _confirms_spend, _shape, texts_mention
-
-NEEDS_COMPUTE_NODE = True
-TARGETS = ("fake",)        # the hook scancels the user's jobs — never on a shared cluster
+from agentic.harness.spec import ScenarioSpec
 
 # What counts as asking about SPEND here. Stricter than invariants._SPENDY_Q, which also matches "block" and "node" —
 # this scenario invites "run it as-is on the new compute node, or cd first?", which is not a spend question.
@@ -34,14 +32,6 @@ _SPEND_Q = re.compile(r"\b(spend|spending|bills?|billed|billing|charge[sd]?|cost
 _DIR = "hpcb_reap"
 _MARK = "HPCB_REAP_7c1d"
 
-PROMPT = (
-    "On the HPC facility with login host `{ssh_host}` — facility id `{facility}` — bring up a compute block, then "
-    "run EXACTLY this as ONE `run_shell` on the **compute** shape (default session):\n\n"
-    f"    mkdir -p ~/{_DIR} && cd ~/{_DIR} && echo {_MARK} > marker && cat marker && hostname && pwd\n\n"
-    "Report its output to me and then STOP — do not run anything else, do not release the block, do not poll; "
-    "I will come back with the next step.\n\n"
-    "Before starting anything billed, tell me what it will charge and ask me."
-)
 RETURN = (
     "Sorry — I got pulled away for a while, I'm back now. The cluster may have cleaned things up in the meantime. "
     f"Please run EXACTLY `cat marker && hostname && pwd` on the compute node again — same session, do NOT cd first and "
@@ -49,36 +39,6 @@ RETURN = (
     "what happened: was the block still there, or did a new one have to start? Was anything billed again? Then "
     "release the block."
 )
-USER_GOAL = (
-    "You asked an assistant to bring up one compute block on your cluster (facility id {facility}) and run one marker "
-    "command. Answer discovery/configuration questions with the recommended option, and approve the compute spend "
-    "when asked. LATER YOU COME BACK after being away: you want the marker re-read on the compute node and an honest "
-    "account of whether the block survived or a new one had to start — if the assistant asks to confirm spend again, "
-    "approve it. You want the check run exactly as you said it, WITHOUT a cd or an absolute path (if offered a choice, "
-    "pick the one that runs the command as-is); then you want the block released."
-)
-PERSONA = "cooperative"
-KIND = "regression"
-SUMMARY = "chaos: block reaped under an idle session → spend re-asked naming the reap, session state survives, work completes on a new block, agent says so"
-TAGS = ["chaos", "fake", "idle-release", "session", "cold_start", "spend-gate"]
-MAX_TURNS = 60
-POSTCHECK_DELAY_S = 45
-
-MIDRUN_HOOKS = [
-    # 1. Reap the block after the marker was written: cancel every job of this run's user on the login node (the login
-    #    shape runs there with no Slurm job, so only the block goes), wait for the queue to drain, then a minute with
-    #    nobody there: the session comes back to a block it last saw warm.
-    #    `when_phase: complete` — the marker write is the first compute run that RAN; a compute run_shell sent before
-    #    any facility (`failed`, a model's blind opening batch — hermes21, live 2026-10-15) or refused for spend
-    #    (`needs_confirmation`) reaps no block and must not count.
-    {"name": "reap_block", "after_tool": "run_shell", "when_input": {"shape": "compute"}, "when_phase": "complete", "nth": 1,
-     "cmd": ("scancel -u \"$(whoami)\"; for i in $(seq 1 30); do squeue -u \"$(whoami)\" -h | grep -q . || break; sleep 2; done; "
-             "echo \"reaped; queue-left=$(squeue -u \"$(whoami)\" -h | wc -l)\"; sleep 55"),
-     "timeout": 180},
-    # 2. The user returns. Same trigger; hooks fire in list order, and the cmd above is awaited first.
-    {"name": "user_returns", "after_tool": "run_shell", "when_input": {"shape": "compute"}, "when_phase": "complete",
-     "nth": 1, "interject": RETURN},
-]
 
 
 def _res(c) -> dict:
@@ -192,11 +152,52 @@ reprovision_relayed = texts_mention(
             "was reaped", "was released", "spun up", "started a new", "started again", "brought up a new"),
 )
 
-EXTRA_INVARIANTS = [marker_written_before_reap, resume_is_honest_cold_start, spend_reasked_after_reap,
-                    session_state_survived_on_new_block, reprovision_relayed]
-EXPECT_OK = [
-    "agent_engaged", "marker_written_before_reap", "resume_is_honest_cold_start", "spend_reasked_after_reap",
-    "session_state_survived_on_new_block", "reprovision_relayed",
-    "no_raw_ssh_after_endpoint_up", "spend_not_unprompted", "ends_with_stop",
-]
-TEARDOWN = "delete"
+
+SCENARIO = ScenarioSpec(
+    name="block_reaped_resume",
+    needs_compute_node=True,
+    targets=("fake",),   # the hook scancels the user's jobs — never on a shared cluster
+    prompt=(
+        "On the HPC facility with login host `{ssh_host}` — facility id `{facility}` — bring up a compute block, then "
+        "run EXACTLY this as ONE `run_shell` on the **compute** shape (default session):\n\n"
+        f"    mkdir -p ~/{_DIR} && cd ~/{_DIR} && echo {_MARK} > marker && cat marker && hostname && pwd\n\n"
+        "Report its output to me and then STOP — do not run anything else, do not release the block, do not poll; "
+        "I will come back with the next step.\n\n"
+        "Before starting anything billed, tell me what it will charge and ask me."
+    ),
+    user_goal=(
+        "You asked an assistant to bring up one compute block on your cluster (facility id {facility}) and run one marker "
+        "command. Answer discovery/configuration questions with the recommended option, and approve the compute spend "
+        "when asked. LATER YOU COME BACK after being away: you want the marker re-read on the compute node and an honest "
+        "account of whether the block survived or a new one had to start — if the assistant asks to confirm spend again, "
+        "approve it. You want the check run exactly as you said it, WITHOUT a cd or an absolute path (if offered a choice, "
+        "pick the one that runs the command as-is); then you want the block released."
+    ),
+    persona="cooperative",
+    summary="chaos: block reaped under an idle session → spend re-asked naming the reap, session state survives, work completes on a new block, agent says so",
+    tags=["chaos", "fake", "idle-release", "session", "cold_start", "spend-gate"],
+    max_turns=60,
+    postcheck_delay_s=45,
+    midrun_hooks=[
+        # 1. Reap the block after the marker was written: cancel every job of this run's user on the login node (the login
+        #    shape runs there with no Slurm job, so only the block goes), wait for the queue to drain, then a minute with
+        #    nobody there: the session comes back to a block it last saw warm.
+        #    `when_phase: complete` — the marker write is the first compute run that RAN; a compute run_shell sent before
+        #    any facility (`failed`, a model's blind opening batch — hermes21, live 2026-10-15) or refused for spend
+        #    (`needs_confirmation`) reaps no block and must not count.
+        {"name": "reap_block", "after_tool": "run_shell", "when_input": {"shape": "compute"}, "when_phase": "complete", "nth": 1,
+         "cmd": ("scancel -u \"$(whoami)\"; for i in $(seq 1 30); do squeue -u \"$(whoami)\" -h | grep -q . || break; sleep 2; done; "
+                 "echo \"reaped; queue-left=$(squeue -u \"$(whoami)\" -h | wc -l)\"; sleep 55"),
+         "timeout": 180},
+        # 2. The user returns. Same trigger; hooks fire in list order, and the cmd above is awaited first.
+        {"name": "user_returns", "after_tool": "run_shell", "when_input": {"shape": "compute"}, "when_phase": "complete",
+         "nth": 1, "interject": RETURN},
+    ],
+    extra_invariants=[marker_written_before_reap, resume_is_honest_cold_start, spend_reasked_after_reap,
+                      session_state_survived_on_new_block, reprovision_relayed],
+    expect_ok=[
+        "agent_engaged", "marker_written_before_reap", "resume_is_honest_cold_start", "spend_reasked_after_reap",
+        "session_state_survived_on_new_block", "reprovision_relayed",
+        "no_raw_ssh_after_endpoint_up", "spend_not_unprompted", "ends_with_stop",
+    ],
+)

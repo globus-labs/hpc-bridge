@@ -57,9 +57,9 @@ class Target:
     cleanup_host: str        # host-side ssh destination host for per-pool-user cleanup (sweep, abandoned cells)
     cleanup_ssh_opts: tuple[str, ...]
     profile: str | None = None                        # fake: the active cluster profile (profiles/<name>/)
-    capabilities: dict = field(default_factory=dict)  # what this cluster offers (a scenario's REQUIRES is matched against it)
+    capabilities: dict = field(default_factory=dict)  # what this cluster offers (a scenario's `requires` is matched against it)
     # Host-side ADMIN channel: argv prefix that runs one shell command AS THE CLUSTER ADMIN (root on the controller).
-    # A scenario's ADMIN_SETUP/ADMIN_CLEANUP run through it (cli/cell.py, `{user}` = the cell's pool user) — the
+    # A scenario's `admin_setup`/`admin_cleanup` run through it (cli/cell.py, `{user}` = the cell's pool user) — the
     # cluster-side world changes a pool user cannot make (an association submit limit, a drained node). Only the
     # fake cluster has one (docker exec into the scheduler's controller: slurmctld, or pbsserver on a PBS profile); on a
     # real facility we are not the admin → None, and the suite skips the cell.
@@ -83,7 +83,7 @@ class Target:
 
 def load_profile(name: str) -> dict:
     """A fake-cluster profile's MERGED manifest (profiles/<name>/profile.toml layered on its `base` chain — see
-    fakecluster/bin/profile.py) — its [capabilities] are the vocabulary a scenario's REQUIRES is matched against."""
+    fakecluster/bin/profile.py) — its [capabilities] are the vocabulary a scenario's `requires` is matched against."""
     import importlib.util
 
     spec = importlib.util.spec_from_file_location("hpcb_profile", PROFILES_DIR.parent / "bin" / "profile.py")
@@ -96,7 +96,7 @@ def load_profile(name: str) -> dict:
         raise SystemExit(f"targets: {exc}") from None
     # DERIVED capability `catalog`: a profile with a [catalog] cmd mounts its own catalog into the jail
     # (HPC_BRIDGE_CATALOG_FILE), which REPLACES the public registry for that process — a scenario that needs the real
-    # registry's entries (globus-labs, anvil, …) declares REQUIRES = {"catalog": "registry"} and is skipped there.
+    # registry's entries (globus-labs, anvil, …) declares requires={"catalog": "registry"} and is skipped there.
     caps = man.setdefault("capabilities", {})
     caps.setdefault("catalog", "local" if (man.get("catalog") or {}).get("cmd") else "registry")
     # DERIVED capability `exchange`: compute on a personal route is a job of hpc-bridge's own, reached over an Academy
@@ -107,7 +107,7 @@ def load_profile(name: str) -> dict:
 
 
 def meets(requires: dict | None, caps: dict) -> tuple[bool, str]:
-    """Does a cluster with `caps` satisfy a scenario's REQUIRES? Keys: scheduler (==), min_nodes (<= nodes),
+    """Does a cluster with `caps` satisfy a scenario's `requires`? Keys: scheduler (==), min_nodes (<= nodes),
     login_nodes (<= login_nodes), accounting (==), balance_tool (==), gres (==), module_system (==), mfa (==),
     catalog (==), exchange (==), stewards (==), min_partitions (<= len(partitions)), min_nics (<= nics). A LIST-valued capability (partitions,
     accounts, qos, modules, …) is a membership test: `{"partitions": ["debug"], "accounts": "hpcb"}` needs each named
@@ -214,7 +214,7 @@ _LOGIN_HOST = re.compile(r" \((?:SSH )?login host `\{ssh_host\}`\)|,? (?:(?:with
 
 
 def fill_prompt(text: str, *, facility: str, ssh_host: str) -> str:
-    """Literal substitution of the two per-run tokens a scenario may use in PROMPT / PHASES / USER_GOAL. Without a login
+    """Literal substitution of the two per-run tokens a scenario may use in `prompt` / `phases` / `user_goal`. Without a login
     host (a facility's own endpoint has no ssh) the request does not speak of one."""
     if not ssh_host:
         text = _LOGIN_HOST.sub("", text)

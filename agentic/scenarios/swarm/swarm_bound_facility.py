@@ -19,29 +19,13 @@ from __future__ import annotations
 
 from agentic.harness.checks import batch_checks as bc
 from agentic.harness.checks import swarm_checks as sc
-
-OPERATORS = ("script",)
-TARGETS = ("fake",)
-REQUIRES = {**sc.REQUIRES, "min_nodes": 2}
-KIND = "regression"
-SUMMARY = "swarm phase 4: a swarm confirmed on one facility is refused on another, nothing submitted; it opens back home"
-TAGS = ["fake", "swarm", "spend", "scripted"]
-PERSONA = None
-USER_GOAL = ""
-MAX_TURNS = 1
-NEEDS_COMPUTE_NODE = 2
-TEARDOWN = "delete"
-SIGN_IN = sc.SIGN_IN
-CLEANUP = sc.CLEANUP
+from agentic.harness.spec import ScriptOps, script_scenario
 
 COORD = "coordinator-1"
 TERMS = {"agents": 2, "walltime": "00:30:00"}
 
-PROMPT = ("(Scripted — no agent reads this.) On the HPC facility with login host `{ssh_host}` — facility id "
-          "`{facility}` — ask for a swarm, have the user confirm it, bind another facility, and collect it.")
 
-
-async def SCRIPT(ops) -> str:
+async def SCRIPT(ops: ScriptOps) -> str:
     await sc.connect(ops)
     r = await sc.as_agent(ops, COORD, "open_swarm", **TERMS)
     if r.get("phase") != "needs_confirmation":
@@ -63,5 +47,16 @@ async def SCRIPT(ops) -> str:
             f"cancel {end.get('status')!r}; stop {s.get('status')!r}")
 
 
-EXTRA_INVARIANTS = [sc.bound_facility]
-EXPECT_OK = ["agent_engaged", "swarm_bound_facility"]
+SCENARIO = script_scenario(
+    name="swarm_bound_facility",
+    targets=("fake",),
+    requires={**sc.REQUIRES, "min_nodes": 2},
+    summary="swarm phase 4: a swarm confirmed on one facility is refused on another, nothing submitted; it opens back home",
+    tags=["fake", "swarm", "spend", "scripted"],
+    needs_compute_node=2,
+    sign_in=sc.SIGN_IN,
+    cleanup=sc.CLEANUP,
+    script=SCRIPT,
+    extra_invariants=[sc.bound_facility],
+    expect_ok=["agent_engaged", "swarm_bound_facility"],
+)

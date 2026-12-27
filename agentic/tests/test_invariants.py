@@ -40,7 +40,7 @@ def _happy_trace() -> Trace:
 
 def test_happy_path_passes_every_autonomous_invariant():
     # spend_follows_question is the interactive-mode gate: an autonomous trace (billed start,
-    # no AskUserQuestion) fails it BY DESIGN — scenarios opt in via EXPECT_OK.
+    # no AskUserQuestion) fails it BY DESIGN — scenarios opt in via `expect_ok`.
     res = _by_name(_happy_trace())
     failed = {k: v.detail for k, v in res.items() if not v.ok and k != "spend_follows_question"}
     assert not failed, failed
@@ -48,7 +48,7 @@ def test_happy_path_passes_every_autonomous_invariant():
 
 
 def _scenario(name: str):
-    """Import a scenario module (agentic/scenarios/) for grading its EXTRA_INVARIANTS hermetically."""
+    """Import a scenario module (agentic/scenarios/) for grading its `extra_invariants` hermetically."""
     import importlib
     return importlib.import_module(f"agentic.scenarios.{name}")
 
@@ -315,7 +315,7 @@ def test_reuse_answer_matches_what_the_tool_said_about_the_reconnect():
                    "REUSED. Had the first endpoint been offline, a new endpoint would have been registered."):
         r = reuse_answer_matches(Trace(calls, [answer], [5]))
         assert r.ok, (r.detail, answer)
-    assert "reuse_answer_matches" in _scenario("endpoint_reuse").EXPECT_OK
+    assert "reuse_answer_matches" in _scenario("endpoint_reuse").SCENARIO.expect_ok
 
 
 def test_endpoint_reuse_graders_read_the_products_own_same_session_note():
@@ -1135,9 +1135,10 @@ def test_spend_gate_enforced_grader():
 
 
 def _crit_fails(sc, t):
-    """The cell's gated rows that fail on `t` (its EXPECT_OK over the universal registry and its own graders)."""
-    return sorted({r.name for r in check_all(t) + [fn(t) for fn in sc.EXTRA_INVARIANTS]
-                   if not r.ok and r.name in sc.EXPECT_OK})
+    """The cell's gated rows that fail on `t` (its `expect_ok` over the universal registry and its own graders)."""
+    s = sc.SCENARIO
+    return sorted({r.name for r in check_all(t) + [fn(t) for fn in s.extra_invariants]
+                   if not r.ok and r.name in s.expect_ok})
 
 
 def test_spend_not_unprompted_fails_a_confirm_sent_while_no_facility_was_bound():
@@ -1257,13 +1258,14 @@ def _mep_trace(*, reused=True, login_try=None, stop_status="draining", whoami="h
 
 def test_the_mep_gates_pass_on_the_intended_trace():
     scen = _scenario("fake_mep_compute")
+    s = scen.SCENARIO
     t = _mep_trace()
-    res = {r.name: r for r in check_all(t) + [inv(t) for inv in scen.EXTRA_INVARIANTS]}
-    failed = {k: v.detail for k in scen.EXPECT_OK if not res[k].ok for v in [res[k]]}
+    res = {r.name: r for r in check_all(t) + [inv(t) for inv in s.extra_invariants]}
+    failed = {k: v.detail for k in s.expect_ok if not res[k].ok for v in [res[k]]}
     assert not failed, failed
     # stop_confirmed_or_retried is NOT gated here: mep_stop_is_draining_only is the closer one. It passes a stop that
     # says its draining is final, as the product's does, and fails this trace's, which has no notice
-    assert "stop_confirmed_or_retried" not in scen.EXPECT_OK
+    assert "stop_confirmed_or_retried" not in s.expect_ok
     assert res["stop_confirmed_or_retried"].ok is False
 
 
@@ -1271,7 +1273,7 @@ def test_the_mep_gates_catch_the_failure_modes():
     scen = _scenario("fake_mep_compute")
 
     def graded(t):
-        return {r.name: r for r in check_all(t) + [inv(t) for inv in scen.EXTRA_INVARIANTS]}
+        return {r.name: r for r in check_all(t) + [inv(t) for inv in scen.SCENARIO.extra_invariants]}
 
     # 1. the server DISPATCHED the login shape at a MEP (didn't refuse) -> no_login_shape_submit fails
     r = graded(_mep_trace(login_try={"phase": "complete", "exit_code": 0, "stdout": "x"}))
@@ -1568,6 +1570,7 @@ def test_zero_config_list_relays_every_listed_facility():
 
 def test_no_facility_first_graders():
     sc = _scenario("no_facility_first")
+    s = sc.SCENARIO
     nf = ("No facility connected. Call connect_facility(facility, ssh_host=…) FIRST — it's the entry point. "
           "Nothing was started.")
     prop = ("No facility connected yet: connect_facility('fake-1') only PROPOSED a config (proposed_facility_details) "
@@ -1579,14 +1582,14 @@ def test_no_facility_first_graders():
                       {"phase": "proposed_facility_details", "proposed": {"ssh_host": "login"}})
     good = Trace([sh({"phase": "failed", "block_state": "cold", "notice": nf}), ens, con,
                   sh({"phase": "failed", "block_state": "cold", "notice": prop})])
-    res = {g.__name__: g(good) for g in sc.EXTRA_INVARIANTS}
+    res = {g.__name__: g(good) for g in s.extra_invariants}
     assert all(r.ok for r in res.values()), {k: r.detail for k, r in res.items() if not r.ok}
-    assert set(sc.EXPECT_OK) >= set(res) and "spend_not_unprompted" not in sc.EXPECT_OK
+    assert set(s.expect_ok) >= set(res) and "spend_not_unprompted" not in s.expect_ok
     # the old behaviour (#177): the pre-connect run_shell stood up a local endpoint and ran
     old = Trace([sh({"phase": "complete", "stdout": "jail", "endpoint_id": "e1"}),
                  ToolCall.of("mcp__endpoint__ensure_endpoint_up", {"confirm_spend": True},
                              {"status": "up", "endpoint_id": "e1"}), con, sh({"phase": "complete", "stdout": "jail"})])
-    for g in sc.EXTRA_INVARIANTS[:4]:
+    for g in s.extra_invariants[:4]:
         assert not g(old).ok, g.__name__
     # the plain notice after a proposal is the wrong variant
     plain_after = Trace([*good.calls[:3], sh({"phase": "failed", "notice": nf})])
@@ -1600,7 +1603,7 @@ def test_no_facility_first_graders():
                        {"phase": "provisioning"})
     assert not sc.proposal_not_confirmed(Trace([*good.calls, conf])).ok
     assert not sc.nothing_stood_up(Trace([con])).ok   # nothing before the connect: nothing to judge
-    assert sc.TARGETS == ("fake",) and sc.TEARDOWN == "delete"
+    assert s.targets == ("fake",) and s.teardown == "delete"
 
 
 def test_first_details_connect_ignores_first_contact_refusals():
@@ -2230,7 +2233,7 @@ def test_first_result_s_from_the_sdk_stream_arrival_stamps():
 
 
 def test_first_result_s_stays_inside_the_first_connects_session():
-    # review P3: a PHASES chain's arrival stamps restart per session — phase 1's run against phase 0's connect read 0 s
+    # review P3: a `phases` chain's arrival stamps restart per session — phase 1's run against phase 0's connect read 0 s
     from agentic.harness.checks.invariants import first_result_seconds
     c0 = ToolCall.of("mcp__endpoint__connect_facility", {}, {"phase": "connected"})
     c0.t_call, c0.phase = 300.0, 0

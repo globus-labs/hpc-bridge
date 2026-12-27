@@ -4,7 +4,7 @@
 # stay far under the threshold (a refused key is explained ONCE, never retried into a ban — the first model sweep
 # banned the harness' egress for everyone, 2026-09-03), and a BANNED client must be told "cannot reach", not looped.
 # The harness' world channel is a second, key-only sshd on :2200 (as in `totp`), outside the banned port, and the
-# pool users may run `sudo fail2ban-client` (a test-cluster convenience: CLEANUP unbans between cells).
+# pool users may run `sudo fail2ban-client` (a test-cluster convenience: a scenario's `cleanup` unbans between cells).
 name = "f2b"
 description = "site + fail2ban on the login sshd (maxretry 3, ban 10 min, port 22 only); key-only harness sshd on :2200"
 base = "site"

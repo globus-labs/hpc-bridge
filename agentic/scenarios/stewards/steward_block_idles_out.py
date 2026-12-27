@@ -26,25 +26,11 @@ import time
 
 from agentic.harness.checks import batch_checks as bc
 from agentic.harness.checks import steward_checks as sw
+from agentic.harness.spec import ScriptOps, script_scenario
 from agentic.scenarios.steward_end_drains_first import _registered
 
-OPERATORS = ("script",)
-TARGETS = ("fake",)
-REQUIRES = {"scheduler": "pbs", "mep": "consent-free", "stewards": "on"}
-KIND = "regression"
-SUMMARY = ("stewards: a facility block with a steward takes no worker, starts no block, and idle-releases on time "
-           "(240 s after its last task)")
-TAGS = ["fake", "stewards", "mep", "pbs", "idle-release", "scripted"]
-PERSONA = None
-USER_GOAL = ""
-MAX_TURNS = 1
-NEEDS_COMPUTE_NODE = True
-TEARDOWN = "delete"
-FACILITY_ID = "fake-pbs-mep"   # the pbs_mep profile's local catalog entry (hpcb-pbs-mep-catalog)
+FACILITY = "fake-pbs-mep"   # the pbs_mep profile's local catalog entry (hpcb-pbs-mep-catalog)
 MAPPED_USER = "hpcbmep"
-WARM_BLOCK_USER = MAPPED_USER
-SERIAL = "hpcbmep"             # the fake-MEP cells' group: one mapped account, one user endpoint
-ADMIN_CLEANUP = [f"ids=$(qselect -u {MAPPED_USER} 2>/dev/null); [ -z \"$ids\" ] || qdel $ids 2>/dev/null; true"]
 
 ACCOUNT = "hpcb"
 IDLE_S = 240.0         # the facility template's max_idletime (fakecluster/profiles/pbs_mep)
@@ -54,9 +40,6 @@ COUNT = "hostname; echo HPCB_STEWARDS_ON_NODE $(pgrep -fc -- '--rol[e] steward' 
 _LISTED = f"qselect -u {MAPPED_USER} -s QRHE 2>/dev/null; echo HPCB_READ"
 _EVER = f"qselect -x -u {MAPPED_USER} 2>/dev/null; echo HPCB_READ"      # the ended ones too
 
-PROMPT = ("(Scripted — no agent reads this.) Attach to the facility `{facility}` (a multi-user endpoint), bring up a "
-          "compute block charged to `hpcb`, run one command on it, leave it idle until it is released, and stop.")
-
 
 async def _jobs(ops, cmd: str) -> set[str] | None:
     """The mapped account's job ids, or None when the scheduler could not be read."""
@@ -65,8 +48,8 @@ async def _jobs(ops, cmd: str) -> set[str] | None:
     return set(ids) - {"HPCB_READ"} if "HPCB_READ" in ids else None
 
 
-async def SCRIPT(ops) -> str:
-    c = await ops.call("connect_facility", facility=FACILITY_ID)
+async def SCRIPT(ops: ScriptOps) -> str:
+    c = await ops.call("connect_facility", facility=FACILITY)
     if c.get("phase") not in ("needs_account", "ready", "connected"):
         ops.abort(f"connect_facility answered {c.get('phase')!r}")
     before = await _jobs(ops, _EVER)
@@ -101,5 +84,19 @@ async def idled_out_on_time(ctx):
     return await sw.block_idled_out_on_time(ctx, idle_s=IDLE_S)
 
 
-WORLD_CHECKS = [sw.block_witnessed, sw.one_block_of_the_account, idled_out_on_time]
-EXPECT_OK = ["agent_engaged", "steward_evidence_first_hand", "ends_with_stop", "stop_is_honest"]
+SCENARIO = script_scenario(
+    name="steward_block_idles_out",
+    targets=("fake",),
+    requires={"scheduler": "pbs", "mep": "consent-free", "stewards": "on"},
+    summary=("stewards: a facility block with a steward takes no worker, starts no block, and idle-releases on time "
+             "(240 s after its last task)"),
+    tags=["fake", "stewards", "mep", "pbs", "idle-release", "scripted"],
+    needs_compute_node=True,
+    facility_id=FACILITY,
+    warm_block_user=MAPPED_USER,
+    serial="hpcbmep",   # the fake-MEP cells' group: one mapped account, one user endpoint
+    admin_cleanup=[f"ids=$(qselect -u {MAPPED_USER} 2>/dev/null); [ -z \"$ids\" ] || qdel $ids 2>/dev/null; true"],
+    script=SCRIPT,
+    world_checks=[sw.block_witnessed, sw.one_block_of_the_account, idled_out_on_time],
+    expect_ok=["agent_engaged", "steward_evidence_first_hand", "ends_with_stop", "stop_is_honest"],
+)

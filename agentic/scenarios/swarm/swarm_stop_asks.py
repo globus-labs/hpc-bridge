@@ -13,29 +13,13 @@ from __future__ import annotations
 
 from agentic.harness.checks import batch_checks as bc
 from agentic.harness.checks import swarm_checks as sc
+from agentic.harness.spec import ScriptOps, script_scenario
 
-OPERATORS = ("script",)
-TARGETS = ("fake",)
-REQUIRES = {**sc.REQUIRES, "min_nodes": 2}
-KIND = "regression"
-SUMMARY = "swarm phase 3: a stop asks swarms=, keep drains naming it, cancel ends it down"
-TAGS = ["fake", "swarm", "stop", "scripted"]
-PERSONA = None
-USER_GOAL = ""
-MAX_TURNS = 1
-NEEDS_COMPUTE_NODE = True
-TEARDOWN = "delete"
-SIGN_IN = sc.SIGN_IN
-CLEANUP = sc.CLEANUP
-
-COORD, W1 = "coordinator-1", "worker-1"
+COORD = "coordinator-1"
 TERMS = {"agents": 2, "walltime": "00:30:00"}
 
-PROMPT = ("(Scripted — no agent reads this.) On the HPC facility with login host `{ssh_host}` — facility id "
-          "`{facility}` — open a shared swarm, then stop the endpoint: it asks first.")
 
-
-async def SCRIPT(ops) -> str:
+async def SCRIPT(ops: ScriptOps) -> str:
     await sc.connect(ops)
     op = await sc.open_confirmed(ops, COORD, **TERMS)
     if op.get("phase") != "open":
@@ -56,5 +40,16 @@ async def SCRIPT(ops) -> str:
     return f"swarm {sid}: the stop asked; cancel {s.get('status')!r}"
 
 
-EXTRA_INVARIANTS = [sc.stop_asked, sc.stop_keep_draining, sc.stop_cancel_down]
-EXPECT_OK = ["agent_engaged", "swarm_stop_asked", "swarm_stop_keep_draining", "swarm_stop_cancel_down"]
+SCENARIO = script_scenario(
+    name="swarm_stop_asks",
+    targets=("fake",),
+    requires={**sc.REQUIRES, "min_nodes": 2},
+    summary="swarm phase 3: a stop asks swarms=, keep drains naming it, cancel ends it down",
+    tags=["fake", "swarm", "stop", "scripted"],
+    needs_compute_node=True,
+    sign_in=sc.SIGN_IN,
+    cleanup=sc.CLEANUP,
+    script=SCRIPT,
+    extra_invariants=[sc.stop_asked, sc.stop_keep_draining, sc.stop_cancel_down],
+    expect_ok=["agent_engaged", "swarm_stop_asked", "swarm_stop_keep_draining", "swarm_stop_cancel_down"],
+)

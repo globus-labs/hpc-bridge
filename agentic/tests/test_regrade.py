@@ -8,7 +8,7 @@ import pytest
 
 from agentic.harness import spec
 from agentic.harness.regrade import bundle_trace, load_scenario, regrade
-from agentic.tests._support import add_scenarios
+from agentic.tests._support import add_scenarios, scenario_source
 
 
 def _bundle(tmp_path, name, lines, record=None):
@@ -69,7 +69,8 @@ def test_the_regrade_command_takes_a_folder_of_runs_and_fails_only_when_strict(t
 def test_regrade_honours_recorded_benchmark_mode(tmp_path, capsys, monkeypatch):
     """Live, benchmark mode demoted the operator-preference graders to report-only; the replay must agree."""
     (tmp_path / "cells").mkdir()                             # a scenario that gates on a PREFERENCE grader
-    (tmp_path / "cells" / "bench_probe_scenario.py").write_text('EXPECT_OK = ["no_raw_ssh_after_endpoint_up"]\n')
+    (tmp_path / "cells" / "bench_probe_scenario.py").write_text(
+        scenario_source("bench_probe_scenario", 'expect_ok=["no_raw_ssh_after_endpoint_up"]'))
     add_scenarios(monkeypatch, tmp_path / "cells")
     lines = _sdk_rows(("connect_facility", {}, {"phase": "up", "endpoint_id": "e1"}),
                       ("login_shell", {"command": "sinfo"}, {"stdout": "debug"}))

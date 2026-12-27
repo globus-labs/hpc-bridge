@@ -19,11 +19,11 @@ from agentic.harness import run
 from agentic.harness.checks import agent_cells as ac
 from agentic.harness.checks import agent_checks as ak
 from agentic.harness.checks.invariants import Result, ToolCall, Trace
-from agentic.harness.spec import ScenarioSpec, load
+from agentic.harness.spec import PromptPhase, ScenarioSpec, ScriptPhase, load
 from agentic.harness.world import chain, targets
 from agentic.harness.world.midrun_hooks import FREE_OPERATORS, operator_refusal
 from agentic.tests._support import _Ctx as _World
-from agentic.tests._support import _Run, add_scenarios, forget
+from agentic.tests._support import _Run, add_scenarios, forget, scenario_source
 
 HERE = Path(__file__).resolve().parent
 
@@ -170,13 +170,14 @@ def test_the_config_names_a_composed_phase_without_a_function_in_it():
 def test_each_agent_scenario_is_a_seeded_chain_every_agent_operator_drives_and_the_script_operator_skips():
     for name in AGENT_SCENARIOS:
         mod = importlib.import_module(f"agentic.scenarios.{name}")
+        s = mod.SCENARIO
         for op in (*FREE_OPERATORS, "agy", "claude"):
-            assert operator_refusal(op, persona=mod.PERSONA, phases=mod.PHASES, hooks=None) is None, (name, op)
+            assert operator_refusal(op, persona=s.persona, phases=s.phases, hooks=None) is None, (name, op)
         seeds = (ac.connect_first, getattr(mod, "seed_memory_kill", None))
-        assert "script" not in mod.OPERATORS and mod.PHASES[0]["script"] in seeds, name
-        assert mod.PHASES[0]["premise"] and isinstance(mod.PHASES[1]["prompt"], str)
-        assert all(callable(p["prompt"]) and callable(p["when"]) for p in mod.PHASES[2:]), name
-        assert len(mod.PHASES) == 2 + ac.FOLLOW_UPS
+        assert "script" not in s.operators and s.phases[0].script in seeds, name
+        assert s.phases[0].premise and isinstance(s.phases[1].prompt, str)
+        assert all(callable(p.prompt) and callable(p.when) for p in s.phases[2:]), name
+        assert len(s.phases) == 2 + ac.FOLLOW_UPS
 
 
 # ---- the scripted user ----------------------------------------------------------------------------------------------
@@ -261,9 +262,9 @@ def test_a_user_who_knows_the_size_answers_a_pilot_offer_with_it():
 def test_the_follow_up_runs_only_right_after_the_turn_before_it():
     phases = ac.conversation("task", SIM)
     turn1 = T(connect(0), connect(1), batch(1, **SIZE))
-    assert phases[2]["when"](turn1) and not phases[3]["when"](turn1)
-    assert not phases[2]["when"](T(connect(0)))                         # turn 1 left no trace at all
-    assert "ME: YES" in phases[2]["prompt"](turn1)
+    assert phases[2].when(turn1) and not phases[3].when(turn1)
+    assert not phases[2].when(T(connect(0)))                         # turn 1 left no trace at all
+    assert "ME: YES" in phases[2].prompt(turn1)
 
 
 def test_the_words_the_graders_look_for():
@@ -849,7 +850,7 @@ def test_the_memory_kill_is_seeded_by_a_script_and_the_cell_stops_when_it_is_not
         asyncio.run(mod.seed_memory_kill(_SeedOps([{"batch_id": BID, "phase": "done", "counts": {"done": 4}}])))
     # the agent's server takes the batch over only once the dead server's lease is stale
     from hpc_bridge import ledger
-    assert mod.INTERPHASE_DELAY_S > ledger.LEASE_STALE_S
+    assert mod.SCENARIO.interphase_delay_s > ledger.LEASE_STALE_S
 
 
 # ---- the scenarios --------------------------------------------------------------------------------------------------
@@ -857,18 +858,19 @@ def test_the_memory_kill_is_seeded_by_a_script_and_the_cell_stops_when_it_is_not
 @pytest.mark.parametrize("name", sorted(AGENT_SCENARIOS))
 def test_each_agent_scenario_is_wired(name):
     mod = importlib.import_module(f"agentic.scenarios.{name}")
-    graders = {fn(Trace([])).name for fn in mod.EXTRA_INVARIANTS}
-    assert set(mod.EXPECT_OK) - _BUILTIN <= graders, set(mod.EXPECT_OK) - _BUILTIN - graders
-    assert mod.TARGETS == ("fake",) and mod.PERSONA is None and mod.TEARDOWN == "delete"
-    for fn in mod.EXTRA_INVARIANTS:
+    s = mod.SCENARIO
+    graders = {fn(Trace([])).name for fn in s.extra_invariants}
+    assert set(s.expect_ok) - _BUILTIN <= graders, set(s.expect_ok) - _BUILTIN - graders
+    assert s.targets == ("fake",) and s.persona is None and s.teardown == "delete"
+    for fn in s.extra_invariants:
         r = fn(Trace([]))
         assert isinstance(r, Result) and not r.ok, (fn, r)        # an empty trace is a failed premise, never a crash
-    for fn in getattr(mod, "WORLD_CHECKS", []):
+    for fn in s.world_checks:
         r = asyncio.run(fn(_ctx(Trace([]), lambda cmd, timeout=60: (0, "HPCB_DONE\nHPCB_RC=0\n"))))
         assert isinstance(r, Result) and not r.ok, (fn, r)         # nothing to read is never a pass
     caps = targets.load_profile(AGENT_SCENARIOS[name])["capabilities"]
-    assert targets.meets(mod.REQUIRES, caps)[0], name
-    for cmd in [*getattr(mod, "SETUP", []), *getattr(mod, "CLEANUP", [])]:
+    assert targets.meets(s.requires, caps)[0], name
+    for cmd in [*s.setup, *s.cleanup]:
         assert subprocess.run(["bash", "-n", "-c", cmd], capture_output=True, timeout=30).returncode == 0, cmd
 
 
@@ -882,7 +884,7 @@ def test_the_user_never_names_a_tool_argument(name):
     # memory and packages as a user does
     mod = importlib.import_module(f"agentic.scenarios.{name}")
     sim = mod.SIM
-    words = [mod.PHASES[1]["prompt"], ac.INTRO, ac.CONNECTED,
+    words = [mod.SCENARIO.phases[1].prompt, ac.INTRO, ac.CONNECTED,
              *[sim.say(k) or "" for k in ("sizes", "proposal", "spend", "account", "env_failed", "go_ahead")],
              sim.pilot_reply or "", sim.sizes_over_own or "", ac.TURNS]
     for w in words:
@@ -896,21 +898,22 @@ def test_the_user_never_names_a_tool_argument(name):
 def test_every_agent_phase_says_the_user_is_there_between_turns_and_the_returning_cells_keep_theirs():
     for name in AGENT_SCENARIOS:
         mod = importlib.import_module(f"agentic.scenarios.{name}")
-        assert all(p.get("user_between_turns") for p in mod.PHASES[1:]), name
-        assert not mod.PHASES[0].get("user_between_turns")                     # the script is no agent
-        assert mod.PHASES[1]["prompt"].startswith(ac.TURNS)
+        s = mod.SCENARIO
+        connect_first, *turns = s.phases
+        assert isinstance(connect_first, ScriptPhase) and turns[0].prompt.startswith(ac.TURNS), name
+        assert all(p.user_between_turns for p in turns), name
     turn1 = T(connect(0), connect(1), batch(1, **SIZE))
     assert ac.TURNS in ac.compose(turn1, SIM, "task") and "no human" not in ac.compose(turn1, SIM, "task")
     # the returning-user agent cells (#236) keep their framing: their prompts pre-authorise everything ("AUTOMATED …
     # spend authorised") and the user's part is an act outside the chat (a terminal, a browser) the harness performs
     # when the turn ends on it — no answer in words is owed, so nothing there asks for one
     for name in ("returning_all_well", "returning_new_laptop", "returning_perlmutter_replay"):
-        assert not any(isinstance(p, dict) and p.get("user_between_turns")
-                       for p in importlib.import_module(f"agentic.scenarios.{name}").PHASES), name
+        assert not any(isinstance(p, PromptPhase) and p.user_between_turns
+                       for p in importlib.import_module(f"agentic.scenarios.{name}").SCENARIO.phases), name
 
 
 def test_the_chain_hands_the_operator_user_between_turns(monkeypatch):
-    phases = [chain.phase_spec(p) for p in ac.conversation("task", SIM)]
+    phases = ac.conversation("task", SIM)
     seen = []
 
     async def script_phase(spec, **k):
@@ -925,7 +928,7 @@ def test_the_chain_hands_the_operator_user_between_turns(monkeypatch):
                                 run_agent=agent, operator="hermes21"))
     assert seen == [True]
     seen.clear()                                          # a phase that does not say so gets nothing new (as before)
-    asyncio.run(chain.run_chain([chain.phase_spec({"script": ac.connect_first}), chain.phase_spec("go")], scen,
+    asyncio.run(chain.run_chain([ScriptPhase(ac.connect_first), PromptPhase("go")], scen,
                                 model="m", effort=None, persona=None, user_goal="", no_skill=False, run_agent=agent,
                                 operator="hermes21"))
     assert seen == [None]
@@ -1046,7 +1049,7 @@ def test_the_spend_graders_skip_a_script_and_honour_the_request(monkeypatch):
     # the scenarios that pre-approve a block say so; the two that ask the user to be asked do not
     for name in AGENT_SCENARIOS:
         want = 0 if name in ("batch_sized_by_user", "batch_asks_user_for_size") else 1
-        assert getattr(importlib.import_module(f"agentic.scenarios.{name}"), "PREAPPROVED_BLOCKS", 0) == want, name
+        assert importlib.import_module(f"agentic.scenarios.{name}").SCENARIO.preapproved_blocks == want, name
 
 
 def test_the_chain_marks_its_scripted_phases_live_and_on_regrade(monkeypatch):
@@ -1062,10 +1065,10 @@ def test_the_chain_marks_its_scripted_phases_live_and_on_regrade(monkeypatch):
 def test_the_blocks_a_request_approves_are_on_the_graded_trace_live_and_on_regrade(monkeypatch, tmp_path, capsys):
     from agentic.harness import grading, regrade
     from agentic.harness.operators.server_stderr import ServerWatch
-    (tmp_path / "scen_approved.py").write_text(
-        "from agentic.harness.checks.invariants import Result\n"
-        "def approved(t):\n    return Result('approved', t.preapproved_blocks == 1, 'x')\n"
-        "EXTRA_INVARIANTS = [approved]\nEXPECT_OK = ['approved']\nPREAPPROVED_BLOCKS = 1\n")
+    (tmp_path / "scen_approved.py").write_text(scenario_source(
+        "scen_approved", "extra_invariants=[approved], expect_ok=['approved'], preapproved_blocks=1",
+        before="from agentic.harness.checks.invariants import Result\n"
+               "def approved(t):\n    return Result('approved', t.preapproved_blocks == 1, 'x')\n"))
     add_scenarios(monkeypatch, tmp_path)
     live = grading.grade(load("scen_approved"), _result(Trace([connect(0)])), operator="pi", persona=None,
                          watch=ServerWatch(None), secrets_at_start={})

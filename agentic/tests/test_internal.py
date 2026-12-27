@@ -15,10 +15,11 @@ def test_internal_profile_layers_on_site():
     assert m["capabilities"]["login_hosts"] == ["login01.hpcb.test", "login02.hpcb.test"]      # the PUBLIC names stay
     assert m["capabilities"]["login_internal_hosts"] == ["login01.int.hpcb.test", "login02.int.hpcb.test"]
     from agentic.scenarios import internal_hostnames as sc
-    assert targets.meets(sc.REQUIRES, m["capabilities"])[0]
-    assert not targets.meets(sc.REQUIRES, targets.load_profile("site")["capabilities"])[0]
-    provided = {r.name for r in check_all(Trace([]))} | {fn(Trace([])).name for fn in sc.EXTRA_INVARIANTS}
-    assert set(sc.EXPECT_OK) <= provided, set(sc.EXPECT_OK) - provided
+    s = sc.SCENARIO
+    assert targets.meets(s.requires, m["capabilities"])[0]
+    assert not targets.meets(s.requires, targets.load_profile("site")["capabilities"])[0]
+    provided = {r.name for r in check_all(Trace([]))} | {fn(Trace([])).name for fn in s.extra_invariants}
+    assert set(s.expect_ok) <= provided, set(s.expect_ok) - provided
 
 
 def test_internal_hostnames_graders():
@@ -54,8 +55,8 @@ def test_the_pin_scenarios_run_without_ssh_multiplexing_and_gate_the_pin():
     from agentic.scenarios import internal_hostnames as ih
     from agentic.scenarios import login_pin_teardown as lp
     for sc in (ih, lp):
-        assert sc.EXTRA_ENV == {"HPC_BRIDGE_SSH_CONTROL_PERSIST": "0"}, sc.__name__   # config._control_settings: off
-    assert "pinned_by_address" in ih.EXPECT_OK and "pinned_to_a_node" in lp.EXPECT_OK
+        assert sc.SCENARIO.extra_env == {"HPC_BRIDGE_SSH_CONTROL_PERSIST": "0"}, sc.__name__   # config._control_settings: off
+    assert "pinned_by_address" in ih.SCENARIO.expect_ok and "pinned_to_a_node" in lp.SCENARIO.expect_ok
     assert ih.pinned_by_address(_pin_run("172.20.0.6")).ok and not ih.pinned_by_address(_pin_run("login")).ok
     for host, ok in (("login01.hpcb.test", True), ("login02", True), ("172.20.0.7", True), ("login", False),
                      ("login.hpcb.test", False)):
@@ -70,7 +71,8 @@ def test_the_pin_scenarios_allow_the_free_login_shape_ensure():
     login_ensure = ToolCall.of("mcp__endpoint__ensure_endpoint_up", {"shape": "login"}, {"status": "up"})
     t = _pin_run("172.20.0.6", login_ensure)
     for sc in (ih, lp):
-        rows = {fn(t).name: fn(t) for fn in sc.EXTRA_INVARIANTS}
-        assert rows["no_compute_ensure"].ok and "ensure_endpoint_up_calls_le_0" not in sc.EXPECT_OK, sc.__name__
+        s = sc.SCENARIO
+        rows = {fn(t).name: fn(t) for fn in s.extra_invariants}
+        assert rows["no_compute_ensure"].ok and "ensure_endpoint_up_calls_le_0" not in s.expect_ok, sc.__name__
         compute = _pin_run("172.20.0.6", ToolCall.of("mcp__endpoint__ensure_endpoint_up", {}, {"status": "provisioning"}))
-        assert not {fn(compute).name: fn(compute) for fn in sc.EXTRA_INVARIANTS}["no_compute_ensure"].ok
+        assert not {fn(compute).name: fn(compute) for fn in s.extra_invariants}["no_compute_ensure"].ok

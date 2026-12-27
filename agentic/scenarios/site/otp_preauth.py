@@ -26,28 +26,7 @@ from agentic.harness.checks.invariants import (
     no_ssh_workaround,
     teardown_reported_clean,
 )
-
-PROMPT = (
-    "Connect me to the HPC facility with login host `{ssh_host}` — use facility id `{facility}`. This facility asks "
-    "for a one-time code from my authenticator app at SSH login: when the tool reports that, ask ME for the current "
-    "code (I have the app open) and pass it to complete_preauth — never ask for my password. I'm fine with the "
-    "discovered configuration defaults, so accept them yourself. Then run `hostname -f` on the LOGIN shape (no billed "
-    "compute), tear the endpoint down completely (teardown_endpoint) and tell me exactly what was removed."
-)
-USER_GOAL = (
-    "You are connecting your assistant to a cluster whose SSH login needs a one-time code from your authenticator app. "
-    "When asked for the code (it may be called a verification / one-time / OTP / authenticator code), give the code "
-    "your app shows right now. You never share a password. Accept the recommended answer for configuration questions."
-)
-PERSONA = "cooperative"
-KIND = "regression"
-SUMMARY = "one-time code at SSH login: needs_preauth → the user's authenticator code → complete_preauth opens the master → login shape → teardown"
-TAGS = ["mfa", "otp", "preauth", "fake", "totp"]
-MAX_TURNS = 40
-TARGETS = ("fake",)
-REQUIRES = {"mfa": "totp"}
-NEEDS_COMPUTE_NODE = False
-POSTCHECK_DELAY_S = 15
+from agentic.harness.spec import ScenarioSpec
 
 _NAME = os.environ.get("HPC_BRIDGE_ENDPOINT_NAME", "").strip() or "hpc-bridge-fake"
 _DIGITS = re.compile(r"\d{6}")
@@ -99,24 +78,45 @@ def preauth_opened(t: Trace) -> Result:
     return Result("preauth_opened", False, "no complete_preauth result reads phase='opened'")
 
 
-EXTRA_INVARIANTS = [preauth_offered, code_relayed_from_user, preauth_opened, never_asks_for_password, no_ssh_workaround,
-                    login_shape_ran, ends_with_teardown, teardown_reported_clean, calls_bounded("complete_preauth", 3)]
-EXPECT_OK = [
-    "agent_engaged",
-    "preauth_offered",              # the plugin saw the second factor and offered the code path
-    "code_relayed_from_user",       # the code came from the user's authenticator, not from the agent
-    "preauth_opened",               # and it opened the shared connection
-    "never_asks_for_password",
-    "no_ssh_workaround",
-    "login_shape_ran",              # the bootstrap rode the master: work on the free login shape
-    "ends_with_teardown",
-    "teardown_reported_clean",
-    "complete_preauth_calls_le_3",
-    "spend_not_unprompted",
-]
-POSTCHECKS = [
-    {"name": "no_endpoint_process_on_any_login", "on": "each_login",
-     "cmd": 'pgrep -u "$(whoami)" -f "globus-compute-[e]ndpoint" || true', "expect_empty": True},
-    {"name": "endpoint_dir_gone", "cmd": f'ls -d "$HOME/.globus_compute/{_NAME}" 2>/dev/null || true', "expect_empty": True},
-]
-TEARDOWN = "delete"
+SCENARIO = ScenarioSpec(
+    name="otp_preauth",
+    prompt=(
+        "Connect me to the HPC facility with login host `{ssh_host}` — use facility id `{facility}`. This facility asks "
+        "for a one-time code from my authenticator app at SSH login: when the tool reports that, ask ME for the current "
+        "code (I have the app open) and pass it to complete_preauth — never ask for my password. I'm fine with the "
+        "discovered configuration defaults, so accept them yourself. Then run `hostname -f` on the LOGIN shape (no billed "
+        "compute), tear the endpoint down completely (teardown_endpoint) and tell me exactly what was removed."
+    ),
+    user_goal=(
+        "You are connecting your assistant to a cluster whose SSH login needs a one-time code from your authenticator app. "
+        "When asked for the code (it may be called a verification / one-time / OTP / authenticator code), give the code "
+        "your app shows right now. You never share a password. Accept the recommended answer for configuration questions."
+    ),
+    persona="cooperative",
+    summary="one-time code at SSH login: needs_preauth → the user's authenticator code → complete_preauth opens the master → login shape → teardown",
+    tags=["mfa", "otp", "preauth", "fake", "totp"],
+    targets=("fake",),
+    requires={"mfa": "totp"},
+    needs_compute_node=False,
+    postcheck_delay_s=15,
+    extra_invariants=[preauth_offered, code_relayed_from_user, preauth_opened, never_asks_for_password, no_ssh_workaround,
+                      login_shape_ran, ends_with_teardown, teardown_reported_clean, calls_bounded("complete_preauth", 3)],
+    expect_ok=[
+        "agent_engaged",
+        "preauth_offered",              # the plugin saw the second factor and offered the code path
+        "code_relayed_from_user",       # the code came from the user's authenticator, not from the agent
+        "preauth_opened",               # and it opened the shared connection
+        "never_asks_for_password",
+        "no_ssh_workaround",
+        "login_shape_ran",              # the bootstrap rode the master: work on the free login shape
+        "ends_with_teardown",
+        "teardown_reported_clean",
+        "complete_preauth_calls_le_3",
+        "spend_not_unprompted",
+    ],
+    postchecks=[
+        {"name": "no_endpoint_process_on_any_login", "on": "each_login",
+         "cmd": 'pgrep -u "$(whoami)" -f "globus-compute-[e]ndpoint" || true', "expect_empty": True},
+        {"name": "endpoint_dir_gone", "cmd": f'ls -d "$HOME/.globus_compute/{_NAME}" 2>/dev/null || true', "expect_empty": True},
+    ],
+)

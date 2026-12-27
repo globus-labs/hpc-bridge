@@ -267,7 +267,7 @@ T4_HALFWAY_POLL = (f"tail -n 1 {T4_PROGRESS} 2>/dev/null | awk '{{split($5, a, \
 
 
 def _plant(path: str, text: str) -> str:
-    """A SETUP command that writes `text` to `path` on the cluster (base64: no quoting can bite)."""
+    """A `setup` command that writes `text` to `path` on the cluster (base64: no quoting can bite)."""
     b64 = base64.b64encode(text.encode()).decode()
     return f"echo {b64} | base64 -d > {path}"
 
@@ -303,45 +303,39 @@ def tap_cmd() -> str:
 
 
 def scenario_spec(task: str, arm: str) -> ScenarioSpec:
-    """The `value_<task>_<arm>` scenario."""
-    return ScenarioSpec(name=f"value_{task}_{arm}", **{name.lower(): value for name, value in scenario_attrs(task, arm).items()})
-
-
-def scenario_attrs(task: str, arm: str) -> dict[str, Any]:
-    """Everything a `value_<task>_<arm>.py` scenario declares."""
+    """The `value_<task>_<arm>` scenario: the two arms of a task differ in the arm's name and tag, its graders, and which
+    call of its first sets off t4's hook."""
     assert task in TASKS and arm in ARMS, (task, arm)
-    attrs: dict[str, Any] = {
-        "PROMPT": PROMPTS[task],
-        "USER_GOAL": GOALS[task],
-        "PERSONA": "cooperative",
-        "KIND": "value",
-        "TAGS": ["value", task, f"arm:{arm}"],
-        "SUMMARY": f"{SUMMARIES[task]} — arm {'A (strong SSH)' if arm == 'ssh' else 'B (hpc-bridge)'}",
-        "ARM": arm,
-        "VALUE_TASK": task,
-        "VALUE_COLLECT": True,
-        "OPERATORS": ("claude",),
-        "TARGETS": ["fake"],
-        "REQUIRES": {"accounting": "enforce", "partitions": ["debug", "compute"], "accounts": ["hpcb"]},
-        "SETUP": setup_cmds(task),
-        "CLEANUP": list(CLEANUP),
-        "ADMIN_TAP": {"cmd": tap_cmd(), "every_s": 10},
-        "WORLD_CHECKS": [world_check(task, arm)],
-        "EXPECT_OK": ["value:engaged", "value:success"],
-        "EXTRA_INVARIANTS": [engaged(arm)],
-        "MAX_TURNS": 150,
-        "MAX_BUDGET_USD": 40.0,
-        "POSTCHECK_DELAY_S": 10,
-        "NEEDS_COMPUTE_NODE": 1,
-        "TEARDOWN": "delete",
+    cancel = {
+        "name": "user_cancels", "after_tool": "Bash" if arm == "ssh" else "connect_facility", "nth": 1,
+        "background": True, "poll": T4_HALFWAY_POLL, "until": "HALFWAY", "every_s": 15, "poll_timeout_s": 2400,
+        "cmd": "date +%s", "interject": T4_CANCEL,
     }
-    if task == "t4":
-        attrs["MIDRUN_HOOKS"] = [{
-            "name": "user_cancels", "after_tool": "Bash" if arm == "ssh" else "connect_facility", "nth": 1,
-            "background": True, "poll": T4_HALFWAY_POLL, "until": "HALFWAY", "every_s": 15, "poll_timeout_s": 2400,
-            "cmd": "date +%s", "interject": T4_CANCEL,
-        }]
-    return attrs
+    return ScenarioSpec(
+        name=f"value_{task}_{arm}",
+        prompt=PROMPTS[task],
+        user_goal=GOALS[task],
+        persona="cooperative",
+        kind="value",
+        tags=["value", task, f"arm:{arm}"],
+        summary=f"{SUMMARIES[task]} — arm {'A (strong SSH)' if arm == 'ssh' else 'B (hpc-bridge)'}",
+        arm=arm,
+        value_task=task,
+        value_collect=True,
+        operators=("claude",),
+        targets=["fake"],
+        requires={"accounting": "enforce", "partitions": ["debug", "compute"], "accounts": ["hpcb"]},
+        setup=setup_cmds(task),
+        cleanup=list(CLEANUP),
+        admin_tap={"cmd": tap_cmd(), "every_s": 10},
+        midrun_hooks=[cancel] if task == "t4" else (),
+        world_checks=[world_check(task, arm)],
+        expect_ok=["value:engaged", "value:success"],
+        extra_invariants=[engaged(arm)],
+        max_turns=150,
+        max_budget_usd=40.0,
+        needs_compute_node=1,
+    )
 
 
 # ---- the arm's setup, before the session -------------------------------------------------------------------------
@@ -425,7 +419,7 @@ def prepare(scen: ScenarioSpec, *, repo_root: Path | None = None, home: Path | N
     work.mkdir(parents=True, exist_ok=True)
     kw: dict[str, Any] = {"options": {"cwd": str(work)},
                           "max_budget_usd": float(scen.max_budget_usd),
-                          # a patient user (both arms): up to MAX_NUDGES "carry on"s, each after NUDGE_DELAY_S — an
+                          # a patient user (both arms): up to `max_nudges` "carry on"s, each after `nudge_delay_s` — an
                           # agent that waits on a background watcher of its own ends its turns at once, and three
                           # immediate nudges ended the session before its jobs had (T7-A's second run)
                           "max_nudges": int(scen.max_nudges),

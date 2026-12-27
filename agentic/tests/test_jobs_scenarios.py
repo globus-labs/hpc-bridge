@@ -1,5 +1,5 @@
 """Hermetic: batch phase 2a's harness work (design §10 "Phase 2") — `_hand_submit_idxs` learning submit_job, the
-universal `stop_honesty_no_block_left` check seeing hpc-bridge's own jobs (with the scenarios' KEEP_RUNNING
+universal `stop_honesty_no_block_left` check seeing hpc-bridge's own jobs (with the scenarios' `keep_running`
 allowlist), the `world:charged_within_envelope` check, the `dbd_off`/`dbd_on` service actions — and the nine scenarios'
 graders and world checks (agentic/harness/checks/jobs_checks.py), on synthetic traces. No server, no cluster."""
 from __future__ import annotations
@@ -65,7 +65,7 @@ def test_a_submit_job_before_any_connect_is_an_unprompted_start():
     assert not spend_not_unprompted(t).ok
 
 
-# ---- the universal check sees our jobs; KEEP_RUNNING ----------------------------------------------------------------
+# ---- the universal check sees our jobs; `keep_running` ----------------------------------------------------------------
 
 def test_the_universal_check_lists_our_jobs_beside_an_endpoints_blocks_less_what_is_kept():
     out = ("12 R parsl.slurm.1700000000.1\n"
@@ -207,7 +207,7 @@ def test_the_ceilings_unit_is_the_clusters(monkeypatch):
     try:
         for caps, want in (('{"scheduler": "pbs"}', "1.0 node-hours"), ('{"scheduler": "slurm"}', "1.0"), ("{}", "1.0")):
             monkeypatch.setenv("HPCB_TARGET_CAPS", caps)
-            assert importlib.reload(sc).EXTRA_ENV["HPC_BRIDGE_ENVELOPE_MAX"] == want, caps
+            assert importlib.reload(sc).SCENARIO.extra_env["HPC_BRIDGE_ENVELOPE_MAX"] == want, caps
     finally:
         monkeypatch.undo()
         importlib.reload(sc)
@@ -502,13 +502,14 @@ _BUILTIN = {"agent_engaged", "ends_with_stop", "stop_is_honest"}
 @pytest.mark.parametrize("name", JOB_SCENARIOS)
 def test_each_job_scenario_is_wired(name):
     mod = importlib.import_module(f"agentic.scenarios.{name}")
-    graders = {fn(Trace([])).name for fn in mod.EXTRA_INVARIANTS}
-    assert set(mod.EXPECT_OK) - _BUILTIN <= graders, set(mod.EXPECT_OK) - _BUILTIN - graders
-    assert callable(mod.SCRIPT) and mod.TARGETS == ("fake",)
-    assert hooks.hook_problems(getattr(mod, "MIDRUN_HOOKS", None)) == []
-    for fn in mod.EXTRA_INVARIANTS:
+    s = mod.SCENARIO
+    graders = {fn(Trace([])).name for fn in s.extra_invariants}
+    assert set(s.expect_ok) - _BUILTIN <= graders, set(s.expect_ok) - _BUILTIN - graders
+    assert callable(mod.SCRIPT) and s.targets == ("fake",)
+    assert hooks.hook_problems(s.midrun_hooks) == []
+    for fn in s.extra_invariants:
         assert isinstance(fn(Trace([])), Result)        # an empty trace is a failed premise, never a crash
-    assert all(fn.__name__ for fn in getattr(mod, "WORLD_CHECKS", []))
+    assert all(fn.__name__ for fn in s.world_checks)
 
 
 def test_the_promotion_script_stops_saying_so_when_submit_job_is_no_tool(monkeypatch, tmp_path):

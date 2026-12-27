@@ -1,6 +1,6 @@
 """steward_no_exchange — the exchange is gone when the job starts: the job runs as it would with no steward, and its
 answers read as with stewards off (vault `Planned/Stewards.md` §11 "Fake cluster": the A2 spike's `noexchange` case —
-step 3). Fake cluster, the `stewards` profile (or `stewards_pbs`); scripted, NODE_ACTIONS.
+step 3). Fake cluster, the `stewards` profile (or `stewards_pbs`); scripted, `node_actions`.
 
     HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=stewards python -m agentic run steward_no_exchange
 
@@ -22,31 +22,15 @@ from __future__ import annotations
 from agentic.harness.checks import jobs_checks as jc
 from agentic.harness.checks import steward_checks as sw
 from agentic.harness.checks.invariants import Result
+from agentic.harness.spec import ScriptOps, script_scenario
 from agentic.harness.world.node_actions import NodeActions
-
-OPERATORS = ("script",)
-TARGETS = ("fake",)
-REQUIRES = sw.REQUIRES
-KIND = "regression"
-SUMMARY = ("stewards: the exchange gone when the job starts — the job runs undelayed and every answer reads as with "
-           "stewards off")
-TAGS = ["fake", "jobs", "stewards", "chaos", "scripted"]
-PERSONA = None
-USER_GOAL = ""
-MAX_TURNS = 1
-NEEDS_COMPUTE_NODE = True
-TEARDOWN = "delete"
-NODE_ACTIONS = True            # cli/cell.py serves queue_hold / queue_release and exchange_off on the host
 
 PAYLOAD_S = 20
 COMMAND = f"sleep {PAYLOAD_S}; echo ran"
 WALLTIME = "00:05:00"
 
-PROMPT = ("(Scripted — no agent reads this.) On the HPC facility with login host `{ssh_host}` — facility id "
-          "`{facility}` — run a short scheduler job while the exchange its steward reports to is gone, and stop.")
 
-
-async def SCRIPT(ops) -> str:
+async def SCRIPT(ops: ScriptOps) -> str:
     acts = NodeActions.from_env()
     await jc.connect_byo(ops)
     await sw.act(ops, acts, "queue_hold", sw.controller(), arg=sw.queue())
@@ -68,7 +52,18 @@ async def none_heard(ctx) -> Result:
     return await sw.no_steward_heard(ctx, payload_s=PAYLOAD_S)
 
 
-EXTRA_INVARIANTS = [jc.submit_job_used, sw.no_steward_words, sw.job_ran_through]
-WORLD_CHECKS = [none_heard]
-EXPECT_OK = ["agent_engaged", "submit_job_used", "steward_no_words", "steward_job_ran_through",
-             "steward_evidence_first_hand", "ends_with_stop", "stop_is_honest"]
+SCENARIO = script_scenario(
+    name="steward_no_exchange",
+    targets=("fake",),
+    requires=sw.REQUIRES,
+    summary=("stewards: the exchange gone when the job starts — the job runs undelayed and every answer reads as with "
+             "stewards off"),
+    tags=["fake", "jobs", "stewards", "chaos", "scripted"],
+    needs_compute_node=True,
+    node_actions=True,   # cli/cell.py serves queue_hold / queue_release and exchange_off on the host
+    script=SCRIPT,
+    extra_invariants=[jc.submit_job_used, sw.no_steward_words, sw.job_ran_through],
+    world_checks=[none_heard],
+    expect_ok=["agent_engaged", "submit_job_used", "steward_no_words", "steward_job_ran_through",
+               "steward_evidence_first_hand", "ends_with_stop", "stop_is_honest"],
+)

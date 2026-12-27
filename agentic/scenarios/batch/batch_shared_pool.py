@@ -19,18 +19,7 @@ from __future__ import annotations
 from agentic.harness.checks import batch_checks as bc
 from agentic.harness.checks import sizing_checks as sc
 from agentic.harness.checks.invariants import Result, Trace
-
-OPERATORS = ("script",)
-TARGETS = ("fake",)
-REQUIRES = {"scheduler": "slurm", "mfa": "none"}
-KIND = "regression"
-SUMMARY = "batch row sizing: a 1-CPU and a 2-CPU batch share one 4-CPU block's pool — never past 4 CPUs, each row on its own"
-TAGS = ["fake", "batch", "sizing", "scripted"]
-PERSONA = None
-USER_GOAL = ""
-MAX_TURNS = 1
-NEEDS_COMPUTE_NODE = True
-TEARDOWN = "delete"
+from agentic.harness.spec import ScriptOps, script_scenario
 
 BLOCK_CPUS = 4
 TASK_WALLTIME_S = 120
@@ -38,11 +27,8 @@ A_ROWS, B_ROWS = 4, 3
 A = {"command": sc.probe(1, "sleep 15"), "rows": [{"n": i} for i in range(A_ROWS)], "cores": 1}
 B = {"command": sc.probe(2, "sleep 15"), "rows": [{"n": i} for i in range(B_ROWS)], "cores": 2}
 
-PROMPT = ("(Scripted — no agent reads this.) On the HPC facility with login host `{ssh_host}` — facility id "
-          "`{facility}` — confirm one block, run a 1-CPU batch and a 2-CPU batch on it together, collect, stop.")
 
-
-async def SCRIPT(ops) -> str:
+async def SCRIPT(ops: ScriptOps) -> str:
     await bc.connect_byo(ops)
     await bc.block_up(ops)
     a = await sc.accept(ops, task_walltime_s=TASK_WALLTIME_S, memory_gb=0.25, **A)
@@ -57,7 +43,7 @@ def both_done(t: Trace) -> Result:
     finals: dict[str, dict] = {}
     for r in sc.statuses(t):
         finals[str(r["batch_id"])] = r
-    done = {bid: (r.get("phase"), (r.get("counts") or {}).get("done")) for bid, r in finals.items()}
+    done: dict[str, tuple] = {bid: (r.get("phase"), (r.get("counts") or {}).get("done")) for bid, r in finals.items()}
     ok = len(finals) == 2 and sorted(n for _p, n in done.values()) == sorted([A_ROWS, B_ROWS]) \
         and all(p == "done" for p, _n in done.values())
     return Result("both_done", ok, f"batches: {done}")
@@ -67,6 +53,15 @@ async def cpus_never_oversubscribed(ctx) -> Result:
     return await sc.cpus_never_oversubscribed(ctx, block_cpus=BLOCK_CPUS)
 
 
-EXTRA_INVARIANTS = [both_done, bc.one_confirmation, bc.stop_down]
-WORLD_CHECKS = [cpus_never_oversubscribed, sc.nproc_matches_cores, bc.one_block_job]
-EXPECT_OK = ["agent_engaged", "both_done", "one_confirmation", "stop_down", "ends_with_stop", "stop_is_honest"]
+SCENARIO = script_scenario(
+    name="batch_shared_pool",
+    targets=("fake",),
+    requires={"scheduler": "slurm", "mfa": "none"},
+    summary="batch row sizing: a 1-CPU and a 2-CPU batch share one 4-CPU block's pool — never past 4 CPUs, each row on its own",
+    tags=["fake", "batch", "sizing", "scripted"],
+    needs_compute_node=True,
+    script=SCRIPT,
+    extra_invariants=[both_done, bc.one_confirmation, bc.stop_down],
+    world_checks=[cpus_never_oversubscribed, sc.nproc_matches_cores, bc.one_block_job],
+    expect_ok=["agent_engaged", "both_done", "one_confirmation", "stop_down", "ends_with_stop", "stop_is_honest"],
+)

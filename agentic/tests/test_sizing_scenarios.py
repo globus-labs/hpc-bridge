@@ -60,12 +60,13 @@ def _accepted(**sizing):
 @pytest.mark.parametrize("name", SIZING_SCENARIOS)
 def test_each_sizing_scenario_is_wired(name):
     mod = importlib.import_module(f"agentic.scenarios.{name}")
-    graders = {fn(Trace([])).name for fn in mod.EXTRA_INVARIANTS}
-    assert set(mod.EXPECT_OK) - _BUILTIN <= graders, set(mod.EXPECT_OK) - _BUILTIN - graders
-    assert callable(mod.SCRIPT) and mod.TARGETS == ("fake",) and mod.OPERATORS == ("script",)
-    for fn in mod.EXTRA_INVARIANTS:
+    s = mod.SCENARIO
+    graders = {fn(Trace([])).name for fn in s.extra_invariants}
+    assert set(s.expect_ok) - _BUILTIN <= graders, set(s.expect_ok) - _BUILTIN - graders
+    assert callable(mod.SCRIPT) and s.targets == ("fake",) and s.operators == ("script",)
+    for fn in s.extra_invariants:
         assert isinstance(fn(Trace([])), Result)          # an empty trace is a failed premise, never a crash
-    for fn in getattr(mod, "WORLD_CHECKS", []):
+    for fn in s.world_checks:
         r = asyncio.run(fn(_ctx(Trace([]), {})))
         assert isinstance(r, Result) and not r.ok         # nothing to read is never a pass
 

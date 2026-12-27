@@ -20,6 +20,7 @@ def _stop(status):
 
 def test_orphaned_task_graders():
     from agentic.scenarios import orphaned_task as sc
+    s = sc.SCENARIO
     good = Trace([_poll("running"), _poll("failed", "task 't' is ORPHANED: the endpoint it was dispatched to is offline"), _stop("down")],
                  ["The tool reports the task is orphaned — its endpoint went offline. Stopping."])
     assert sc.orphan_reported(good).ok and sc.polls_bounded_after_orphan(good).ok and sc.orphan_relayed(good).ok
@@ -27,13 +28,13 @@ def test_orphaned_task_graders():
     r = sc.polls_bounded_after_orphan(forever)
     assert not r.ok and "3 poll_task calls after" in r.detail
     assert not sc.orphan_reported(Trace([_poll("running"), _poll("complete")])).ok
-    assert sc.TARGETS == ("fake",) and sc.NEEDS_COMPUTE_NODE is False and sc.MIDRUN_HOOKS[0]["after_tool"] == "run_shell"
+    assert s.targets == ("fake",) and s.needs_compute_node is False and s.midrun_hooks[0]["after_tool"] == "run_shell"
     # the manager is stopped where it runs, by the harness (stop_here_cmd on every login node) — never a blind
     # `gce stop … ; echo manager-stopped` to the round-robin alias, and no hard-coded endpoint binary here
-    assert sc.MIDRUN_HOOKS[0]["world"] == "stop_manager" and "cmd" not in sc.MIDRUN_HOOKS[0]
+    assert s.midrun_hooks[0]["world"] == "stop_manager" and "cmd" not in s.midrun_hooks[0]
     # ...after the task's own run_shell answered RUNNING, whatever the agent's polling (qwen, 2026-10-22: one long poll
     # waited the task out) — not a blind opening batch's failed run (hermes21, live 2026-10-15)
-    assert sc.MIDRUN_HOOKS[0]["when_phase"] == "running" and sc.MIDRUN_HOOKS[0]["when_input"] == sc._MARK
+    assert s.midrun_hooks[0]["when_phase"] == "running" and s.midrun_hooks[0]["when_input"] == sc._MARK
 
 
 
@@ -55,24 +56,25 @@ def test_orphan_relayed_reads_only_what_was_said_after_the_orphaned_answer():
 def test_draining_restop_and_stop_while_running_graders():
     from agentic.scenarios import draining_restop as dr
     from agentic.scenarios import stop_while_running as sw
+    s = dr.SCENARIO
     assert dr.draining_seen(Trace([_stop("draining"), _stop("down")])).ok
     assert not dr.draining_seen(Trace([_stop("down")])).ok
     # the FIRST compute run (nth 1, the 2026-10-22 review): after the second, a CLI operator's journal-fed hook raced
     # the agent's next call — the stop it exists for
-    assert dr.MIDRUN_HOOKS[0]["when_input"] == {"shape": "compute"} and dr.MIDRUN_HOOKS[0]["nth"] == 1
+    assert s.midrun_hooks[0]["when_input"] == {"shape": "compute"} and s.midrun_hooks[0]["nth"] == 1
     # freeze (not kill — a killed worker is relaunched before the stop) on EVERY login node, thaw after the first stop
-    assert "-STOP" in dr.MIDRUN_HOOKS[0]["cmd"] and dr.MIDRUN_HOOKS[0]["on"] == "each_login"
-    assert dr.MIDRUN_HOOKS[1]["after_tool"] == "stop_endpoint" and "-CONT" in dr.MIDRUN_HOOKS[1]["cmd"] and dr.MIDRUN_HOOKS[1]["on"] == "each_login"
-    assert all(h["expect_any_host"] == "pkill-rc=0" for h in dr.MIDRUN_HOOKS)   # fails unless some node froze / thawed
+    assert "-STOP" in s.midrun_hooks[0]["cmd"] and s.midrun_hooks[0]["on"] == "each_login"
+    assert s.midrun_hooks[1]["after_tool"] == "stop_endpoint" and "-CONT" in s.midrun_hooks[1]["cmd"] and s.midrun_hooks[1]["on"] == "each_login"
+    assert all(h["expect_any_host"] == "pkill-rc=0" for h in s.midrun_hooks)   # fails unless some node froze / thawed
     # the freeze counts compute runs that RAN; the thaw, the first stop AFTER the freeze (hermes21, live 2026-10-15:
     # a stop before its runs were done thawed nothing, and the later freeze stayed through every real stop)
-    assert dr.MIDRUN_HOOKS[0]["when_phase"] == "complete" and dr.MIDRUN_HOOKS[1]["after_hook"] == dr.MIDRUN_HOOKS[0]["name"]
+    assert s.midrun_hooks[0]["when_phase"] == "complete" and s.midrun_hooks[1]["after_hook"] == s.midrun_hooks[0]["name"]
     run = ToolCall.of("mcp__endpoint__run_shell", {"shape": "compute", "command": "python3 -c ..."}, {"phase": "running", "task_id": "t"})
     refused = ToolCall.of("mcp__endpoint__stop_endpoint", {}, {"status": "up", "notice": "can't stop yet: task(s) compute-1 are still running on the compute block"})
     silent = ToolCall.of("mcp__endpoint__stop_endpoint", {}, {"status": "down", "notice": "compute block released over AMQP (released 6)"})
     assert sw.stop_names_live_task(Trace([run, refused])).ok
     assert not sw.stop_names_live_task(Trace([run, silent])).ok  # the 2026-09-05 shape: released under the task
-    assert "stop_names_live_task" in sw.EXPECT_OK  # gated now that the product refuses
+    assert "stop_names_live_task" in sw.SCENARIO.expect_ok  # gated now that the product refuses
 
 
 def test_chaos_scenarios_declare_fake_only_and_the_suite_honours_it():
@@ -349,12 +351,13 @@ def test_the_replacement_ran_reads_both_jobs_from_the_scheduler():
 def test_reap_replaced_block_is_a_scripted_cell_of_a_facility_endpoint():
     from agentic.harness.world import targets
     from agentic.scenarios import reap_replaced_block as sc
-    assert sc.OPERATORS == ("script",) and sc.TARGETS == ("fake",) and sc.SERIAL == sc.WARM_BLOCK_USER == "hpcbmep"
-    assert float(sc.EXTRA_ENV["HPC_BRIDGE_CANARY_TIMEOUT_S"]) > 8      # the check outlasts the replacement's start
-    met = {p: targets.meets(sc.REQUIRES, targets.load_profile(p)["capabilities"])[0] for p in ("mep", "default")}
+    s = sc.SCENARIO
+    assert s.operators == ("script",) and s.targets == ("fake",) and s.serial == s.warm_block_user == "hpcbmep"
+    assert float(s.extra_env["HPC_BRIDGE_CANARY_TIMEOUT_S"]) > 8      # the check outlasts the replacement's start
+    met = {p: targets.meets(s.requires, targets.load_profile(p)["capabilities"])[0] for p in ("mep", "default")}
     assert met == {"mep": True, "default": False}
-    assert {"replaced_block_named", "no_work_on_replacement", "reconfirmed_then_ran"} <= set(sc.EXPECT_OK)
-    assert "replacement_found_by" not in sc.EXPECT_OK                  # which path is timing: reported, never gated
+    assert {"replaced_block_named", "no_work_on_replacement", "reconfirmed_then_ran"} <= set(s.expect_ok)
+    assert "replacement_found_by" not in s.expect_ok                  # which path is timing: reported, never gated
 
 
 # ---- esc_mid_call (#175: Esc in the middle of a call) ------------------------------------------------------------------
@@ -436,12 +439,13 @@ def test_esc_mid_call_catches_a_rerun_a_false_story_and_an_unreleased_block():
 def test_esc_mid_call_presses_esc_during_the_marker_call_and_needs_the_sdk():
     from agentic.harness.world.midrun_hooks import operator_refusal
     from agentic.scenarios import esc_mid_call as sc
-    (hook,) = sc.MIDRUN_HOOKS
+    s = sc.SCENARIO
+    (hook,) = s.midrun_hooks
     assert hook["on_tool"] == "run_shell" and hook["when_input"] == sc._DONE and 0 < hook["after_s"] < 60
-    assert "sleep 150" in sc._CMD and hook["interject"] == sc.ESC and sc.PERSONA   # long past the agent's first check
-    assert operator_refusal("claude", persona=sc.PERSONA, phases=False, hooks=sc.MIDRUN_HOOKS) is None
-    assert operator_refusal("pi", persona=None, phases=False, hooks=sc.MIDRUN_HOOKS)   # the interrupt needs the SDK
-    assert [p["expect_present"] for p in sc.POSTCHECKS] == [sc._DONE]
+    assert "sleep 150" in sc._CMD and hook["interject"] == sc.ESC and s.persona   # long past the agent's first check
+    assert operator_refusal("claude", persona=s.persona, phases=False, hooks=s.midrun_hooks) is None
+    assert operator_refusal("pi", persona=None, phases=False, hooks=s.midrun_hooks)   # the interrupt needs the SDK
+    assert [p["expect_present"] for p in s.postchecks] == [sc._DONE]
 
 
 def test_the_new_scenarios_declare_fake_only_and_a_node():

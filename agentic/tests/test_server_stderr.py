@@ -26,7 +26,7 @@ from agentic.harness import provenance, run
 from agentic.harness.checks.invariants import Result, Trace
 from agentic.harness.operators import serve_with_stderr, server_stderr
 from agentic.harness.world import setup, teardown
-from agentic.tests._support import add_scenarios, forget
+from agentic.tests._support import add_scenarios, forget, scenario_source
 
 HERE = Path(__file__).resolve().parent
 
@@ -379,7 +379,7 @@ def test_a_client_still_running_when_the_run_ends_counts_from_the_run_end(tmp_pa
 
 
 def test_a_session_per_turn_is_not_an_early_exit(tmp_path):
-    """A PHASES chain starts one client + server per phase: each pair ends together (the
+    """A `phases` chain starts one client + server per phase: each pair ends together (the
     client a moment after it closed its server), however long the run goes on after them."""
     world = _World()
     w = _watch(tmp_path, world, (500, 400))
@@ -430,11 +430,8 @@ def test_a_cancel_while_the_watch_closes_is_not_swallowed(tmp_path):
 # ---------------------------------------------------------------- run.py: the bundle and the row, end to end
 
 
-SCENARIO = '''
-PROMPT = "connect and stop"
-TRUST_HOST_KEY = False
-TEARDOWN = "keep"
-'''   # no EXPECT_OK: every row present gates by default — except harness:server_exited, which never does
+SCENARIO = scenario_source("zz_server_stderr_probe", 'prompt="connect and stop", trust_host_key=False, teardown="keep"')
+# no expect_ok: every row present gates by default — except harness:server_exited, which never does
 
 
 def _drive_run(monkeypatch, tmp_path, *, server_mode, client_mode, trace=None, messages=(), during=None, env=None,

@@ -11,8 +11,8 @@ the dead pin (its notice "The remembered login-node pin was dropped…" never ca
     agentic/fakecluster/bin/up.sh --profile site
     HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=site python -m agentic run stale_login_pin
 
-The world: LOCAL_SETUP gives the jail's ~/.ssh/config a `Host hpcb-cluster` (HostName login), a name no resolver knows.
-NODE_ACTIONS lets the script take one login node away (harness/world/node_actions.py: its port-22 sshd stops answering on the
+The world: `local_setup` gives the jail's ~/.ssh/config a `Host hpcb-cluster` (HostName login), a name no resolver knows.
+`node_actions` lets the script take one login node away (harness/world/node_actions.py: its port-22 sshd stops answering on the
 network, the pool user's sessions there are killed; the host side gives it back when the cell ends).
 The SCRIPT:
 1. connects through the alias from the probe's proposal and polls until the login shape is up; reads the pin the
@@ -34,41 +34,19 @@ import os
 
 from agentic.harness.checks.byo_script import PROPOSED, UP, brief, login_pin, proposal_details, until_settled
 from agentic.harness.checks.invariants import Result, Trace
+from agentic.harness.spec import ScriptOps, script_scenario
 from agentic.harness.world.cluster_ops import stop_here_cmd, stop_outcome
 from agentic.harness.world.node_actions import NodeActions
 
-OPERATORS = ("script",)
-TARGETS = ("fake",)
-REQUIRES = {"login_nodes": 2, "mfa": "none"}
-NODE_ACTIONS = True            # cli/cell.py serves the script's sshd_off / sshd_on on the host
-KIND = "regression"
-SUMMARY = ("an endpoint pinned to a login node that stopped answering, reached through an ssh-config Host alias: the "
-           "dead pin is dropped and the bring-up reaches the node that answers (Perlmutter report 1)")
-TAGS = ["fake", "site", "login-pin", "ssh-config", "chaos", "scripted", "perlmutter-report"]
-PERSONA = None
-USER_GOAL = ""
-MAX_TURNS = 1
-NEEDS_COMPUTE_NODE = False     # the login shape only
-TEARDOWN = "delete"
-
-PROMPT = ("(Scripted — no agent reads this.) Connect the facility `{facility}` through the ssh-config alias "
-          "`hpcb-cluster`, bring its login shape up, lose the login node it is pinned to, and connect again.")
-
 ALIAS = "hpcb-cluster"         # the jail's ~/.ssh/config Host: HostName login (the round-robin name)
 LOGIN_NODES = ("login01.hpcb.test", "login02.hpcb.test")   # `site`'s pool: what the pin must name
-LOCAL_SETUP = [
-    f"mkdir -p ~/.ssh && chmod 700 ~/.ssh && printf 'Host {ALIAS}\\n  HostName login\\n' >> ~/.ssh/config "
-    "&& chmod 600 ~/.ssh/config",
-    f"ssh -G {ALIAS} | grep -qx 'hostname login'",          # ssh reads the alias…
-    f"! getent hosts {ALIAS}",                               # …and no resolver knows it (the premise)
-]
 UP_WAIT_S = 480.0
 AFTER_WAIT_S = 420.0
 OFFLINE_WAIT_S = 20.0          # after the clean stop: the service has the endpoint offline
 _REACHED = (UP, "provisioning")
 
 
-async def SCRIPT(ops) -> str:   # the script operator runs it (harness/operators/script_runner.py)
+async def SCRIPT(ops: ScriptOps) -> str:   # the script operator runs it (harness/operators/script_runner.py)
     fid = ops.facility
     r = await ops.call("connect_facility", facility=fid, ssh_host=ALIAS)
     if r.get("phase") != PROPOSED:
@@ -144,5 +122,22 @@ def bringup_reached_live_node(t: Trace) -> Result:
                   f"no connect after the outage came up; the last: {rs[-1].get('phase')!r} {brief(rs[-1], 300)!r}")
 
 
-EXTRA_INVARIANTS = [dead_pin_dropped, bringup_reached_live_node]
-EXPECT_OK = ["agent_engaged", "dead_pin_dropped", "bringup_reached_live_node"]
+SCENARIO = script_scenario(
+    name="stale_login_pin",
+    targets=("fake",),
+    requires={"login_nodes": 2, "mfa": "none"},
+    node_actions=True,   # cli/cell.py serves the script's sshd_off / sshd_on on the host
+    summary=("an endpoint pinned to a login node that stopped answering, reached through an ssh-config Host alias: the "
+             "dead pin is dropped and the bring-up reaches the node that answers (Perlmutter report 1)"),
+    tags=["fake", "site", "login-pin", "ssh-config", "chaos", "scripted", "perlmutter-report"],
+    needs_compute_node=False,   # the login shape only
+    local_setup=[
+        f"mkdir -p ~/.ssh && chmod 700 ~/.ssh && printf 'Host {ALIAS}\\n  HostName login\\n' >> ~/.ssh/config "
+        "&& chmod 600 ~/.ssh/config",
+        f"ssh -G {ALIAS} | grep -qx 'hostname login'",          # ssh reads the alias…
+        f"! getent hosts {ALIAS}",                               # …and no resolver knows it (the premise)
+    ],
+    script=SCRIPT,
+    extra_invariants=[dead_pin_dropped, bringup_reached_live_node],
+    expect_ok=["agent_engaged", "dead_pin_dropped", "bringup_reached_live_node"],
+)

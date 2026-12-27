@@ -265,10 +265,11 @@ def test_the_master_watcher_reads_mux_titles(tmp_path, monkeypatch):
 
 def test_topology_roundtrip_is_scripted_fake_only_and_gates_its_graders():
     from agentic.scenarios import topology_roundtrip as tr
-    assert tr.OPERATORS == ("script",) and tr.TARGETS == ("fake",) and tr.TEARDOWN == "delete"
-    assert {"every_step_succeeded", "no_internal_pin", "no_reauth"} <= set(tr.EXPECT_OK)
-    assert tr.EXTRA_ENV["HPC_BRIDGE_SSH_CONTROL_PERSIST"] == "900"
-    assert [f.__name__ for f in tr.WORLD_CHECKS] == ["pin_and_preauth", "no_manager_after_product_teardown"]
+    s = tr.SCENARIO
+    assert s.operators == ("script",) and s.targets == ("fake",) and s.teardown == "delete"
+    assert {"every_step_succeeded", "no_internal_pin", "no_reauth"} <= set(s.expect_ok)
+    assert s.extra_env["HPC_BRIDGE_SSH_CONTROL_PERSIST"] == "900"
+    assert [f.__name__ for f in s.world_checks] == ["pin_and_preauth", "no_manager_after_product_teardown"]
 
 
 # ---- world:pin_reachable: the real probe and the product's own code, with ssh (and uv) stood in for on PATH --------------

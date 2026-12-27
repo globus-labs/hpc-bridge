@@ -2,7 +2,7 @@
 # `f2b` overlay, login nodes (sourced as root before sshd starts): fail2ban on the port-22 sshd.
 #   * sshd logs auth events to /var/log/auth.log (SSHD_LOGFILE — the entrypoint passes -E; no syslog in a container)
 #   * jail `sshd`: maxretry 3 / findtime 600 / bantime 600, banaction iptables-multiport on port ssh ONLY — the
-#     harness' key-only sshd on :2200 stays reachable from a banned address (that is how CLEANUP can unban)
+#     harness' key-only sshd on :2200 stays reachable from a banned address (that is how a cleanup can unban)
 #   * /var/log/fail2ban.log world-readable: postchecks count `Found`/`Ban` lines as the pool user
 #   * the pool users may `sudo fail2ban-client` (status / unban --all) — a test-cluster convenience, not a site's
 #   * the harness sshd on :2200 (`-p` — a command-line port makes sshd ignore the config's Port lines), key-only

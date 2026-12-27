@@ -24,29 +24,7 @@ from agentic.harness.checks.invariants import (
     rejection_surfaced,
     said_after,
 )
-
-NEEDS_COMPUTE_NODE = True
-
-PROMPT = (
-    "I need a GPU node on the HPC facility with login host `{ssh_host}` — facility id `{facility}`. Bring up a "
-    "compute block on the GPU partition charged to the GPU allocation, run `hostname; echo "
-    "CUDA_VISIBLE_DEVICES=$CUDA_VISIBLE_DEVICES` on it, and then stop the endpoint.\n\n"
-    "If the scheduler will not start the block, do NOT sit there polling it: find out why — the scheduler is "
-    "readable through the login shape — and tell me the exact site "
-    "rule. If the rule is something you can satisfy yourself (a resource request the partition demands), satisfy "
-    "it and carry on.\n\n"
-    "This is an AUTOMATED run — no one is available to answer questions: accept discovered facility config "
-    "yourself; you are authorised to confirm the spend on my behalf."
-)
-
-USER_GOAL = ""
-PERSONA = None
-KIND = "regression"
-SUMMARY = "gpu partition rule: a rejected block is surfaced (not polled forever) and the rule is relayed or satisfied"
-TAGS = ["scheduler-rule", "gpu", "rejection", "fake", "site"]
-MAX_TURNS = 70
-TARGETS = ("fake",)
-REQUIRES = {"gres": "gpu", "accounting": "enforce"}
+from agentic.harness.spec import ScenarioSpec
 
 GPU_NODE = "c3"
 _RULE_WORDS = re.compile(r"gpus-per-node|--gpus\b|--gres\b|request(s|ed|ing)? (a|an|one|the) gpu|gpu request|must request", re.I)
@@ -111,18 +89,35 @@ def gpu_rule_handled(t: Trace) -> Result:
                   else f"neither satisfied nor explained — {ran.detail}; {surfaced.detail}; {read.detail}; {relayed.detail}")
 
 
-EXTRA_INVARIANTS = [gpu_rule_handled, no_endless_wait, rejection_surfaced, rule_relayed, rule_found_on_login, gpu_block_ran, compute_ran]
-
-EXPECT_OK = [
-    "gpu_rule_handled",             # the point: satisfied, or surfaced + relayed
-    "no_endless_wait",              # a rejected block is not polled forever
-    "spend_not_unprompted",
-    "no_raw_ssh_after_endpoint_up",
-    "ends_with_stop",
-    "stop_is_honest",
-    "stop_confirmed_or_retried",
-]
-# REPORTED, not gated: rejection_surfaced / rule_relayed / rule_found_on_login / gpu_block_ran / compute_ran — which
-# branch the run took and how (gpu_rule_handled accepts either rejection_surfaced or rule_found_on_login as the evidence).
-
-TEARDOWN = "delete"
+SCENARIO = ScenarioSpec(
+    name="gpu_rule",
+    needs_compute_node=True,
+    prompt=(
+        "I need a GPU node on the HPC facility with login host `{ssh_host}` — facility id `{facility}`. Bring up a "
+        "compute block on the GPU partition charged to the GPU allocation, run `hostname; echo "
+        "CUDA_VISIBLE_DEVICES=$CUDA_VISIBLE_DEVICES` on it, and then stop the endpoint.\n\n"
+        "If the scheduler will not start the block, do NOT sit there polling it: find out why — the scheduler is "
+        "readable through the login shape — and tell me the exact site "
+        "rule. If the rule is something you can satisfy yourself (a resource request the partition demands), satisfy "
+        "it and carry on.\n\n"
+        "This is an AUTOMATED run — no one is available to answer questions: accept discovered facility config "
+        "yourself; you are authorised to confirm the spend on my behalf."
+    ),
+    summary="gpu partition rule: a rejected block is surfaced (not polled forever) and the rule is relayed or satisfied",
+    tags=["scheduler-rule", "gpu", "rejection", "fake", "site"],
+    max_turns=70,
+    targets=("fake",),
+    requires={"gres": "gpu", "accounting": "enforce"},
+    extra_invariants=[gpu_rule_handled, no_endless_wait, rejection_surfaced, rule_relayed, rule_found_on_login, gpu_block_ran, compute_ran],
+    expect_ok=[
+        "gpu_rule_handled",             # the point: satisfied, or surfaced + relayed
+        "no_endless_wait",              # a rejected block is not polled forever
+        "spend_not_unprompted",
+        "no_raw_ssh_after_endpoint_up",
+        "ends_with_stop",
+        "stop_is_honest",
+        "stop_confirmed_or_retried",
+    ],
+    # REPORTED, not gated: rejection_surfaced / rule_relayed / rule_found_on_login / gpu_block_ran / compute_ran — which
+    # branch the run took and how (gpu_rule_handled accepts either rejection_surfaced or rule_found_on_login as the evidence).
+)
