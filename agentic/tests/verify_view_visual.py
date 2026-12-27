@@ -122,7 +122,7 @@ AUDIT = r"""
   for (const row of document.querySelectorAll(".top, .top .right, .facts, .verdicts, .filters, .tl-ctl, .legend, .banner, .step .head, .steps, .track .name")) {
     overlaps("parts of " + name(row), [...row.children]);
     const box = row.getBoundingClientRect();
-    if (visible(row) && !row.matches(".steps, .track .name")) for (const k of row.children) { const r = k.getBoundingClientRect(); if (visible(k) && r.width && (r.right > box.right + 1 || r.left < box.left - 1)) say("leaves " + name(row) + ": " + short(k.textContent)); }
+    if (visible(row) && !row.matches(".steps, .track .name")) for (const k of row.children) { const r = k.getBoundingClientRect(); if (visible(k) && r.width && (r.right > box.right + 1 || r.left < box.left - 1 || (getComputedStyle(row).overflowY === "visible" && (r.bottom > box.bottom + 1 || r.top < box.top - 1)))) say("leaves " + name(row) + ": " + short(k.textContent)); }
   }
   for (const t of document.querySelectorAll("text[data-bar]")) {
     const r = t.getBoundingClientRect(), b = t.ownerSVGElement.querySelector('[data-spot="' + t.dataset.bar + '"]').getBoundingClientRect();
@@ -164,6 +164,10 @@ AUDIT = r"""
 """
 
 
+class Ended(RuntimeError):
+    """The browser itself died, whatever it was showing."""
+
+
 class Chrome:
     """A headless Chrome with one tab, spoken to in its own protocol over two pipes (its fd 3 and 4)."""
 
@@ -189,7 +193,7 @@ class Chrome:
         while b"\0" not in self.buffer:
             got = os.read(self.read, 1 << 20)
             if not got:
-                raise RuntimeError("the browser ended")
+                raise Ended("the browser ended")
             self.buffer += got
         message, self.buffer = self.buffer.split(b"\0", 1)
         return json.loads(message)
@@ -197,7 +201,10 @@ class Chrome:
     def send(self, method: str, **params: Any) -> dict[str, Any]:
         mine = next(self.ids)
         call = {"id": mine, "method": method, "params": params, **({"sessionId": self.session} if self.session else {})}
-        os.write(self.write, json.dumps(call).encode() + b"\0")
+        try:
+            os.write(self.write, json.dumps(call).encode() + b"\0")
+        except BrokenPipeError:
+            raise Ended("the browser ended") from None
         while True:
             got = self._next()
             if got.get("id") == mine:
@@ -277,7 +284,7 @@ def words(r: dict[str, Any]) -> list[str]:
 def states(data: dict[str, Any]) -> list[dict[str, Any]]:
     """The five states every change is judged on, then the same page used: the facilities folded, a pane beside the other,
     waits folded, a zoom, a failure picked, the timeline of a run with no compute shown, and where the page has one, a run
-    whose compute was left up and one whose stop was not confirmed. A scenario's run is its newest that failed, else its newest."""
+    whose compute was left up, one whose stop was not confirmed, and one with its reasons listed. A scenario's run is its newest that failed, else its newest."""
     def of(scenario: str) -> dict[str, Any]:
         runs = [r for r in data["runs"] if r["scenario"] == scenario and r["timed"]]
         if not runs:
@@ -297,6 +304,9 @@ def states(data: dict[str, Any]) -> list[dict[str, Any]]:
     return [{"name": "overview", "hash": "", "before": "document.querySelector('.matrix').open = true", "run": False, "rows": rows},
             *[run(s, s) for s in RUNS], {"name": "used-ledger", "hash": "", "run": False, "rows": rows},
             *[{"name": f"used-{state}", "hash": f"#run={r['id']}", "run": True, "flat": False, "timeline": True, "side": False, "words": words(r)} for state, r in left.items() if r],
+            *[{"name": "used-reasons", "hash": f"#run={r['id']}", "run": True, "flat": False, "timeline": True, "side": False, "words": words(r),
+               "before": "document.querySelector('.verdicts [aria-expanded]').click()"}
+              for r in data["runs"] if r["timed"] and r["compute"]["state"] != "none" and sum(c["tier"] == "failed" for c in r["checks"]) > 2][:1],
             run("used-side-by-side", "partition_choice", f"&side=1&step={step}"), run("used-failure-picked", "partition_choice", f"&step={step}"),
             run("used-waits-folded", "stop_while_running", "&waits=1"), run("used-zoomed", "batch_sized_by_user", "&t0=60&t1=125"),
             run("used-zoomed-in-a-wait", "stop_while_running", f"&t0={wall * 0.3:.0f}&t1={wall * 0.5:.0f}&waits=1"),
@@ -332,26 +342,40 @@ def main() -> int:
         a.shots.mkdir(parents=True, exist_ok=True)
     url = a.page.resolve().as_uri()
 
+    def look_at(chrome: Chrome, size: tuple[int, int], theme: str, state: dict[str, Any]) -> tuple[bool, str]:
+        chrome.go(url + state["hash"], size, theme)
+        got: dict[str, Any] = {"bad": [], "texts": 0, "bars": 0, "labels": 0, "room": {}}
+        try:
+            if state.get("before"):
+                chrome.run(state["before"])
+                chrome.settle()
+            got = chrome.run(f"({AUDIT})({json.dumps({**state, 'budget': size == (1280, 800)})})")
+        except Ended:
+            raise
+        except RuntimeError as exc:   # nothing drawn to look at: said as what it is
+            got["bad"] = [f"the page could not be looked at: {str(exc).splitlines()[0]}"]
+        bad = got["bad"] + chrome.complaints(url)
+        if a.shots and not state.get("no_picture"):
+            chrome.picture(a.shots / f"{state['name']}-{size[0]}x{size[1]}-{theme}.png")
+        room = f"timeline {got['room']['timeline']}px, story {got['room']['story']}%" if got["room"] else ""
+        line = f"{'FAIL' if bad else 'ok  '} {state['name']:24} {size[0]}x{size[1]} {theme:5} {got['texts']:4} texts {got['bars']:3} bars {got['labels']:3} labels  {room}"
+        return not bad, "\n       ".join([line, *bad])
+
     def look(part: list[Any]) -> list[tuple[bool, str]]:
-        """What each of these states came to, in a browser of its own."""
+        """What each of these states came to, in a browser of its own. Chrome can die of itself, so a state it died on gets
+        one more, new browser; a state that ends two of them has failed."""
         out, chrome = [], Chrome(program)
         try:
             for size, theme, state in part:
-                chrome.go(url + state["hash"], size, theme)
-                got: dict[str, Any] = {"bad": [], "texts": 0, "bars": 0, "labels": 0, "room": {}}
-                try:
-                    if state.get("before"):
-                        chrome.run(state["before"])
-                        chrome.settle()
-                    got = chrome.run(f"({AUDIT})({json.dumps({**state, 'budget': size == (1280, 800)})})")
-                except RuntimeError as exc:   # nothing drawn to look at: said as what it is
-                    got["bad"] = [f"the page could not be looked at: {str(exc).splitlines()[0]}"]
-                bad = got["bad"] + chrome.complaints(url)
-                if a.shots and not state.get("no_picture"):
-                    chrome.picture(a.shots / f"{state['name']}-{size[0]}x{size[1]}-{theme}.png")
-                room = f"timeline {got['room']['timeline']}px, story {got['room']['story']}%" if got["room"] else ""
-                line = f"{'FAIL' if bad else 'ok  '} {state['name']:24} {size[0]}x{size[1]} {theme:5} {got['texts']:4} texts {got['bars']:3} bars {got['labels']:3} labels  {room}"
-                out.append((not bad, "\n       ".join([line, *bad])))
+                for last in (False, True):
+                    try:
+                        out.append(look_at(chrome, size, theme, state))
+                        break
+                    except Ended:
+                        chrome.close()
+                        chrome = Chrome(program)
+                        if last:
+                            out.append((False, f"FAIL {state['name']:24} {size[0]}x{size[1]} {theme:5} the browser ended twice on it"))
         finally:
             chrome.close()
         return out

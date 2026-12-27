@@ -123,7 +123,7 @@ def test_a_stop_that_nothing_confirmed_is_never_shown_as_stopped(tmp_path: Path,
     [block] = tracks(r, "block")
     assert spans(block)[-1] == ("draining", 40, 50) and block["stretches"][-1]["open"] and block["end"] is None
     assert r["compute"] == {"state": state, "label": label}
-    assert r["spend"]["at_most"] is (state == "draining")
+    assert (r["spend"]["at_most"], r["spend"]["at_least"]) == (state == "draining", False)
 
 
 def test_a_blocks_bar_begins_and_ends_when_the_clusters_own_log_says(tmp_path: Path) -> None:
@@ -206,7 +206,7 @@ def test_a_large_swarm_and_a_second_facility_are_read_node_by_node(tmp_path: Pat
     assert tracks(r, "command")[0]["facts"]["on"] == "node 5"
     assert {x["facility"] for x in tracks(r, "login")} == {"north", "south"}
     assert [x["facility"] for x in tracks(r, "block")] == ["south"]   # a command on a swarm's node is not on a block of the session
-    assert r["compute"]["label"] == "1 block, 1 swarm · left up"
+    assert r["compute"]["label"] == "1 block, 1 swarm of 96 nodes · 1 left up, 2 nodes lost"
 
 
 def test_a_job_the_scheduler_does_not_know_has_not_ended(tmp_path: Path) -> None:

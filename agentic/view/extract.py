@@ -313,7 +313,8 @@ def _where(cfg: dict[str, Any], trace: Trace) -> dict[str, str | None]:
 
 
 def _spend(trace: Trace, left: str) -> dict[str, Any] | None:
-    """The session's spend as last stated. None: no answer stated one."""
+    """The session's spend as last stated. None: no answer stated one. A block whose stop was not confirmed is booked at its
+    whole cap, so the figure is the most it can be; one that was left up goes on billing, so it is the least."""
     for c in reversed(trace.calls):
         r = c.result or {}
         amount, unit, basis = _number(r.get("session_spend")), r.get("session_spend_unit"), r.get("session_spend_basis")
@@ -323,7 +324,7 @@ def _spend(trace: Trace, left: str) -> dict[str, Any] | None:
         elif not amount and isinstance(envelope, dict) and envelope.get("state") not in (None, "proposed") and _number(envelope.get("spent")):
             amount, unit, basis = _number(envelope["spent"]), envelope.get("unit"), None
         if amount is not None:
-            return {"amount": amount, "unit": unit, "basis": basis, "at_most": left == "draining"}
+            return {"amount": amount, "unit": unit, "basis": basis, "at_most": left == "draining", "at_least": left == "left"}
     return None
 
 

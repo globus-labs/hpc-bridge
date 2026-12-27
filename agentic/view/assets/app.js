@@ -60,7 +60,7 @@ function ago(epoch) {
 /* What a run spent, as its answers state it: [amount, unit]. One that used no compute spent none, stated or not. */
 function spend(r) {
   if (r.compute.state === "none" && !(r.spend && r.spend.amount)) return ["none", null];
-  return r.spend ? [(r.spend.at_most ? "at most " : "") + Number((r.spend.amount || 0).toPrecision(3)), r.spend.unit] : ["not stated", null];
+  return r.spend ? [(r.spend.at_most ? "at most " : r.spend.at_least ? "at least " : "") + Number((r.spend.amount || 0).toPrecision(3)), r.spend.unit] : ["not stated", null];
 }
 function place(r) { return (r.target && r.facility && r.target.startsWith(r.facility) ? r.target : r.facility) || NONE; }   // "fake · site" says both
 function model(r) { return r.model && r.model !== r.operator ? r.model.split("/").pop() : null; }
@@ -117,6 +117,7 @@ function pick(step, from) {
   keep({step});
   OPEN_RUN.timeline.pick(step);
   OPEN_RUN.story.pick(step, from !== "story");
+  markPicked(step);
 }
 /* The pointer is over a step in one pane: the other shows where that is. */
 function hover(step, from) {
@@ -136,24 +137,35 @@ function zoomed() {
 
 function facts(r) {
   const cells = [["Where", [place(r), r.route && r.route + " route"].filter(Boolean).join(", ")],
-    ["Operator", [r.operator, model(r)].filter(Boolean).join(" · ")], ["Took", r.wall == null ? "not timed" : span(r.wall)],
-    ["Compute", MAY_BILL.has(r.compute.state) ? [icon("risk"), " " + r.compute.label] : r.compute.label], ["Spend", spend(r).filter(Boolean).join(" ")], ["Began", when(r.at)]];
+    ["Operator", [r.operator, model(r), r.persona].filter(Boolean).join(" · ")], ["Took", r.wall == null ? "not timed" : span(r.wall)],
+    ["Compute", MAY_BILL.has(r.compute.state) ? [icon("risk"), " " + r.compute.label] : r.compute.label], ["Spend", spend(r).filter(Boolean).join(" ")]];
   const passed = r.checks.filter((c) => c.tier === "passed").length;
   return el("dl", {class: "facts"}, cells.map(([k, v]) => el("div", null, el("dt", null, k), el("dd", null, v || NONE))),
     el("div", null, passed ? el("button", {class: "linkbtn", type: "button", onclick: () => OPEN_RUN.story.passed()}, plural(passed, "check") + " passed")
       : el("span", {class: "muted"}, r.checks.length ? "No check passed" : "No check recorded")));
 }
-/* The failures, before anything else: each goes to the step it is about. */
+/* The failures, before anything else: each names the step it is about, and goes there. One gives its reason at once; of
+   several the reasons are a list to open. */
 function failures(r) {
-  const failed = r.checks.filter((c) => c.tier === "failed"), flagged = r.checks.filter((c) => c.tier === "flagged");
-  if (!failed.length && !flagged.length && !r.why) return null;
-  const jump = (c) => el("button", {class: "btn", type: "button", title: c.detail, onclick: () => pick(c.calls.length ? "c" + c.calls[0] : "end")},
-    chip(c.tier === "failed" ? "failed" : "risk", c.name));
-  return el("div", {class: "verdicts"}, r.why ? [icon("risk"), el("span", {class: "why", title: r.why}, r.why)] : null,
-    failed.length ? el("span", {class: "lab"}, plural(failed.length, "check") + " failed:") : null, failed.map(jump),
-    failed.length === 1 && !flagged.length ? el("span", {class: "why", title: failed[0].detail}, broken(failed[0].detail)) : null,
-    flagged.length ? el("span", {class: "lab"}, plural(flagged.length, "check") + " flagged, not counted:") : null, flagged.map(jump));
+  const failed = r.checks.filter((c) => c.tier === "failed"), flagged = r.checks.filter((c) => c.tier === "flagged"), all = [...failed, ...flagged];
+  if (!all.length && !r.why) return null;
+  const stepOf = (c) => (c.calls.length ? "c" + c.calls[0] : "end");
+  const jump = (c) => el("button", {class: "btn check", type: "button", title: c.detail, "data-step": stepOf(c), "aria-pressed": "false", onclick: () => pick(stepOf(c))},
+    chip(c.tier === "failed" ? "failed" : "risk", c.name), el("span", {class: "muted"}, c.calls.length ? "call " + c.calls[0] : "whole run"));
+  const label = (n, words) => (n ? el("span", {class: "lab"}, plural(n, "check") + words) : null), stated = r.why ? [icon("risk"), el("span", {class: "why", title: r.why}, r.why)] : null;
+  const box = el("div", {class: "verdicts"}), toggle = (open) => el("button", {class: "linkbtn", type: "button", "aria-expanded": String(open), onclick: () => fill(!open)}, open ? "Hide the reasons" : "Show the reasons");
+  const fill = (open) => {
+    box.classList.toggle("open", open);
+    box.replaceChildren(...put(document.createElement("div"), null, open ? [stated, label(failed.length, " failed" + (flagged.length ? ", " + flagged.length + " flagged and not counted" : "")) || label(flagged.length, " flagged, not counted"), toggle(true),
+      el("ul", {class: "reasons"}, all.map((c) => el("li", null, jump(c), el("span", null, broken(c.detail)))))]
+      : [stated, label(failed.length, " failed:"), failed.map(jump), label(flagged.length, " flagged, not counted:"), flagged.map(jump),
+        all.length === 1 ? el("span", {class: "why", title: all[0].detail}, broken(all[0].detail)) : all.length ? toggle(false) : null]).childNodes);
+    markPicked(S.step);
+  };
+  fill(false);
+  return box;
 }
+function markPicked(step) { for (const b of document.querySelectorAll(".verdicts .check")) b.setAttribute("aria-pressed", String(b.dataset.step === step)); }
 
 /* The bar between the panes: dragged, or moved with the arrow keys. How far it was moved is kept in this page only. */
 let part = {top: "", side: ""};
@@ -187,7 +199,7 @@ function runPage(r) {
   document.body.className = "viz-root on-run";
   document.body.replaceChildren(el("header", {class: "top"},
     el("a", {class: "btn", href: hash({run: "", step: "", t0: "", t1: "", tl: ""}), style: "color:inherit;text-decoration:none"}, "‹ All runs"),
-    el("h1", {title: r.what}, r.scenario), chip(kind, words), el("span", {class: "meta"}, r.id),
+    el("h1", {title: r.what}, r.scenario), chip(kind, words), el("span", {class: "meta"}, r.id + " · began " + when(r.at)),
     el("div", {class: "right"},
       flat ? null : el("button", {class: "btn", type: "button", "aria-pressed": String(!!S.side), onclick: () => { keep({side: S.side ? "" : "1"}); show(); }}, "Side by side"),
       themeButton())), el("main", {class: "runpage"}, facts(r), failures(r), work), TIP);

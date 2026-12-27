@@ -81,7 +81,8 @@ function lifeBars(x) {
     const words = STATE_WORDS[x.kind][s.state], long = span(s.t1 - s.t0), named = x.kind === "node" && s.state === "running" ? s.words || words : words;
     const cls = x.kind === "login" && s.state === "running" ? "free" : (x.kind === "batch" || x.kind === "node") && s.state === "running" ? "work" : s.state;
     const ended = s === x.stretches[x.stretches.length - 1] && x.end && x.end !== "replaced" ? named + ", " + long + ", then " + x.end : null;
-    return {t0: s.t0, t1: s.t1, open: s.open, cls, lane: 0, step: "c" + s.call, long, labels: [s.open ? named + ", " + long + ", to the end of the run" : ended, named + ", " + long, named],
+    const still = s.open && s.state === "running" ? "still " + named + ", " + long : null;
+    return {t0: s.t0, t1: s.t1, open: s.open, cls, lane: 0, step: "c" + s.call, long, tail: ended && "then " + x.end, labels: [s.open ? named + ", " + long + ", to the end of the run" : ended, x.kind === "login" ? null : still, named + ", " + long, named],
       title: trackName(x) + ": " + named, lines: [clock(s.t0) + " to " + (s.open ? "the end of the run" : clock(s.t1)) + " (" + long + ")", s.state === "draining" ? firstLine(s.words) : null,
         x.end === "replaced" && s === x.stretches[x.stretches.length - 1] ? "its end was not stated: another block was up by then" : null]};
   });
@@ -100,11 +101,12 @@ function leftOver(r, x) {
 function lifeRow(r, x) {
   const f = x.facts, size = [f.nodes && plural(f.nodes, "node"), f.cores && plural(f.cores, "core"), f.gpus && plural(f.gpus, "GPU")].filter(Boolean).join(", ");
   const left = leftOver(r, x);
-  const says = left ? [left[1], f.queue] : [f.queue, size, f.job && !size && "job " + f.job];
+  const of = x.nodes.length ? plural(x.nodes.length, "node") : size, room = S.side ? 190 : 210;   // of what it is, as much as its column holds
+  const says = [[left && left[1], f.queue, of || (f.job && "job " + f.job)], [left && left[1], of], [left && left[1], f.nodes && plural(f.nodes, "node")], [left && left[1]]].map((s) => s.filter(Boolean).join(" · ")).find((s) => textWidth(s) <= room);
   const sub = x.kind === "login" ? f.node || x.facility : x.kind === "batch" ? counted(f.counts, f.tasks)
     : x.kind === "campaign" ? [plural((f.batches || []).length, "batch", "batches"), plural(f.blocks || 0, "block")].join(", ")
-      : x.kind === "node" ? f.host : says.filter(Boolean).join(" · ");
-  const more = [left && size, f.account && "account " + f.account, f.walltime && "walltime " + f.walltime, f.job && "job " + f.job, f.command && firstLine(f.command)].filter(Boolean);
+      : x.kind === "node" ? f.host : says;
+  const more = [f.queue, of, f.account && "account " + f.account, f.walltime && "walltime " + f.walltime, f.job && "job " + f.job, f.command && firstLine(f.command)].filter(Boolean);
   return {name: trackName(x), sub, icon: left && left[0], child: x.kind === "node", title: [trackName(x), sub, ...more].filter(Boolean).join("\n"), items: lifeBars(x), lanes: 1};
 }
 /* Many things at once, as how many were in each state over the time, in this order from the bottom. */
@@ -118,7 +120,7 @@ function countRow(name, sub, lists) {
   });
   const most = Math.max(1, ...steps.map((s) => Object.values(s.n).reduce((a, b) => a + b, 0)));
   const lost = lists.filter((l) => l.some((s) => s.state === "lost")).length;   // too few to see in the band, and what matters most
-  return {name, sub: (lost ? lost + " lost, " : "") + sub, icon: lost ? "failed" : null, child: true, title: name + "\n" + sub, count: {steps, most}, items: [], lanes: 2, height: 64};
+  return {name, sub: (lost ? lost + " lost · " : "") + sub, subIcon: lost ? "risk" : null, child: true, title: name + "\n" + sub, count: {steps, most}, items: [], lanes: 2, height: 88};
 }
 
 /* A call's name, whole and then as short as still says which it is: "connect_facility", "connect…". */
@@ -129,8 +131,9 @@ function callNames(c) {
 }
 
 function rowsOf(r) {
-  const calls = r.calls.filter((c) => c.t0 != null && c.kind !== "said").map((c) => ({t0: c.t0, t1: c.t1 == null ? c.t0 : c.t1, cls: c.outcome === "failed" ? "call bad" : "call", step: "c" + c.i,
-    first: c.outcome === "failed" ? 0 : 1, labels: callNames(c), title: "Call " + c.i + ": " + c.name + (c.outcome === "failed" ? ", failed" : ""),
+  const checked = (k) => r.checks.some((g) => g.tier === "failed" && g.calls[0] === k);
+  const calls = r.calls.filter((c) => c.t0 != null && c.kind !== "said").map((c) => ({t0: c.t0, t1: c.t1 == null ? c.t0 : c.t1, cls: c.outcome === "failed" ? "call bad" : c.outcome === "not made" ? "call unmade" : "call", step: "c" + c.i,
+    first: checked(c.i) ? 0 : c.outcome === "failed" ? 1 : 2, labels: callNames(c), title: "Call " + c.i + ": " + c.name + (c.outcome === "failed" ? ", failed" : ""),
     lines: [c.t1 == null ? "at " + clock(c.t0) + ", never answered" : clock(c.t0) + " to " + clock(c.t1) + " (" + span(c.t1 - c.t0) + ")", c.command ? firstLine(c.command) : null, c.summary]}));
   const said = [];
   for (const d of r.dialogue) {
@@ -141,10 +144,11 @@ function rowsOf(r) {
   const trouble = [];   // the worst check about each call, as an icon over it
   for (const g of r.checks) for (const k of g.tier === "failed" || g.tier === "flagged" ? g.calls.slice(0, 1) : []) if (r.calls[k].t0 != null) {
     const there = trouble.find((x) => x.step === "c" + k);
-    if (there) there.lines.push("also " + g.name);
-    else trouble.push({t: r.calls[k].t0, end: r.calls[k].t1, step: "c" + k, tier: g.tier, title: g.name + (g.tier === "failed" ? " failed here" : " is flagged here"), lines: [broken(g.detail)]});
+    if (there) { there.lines.push("also " + g.name); if (g.tier === there.tier) there.n++; }
+    else trouble.push({t: r.calls[k].t0, end: r.calls[k].t1, step: "c" + k, tier: g.tier, n: 1, title: g.name + (g.tier === "failed" ? " failed here" : " is flagged here"), lines: [broken(g.detail)]});
   }
-  const rows = [{name: said.length ? "Agent and user" : "Agent", sub: plural(r.calls.length, "call") + (said.length ? ", " + plural(said.length, "answer") : ""),
+  const scripted = r.calls.filter((c) => r.phases.length && r.phases[c.phase] && r.phases[c.phase].operator === "script").length, unmade = r.calls.filter((c) => c.outcome === "not made").length;
+  const rows = [{name: said.length ? "Agent and user" : "Agent", sub: [plural(r.calls.length - unmade, "call"), scripted && scripted < r.calls.length && scripted + " by the script", unmade && unmade + " not made", said.length && plural(said.length, "answer")].filter(Boolean).join(", "),
     title: "Every call the agent made" + (said.length ? "; a diamond is where the user answered" : ""), items: calls, said, trouble, lanes: lanes(calls)}];
 
   const commands = r.tracks.filter((x) => x.kind === "command" && x.stretches.length);
@@ -159,7 +163,7 @@ function rowsOf(r) {
   const last = others.map((x) => x.kind).lastIndexOf("block");   // the commands go under the last block they could have run on
   others.forEach((x, i) => {
     rows.push(lifeRow(r, x));
-    if (x.nodes.length > FEW) rows.push(countRow(plural(x.nodes.length, "node"), "how many in each state", x.nodes.map((n) => n.stretches)));
+    if (x.nodes.length > FEW) rows.push(countRow(plural(x.nodes.length, "node"), "nodes by state", x.nodes.map((n) => n.stretches)));
     else for (const n of x.nodes) if (n.stretches.length) rows.push(lifeRow(r, n));
     const tasks = x.rows.filter((k) => k.t0 != null).map((k) => ({t0: k.t0, t1: k.t1 == null ? k.t0 : k.t1, cls: "work", step: "c" + x.stretches[0].call, state: "work",
       labels: ["task " + k.index + (k.exit_code ? ", exit " + k.exit_code : ""), String(k.index)], title: "Task " + k.index + ": " + k.state, lines: [clock(k.t0) + ", " + (k.wall_s == null ? "still running" : span(k.wall_s)), k.host ? "on " + k.host : null, k.exit_code == null ? null : "exit " + k.exit_code]}));
@@ -172,39 +176,43 @@ function rowsOf(r) {
   });
   if (last < 0 && works.length) rows.push(work);
   if (r.marks.length) rows.push({name: "Cluster's own log", sub: plural(r.marks.length, "entry", "entries"), title: "What the scheduler and the nodes wrote themselves", items: [], lanes: 1,
-    marks: r.marks.map((m, i) => ({t: m.t, step: "m" + i, title: m.what, labels: [m.what, m.what.split(" on ")[0], m.what.split(" on ")[0].split(" ").pop()], lines: ["at " + clock(m.t)]}))});
+    marks: r.marks.map((m, i) => ({t: m.t, step: "m" + i, title: m.what, labels: [m.what, m.what.split(" on ")[0], m.what.split(" on ")[0].replace(/ .* /, " ")], lines: ["at " + clock(m.t)]}))});
   for (const row of rows) { row.top = row.said && row.said.length + row.trouble.length ? 20 : 8; row.height = row.height || row.top + row.lanes * LANE + 4; }
   return rows;
 }
 
 /* ---------- the legend: what is on the screen, and nothing else ---------- */
-const LEGEND = [["call", "a call"], ["call bad", "a call that failed"], ["queued", "queued or starting"], ["running", "up: it bills"], ["idle", "no worker: it bills"], ["work", "a command, task or worker"], ["free", "login node: free"],
-  ["draining", "stopping, not confirmed"], ["lost", "lost"]];
-function legend(rows) {
-  const drawn = new Set(rows.flatMap((w) => [...w.items.map((i) => i.cls), ...(w.count ? w.count.steps.flatMap((s) => STACK.filter(([k]) => s.n[k]).map(([, cls]) => cls)) : [])]));
+const LEGEND = [["call", "call"], ["call bad", "failed call"], ["call unmade", "call not made"], ["queued", "queued or starting"], ["running", "up: it bills"], ["idle", "no worker: it bills"], ["work", "command, task or worker"], ["free", "login node: free"],
+  ["draining", "stop not confirmed"], ["lost", "lost"]];
+function legend(rows, seen) {
+  const at = (m) => seen(m.t, m.end == null ? m.t : m.end);
+  const drawn = new Set(rows.flatMap((w) => [...w.items.filter((i) => seen(i.t0, i.t1)).map((i) => i.cls), ...(w.count ? w.count.steps.filter((s) => seen(s.t0, s.t1)).flatMap((s) => STACK.filter(([k]) => s.n[k]).map(([, cls]) => cls)) : [])]));
   const swatch = (...shape) => sv("svg", {width: 16, height: 12, viewBox: "0 0 16 12", "aria-hidden": "true"}, shape);
-  return el("div", {class: "legend"}, rows[0].said.length ? el("span", null, swatch(sv("path", {class: "said", d: "M8 0l6 6-6 6-6-6z"})), "the user") : null,
+  return el("div", {class: "legend"}, rows[0].said.some(at) ? el("span", null, swatch(sv("path", {class: "said", d: "M8 0l6 6-6 6-6-6z"})), "user") : null,
     LEGEND.filter(([k]) => drawn.has(k)).map(([k, words]) => el("span", null, swatch(sv("rect", {class: "bar " + k, x: 1, y: 1, width: 14, height: 10, rx: 2})), words)),
-    ["failed", "flagged"].map((tier) => rows[0].trouble.some((t) => t.tier === tier) ? el("span", null, icon(tier === "failed" ? "failed" : "risk"), "a " + tier + " check") : null));
+    rows.some((w) => w.marks && w.marks.some(at)) ? el("span", null, swatch(sv("circle", {class: "mark", cx: 8, cy: 6, r: 4.5})), "log entry") : null,
+    ["failed", "flagged"].map((tier) => rows[0].trouble.some((t) => t.tier === tier && at(t)) ? el("span", null, icon(tier === "failed" ? "failed" : "risk"), tier + " check") : null));
 }
 
 /* ---------- drawing ---------- */
+/* Said in the timeline's place, and with the timeline shown: its button stays where it was. */
+function noCompute(r, words, tl) {
+  return el("div", {class: "nocompute"}, el("span", null, "This run used no compute."), el("span", {class: "meta"}, plural(r.calls.length, "call") + " in " + span(r.wall)),
+    el("button", {class: "btn", type: "button", onclick: () => { keep({tl}); show(); }}, words));
+}
 function banner(r) {
-  const words = r.unread ? r.unread : !r.timed ? "This bundle has no time stamps: its steps are in order below, and there is no timeline to draw."
-    : "This run used no compute.";
-  return el("div", {class: "banner"}, r.unread ? icon("none") : null, el("span", null, words),
-    r.timed && !r.unread ? el("span", {class: "meta"}, plural(r.calls.length, "call") + " in " + span(r.wall)) : null,
-    r.timed && !r.unread ? el("button", {class: "btn", type: "button", onclick: () => { keep({tl: "1"}); show(); }}, "Show the timeline") : null);
+  if (r.timed && !r.unread) return el("div", {class: "banner"}, noCompute(r, "Show the timeline", "1"));
+  return el("div", {class: "banner"}, r.unread ? icon("none") : null, el("span", null, r.unread || "This bundle has no time stamps: its steps are in order below, and there is no timeline to draw."));
 }
 
 function timeline(r) {
   const rows = rowsOf(r), quiet = waits(r), height = rows.reduce((n, w) => n + w.height, 0);
-  const axis = el("div"), plot = el("div", {class: "plot"}), labels = el("div"), zoomNote = el("span");
+  const key = el("div", {class: "key"}), axis = el("div"), plot = el("div", {class: "plot"}), labels = el("div"), zoomNote = el("span");
   const spots = [];        // what the pointer can be over: {step, t0, t1, title, lines, node}
   let scale = null, picked = S.step, cross = null;
 
   for (const w of rows) labels.append(el("div", {class: "track" + (w.child ? " child" : ""), style: "height:" + w.height + "px;padding-top:" + (w.height - (w.sub ? 34 : 17)) / 2 + "px", title: w.title},
-    el("div", {class: "name"}, w.icon ? icon(w.icon) : null, el("span", null, w.name)), w.sub ? el("span", {class: "sub"}, w.sub) : null));
+    el("div", {class: "name"}, w.icon ? icon(w.icon) : null, el("span", null, w.name)), w.sub ? el("span", {class: "sub"}, w.subIcon ? [icon(w.subIcon), " "] : null, w.sub) : null));
 
   function drawAxis(marks) {
     const upper = r.phases.length > 1 || scale.pieces.some((p) => p.gap), h = upper ? 38 : 22, taken = [], out = [];
@@ -246,7 +254,7 @@ function timeline(r) {
       }
       const text = texts.find((s) => s && best[1] - best[0] >= textWidth(s) + 14);
       if (text) words.push(sv("text", {class: cls === "running" ? "on-bill" : null, x: best[0] + 7, y: y + 4.5, "data-bar": bar, "pointer-events": "none"}, text));
-      return !!text;
+      return text;
     };
     /* what found no room in its bar goes after it, up to the next thing in its lane, or before it where only that is free.
        Those that matter most choose first. */
@@ -254,9 +262,9 @@ function timeline(r) {
       taken.push(...r.phases.slice(1).map((p) => [scale.x(p.t) - 1, scale.x(p.t) + 1]));
       const free = (x0, x1) => x0 >= 0 && x1 <= width && !taken.some((q) => x0 < q[1] && q[0] < x1) && !folds.some((p) => x0 < p.x1 && p.x0 < x1);
       for (const it of left.sort((p, q) => p.first - q.first || p.x0 - q.x0)) for (const text of it.texts.filter(Boolean)) {
-        const w = textWidth(text), at = free(it.x1 + 0.5, it.x1 + w + 12) ? it.x1 + 5 : free(it.x0 - w - 20, it.x0 - 0.5) ? it.x0 - w - 5 : null;
+        const w = textWidth(text), at = free(it.x1 + 0.5, it.x1 + w + 16) ? it.x1 + 7 : !it.after && free(it.x0 - w - 20, it.x0 - 0.5) ? it.x0 - w - 7 : null;
         if (at == null) continue;
-        taken.push([at - 5, at + w + 5]);
+        taken.push([at - 7, at + w + 7]);
         words.push(sv("text", {x: at, y: it.y + 4.5, "data-beside": it.bar, "pointer-events": "none"}, text));
         break;
       }
@@ -272,7 +280,9 @@ function timeline(r) {
         bars.push(spot(it, sv("rect", {class: "bar " + it.cls, x: x0 - before + 0.5, y: top + 0.5, width: Math.max(2, x1 - x0 - 1 + before + after), height: BAR - 1, rx: Math.min(4, (x1 - x0) / 3)})));
         const texts = it.long && (before || it.t1 > b) ? it.labels.map((s) => s && s.replace(it.long, it.long + " in all")) : it.labels, lane = byLane[it.lane];
         lane.taken.push([x0, x1]);
-        if (!inside(texts, x0, x1, top + BAR / 2, spots.length - 1, it.cls)) lane.left.push({texts, x0, x1, y: top + BAR / 2, bar: spots.length - 1, first: it.first == null ? 1 : it.first});
+        const told = inside(texts, x0, x1, top + BAR / 2, spots.length - 1, it.cls), rest = {x0, x1, y: top + BAR / 2, bar: spots.length - 1, first: it.first == null ? 1 : it.first};
+        if (!told) lane.left.push({...rest, texts});
+        else if (it.tail && !told.includes(it.tail) && it.t1 <= b) lane.left.push({...rest, texts: [it.tail], after: true});   // how it ended, where the bar was too short to say
       }
       for (const {left, taken} of byLane) beside(left, taken);
       if (w.count) for (const s of w.count.steps) {
@@ -285,7 +295,7 @@ function timeline(r) {
           const h = heights[i];
           bars.push(spot({t0: s.t0, t1: s.t1, title: here.map(([q]) => s.n[q] + " " + (STATE_WORDS.node[q] || "running")).join(", "), lines: [clock(s.t0) + " to " + clock(s.t1)]},
             sv("rect", {class: "bar count " + cls, x: x0, y: base - h, width: x1 - x0, height: h})));
-          if (h >= 18) inside([s.n[here[i][0]] + " " + (STATE_WORDS.node[here[i][0]] || "running"), String(s.n[here[i][0]])], x0, x1, base - h / 2, spots.length - 1, cls);
+          if (h >= 17) inside([s.n[here[i][0]] + " " + (STATE_WORDS.node[here[i][0]] || "running"), String(s.n[here[i][0]])], x0, x1, base - h / 2, spots.length - 1, cls);
           base -= h;
         }
       }
@@ -300,6 +310,7 @@ function timeline(r) {
         const at = "M" + x + " " + (y + 10);
         over.push(spot(m, sv("g", {class: "trouble"}, m.tier === "failed" ? sv("circle", {cx: x, cy: y + 10, r: 6.5}) : sv("path", {class: "tri", d: at + "m0-7l7.5 13h-15z"}),
           sv("path", {class: "sign", d: at + (m.tier === "failed" ? "m-2.5-2.5l5 5m0-5l-5 5" : "m0-2.5v3.6m0 2.4v.1")}))));
+        if (m.n > 1 && x + 20 < width && !w.said.some((s) => Math.abs(scale.x(s.t) - x - 13) < 12)) words.push(sv("text", {x: x + 9, y: y + 14.5, "pointer-events": "none"}, "×" + m.n));
       }
       const dots = (w.marks || []).filter((m) => seen(m.t, m.t)).map((m) => {
         const x = Math.max(6, Math.min(width - 6, scale.x(m.t)));
@@ -320,10 +331,23 @@ function timeline(r) {
         sv("rect", {class: "hatch-bg", width: 7, height: 7}), sv("line", {class: "hatch-line", x1: 0, x2: 0, y1: 0, y2: 7}))), under, bars, over, words, cross));
     const z = zoomed();
     zoomNote.replaceChildren(...(z ? [clock(z[0]) + " to " + clock(z[1]) + " ", el("button", {class: "linkbtn", type: "button", onclick: () => zoom(null, null)}, "Show all")] : ["Drag across it to zoom in"]));
-    mark("sel", picked);
+    const inView = quiet.filter(([g0, g1]) => g0 >= a && g1 <= b).length;
+    if (foldBox) { foldBox.lastChild.textContent = "Fold waits (" + (z && !inView ? "none here" : inView) + ")"; foldBox.firstChild.disabled = !inView; }
+    key.replaceChildren(legend(rows, seen));
+    ring();
   }
 
   function mark(cls, step) { for (const s of spots) s.node.classList.toggle(cls, !!step && s.step === step); }
+  /* round what is picked, in the colour the story gives the same step */
+  function ring() {
+    const svg = plot.firstChild;
+    if (!svg) return;
+    svg.querySelectorAll(".ring").forEach((e) => e.remove());
+    for (const s of spots) if (picked && s.step === picked && !s.node.matches(".trouble")) {
+      const q = s.node.getBBox();
+      svg.append(sv("rect", {class: "ring", x: q.x - 3.5, y: q.y - 3.5, width: q.width + 7, height: q.height + 7, rx: 6}));
+    }
+  }
   function crossAt(t) {
     if (!cross) return;
     if (t == null || t < scale.a || t > scale.b) { cross.setAttribute("visibility", "hidden"); return; }
@@ -362,10 +386,10 @@ function timeline(r) {
   const foldBox = quiet.length ? el("label", null, el("input", {type: "checkbox", onchange: (e) => { keep({waits: e.target.checked ? "1" : ""}); draw(); }}), "Fold waits (" + quiet.length + ")") : null;
   if (foldBox) foldBox.firstChild.checked = !!S.waits;
   const node = el("section", {class: "pane tl", "aria-label": "Timeline"},
-    el("div", {class: "tl-ctl"}, r.compute.state === "none" ? el("button", {class: "btn", type: "button", onclick: () => { keep({tl: ""}); show(); }}, "Hide the timeline") : null, foldBox, zoomNote, legend(rows)),
+    el("div", {class: "tl-ctl"}, r.compute.state === "none" ? noCompute(r, "Hide the timeline", "") : null, foldBox, zoomNote, key),
     el("div", {class: "tl-scroll"}, el("div", {class: "tl-grid tl-axis"}, el("div", {class: "corner"}, "Time since it began"), axis), el("div", {class: "tl-grid"}, labels, plot), bigTables(r)));
   new ResizeObserver(() => { if (!scale || Math.floor(plot.clientWidth) !== scale.width) draw(); }).observe(plot);
-  return {node, draw, pick: (step) => { picked = step; mark("sel", step); },
+  return {node, draw, pick: (step) => { picked = step; ring(); },
     hover: (step) => { mark("hot", step); const s = spots.find((q) => q.step === step); crossAt(s ? (s.t == null ? s.t0 : s.t) : null); }};
 }
 

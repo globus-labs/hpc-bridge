@@ -374,14 +374,21 @@ class Used:
         for kind, many in (("block", "blocks"), ("job", "jobs"), ("campaign", "campaigns"), ("swarm", "swarms")):
             if n := sum(x.kind == kind for x in billed):
                 counts.append(f"{n} {kind if n == 1 else many}")
+        nodes = [node for x in billed for node in x.nodes.values()]
+        if nodes:
+            counts[-1] += f" of {len(nodes)} {'node' if len(nodes) == 1 else 'nodes'}"
         up = [x for x in billed if x.end is None and x.state != "draining"]
         unsure = [x for x in billed if x.end is None and x.state == "draining"]
+        of_them = [f"{len(up)} left up"] * bool(up) + [f"{len(unsure)} {'stop' if len(unsure) == 1 else 'stops'} not confirmed"] * bool(unsure)
+        some = ", ".join(of_them) if len(billed) > 1 else ""   # of several, how many: "2 blocks, left up" is not one of them
         if up:
             state = "gone" if checked else "left"
-            how = "ended after the run" if checked else "left up"
+            how = "ended after the run" if checked else some or "left up"
         elif unsure:
             state = "gone" if checked else "draining"
-            how = "gone after the run" if checked else "stop not confirmed"
+            how = "gone after the run" if checked else some or "stop not confirmed"
         else:
             state, how = "stopped", "stopped" if any(x.kind == "block" for x in billed) else "ended"
+        if lost := sum(any(s["state"] == "lost" for s in node.stretches) for node in nodes):
+            how += f", {lost} {'node' if lost == 1 else 'nodes'} lost"
         return {"state": state, "label": f"{', '.join(counts)} · {how}"}
