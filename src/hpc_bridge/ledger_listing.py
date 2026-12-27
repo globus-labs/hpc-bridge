@@ -54,17 +54,22 @@ def _reading_stale(read_at: Any, now: float) -> str | None:
     return f"the meter last read it {_ago(age)} ago" if age > STALE_READING_S else None
 
 
+def unread(exc: LedgerError) -> BatchStatus:
+    return BatchStatus(phase="refused", reason=str(exc), notice=f"Nothing was recorded or started: {exc}")
+
+
 def listing(app: AppCtx, *, offset: int = 0, limit: int = 50, facility: str | None = None,
-            active_only: bool = False, blocks: bool = True) -> BatchStatus:
+            active_only: bool = False, blocks: bool = True, swarms: frozenset[str] | None = None) -> BatchStatus:
     """status() with no id: every batch, Jobs-mode job, envelope, campaign and swarm (an open or closing one active,
     its nodes counted by state, its job and envelope named) in the ledger, active first, then newest first —
     one page of at most LIST_MAX. A READ of the ledger: nothing is ticked, admitted, collected or leased, so a listing
     never starts work, and a record that looks abandoned is said to be (`stale`), never changed. `blocks` False: without
-    the compute blocks' reservations and the budgets their yeses opened (hpc_bridge.reach, which names the rest)."""
+    the compute blocks' reservations and the budgets their yeses opened (hpc_bridge.reach, which names the rest).
+    `swarms`: a swarm's worker asks, and these are all it is shown, or told the number of (`waits._own`)."""
     try:
         led = ledger_session.ledger_of(app)
     except LedgerError as exc:
-        return BatchStatus(phase="refused", reason=str(exc), notice=f"Nothing was recorded or started: {exc}")
+        return unread(exc)
     now = time.time()
     out: list[tuple[float, LedgerEntry]] = []
     for b in led.batches():
@@ -145,7 +150,8 @@ def listing(app: AppCtx, *, offset: int = 0, limit: int = 50, facility: str | No
             stale=_reading_stale(j.get("metered_at"), now) if active and not block else None,
             env=envs.label(envs.record_of(j)))))
     rows = [e for _at, e in sorted(out, key=lambda x: (not x[1].active, -x[0]))
-            if (facility is None or e.facility == facility) and (e.active or not active_only)]
+            if (facility is None or e.facility == facility) and (e.active or not active_only)
+            and (swarms is None or e.id in swarms)]
     limit = max(1, min(int(limit or 50), LIST_MAX))
     offset = max(0, int(offset or 0))
     page = rows[offset:offset + limit]
@@ -155,6 +161,10 @@ def listing(app: AppCtx, *, offset: int = 0, limit: int = 50, facility: str | No
             + f", {sum(e.active for e in rows)} active (listed first, then newest first); this page shows "
             + (f"{offset + 1}–{offset + len(page)}" if page else "none") + "."
             + (f" More with status(offset={nxt})." if nxt is not None else ""))
+    if swarms is not None:
+        text = ("Until its swarm has closed, a worker is shown its own swarm and nothing else: "
+                f"{len(rows)} record(s) here"
+                + (f" on {facility}" if facility else "") + ". Ask its coordinator about the rest.")
     if stale:
         text += (" Active but stale (nothing was changed by listing them): "
                  + "; ".join(f"{e.id} — {e.stale}" for e in stale[:5]) + ("…" if len(stale) > 5 else "")

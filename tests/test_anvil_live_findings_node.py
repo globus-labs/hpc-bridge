@@ -488,7 +488,7 @@ def test_f4_the_wrappers_own_tools_never_came_from_the_venv(tmp_path):
     """Nothing of hpc-bridge's own in a command relies on the endpoint venv's bin: with it gone from PATH the session
     wrapper persists cwd and env, and a batch row reports its use, exactly as before."""
     venv = _endpoint_venv(tmp_path)
-    for tool in ("base64", "awk", "ps", "tail", "head", "tee", "mkfifo"):   # a venv shadowing them would be seen
+    for tool in ("base64", "awk", "ps", "tail", "head", "tee", "gnutail", "gnutee", "mkfifo"):   # a venv shadowing them would be seen
         t = venv / "bin" / tool
         t.write_text("#!/bin/sh\necho SHADOWED >&2; exit 97\n")
         t.chmod(0o755)

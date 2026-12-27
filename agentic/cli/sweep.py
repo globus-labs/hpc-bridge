@@ -110,7 +110,7 @@ SCHEDULE: dict[str, Profile] = {
         parallel=2,
         scripted=_cells("""
             repl_core_scripted repl_two_nodes_scripted batch_abort_midrun campaign_abort_with_backlog stop_asks_every_kind
-            hand_submit_gated_adopted""")),
+            hand_submit_gated_adopted services_live""")),
     # lmod_bootstrap and polaris_filesystems run twice: a model may never take the path they prove, the script does.
     "lmod": Profile(agent=_cells("lmod_bootstrap env_module_switch"), scripted=_cells("lmod_bootstrap")),
     "f2b": Profile(agent=_cells("f2b_stranger f2b_banned")),

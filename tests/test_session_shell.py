@@ -7,7 +7,9 @@ import time
 
 import pytest
 
+from hpc_bridge import session_shell
 from hpc_bridge.session_shell import Session, reset_command, wrap
+from tests.support.uutils import uutils_beside_gnu
 
 bash_only = pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash to execute the wrapper")
 
@@ -722,6 +724,83 @@ def test_a_command_s_own_trap_stands(tmp_path, does, rc, says):
     r = _Running(does, tmp_path / "root", stdout=subprocess.PIPE)
     r.send("TERM")
     assert (r.ended(), r.proc.stdout.read()) == (rc, says)
+
+
+def _reads_late(bin_, monkeypatch):
+    """A `tee` that a busy machine starts late, first on PATH under both of its names."""
+    bin_.mkdir()
+    real = shutil.which("gnutee") or shutil.which("tee")
+    for name in ("tee", "gnutee"):
+        (bin_ / name).write_text(f'#!/bin/bash\n{shutil.which("sleep")} 0.4\nexec {real} "$@"\n')
+        (bin_ / name).chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_}{os.pathsep}{os.environ['PATH']}")
+
+
+@bash_only
+@pytest.mark.parametrize("does, rc, says", [
+    ("echo hi", 0, "hi\n"),
+    ("echo hi; exit 4", 4, "hi\n"),
+    ("set -e; echo hi; false; echo never", 1, "hi\n"),
+    ("set -u; f() { echo hi; exit 5; }; f", 5, "hi\n"),
+    ("true | { cat; echo hi; exit 6; }; exit $?", 6, "hi\n"),
+    ("trap 'echo tidied' EXIT; echo hi", 0, "hi\ntidied\n"),
+    ("sleep 0 & echo hi; exit 7", 7, "hi\n"),
+    ("cd /; PATH=/nowhere; echo hi; exit 8", 8, "hi\n"),
+    ("cd HERE; PATH=; echo hi; exit 9", 9, "hi\n"),
+    ("cd HERE; unset PATH; echo hi; exit 9", 9, "hi\n"),
+    ("cd HERE; set -u; unset PATH; echo hi; exit 9", 9, "hi\n"),
+    ("cd HERE; PATH=:$PATH:; echo hi; exit 9", 9, "hi\n"),
+], ids=["ends", "exits", "set -e", "in a function", "after a pipe", "a trap of its own", "a job of its own", "PATH elsewhere",
+        "PATH empty", "no PATH", "no PATH, set -u", "PATH with the directory it is in"])
+def test_what_a_command_said_is_all_there_when_its_shell_has_ended(tmp_path, monkeypatch, does, rc, says):
+    """Its stdout is a file that is read as soon as the shell has gone (Globus Compute's ShellFunction, a node's program):
+    until 2026-12-27 a command that called `exit` itself could be gone before the `tee` had passed anything on. It ends with
+    the `tee`, too: its limit here is a minute, which a shell that still held the pipe itself would wait out. Whatever its
+    PATH is by then, the wait runs nothing from the directory the command is in."""
+    _reads_late(tmp_path / "bin", monkeypatch)
+    here = tmp_path / "here"
+    here.mkdir()
+    (here / "sleep").write_text(f"#!/bin/sh\necho ran >> {tmp_path / 'planted'}\n")
+    (here / "sleep").chmod(0o755)
+    does = does.replace("HERE", str(here))
+    limit = f"-lt {session_shell.TEE_WAIT_S * 50} "
+    text = wrap(does, Session("default", str(tmp_path)), result_key="k1")
+    assert text.count(limit) == 1
+    out, err = tmp_path / "stdout", tmp_path / "stderr"      # (never a pipe: that is read until the `tee` too has gone)
+    with open(out, "w") as fh, open(err, "w") as efh:
+        r = subprocess.run(["bash", "-c", text.replace(limit, "-lt 3000 ")], stdout=fh, stderr=efh, timeout=30)
+        said = out.read_text()
+    assert (r.returncode, said, err.read_text()) == (rc, says, "")
+    assert (tmp_path / "sessions/default/results/k1/rc").read_text() == f"{rc}\n"
+    assert not (tmp_path / "planted").exists()
+
+
+@bash_only
+@pytest.mark.parametrize("does", ["sleep 60 & echo hi", "sleep 60 & echo hi; exit 0"])
+def test_a_program_left_running_with_the_commands_output_does_not_hold_the_command(tmp_path, does):
+    """The `tee` ends only when that program does: it is waited for a little, never to its end."""
+    began = time.monotonic()
+    p = subprocess.Popen(["bash", "-c", wrap(does, Session("default", str(tmp_path)), result_key="k1")],
+                         stdout=subprocess.PIPE, text=True, start_new_session=True)
+    try:
+        assert p.wait(timeout=40) == 0 and time.monotonic() - began < 30
+        assert p.stdout.readline() == "hi\n"
+    finally:
+        os.killpg(p.pid, signal.SIGKILL)
+
+
+@bash_only
+def test_a_commands_output_does_not_go_through_ubuntus_own_tee(tmp_path, monkeypatch):
+    """Ubuntu 26.04's (uutils 0.10) can crash as it starts: the command then died of SIGPIPE, its output lost. GNU's is
+    beside it, as `gnutee`, and its `tail` as `gnutail`."""
+    used = uutils_beside_gnu(tmp_path / "bin", monkeypatch)
+    r = subprocess.run(["bash", "-c", wrap("echo one; sleep 0.3; echo two; (exit 3)", Session("default", str(tmp_path)),
+                                           result_key="k1")], capture_output=True, text=True, timeout=30)
+    assert (r.returncode, r.stdout) == (3, "one\ntwo\n"), r
+    kept = tmp_path / "sessions/default/results/k1"
+    assert (kept / "rc").read_text() == "3\n"
+    _Running.until(lambda: (kept / "tail").exists() and (kept / "tail").read_text() == "one\ntwo\n")
+    assert sorted(used.read_text().split()) == ["gnutail", "gnutee"]
 
 
 @bash_only

@@ -369,6 +369,8 @@ def test_only_an_operator_known_to_act_through_hpc_bridge_alone_is_let_through(d
     ('phases=[ScriptPhase(SCRIPT, server="0.1.39"), ScriptPhase(SCRIPT)]', "would run outside the spend guard"),
     ('phases=[ScriptPhase(SCRIPT, env={"HPC_BRIDGE_USER_DIR": "/x"}), PromptPhase("go")]',
      "sets HPC_BRIDGE_USER_DIR in the server's environment (phases)"),
+    ('phases=[ScriptPhase(SCRIPT, env={"HPC_BRIDGE_STEWARDS": "1"})]',      # (extra_env's to say: it is one run's)
+     "sets HPC_BRIDGE_STEWARDS in the server's environment (phases)"),
     ('phases=[ScriptPhase(SCRIPT, env={"HPC_BRIDGE_REACH": "1"})]', "needs the batch, job, campaign or swarm tools"),
     ('operators=["claude"]', "is for the operators claude, not script"),
     ('script=None', "operator script cannot drive a_scenario"),
@@ -389,6 +391,14 @@ def test_a_scenario_that_works_on_the_login_node_fits_only_a_route_that_has_one(
 def test_a_scenario_may_look_at_the_login_node_when_it_names_the_facility_target(desk):
     desk.scenario('targets=["facility"], postchecks=[{"name": "x", "cmd": "true"}]')
     assert desk.run("--target", "facility:crux", "--dry-run", "a_scenario") == 0, desk.out
+
+
+@pytest.mark.parametrize("asked", [None, "0", "1"])
+def test_a_run_samples_its_nodes_only_when_the_scenario_asks(desk, asked):
+    desk.scenario("" if asked is None else f'extra_env={{"HPC_BRIDGE_STEWARDS": "{asked}", "HPC_BRIDGE_TELEMETRY": "1"}}')
+    assert desk.run("--target", "facility:crux:personal", "a_scenario") == 0, desk.out
+    env = real_facility.server_env(real_facility.FacilityRun(**desk.child["run"]))
+    assert env["HPC_BRIDGE_STEWARDS"] == ("1" if asked == "1" else "0")
 
 
 def test_a_month_with_nothing_left_is_refused(desk):

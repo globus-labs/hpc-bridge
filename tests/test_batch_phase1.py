@@ -41,6 +41,7 @@ from tests.fakes import FakeFacility
 from tests.support.clocks import batch_clock
 from tests.support.runners import _FakeRunner, _PendingFuture, _Res
 from tests.support.sessions import _login_through
+from tests.support.uutils import uutils_beside_gnu
 
 _BASH = shutil.which("bash")
 
@@ -1645,6 +1646,19 @@ def test_the_stderr_tail_is_the_streams_real_end_past_the_cap(tmp_path):
                           results_dir=str(tmp_path / "rd"), index=0, attempt=1, task_walltime_s=30)
     r = row_engine.parse_result(_bash(s, tmp_path).stdout)
     assert r is not None and r.rc == 2 and r.stderr_tail.endswith("FINAL-ERROR\n"), r and r.stderr_tail[-40:]
+
+
+@pytest.mark.skipif(_BASH is None, reason="needs bash")
+def test_a_rows_output_does_not_go_through_ubuntus_own_tee_or_tail(tmp_path, monkeypatch):
+    """Ubuntu 26.04's `tee` (uutils 0.10) crashes when its user's open pipes pass the kernel's limit, and the row's
+    command then died of SIGPIPE (141) with its output lost (main's CI, 2026-12-27). Its `tail` opens a FIFO again by its
+    name, and waits where the writer has gone. GNU's are beside them, as `gnutee` and `gnutail`."""
+    used = uutils_beside_gnu(tmp_path / "bin", monkeypatch)
+    s = row_engine.task_script("echo out; echo err >&2; exit 2", results_dir=str(tmp_path / "rd"), index=0, attempt=1,
+                               task_walltime_s=30)
+    r = row_engine.parse_result(_bash(s, tmp_path).stdout)
+    assert r is not None and (r.rc, r.tail, r.stderr_tail) == (2, "out\n", "err\n"), r
+    assert set(used.read_text().split()) == {"gnutee", "gnutail"}
 
 
 def test_a_reused_pid_does_not_hold_a_dead_servers_lease_forever(tmp_path):

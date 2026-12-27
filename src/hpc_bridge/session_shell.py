@@ -290,7 +290,7 @@ __hb_snap() {
 }
 __hb_snap __hb_B_ __hb_BN
 [ -f @@SD@@/.env ] && . @@SD@@/.env 2>/dev/null
-@@SCRUB@@@@ENV@@eval "$(printf %s @@B64@@ | base64 -d)"@@TEE@@
+@@SCRUB@@@@ENV@@@@OPEN@@eval "$(printf %s @@B64@@ | base64 -d)"@@TEE@@
 __hb_rc=$?
 @@RESULT@@pwd >| @@SD@@/.cwd.hb$$ 2>/dev/null
 # The persist loops run in a known shell state whatever the command left (review NS8: its `set -x` would trace every
@@ -361,7 +361,29 @@ _ENV_GONE = r"""  for __hb_n in $__hb_PN; do
 # The interactive result kept in the session dir (batch phase 1: poll_task by Globus task id, spike S2): the command's
 # stdout passes through `tee` as it always did, its last 4 kB also go to `results/<key>/tail`, and its exit status to
 # `results/<key>/rc` — readable after the service's 30-minute window and after a restart that lost the handle.
-_RESULT_TEE = ' > >(tee >(tail -c 4096 > @@SD@@/results/@@KEY@@/tail 2>/dev/null))'
+# GNU's `tee` where there are two (Ubuntu from 25.10: `tee` is uutils' there, which can crash as it starts, the command
+# then dead of SIGPIPE or its output lost: row_wrapper.sh). `exec`: one process, whose pid `$!` is (`__hb_tp`).
+_RESULT_OPEN = "{ __hb_tp=$!; "
+_RESULT_TEE = ("; } > >(__hb_tee=tee; __hb_tail=tail; command -v gnutee >/dev/null 2>&1 && __hb_tee=gnutee; "
+               "command -v gnutail >/dev/null 2>&1 && __hb_tail=gnutail; "
+               'exec "$__hb_tee" >("$__hb_tail" -c 4096 > @@SD@@/results/@@KEY@@/tail 2>/dev/null))')
+# The `tee` runs beside the shell, and whoever waits for the shell reads its stdout as soon as it has gone
+# (ShellFunction, a node's program: a file): so the shell ends once the `tee` has passed everything on. Until 2026-12-27
+# it did not wait, and about 3 in 100 of the commands that call `exit` themselves, or end under `set -e`, had no output
+# (the red test_a_command_s_own_trap_stands[exits] on main). A program left running that holds the command's stdout
+# keeps the `tee` too: at most TEE_WAIT_S. (The EXIT trap closes the shell's own stdout first: from 5.2 on, bash still
+# has the pipe there when a function called `exit`.) By `kill -0`, as bash before 4.4 cannot `wait` for it; its trace is
+# nobody's. The command may have emptied PATH or unset it, `set -u` on: the system's own `sleep`, never one from the
+# directory it is in.
+TEE_WAIT_S = 2
+_RESULT_READ = ("__hb_read() {\n"
+                "  __hb_i=0\n"
+                f"  while [ -n \"${{__hb_tp:-}}\" ] && [ \"$__hb_i\" -lt {TEE_WAIT_S * 50} ] "
+                "&& builtin kill -0 \"$__hb_tp\"; do\n"
+                "    PATH=\"/usr/bin:/bin${PATH:+:$PATH}\" command sleep 0.02; __hb_i=$((__hb_i+1))\n"
+                "  done\n"
+                "  __hb_tp=\n"
+                "}\n")
 # An EXIT trap, so a command that calls `exit` itself (it runs in this shell) still leaves its status. In a shell that a
 # signal ends, `$?` there is the status of whatever it had run last, a 0 as a rule. So the signals a block's end sends
 # have traps of their own: TERM (`timeout`, the scheduler), HUP (the kernel's, to a command left stopped when what
@@ -370,21 +392,23 @@ _RESULT_TEE = ' > >(tee >(tail -c 4096 > @@SD@@/results/@@KEY@@/tail 2>/dev/null
 # ended; one that ignores the signal is waited for, up to the KILL, which leaves no status. A trap the command sets
 # for itself (`trap - TERM` too) replaces ours, and then the status is what it makes of it. No one is known to send INT:
 # it has none. (`|| :`: under the command's `set -e` a write that fails would end the shell with its own 1.)
+# (One with an EXIT trap of its own that calls `exit` as well: nothing waits for its `tee` then.)
 # From there on they are `:`, not ignored: what an EXIT trap starts would ignore them too, `timeout`'s TERM included.
 _ENDED_BY = {"TERM": 143, "HUP": 129, "PIPE": 141}
 _ENDS = " ".join(_ENDED_BY)
 # The exit codes of a command that a signal ended (137: a KILL). 141 is also what `... | head -1` ends with under
 # `pipefail`, with nothing wrong and everything saved: whoever words one must allow for that.
 SIGNALLED = (137, *_ENDED_BY.values())
-_RESULT_RC = ("__hb_rcf=@@SD@@/results/@@KEY@@/rc\n"
-              "trap 'printf \"%s\\n\" \"$?\" >| \"$__hb_rcf\" 2>/dev/null || :' EXIT\n"
-              + "".join(f"trap 'trap : {_ENDS}; printf \"{rc}\\n\" >| \"$__hb_rcf\" 2>/dev/null || :; "
+_RESULT_RC = ("__hb_rcf=@@SD@@/results/@@KEY@@/rc\n" + _RESULT_READ +
+              "trap 'printf \"%s\\n\" \"$?\" >| \"$__hb_rcf\" 2>/dev/null || :; "
+              "{ exec >&-; __hb_read; } 2>/dev/null || :' EXIT\n"
+              + "".join(f"trap '__hb_tp=; trap : {_ENDS}; printf \"{rc}\\n\" >| \"$__hb_rcf\" 2>/dev/null || :; "
                         f"exit {rc}' {sig}\n" for sig, rc in _ENDED_BY.items()))
 # The command has ended by itself: its status before the persist, which no signal but a KILL cuts short then (nor its
 # children: a `compgen` ended by one would leave an empty .env).
 _RESULT_DONE = (f"trap '' {_ENDS}\n"
                 "printf '%s\\n' \"$__hb_rc\" >| @@SD@@/results/@@KEY@@/rc 2>/dev/null\n")
-_RESULT_EXIT = f"trap : {_ENDS}\n"
+_RESULT_EXIT = f"trap : {_ENDS}\n{{ __hb_read; }} 2>/dev/null || :\n"
 _RESULT_KEY = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 # Past its ceiling, how long a killed command may still take to end: the KILL that follows an ignored TERM
 # (runner.KILL_GRACE_S) and a little more.
@@ -689,11 +713,11 @@ def wrap(command: str, session: Session, *, guard: Guard | None = None, result_k
     """
     sd = session.quoted_state_dir()
     b64 = shlex.quote(base64.b64encode(command.encode()).decode())
-    tee = rc = done = leave = ""
+    opens = tee = rc = done = leave = ""
     if result_key is not None:
         if not _RESULT_KEY.match(result_key):
             raise ValueError(f"invalid result key {result_key!r}")
-        tee = _RESULT_TEE.replace("@@KEY@@", result_key)
+        opens, tee = _RESULT_OPEN, _RESULT_TEE.replace("@@KEY@@", result_key)
         rc = _RESULT_RC.replace("@@KEY@@", result_key)
         done, leave = _RESULT_DONE.replace("@@KEY@@", result_key), _RESULT_EXIT
     head = f"mkdir -p {sd}/results/{result_key}\n{rc}" if result_key is not None else ""
@@ -716,7 +740,7 @@ def wrap(command: str, session: Session, *, guard: Guard | None = None, result_k
         keep, gone = _ENV_KEEP, _ENV_GONE
     return _guard(guard) + head.replace("@@SD@@", sd) + (
         _WRAP_TEMPLATE.replace("@@SCRUB@@", ENDPOINT_VENV_SCRUB)
-        .replace("@@TEE@@", tee).replace("@@RESULT@@", done).replace("@@EXIT@@", leave)
+        .replace("@@OPEN@@", opens).replace("@@TEE@@", tee).replace("@@RESULT@@", done).replace("@@EXIT@@", leave)
         .replace("@@ENV@@", env).replace("@@ENVKEEP@@", keep).replace("@@ENVGONE@@", gone)
         .replace("@@SD@@", sd)
         .replace("@@B64@@", b64)
