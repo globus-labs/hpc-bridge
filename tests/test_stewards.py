@@ -604,8 +604,8 @@ async def test_with_stewards_off_job_sh_has_no_steward_line_and_no_row(tmp_path,
 
 
 async def test_job_sh_with_a_steward_is_the_same_script_plus_exactly_its_lines(tmp_path, monkeypatch, no_login):
-    """R3: the flag-on script, its steward lines taken out, is byte for byte the flag-off script (the same job id and
-    spec): stewards change nothing else."""
+    """R3: the flag-on script, its steward lines and its question of the node's address taken out, is byte for byte the
+    flag-off script (the same job id and spec): stewards change nothing else."""
     w = _world(tmp_path, on=True)
     spec = sched_jobs.spec_of(w.app, command="sleep 30; exit 3", session_id="default", account=None, partition="main",
                               nodes=None, cores=None, memory_gb=None, gpus=None, whole_node=None, walltime="00:05:00",
@@ -617,9 +617,9 @@ async def test_job_sh_with_a_steward_is_the_same_script_plus_exactly_its_lines(t
     with_sw = sched_jobs.job_script(w.app, **kw, steward=box)
     first, start, wait = sched_jobs.steward_lines("job-0123456789ab", box, spec.walltime_s,
                                                   whole_node=bool(spec.whole_node), proxy=None)
-    added = [first, *start, *wait]
+    added = [first, *start, *sched_jobs.fabric_lines(None), *wait]
     assert [ln for ln in with_sw.split("\n") if ln not in added] == off.split("\n")
-    assert len(with_sw.split("\n")) == len(off.split("\n")) + len(added) == len(off.split("\n")) + 7
+    assert len(with_sw.split("\n")) == len(off.split("\n")) + len(added) == len(off.split("\n")) + 10
     lines = with_sw.split("\n")
     directives = [i for i, ln in enumerate(lines) if ln.startswith("#SBATCH")]
     assert lines.index(first) == directives[-1] + 1                          # first after the directives

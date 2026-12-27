@@ -516,7 +516,9 @@ def job_script(app: AppCtx, *, job_id: str, envelope_id: str, spec: Spec, deadli
                                interface=meta.interface, gpus=spec.gpus, whole_node=bool(spec.whole_node))
     scrub = session_shell.ENDPOINT_VENV_SCRUB.rstrip("\n").split("\n")
     lines += [
-        *(fabric_lines(meta.interface) if steward is not None else ["__hpcb_fab=$(uname -n)"]),
+        "# the address other nodes reach this one by: its name, where nothing better is known",
+        "__hpcb_fab=$(uname -n)",
+        *(fabric_lines(meta.interface) if steward is not None else []),
         "# hpc-bridge's own endpoint venv is never the job's (session_shell.ENDPOINT_VENV_SCRUB)",
         *scrub,
         "# the session's cwd and env as they were when the job was submitted (copied beside it then, read-only)",
@@ -555,16 +557,16 @@ def job_script(app: AppCtx, *, job_id: str, envelope_id: str, spec: Spec, deadli
 
 
 def fabric_lines(interface: str | None) -> list[str]:
-    """The job.sh lines that ask the node program for the address other nodes reach this one by, once, for a job a
-    program of hpc-bridge's reads the services of; the node's own name where it cannot say. Run before the session's
-    env could change what the program's Python loads (-S: it needs nothing of its venv's). `timeout` is what bounds
-    it, so where there is none it is not asked."""
+    """The job.sh lines that ask the node program, once, for the address other nodes reach this one by: in a job with a
+    steward, since only then does anything read what services it names. The node's name stands where it cannot say.
+    Run before the session's env could change what the program's Python loads (-S: it needs nothing of its venv's).
+    `timeout` is what bounds it, so where there is none it is not asked."""
     nh = f'"$HOME/{node_install.COUNTERPART_DIR}/{{}}"'
-    return ["# the address other nodes reach this one by, as the node program finds it; else this node's name",
-            f"__hpcb_fab=$({node_install.interface_word(interface)} timeout -k 1 {FABRIC_ASK_S} "
+    return ["# ...or as the node program finds it",
+            f"__hpcb_ask=$({node_install.interface_word(interface)} timeout -k 1 {FABRIC_ASK_S} "
             f"{nh.format(node_install.NODE_PYTHON)} -I -S {nh.format('counterpart.py')} --fabric-host "
-            "2>/dev/null </dev/null) || __hpcb_fab=",
-            'case "$__hpcb_fab" in ""|*[!A-Za-z0-9.:_-]*) __hpcb_fab=$(uname -n);; esac']
+            "2>/dev/null </dev/null) || __hpcb_ask=",
+            'case "$__hpcb_ask" in ""|*[!A-Za-z0-9.:_-]*) ;; *) __hpcb_fab=$__hpcb_ask;; esac']
 
 
 FABRIC_ASK_S = 5      # the most job.sh waits for the node program to say its node's address (~0.2 s)
