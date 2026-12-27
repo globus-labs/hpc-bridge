@@ -8,12 +8,13 @@ session (`_SchedulerReads`). The wait ends as soon as one id has news:
 - it changed, against what it was when the call began: its state, one more error, a swarm's node ready. A row or an
   array task that ends cleanly is counted and never ends a wait (the demo of 2026-11-03 spent one status call, and one
   agent turn, per row of a 20-row batch), nor does an error taken back;
-- nothing more happens to it: it is over, or waits for the user;
+- nothing more happens to it: it is over, waits for the user, or is run by no hpc-bridge server any more;
 - it cannot be waited on: no such id, or its facility's endpoint is not the one the wait began on.
 
 A wait holds nothing while it rests: no app.lock, no call in flight for the re-bind guard (`sched_channel.bound_call`),
 so a connect_facility or a teardown_endpoint goes through at once, and ends it. And it takes nothing: a command's output
-stays for poll_task."""
+stays for poll_task, and a batch or a campaign whose hpc-bridge server is gone is left for its status to take over
+(`_Queued`), which a wait_for only says."""
 from __future__ import annotations
 
 import asyncio
@@ -22,7 +23,7 @@ import json
 import math
 import sqlite3
 import time
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable, Iterator
 from dataclasses import dataclass
 from typing import Any
 
@@ -55,6 +56,7 @@ SCHEDULER_S = 8.0    # how often one facility's scheduler is asked: one read for
 JOIN_S = 5.0         # …and how soon after a read, for a wait that began since and that it did not cover
 NODE_S = 10.0        # how long one question about a swarm node's command waits on that node
 NODE_REST_S = 1.0    # …and how long until the next one
+SERVER_S = 5.0       # how often it is looked whether another server that runs a queue is still there (a `ps` on macOS)
 GRACE_S = 3.0        # with news in hand: how long the first reads still out are waited for
 FIRST_S = 10.0       # with none: how long they are, where `wait_s` is shorter
 
@@ -89,6 +91,7 @@ class _Watch:
     read. `error`: why it cannot be waited on, with `why` in words. `unread`: why the last read for it got nothing."""
 
     kind: WaitKind | None = None
+    left = False   # (`_Queued`)
 
     def __init__(self, ident: str, app: AppCtx, on: AppCtx | None, facility: str | None = None) -> None:
         self.ident = ident
@@ -140,13 +143,20 @@ class _Watch:
     def item(self) -> WaitItem:
         said = self.said()
         notes = [self.why or said.note]
-        if self.on is None and self.kind is not None and not said.done:
-            notes.append(f"{self.facility} is not connected, so this is the ledger's last view: "
-                         "connect_facility to it for a fresh one")
-        elif self.unread and not said.done and self.error is None:
-            notes.append(f"not read just now ({self.unread}): this is the last view of it")
+        if not said.done and (unread := self._not_read()) is not None:
+            notes.append(unread)
         return WaitItem(id=_echo(self.ident), kind=self.kind, state=said.state, done=said.done, changed=self.changed,
                         facility=self.facility, error=self.error, note=". ".join(n for n in notes if n) or None)
+
+    def _not_read(self) -> str | None:
+        """Why what is said of the id may be behind, or None."""
+        if self.unread and self.error is None:
+            return f"not read just now ({self.unread}): this is the last view of it"
+        # (a command on a swarm's node is asked for over the exchange, which needs no facility connected)
+        if self.on is None and self.kind not in (None, "command"):
+            return (f"{self.facility} is not connected, so this is the ledger's last view: "
+                    "connect_facility to it for a fresh one")
+        return None
 
 
 class _Unknown(_Watch):
@@ -176,21 +186,51 @@ def _rows_said(c: dict[str, int]) -> str:
                       f"{c.get('in_flight', 0)} in flight"])
 
 
-class _Batch(_Watch):
+class _Queued(_Watch):
+    """What the passes of a queue run (`queue`: its id): a batch, or a campaign. `ours`: this process makes them;
+    another live server's are only read, its ledger being the same. `left`: no server makes them any more, so nothing
+    happens to it until its status takes it over (`adopt`: for a status this wait does, first; a wait_for never)."""
+
+    def __init__(self, ident: str, app: AppCtx, on: AppCtx | None, facility: str | None, queue: str,
+                 adopt: bool) -> None:
+        super().__init__(ident, app, on, facility)
+        self.queue = queue
+        self.ours = on is not None and (adopt or work_queue.runs_here(on, queue))
+        self._looked_at = -math.inf
+
+    def _left(self) -> bool:
+        if not self.ours and time.monotonic() >= self._looked_at + SERVER_S:
+            self.left, self._looked_at = work_queue.left_behind(self.app, self.queue), time.monotonic()
+        return self.left
+
+    def _not_read(self) -> str | None:
+        if self.left:
+            return ("no hpc-bridge server runs it now, so this is the ledger's last view: "
+                    f"status('{self.ident}') takes it over")
+        return super()._not_read()
+
+
+class _Batch(_Queued):
     kind = "batch"
 
-    def __init__(self, ident: str, app: AppCtx, on: AppCtx | None, facility: str | None) -> None:
-        super().__init__(ident, app, on, facility)
-        self.queue = str(self.led.batch(ident).get("campaign_id") or ident)   # the queue that runs it
-        # whether this process runs its passes: another server's batch is only read (its ledger is the same)
-        self.ours = on is not None and (self.queue != ident or on.batches.get(ident) is not None
-                                        or work_queue._adopt(on, ident) is not None)
+    def __init__(self, ident: str, app: AppCtx, on: AppCtx | None, facility: str | None, adopt: bool) -> None:
+        led = governance._ledger(app)
+        b = led.batch(ident)
+        queue = str(b.get("campaign_id") or ident)
+        if adopt and queue == ident:
+            at = on or app   # (nothing is connected: what came back of it is collected here all the same)
+            adopt = work_queue.runs_here(at, ident) or work_queue._adopt(at, ident) is not None
+            on = at if adopt else on
+        super().__init__(ident, app, on, facility, queue, adopt)
+        now = led.batch(ident)   # whether taking it over, just now, paused it (or added the yes to a size it waits for)
+        self.paused = (now["state"], now.get("needs_yes")) != (b["state"], b.get("needs_yes"))
         if not self.ours and on is not None:
             self.unread = live_work.runs_elsewhere(on, ident)
 
     def look(self) -> _Look:
         b, c = self.led.batch(self.ident), self.led.counts(self.ident)
-        return _Look((b["state"],), _row_errors(c), over=self._settled(b, c))
+        camp = self.led.campaign(self.queue) if self.queue != self.ident else None   # (its pause is the batch's too)
+        return _Look((b["state"], (camp or {}).get("state")), _row_errors(c), over=self._left() or self._settled(b, c))
 
     def _settled(self, b: dict[str, Any], c: dict[str, int]) -> bool:
         """Nothing more can happen to the batch without the user: nothing of it is out, and nothing of it is admitted —
@@ -205,25 +245,30 @@ class _Batch(_Watch):
         return self.queue != self.ident and (self.led.campaign(self.queue) or {}).get("state") != "open"
 
     def said(self) -> _Said:
-        st = work_queue._status_of(self.app, self.ident)
-        done = self.now.over and st.phase in ("done", "cancelled")
-        waits = f"; it waits for the user: status('{self.ident}') says what for" if self.now.over and not done else ""
-        return _Said(st.phase, done, _rows_said(self.led.counts(self.ident)) + waits)
+        st, c = work_queue._status_of(self.app, self.ident), self.led.counts(self.ident)
+        settled = self._settled(self.led.batch(self.ident), c)
+        done = settled and st.phase in ("done", "cancelled")
+        waits = f"; it waits for the user: status('{self.ident}') says what for" if settled and not done else ""
+        return _Said(st.phase, done, _rows_said(c) + waits)
 
 
-class _Campaign(_Watch):
+class _Campaign(_Queued):
     kind = "campaign"
+
+    def __init__(self, ident: str, app: AppCtx, on: AppCtx | None, facility: str | None, adopt: bool) -> None:
+        super().__init__(ident, app, on, facility, ident, adopt)
 
     def look(self) -> _Look:
         camp, c = self.led.campaign(self.ident) or {}, self.led.campaign_counts(self.ident)
-        return _Look((camp["state"],), _row_errors(c), over=_campaign_over(camp, c))
+        return _Look((camp["state"],), _row_errors(c), over=self._left() or _campaign_over(camp, c))
 
     def said(self) -> _Said:
-        state = str((self.led.campaign(self.ident) or {})["state"])
-        idle = "; none is left to run: run_batch adds more" if state == "open" and self.now.over else ""
+        camp, c = self.led.campaign(self.ident) or {}, self.led.campaign_counts(self.ident)
+        state = str(camp["state"])
+        idle = ("; none is left to run: run_batch adds more"
+                if state == "open" and not self.left and _campaign_over(camp, c) else "")
         waits = f"; it waits for the user: status('{self.ident}') says what for" if state == "paused" else ""
-        return _Said(work_queue._CAMPAIGN_PHASE[state], state == "closed",
-                     _rows_said(self.led.campaign_counts(self.ident)) + idle + waits)
+        return _Said(work_queue._CAMPAIGN_PHASE[state], state == "closed", _rows_said(c) + idle + waits)
 
 
 def _campaign_over(camp: dict[str, Any], c: dict[str, int]) -> bool:
@@ -502,8 +547,8 @@ _NO_SUCH = ("nothing here has this id: batch-, job-, env-, camp- and swm- ids ar
             "command that still runs")
 
 
-def _watch(app: AppCtx, agent: Agent, ident: str, home: _Home) -> _Watch:
-    """What a wait looks at for `ident`."""
+def _watch(app: AppCtx, agent: Agent, ident: str, home: _Home, adopt: bool) -> _Watch:
+    """What a wait looks at for `ident`. `adopt`: a batch or a campaign that no server runs any more is taken over."""
     for view in app.views():
         if ident in view.tasks:
             return _Task(ident, app, view)
@@ -514,12 +559,9 @@ def _watch(app: AppCtx, agent: Agent, ident: str, home: _Home) -> _Watch:
     where = home(app, ident)
     on = app.on(where) if where is not None else None
     if work_queue.BATCH_ID.match(ident) and led.has_batch(ident):
-        b = led.batch(ident)
-        if on is None and not b.get("campaign_id") and work_queue._adopt(app, ident) is not None:
-            on = app   # nothing is connected: what came back of it is collected here all the same
-        return _Batch(ident, app, on, b.get("facility"))
+        return _Batch(ident, app, on, led.batch(ident).get("facility"), adopt)
     if work_queue.CAMP_ID.match(ident) and (camp := led.campaign(ident)) is not None:
-        return _Campaign(ident, app, on, camp.get("facility"))
+        return _Campaign(ident, app, on, camp.get("facility"), adopt)
     if sched_channel.JOB_ID.match(ident) and (row := led.job(ident)) is not None:
         if row.get("source") == "campaign_block":
             cid = (led.campaign_of_block(row) or {}).get("id") or "camp-…"
@@ -537,7 +579,8 @@ def _watch(app: AppCtx, agent: Agent, ident: str, home: _Home) -> _Watch:
     return unknown
 
 
-def _watch_for(app: AppCtx, agent: Agent, ident: str, home: _Home, own: _Own | None) -> _Watch:
+def _watch_for(app: AppCtx, agent: Agent, ident: str, home: _Home, own: _Own | None, *,
+               adopt: bool = False) -> _Watch:
     """`_watch`, for an id that `agent` may ask about."""
     led = ledger_session.ledger_if_any(app)
     if own is not None and (led is None or not own.has(app, led, ident)):
@@ -545,7 +588,7 @@ def _watch_for(app: AppCtx, agent: Agent, ident: str, home: _Home, own: _Own | N
                                     "swarm, for the commands on its nodes and for its own login-node commands")
     if own is None and led is not None and (row := led.swarm(ident)) is not None and agent.name != _coordinator(row):
         return _Unknown(ident, app, _NO_SUCH)
-    return _watch(app, agent, ident, home)
+    return _watch(app, agent, ident, home, adopt)
 
 
 # ---- the reads beside a wait -----------------------------------------------------------------------------------------
@@ -620,6 +663,7 @@ class _SchedulerReads:
         self._on = on
         self._waits: list[_SchedulerWait] = []
         self._covered: frozenset[str] = frozenset()   # the envelopes of the last read…
+        self._endpoint: str | None = None             # …the endpoint it was made on…
         self._why: str | None = None                  # …why it got nothing…
         self._read_at = self._tried_at = -math.inf    # …when it ended, and when one was last due (time.monotonic)
         self._joined = asyncio.Event()
@@ -627,7 +671,8 @@ class _SchedulerReads:
 
     def join(self, wait: _SchedulerWait) -> None:
         self._waits.append(wait)
-        if time.monotonic() < self._read_at + SCHEDULER_S and wait.envelopes <= self._covered:
+        if (time.monotonic() < self._read_at + SCHEDULER_S and wait.envelopes <= self._covered
+                and self._on.state.endpoint_id == self._endpoint):
             wait.told(self._why)
         self._joined.set()
         if self._task is None or self._task.done():
@@ -654,6 +699,7 @@ class _SchedulerReads:
     async def _read(self) -> None:
         """One read — or none, while a command holds the facility's login channel — told to every wait it covers."""
         envelopes, why, cut = frozenset[str]().union(*(w.envelopes for w in self._waits)), None, False
+        endpoint = self._on.state.endpoint_id
         if self._on.login_channel.busy(self._on) is not None:
             why = "a command holds hpc-bridge's login channel"
         else:
@@ -663,7 +709,7 @@ class _SchedulerReads:
             except Exception as exc:  # noqa: BLE001 - said on its ids; the next read may work
                 why = _failed(exc)
             # (one cut off as the endpoint changed read nothing: the waits it was for end by that)
-            self._covered, self._why = frozenset() if cut else envelopes, why
+            self._covered, self._endpoint, self._why = frozenset() if cut else envelopes, endpoint, why
             self._read_at = time.monotonic()
         self._tried_at = time.monotonic()
         for w in self._waits:
@@ -688,24 +734,25 @@ class _SchedulerWait(_Asked):
         self._reads.leave(self)
 
 
-def _readers(watches: list[_Watch], news: asyncio.Event) -> list[_Asked]:
+def _readers(watches: list[_Watch], news: asyncio.Event) -> Iterator[_Asked]:
     """What must be asked elsewhere for these ids: each facility's scheduler, each queue, and each swarm's node with a
-    command among them."""
+    command among them. One at a time, each asking from then on: its caller stops those it has, also where the next
+    could not be made."""
     jobs: dict[int, list[_Watch]] = {}
     queues: dict[str, list[_Watch]] = {}
-    out: list[_Asked] = []
     for w in watches:
-        if w.on is None:
+        if isinstance(w, _Command):   # (over the exchange: a worker in a process of its own connects no facility)
+            yield _Reader([w], w.ask, lambda: NODE_REST_S, news, cut=True)
+        elif w.on is None:
             continue   # nothing here can ask for it
-        if isinstance(w, _Job | _Envelope):
+        elif isinstance(w, _Job | _Envelope):
             jobs.setdefault(id(w.on.here), []).append(w)
-        elif isinstance(w, _Batch | _Campaign) and (not isinstance(w, _Batch) or w.ours):
-            queues.setdefault(w.queue if isinstance(w, _Batch) else w.ident, []).append(w)
-        elif isinstance(w, _Command):
-            out.append(_Reader([w], w.ask, lambda: NODE_REST_S, news, cut=True))
-    out += [_SchedulerWait(of, news) for of in jobs.values()]
-    out += [_Reader(of, _queue_pass(of[0].app, qid), lambda: work_queue.TICK_S, news) for qid, of in queues.items()]
-    return out
+        elif isinstance(w, _Queued) and w.ours:
+            queues.setdefault(w.queue, []).append(w)
+    for of in jobs.values():
+        yield _SchedulerWait(of, news)
+    for qid, of in queues.items():
+        yield _Reader(of, _queue_pass(of[0].app, qid), lambda: work_queue.TICK_S, news)
 
 
 BUSY = "another pass of its queue is running"
@@ -745,8 +792,10 @@ async def _until_news(watches: list[_Watch], wait: float) -> tuple[list[_Asked],
     for w in watches:
         w.before = w.now = w.look()
     news = asyncio.Event()
-    readers = _readers([w for w in watches if not w.news], news)
+    readers: list[_Asked] = []
     try:
+        for r in _readers([w for w in watches if not w.news], news):
+            readers.append(r)
         while True:
             for w in watches:
                 w.refresh()
@@ -797,7 +846,7 @@ async def _waited_for(app: AppCtx, agent: Agent, asked: list[str], wait_s: Any, 
     left = [w for w in watches if not w.news]
     if not woke:
         notice = f"Nothing changed in {waited:.0f} s. Wait again, or do other work first."
-    elif left and all(w.now.over or w.error for w in woke):
+    elif left and all((w.now.over and not w.left) or w.error for w in woke):
         notice = "Leave the ids in `woke` out of the next wait: nothing more happens to them."
     else:
         notice = None
@@ -819,16 +868,18 @@ _STATUS_IDS = ("batch-", "job-", "env-", "camp-", "swm-")
 
 
 async def for_status(app: AppCtx, agent: Agent, ident: str, wait_s: Any, *, home: _Home) -> Ended:
-    """status(id, wait_s): the wait before its answer. None at all for an id that names nothing, or that nothing here
-    reads: its status says which."""
+    """status(id, wait_s): the wait before its answer. None at all for an id that names nothing `agent` may wait for, or
+    that nothing here reads: its status says which. Nor for a batch that this call took over from a server that is gone,
+    and so paused: that is what its status has to say."""
     wait = bring_up._wait_limit(wait_s)
     if wait <= 0 or not isinstance(ident, str) or not ident.startswith(_STATUS_IDS):
         return Ended()
-    w = _watch(app, agent, ident, home)
-    if w.on is None or w.error is not None or (isinstance(w, _Batch) and not w.ours):
+    w = _watch_for(app, agent, ident, home, _own(app, agent), adopt=True)
+    if (w.on is None or w.error is not None or (isinstance(w, _Queued) and not w.ours)
+            or (isinstance(w, _Batch) and w.paused)):
         return Ended()
     readers, _waited = await _until_news([w], wait)
     # (a pass that failed is made again by its status, which says how)
-    passed = isinstance(w, _Batch | _Campaign) and bool(readers) and w.unread in (None, BUSY)
+    passed = isinstance(w, _Queued) and bool(readers) and w.unread in (None, BUSY)
     return Ended(busy=(not readers[0].first or w.unread == BUSY) if passed else None,
                  moved=w.why if w.error == "endpoint_changed" else None)

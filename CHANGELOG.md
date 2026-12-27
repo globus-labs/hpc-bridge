@@ -38,7 +38,8 @@ installed plugin only when that version changes); git tags mark releases.
 - **One wait for several things: a new tool, `wait_for`.** Give it up to 20 ids (jobs, batches, campaigns, envelopes, swarms
   and commands, on any facility this session is connected to). It answers as soon as one of them has news, or after `wait_s`,
   at most 90 s. The answer says which ids changed, and gives each one's state now. It only reads: it never takes a command's
-  output, which `poll_task` still returns. It is always there, so with `node_telemetry` below there are now 17 tools by
+  output, which `poll_task` still returns, and never takes over a batch or a campaign whose hpc-bridge server has stopped:
+  it says so at once, and `status(id)` does that. It is always there, so with `node_telemetry` below there are now 17 tools by
   default, and 22 with `HPC_BRIDGE_REACH=1`.
 - **`status(id, wait_s=…)` waits for every kind of id**, up to 90 s (it was 60 s): jobs, envelopes, campaigns and swarms as
   well as batches. The session's other calls go on while it waits.

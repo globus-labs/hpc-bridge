@@ -1285,6 +1285,17 @@ class Ledger:
         pid out for good.)"""
         return (held.host, held.pid) == (owner.host, owner.pid) or not self.holder_alive(held)
 
+    def _free(self, held: Owner, beat: float, owner: Owner, at: float) -> bool:
+        """Whether another process's lease, its last heartbeat at `beat`, may be taken over by `owner`."""
+        return at - beat > self.lease_stale_s and self._gone(held, owner)
+
+    def lease_open(self, batch_id: str, owner: Owner, *, now: float | None = None) -> bool:
+        """Whether `take_lease` would give `owner` the batch: only looked at."""
+        lease = self.holder(batch_id)
+        held = lease.holder
+        return owner.same_as(held.host, held.pid, held.started) or self._free(
+            held, lease.heartbeat, owner, time.time() if now is None else now)
+
     def take_lease(self, batch_id: str, owner: Owner, *, now: float | None = None) -> Lease:
         """Take or refresh the batch's lease: refreshed by its holder (`Owner.same_as`: a process handed the holder's
         pid is not it), the row then naming the holder's start; taken over only when the holder's heartbeat is stale
@@ -1300,8 +1311,7 @@ class Ledger:
             if owner.same_as(held.host, held.pid, held.started):
                 c.execute("update batch set heartbeat = ?, owner_start = ? where id = ?", (at, owner.started, batch_id))
                 return Lease(True, owner, at)
-            stale = at - beat > self.lease_stale_s
-            if not (stale and self._gone(held, owner)):
+            if not self._free(held, beat, owner, at):
                 return Lease(False, held, beat)
             c.execute("update batch set owner_host = ?, owner_pid = ?, owner_start = ?, heartbeat = ? where id = ?",
                       (owner.host, owner.pid, owner.started, at, batch_id))
