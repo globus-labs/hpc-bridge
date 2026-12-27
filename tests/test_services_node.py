@@ -9,8 +9,9 @@ something listens on each port — and pushes the whole list on change. What the
 (b) the file (`clean_services`, `read_services`): the strict schema, a hostile or half-written file, a `host` the
     workload claims;
 (c) the ports (`listeners`, `heard`): /proc/net/tcp and tcp6 in the kernel's own format, and unreadable ones;
-(d) the look (`see_services`, `Advertiser`): one stat a look, sent on change only, again until one went, an empty list
-    once the file is gone, nothing where there never was one;
+(d) the look (`see_services`, `Advertiser`): one stat a look, sent on change, again until one went and every 300 s, a
+    list that keeps changing at most every 30 s, an empty list once the file is gone, nothing where there never was
+    one;
 (e) a filesystem that hangs costs the services only: not the loop that asks, not a sample, not a metric;
 (f) the events: a node's, a steward's and a sampler's, each with its own identity, none past its end;
 (g) Linux only: a real port of this process, and the node's real network.

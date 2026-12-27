@@ -121,8 +121,9 @@ the job has ended.
 | `period_s` | how often it samples, in seconds |
 
 - **When your job names services** ([below](#services-your-job-runs)), a `services` message each time the list
-  changes: for each service the name, port, protocol, readiness and numbers your job wrote, and whether anything
-  listens on the port; and the address other nodes reach that node at. It goes with node telemetry off, too.
+  changes, and the same list again every 5 minutes: for each service the name, port, protocol, readiness and numbers
+  your job wrote, and whether anything listens on the port; and the address other nodes reach that node at. It goes
+  with node telemetry off, too.
 
 **A swarm's nodes** (with `HPC_BRIDGE_REACH=1`, a swarm runs a small program on every node of its job, the node's
 shell for the agent that holds it): with node telemetry it sends the same `sample` of its node once a minute, into the
@@ -185,7 +186,9 @@ echo '[{"name": "llm", "port": 8000, "protocol": "http", "ready": true, "meta": 
 
 The program hpc-bridge runs on that node (your job's steward, or a block's own) looks at the file every few seconds.
 When it changed, it sends the list with two things it adds: the address other nodes reach this node at, and whether
-something listens on the port. It never connects to your service to find out.
+something listens on the port. It never connects to your service to find out. It sends the same list again every 5
+minutes, in case a message was lost. Of a list that keeps changing, the first five changes are sent as they come, then
+at most one message every 30 seconds, with the list as it is then.
 
 - **What it may hold:** at most 8 services, 4 KB in all. Each has a `name` (up to 48 letters, digits, `_`, `.` or `-`)
   and a `port`. `protocol` is `tcp`, `http` or `grpc` (`tcp` unless you say). `ready` is false while a server still
@@ -199,7 +202,8 @@ something listens on the port. It never connects to your service to find out.
 - **Other users of the machine can usually reach the port too.** Have the server ask for a key or a password when its
   data or its compute is not for them.
 - **Where it is set:** where `$HPCB_METRICS_FILE` is, and one file a node in the same way. A block on a facility's own
-  endpoint has none. A `submit_job` job always has the file, but only a job with a steward has anyone to read it.
+  endpoint has none. A `submit_job` job always has the file, but only a job with a steward has anyone to read it: in
+  one without, `$HPCB_FABRIC_HOST` is just the node's name.
 - **Several nodes:** `srun` and `mpiexec` hand every rank the first node's file and the first node's address. In a
   `submit_job` job, a server on another node writes `$HPCB_SERVICES_DIR/$(uname -n).json` (in an array,
   `$(uname -n).<task index>.json`) and does not use `$HPCB_FABRIC_HOST`: it listens on every interface, and that node

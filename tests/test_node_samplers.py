@@ -15,12 +15,13 @@ OpenPBS is agentic/fakecluster/bin/node_samplers_cell.py):
    belong to their task (the rate's floor counts tasks, not nodes).
 4. **The shipped sampler against a real exchange** (Academy's own server on 127.0.0.1): it registers, pushes samples
    naming its steward into the job's mailbox — each one hpc-bridge keeps (`clean_sample`) and the page counts —, and
-   ends with its job (its exit code, its steward's silence); with telemetry off it samples nothing, and connects
-   only once its job names a service on its node, to say that one.
+   ends with its job (its exit code, its steward's silence); a credential refused does not end it; with telemetry off
+   it samples nothing, and connects only once its job names a service on its node, to say that one.
 5. **job.sh tells the job's commands where to write their own numbers** (`HPCB_METRICS_FILE`, `HPCB_METRICS_DIR`): the
    file its node's samples read, one a node and an array task, whatever the session or the job's env had there.
 6. **…and where to name what they serve** (`HPCB_SERVICES_FILE`, `HPCB_SERVICES_DIR`), and the address other nodes reach
-   their node by (`HPCB_FABRIC_HOST`): the installed node program's answer, else the node's name, never a failed job.
+   their node by (`HPCB_FABRIC_HOST`): the node's name, or in a job with a steward the installed node program's answer,
+   never a failed job.
 """
 from __future__ import annotations
 
