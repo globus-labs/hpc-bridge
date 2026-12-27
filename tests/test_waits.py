@@ -21,6 +21,7 @@ command out polled each in turn. The rules a wait keeps, each with its test here
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
 import math
 import time
@@ -276,6 +277,24 @@ async def test_a_wait_that_joins_a_read_under_way_gets_one_of_its_own_envelope(r
     first.cancel()
 
 
+async def test_a_wait_just_after_a_read_of_other_envelopes_has_one_of_its_own_and_not_at_once(rests, ticks, monkeypatch):
+    """JOIN_S after the last: long before the next is due, and never one read a wait in a row."""
+    monkeypatch.setattr(waits, "JOIN_S", 0.3)
+    monkeypatch.setattr(waits, "SCHEDULER_S", 3600.0)
+    session, _bound = _facilities("alpha")
+    mine, at = [_jobs(session, "alpha") for _ in range(3)], []
+
+    async def when():
+        at.append(time.monotonic())
+
+    ticks.then["alpha"] = when
+    for _env, [job] in mine:
+        out = await _done(_waiting(session.call().wait_for([job], 0)))
+        assert out.timed_out and "not read" not in out.items[0].note, out
+    assert ticks.calls == [("alpha", (env,)) for env, _ in mine], ticks.calls
+    assert all(later - before >= 0.3 for before, later in itertools.pairwise(at)), at
+
+
 @pytest.mark.parametrize("how", ["stopped", "over"])
 async def test_a_wait_that_ends_leaves_the_read_another_one_waits_for(how, rests, ticks, monkeypatch):
     monkeypatch.setattr(waits, "SCHEDULER_S", 0.05)
@@ -315,7 +334,8 @@ async def test_a_wait_that_ends_leaves_the_read_another_one_waits_for(how, rests
     assert len(ticks.calls) == sent and session.app.reconciler.running(waits._READ) == [], ticks.calls
 
 
-async def test_a_read_cut_off_by_a_re_bind_is_not_taken_for_one(rests, ticks, monkeypatch):
+@pytest.mark.parametrize("began", ["before it came back", "just after"])
+async def test_a_read_cut_off_by_a_re_bind_is_not_taken_for_one(began, rests, ticks, monkeypatch):
     """The endpoint changed under it: it read nothing, so a wait that began since asks again."""
     monkeypatch.setattr(waits, "JOIN_S", 0.05)
     session, _bound = _facilities("alpha")
@@ -331,6 +351,9 @@ async def test_a_read_cut_off_by_a_re_bind_is_not_taken_for_one(rests, ticks, mo
     await rests()
     session.app.state.endpoint_id = "another-eid"
     assert (await _done(before)).items[0].error == "endpoint_changed"
+    if began == "just after":
+        go.set()
+        await asyncio.wait_for(asyncio.gather(*session.app.reconciler.running(waits._READ)), LIMIT_S)
     after = _waiting(session.call().wait_for([job], 0))
     await rests()
     go.set()

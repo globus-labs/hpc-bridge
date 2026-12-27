@@ -617,19 +617,19 @@ class _SchedulerReads:
     joined."""
 
     def __init__(self, on: AppCtx) -> None:
-        self._on = on.for_call(context=on.here)   # no call's own view: they outlive the wait that began them
+        self._on = on
         self._waits: list[_SchedulerWait] = []
         self._covered: frozenset[str] = frozenset()   # the envelopes of the last read…
         self._why: str | None = None                  # …why it got nothing…
         self._read_at = self._tried_at = -math.inf    # …when it ended, and when one was last due (time.monotonic)
-        self._came_or_went = asyncio.Event()
+        self._joined = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
 
     def join(self, wait: _SchedulerWait) -> None:
         self._waits.append(wait)
         if time.monotonic() < self._read_at + SCHEDULER_S and wait.envelopes <= self._covered:
             wait.told(self._why)
-        self._came_or_went.set()
+        self._joined.set()
         if self._task is None or self._task.done():
             self._task = self._on.reconciler.start_or_none(_READ, self._run(), key=self._on.here.key,
                                                            context=sched_channel.detached_context())
@@ -637,8 +637,7 @@ class _SchedulerReads:
             wait.first = True
 
     def leave(self, wait: _SchedulerWait) -> None:
-        self._waits.remove(wait)
-        self._came_or_went.set()
+        self._waits.remove(wait)   # (the loop sees at its next turn that nobody waits)
 
     async def _run(self) -> None:
         while self._waits:
@@ -646,9 +645,9 @@ class _SchedulerReads:
             if not all(w.first for w in self._waits):
                 due = min(due, self._read_at + JOIN_S)
             if (rest := due - time.monotonic()) > 0:
-                self._came_or_went.clear()
+                self._joined.clear()
                 with contextlib.suppress(TimeoutError):
-                    await asyncio.wait_for(self._came_or_went.wait(), rest)
+                    await asyncio.wait_for(self._joined.wait(), rest)
             else:
                 await self._read()
 
