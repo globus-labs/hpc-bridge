@@ -1,12 +1,13 @@
 """One wait for everything that takes time: `wait_for`, and `status(wait_s)`.
 
 A wait only looks. What this process and its ledger hold is read every POLL_S (free: `_Watch.look`); what must be asked
-elsewhere — a facility's scheduler, a queue's pass, a swarm's node — is asked beside it by a `_Reader`, one for each,
-so that a slow or failed one never holds up the news of another. The wait ends as soon as one id has news:
+elsewhere — a facility's scheduler, a queue's pass, a swarm's node — is asked beside it by a reader, one for each, so
+that a slow or failed one never holds up the news of another. A facility's scheduler has one for all the waits of the
+session (`_SchedulerReads`). The wait ends as soon as one id has news:
 
 - it changed, against what it was when the call began: its state, one more error, a swarm's node ready. A row or an
   array task that ends cleanly is counted and never ends a wait (the demo of 2026-11-03 spent one status call, and one
-  agent turn, per row of a 20-row batch);
+  agent turn, per row of a 20-row batch), nor does an error taken back;
 - nothing more happens to it: it is over, or waits for the user;
 - it cannot be waited on: no such id, or its facility's endpoint is not the one the wait began on.
 
@@ -18,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import math
 import sqlite3
 import time
 from collections.abc import Awaitable, Callable, Iterable
@@ -34,6 +36,7 @@ from . import (
     sched_jobs,
     swarm,
     swarm_nodes,
+    warmth,
     work_queue,
 )
 from .agents import Agent
@@ -48,7 +51,8 @@ from .warmth import _past_ceiling
 
 MAX_IDS = 20
 POLL_S = 0.5         # how often a wait looks at what this process and its ledger hold
-SCHEDULER_S = 8.0    # how often it asks one facility's scheduler: one read for all that is waited on there
+SCHEDULER_S = 8.0    # how often one facility's scheduler is asked: one read for all that any wait looks at there
+JOIN_S = 5.0         # …and how soon after a read, for a wait that began since and that it did not cover
 NODE_S = 10.0        # how long one question about a swarm node's command waits on that node
 NODE_REST_S = 1.0    # …and how long until the next one
 GRACE_S = 3.0        # with news in hand: how long the first reads still out are waited for
@@ -63,9 +67,11 @@ _READ = "read of a wait"   # the readers' kind among the server's background wor
 
 @dataclass(frozen=True)
 class _Look:
-    """One look at an id. `key`: what a wait watches to change. `over`: nothing more happens to it without the user."""
+    """One look at an id. `key`: what a wait watches to change. `errors`: counts of what went wrong, news only as one
+    grows. `over`: nothing more happens to it without the user."""
 
     key: tuple[Any, ...]
+    errors: tuple[int, ...] = ()
     over: bool = False
 
 
@@ -124,7 +130,8 @@ class _Watch:
 
     @property
     def changed(self) -> bool:
-        return self.now.key != self.before.key
+        return (self.now.key != self.before.key
+                or any(n > b for n, b in zip(self.now.errors, self.before.errors, strict=True)))
 
     @property
     def news(self) -> bool:
@@ -159,6 +166,10 @@ class _Unknown(_Watch):
 _ROW_ERRORS = ("failed", "lost", "presumed_lost", "submit_unknown")   # rows that need the agent
 
 
+def _row_errors(c: dict[str, int]) -> tuple[int, ...]:
+    return tuple(c.get(k, 0) for k in _ROW_ERRORS)
+
+
 def _rows_said(c: dict[str, int]) -> str:
     errors = [f"{c[k]} {k.replace('_', ' ')}" for k in _ROW_ERRORS[1:] if c.get(k)]
     return ", ".join([f"{c.get('done', 0)} of {sum(c.values())} rows done", f"{c.get('failed', 0)} failed", *errors,
@@ -179,7 +190,7 @@ class _Batch(_Watch):
 
     def look(self) -> _Look:
         b, c = self.led.batch(self.ident), self.led.counts(self.ident)
-        return _Look((b["state"], *(c.get(k, 0) for k in _ROW_ERRORS)), over=self._settled(b, c))
+        return _Look((b["state"],), _row_errors(c), over=self._settled(b, c))
 
     def _settled(self, b: dict[str, Any], c: dict[str, int]) -> bool:
         """Nothing more can happen to the batch without the user: nothing of it is out, and nothing of it is admitted —
@@ -205,7 +216,7 @@ class _Campaign(_Watch):
 
     def look(self) -> _Look:
         camp, c = self.led.campaign(self.ident) or {}, self.led.campaign_counts(self.ident)
-        return _Look((camp["state"], *(c.get(k, 0) for k in _ROW_ERRORS)), over=_campaign_over(camp, c))
+        return _Look((camp["state"],), _row_errors(c), over=_campaign_over(camp, c))
 
     def said(self) -> _Said:
         state = str((self.led.campaign(self.ident) or {})["state"])
@@ -222,13 +233,17 @@ def _campaign_over(camp: dict[str, Any], c: dict[str, int]) -> bool:
     return not work_queue._out_now(c) and (camp["state"] != "open" or not c.get("backlog"))
 
 
-def _array_errors(row: dict[str, Any]) -> int:
-    """The tasks of an array job that ended badly, as the scheduler was last read."""
+def _array_counts(row: dict[str, Any]) -> dict[str, int]:
+    """An array job's tasks by state, as the scheduler was last read."""
     try:
-        counts = json.loads(row.get("array_counts") or "{}")
+        return {str(state): int(n) for state, n in json.loads(row.get("array_counts") or "{}").items()}
     except ValueError:
-        return 0
-    return sum(int(n) for state, n in counts.items() if state in meter._FAILED or state.startswith("CANCELLED"))
+        return {}
+
+
+def _array_errors(row: dict[str, Any]) -> int:
+    """The tasks of an array job that ended badly."""
+    return sum(n for state, n in _array_counts(row).items() if state in meter._FAILED or state.startswith("CANCELLED"))
 
 
 class _Job(_Watch):
@@ -243,7 +258,7 @@ class _Job(_Watch):
 
     def look(self) -> _Look:
         row = self._row()
-        return _Look((_job_phase(row), row["state"] == "submit_unknown", _array_errors(row)),
+        return _Look((_begun_phase(row),), (int(row["state"] == "submit_unknown"), _array_errors(row)),
                      over=row["state"] in JOB_ENDED)
 
     def said(self) -> _Said:
@@ -262,23 +277,37 @@ def _job_phase(row: dict[str, Any]) -> str:
     return str(sched_jobs._PHASE.get(str(row["state"]), "queued"))
 
 
+def _begun_phase(row: dict[str, Any]) -> str:
+    """The phase a wait watches: an array that has begun is `running` between two of its tasks too, where the scheduler
+    says PENDING (one that runs a few at a time goes back and forth). A single job that does was requeued: news."""
+    phase = _job_phase(row)
+    if phase == "queued" and int(row.get("tasks") or 1) > 1 and any(
+            n for state, n in _array_counts(row).items() if state != "PENDING"):
+        return "running"
+    return phase
+
+
 class _Envelope(_Watch):
+    """An envelope's jobs, and its campaigns by what is left of them. What it holds back for a campaign's pool or a
+    compute block is live to the end of those, and no job."""
+
     kind = "env"
 
     def _jobs(self) -> list[dict[str, Any]]:
-        jobs = self.led.jobs(envelope_id=self.ident)
+        rows = self.led.jobs(envelope_id=self.ident)
         if self.on is None:
-            governance.end_ran_out(self.led, jobs, sched_channel._now())
-            jobs = self.led.jobs(envelope_id=self.ident)
-        return jobs
+            governance.end_ran_out(self.led, rows, sched_channel._now())
+            rows = self.led.jobs(envelope_id=self.ident)
+        return [j for j in rows if j.get("source") not in governance.RESERVATIONS]
 
     def look(self) -> _Look:
         jobs, led = self._jobs(), self.led
         live = any(j["state"] in JOB_LIVE for j in jobs) or any(
             not _campaign_over(c, led.campaign_counts(str(c["id"])))
-            for c in led.campaigns(envelope_id=self.ident, states=("open", "aborting")))
-        return _Look(((led.envelope(self.ident) or {})["state"], live, _count(jobs, "failed"),
-                      _count(jobs, "submit_unknown"), sum(map(_array_errors, jobs))), over=not live)
+            for c in led.campaigns(envelope_id=self.ident, states=("open", "paused", "aborting")))
+        return _Look(((led.envelope(self.ident) or {})["state"], live),
+                     (_count(jobs, "failed"), _count(jobs, "submit_unknown"), sum(map(_array_errors, jobs))),
+                     over=not live)
 
     def said(self) -> _Said:
         jobs = self._jobs()
@@ -313,7 +342,8 @@ class _Swarm(_Watch):
 
     def look(self) -> _Look:
         state = str((self.led.swarm(self.ident) or {})["state"])
-        return _Look((state, *self._nodes()[1:]), over=state == "closed")
+        _n, ready, lost = self._nodes()
+        return _Look((state, ready), (lost,), over=state == "closed")
 
     def said(self) -> _Said:
         state = str((self.led.swarm(self.ident) or {})["state"])
@@ -324,7 +354,8 @@ class _Swarm(_Watch):
 
 
 class _Task(_Watch):
-    """A command poll_task answers for. Its future is only looked at: its result stays for poll_task."""
+    """A command poll_task answers for, in its words: `complete` for one that ran, whatever its exit code, and `failed`
+    for one no result came back of. Its future is only looked at: its result stays for poll_task."""
 
     kind = "task"
 
@@ -340,12 +371,19 @@ class _Task(_Watch):
     def said(self) -> _Said:
         h, read = self._handle(), f"poll_task('{self.ident}')"
         if h is None:
-            return _Said("complete", True, "nothing of it is held here any more: another call read its result, or "
-                                           "stopped it")
-        if h.future.done():
-            return _Said("complete", True, f"it ended: {read} reads its output and how it ended")
-        return _Said("running", False, f"past its time limit: {read} looks further for its result"
-                     if _past_ceiling(h) else "")
+            return _Said("failed", True, "nothing of it is held here any more: its result was read by another call, or "
+                                         "its block ended. How it ended is not known here")
+        if not h.future.done():
+            return _Said("running", False, f"past its time limit: {read} looks further for its result"
+                         if _past_ceiling(h) else "")
+        if h.future.cancelled():
+            return _Said("failed", True, "it was cancelled when its block was torn down")
+        out = warmth._finished_outcome(h)
+        if warmth._refused_on_its_node(h, out):   # (what is to be done about it, only poll_task's own work finds)
+            return _Said("failed", True, f"it did not run: {read} says why, and what to do")
+        if out.phase != "complete":
+            return _Said(out.phase, True, f"no result came back: {read} says why")
+        return _Said("complete", True, f"exit code {out.exit_code}: {read} reads its output")
 
 
 class _Command(_Watch):
@@ -512,21 +550,45 @@ def _watch_for(app: AppCtx, agent: Agent, ident: str, home: _Home, own: _Own | N
 
 # ---- the reads beside a wait -----------------------------------------------------------------------------------------
 
-class _Reader:
-    """One thing asked elsewhere, again and again, for the ids `of`. `read` answers why it got nothing, or None. A
-    read under way when the wait ends is left to finish (what it writes to the ledger is good for the next call), unless
-    `cut`: a question that itself waits. It may so outlive its call, and runs as background work does: no call in
-    flight, and never over the user's own SSH connection, as no answer would say so."""
+# A read under way when its wait ends is left to finish (what it writes to the ledger is good for the next call), so it
+# may outlive the call that began it, and runs as background work does: no call in flight, and never over the user's own
+# SSH connection, as no answer would say so (`sched_channel.detached_context`).
+
+class _Asked:
+    """One thing asked elsewhere, again and again, for the ids `of` of one wait. `first`: its first read came back — or
+    none will, as the server is closing."""
+
+    def __init__(self, of: Iterable[_Watch], news: asyncio.Event) -> None:
+        self.of, self._news = list(of), news
+        self.first = False
+
+    def told(self, why: str | None) -> None:
+        """A read came back; `why`: what kept it from reading."""
+        for w in self.of:
+            w.unread = why
+        self.first = True
+        self._news.set()
+
+    def stop(self) -> None:
+        raise NotImplementedError
+
+
+def _failed(exc: Exception) -> str:
+    return f"{type(exc).__name__}: {str(exc)[:200]}".rstrip(": ")
+
+
+class _Reader(_Asked):
+    """What one wait asks by itself: a queue's pass, a swarm's node. `read` answers why it got nothing, or None. `cut`:
+    a question that itself waits, and so ends with the wait."""
 
     def __init__(self, of: Iterable[_Watch], read: Callable[[], Awaitable[str | None]], every_s: Callable[[], float],
                  news: asyncio.Event, *, cut: bool = False) -> None:
-        self.of = list(of)
-        self._read, self._every_s, self._news, self._cut = read, every_s, news, cut
+        super().__init__(of, news)
+        self._read, self._every_s, self._cut = read, every_s, cut
         self._reading = self._stopped = False
-        app = self.of[0].app
-        self._task = app.reconciler.start_or_none(_READ, self._run(), key=self.of[0].ident,
-                                                  context=sched_channel.detached_context())
-        self.first = self._task is None   # its first read came back; or none will: the server is closing
+        self._task = self.of[0].app.reconciler.start_or_none(_READ, self._run(), key=self.of[0].ident,
+                                                             context=sched_channel.detached_context())
+        self.first = self._task is None
 
     async def _run(self) -> None:
         while not self._stopped:
@@ -534,12 +596,9 @@ class _Reader:
             try:
                 why = await self._read()
             except Exception as exc:  # noqa: BLE001 - said on its ids; the next read may work, and the others go on
-                why = f"{type(exc).__name__}: {str(exc)[:200]}".rstrip(": ")
+                why = _failed(exc)
             self._reading = False
-            for w in self.of:
-                w.unread = why
-            self.first = True
-            self._news.set()
+            self.told(why)
             if not self._stopped:
                 await asyncio.sleep(self._every_s())
 
@@ -549,12 +608,93 @@ class _Reader:
             self._task.cancel()
 
 
-def _readers(watches: list[_Watch], news: asyncio.Event) -> list[_Reader]:
-    """What must be asked elsewhere for these ids: one reader for each facility's scheduler, one for each queue and one
-    for each command on a swarm's node."""
+class _SchedulerReads:
+    """The reads of one facility's scheduler for every wait of the session, kept with the facility
+    (`FacilityContext.wait_reads`): one at a time and SCHEDULER_S apart, each of the envelopes that any wait looks at
+    then. Sub-agents that wait side by side so send no more than one that waits for all their jobs — a read each would
+    fill the login node's two workers. A wait gets the last read if it was just now and covered its own envelopes,
+    else one within JOIN_S of it. They stop once nobody waits, never in the middle of one: another wait may have
+    joined."""
+
+    def __init__(self, on: AppCtx) -> None:
+        self._on = on.for_call(context=on.here)   # no call's own view: they outlive the wait that began them
+        self._waits: list[_SchedulerWait] = []
+        self._covered: frozenset[str] = frozenset()   # the envelopes of the last read…
+        self._why: str | None = None                  # …why it got nothing…
+        self._read_at = self._tried_at = -math.inf    # …when it ended, and when one was last due (time.monotonic)
+        self._came_or_went = asyncio.Event()
+        self._task: asyncio.Task[None] | None = None
+
+    def join(self, wait: _SchedulerWait) -> None:
+        self._waits.append(wait)
+        if time.monotonic() < self._read_at + SCHEDULER_S and wait.envelopes <= self._covered:
+            wait.told(self._why)
+        self._came_or_went.set()
+        if self._task is None or self._task.done():
+            self._task = self._on.reconciler.start_or_none(_READ, self._run(), key=self._on.here.key,
+                                                           context=sched_channel.detached_context())
+        if self._task is None:
+            wait.first = True
+
+    def leave(self, wait: _SchedulerWait) -> None:
+        self._waits.remove(wait)
+        self._came_or_went.set()
+
+    async def _run(self) -> None:
+        while self._waits:
+            due = self._tried_at + SCHEDULER_S
+            if not all(w.first for w in self._waits):
+                due = min(due, self._read_at + JOIN_S)
+            if (rest := due - time.monotonic()) > 0:
+                self._came_or_went.clear()
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(self._came_or_went.wait(), rest)
+            else:
+                await self._read()
+
+    async def _read(self) -> None:
+        """One read — or none, while a command holds the facility's login channel — told to every wait it covers."""
+        envelopes, why, cut = frozenset[str]().union(*(w.envelopes for w in self._waits)), None, False
+        if self._on.login_channel.busy(self._on) is not None:
+            why = "a command holds hpc-bridge's login channel"
+        else:
+            try:
+                t = await tick(self._on, envelope_ids=sorted(envelopes))
+                why, cut = None if t.ok else t.error or "the scheduler gave no answer", t.rebound
+            except Exception as exc:  # noqa: BLE001 - said on its ids; the next read may work
+                why = _failed(exc)
+            # (one cut off as the endpoint changed read nothing: the waits it was for end by that)
+            self._covered, self._why = frozenset() if cut else envelopes, why
+            self._read_at = time.monotonic()
+        self._tried_at = time.monotonic()
+        for w in self._waits:
+            if not cut and w.envelopes <= envelopes:
+                w.told(why)
+
+
+class _SchedulerWait(_Asked):
+    """One wait's part in its facility's reads (`_SchedulerReads`): the envelopes of its ids there."""
+
+    def __init__(self, of: Iterable[_Watch], news: asyncio.Event) -> None:
+        super().__init__(of, news)
+        on, led = self.of[0].app, self.of[0].led
+        self.envelopes = frozenset(str((led.job(w.ident) or {}).get("envelope_id")) if isinstance(w, _Job) else w.ident
+                                   for w in self.of)
+        if on.wait_reads is None:
+            on.wait_reads = _SchedulerReads(on)
+        self._reads: _SchedulerReads = on.wait_reads
+        self._reads.join(self)
+
+    def stop(self) -> None:
+        self._reads.leave(self)
+
+
+def _readers(watches: list[_Watch], news: asyncio.Event) -> list[_Asked]:
+    """What must be asked elsewhere for these ids: each facility's scheduler, each queue, and each swarm's node with a
+    command among them."""
     jobs: dict[int, list[_Watch]] = {}
     queues: dict[str, list[_Watch]] = {}
-    out: list[_Reader] = []
+    out: list[_Asked] = []
     for w in watches:
         if w.on is None:
             continue   # nothing here can ask for it
@@ -564,38 +704,24 @@ def _readers(watches: list[_Watch], news: asyncio.Event) -> list[_Reader]:
             queues.setdefault(w.queue if isinstance(w, _Batch) else w.ident, []).append(w)
         elif isinstance(w, _Command):
             out.append(_Reader([w], w.ask, lambda: NODE_REST_S, news, cut=True))
-    out += [_Reader(of, _scheduler_read(of), lambda: SCHEDULER_S, news) for of in jobs.values()]
+    out += [_SchedulerWait(of, news) for of in jobs.values()]
     out += [_Reader(of, _queue_pass(of[0].app, qid), lambda: work_queue.TICK_S, news) for qid, of in queues.items()]
     return out
-
-
-def _scheduler_read(of: list[_Watch]) -> Callable[[], Awaitable[str | None]]:
-    """One read of a facility's scheduler for all these jobs and envelopes, left out while a command holds the
-    facility's login channel."""
-    on = of[0].app
-
-    async def read() -> str | None:
-        if on.login_channel.busy(on) is not None:
-            return "a command holds hpc-bridge's login channel"
-        led = governance._ledger(on)
-        envs = {str((led.job(w.ident) or {}).get("envelope_id")) if isinstance(w, _Job) else w.ident for w in of}
-        t = await tick(on, envelope_ids=sorted(envs))
-        return None if t.ok else t.error or "the scheduler gave no answer"
-    return read
 
 
 BUSY = "another pass of its queue is running"
 
 
 def _queue_pass(on: AppCtx, qid: str) -> Callable[[], Awaitable[str | None]]:
-    """One pass of a queue, then its own loop's: only a queue without one is passed over again, as the loop would."""
+    """One pass of a queue, then its own loop's: only a queue without one is passed over again, as the loop would. While
+    a pass runs, the loop's too, the ledger may be behind it."""
     passed = False
 
     async def read() -> str | None:
         nonlocal passed
         q = work_queue._queue(on, qid)
         if passed and q is not None and q.loop is not None and not q.loop.done():
-            return None
+            return BUSY if q.passing.locked() else None
         busy = await work_queue._call_pass(on, qid)
         passed = True
         work_queue._start_loop(on, work_queue._queue(on, qid))   # the steps a tool call leaves are the loop's
@@ -612,7 +738,7 @@ async def _rest(news: asyncio.Event, s: float) -> None:
     news.clear()
 
 
-async def _until_news(watches: list[_Watch], wait: float) -> tuple[list[_Reader], float]:
+async def _until_news(watches: list[_Watch], wait: float) -> tuple[list[_Asked], float]:
     """Until one of `watches` has news, `wait` seconds at most, after one read of each: the readers, stopped, and how
     long it took. News in hand waits GRACE_S for the first reads still out, so one call says what they bring too;
     a changed endpoint waits for nothing."""
@@ -664,7 +790,9 @@ async def wait_for(app: AppCtx, agent: Agent, ids: Any, wait_s: Any, *, home: _H
 async def _waited_for(app: AppCtx, agent: Agent, asked: list[str], wait_s: Any, home: _Home,
                       own: _Own | None) -> WaitResult:
     watches = [_watch_for(app, agent, i, home, own) for i in asked]
-    _, waited = await _until_news(watches, bring_up._wait_limit(wait_s))
+    readers, waited = await _until_news(watches, bring_up._wait_limit(wait_s))
+    for w in (w for r in readers if not r.first for w in r.of):
+        w.unread = "no answer yet"
     woke = [w for w in watches if w.news]
     items = [w.item() for w in watches]
     left = [w for w in watches if not w.news]

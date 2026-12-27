@@ -1168,8 +1168,9 @@ async def wait_for(
     known, ends it at once.
 
     phase="changed": `woke` names the ids with news, and `items` says how each id is now, with no output — read that
-    with poll_task(id) or status(id). phase="timed_out": nothing changed; call again, or do other work first. Leave an
-    id that is `done` out of the next call. For a compute block that is coming up use ensure_endpoint_up(wait_s=90).
+    with poll_task(id) or status(id). `changed` is since this call began: for what changed between two calls, compare
+    `state` with the last answer. phase="timed_out": nothing changed; call again, or do other work first. Leave an id
+    that is `done` out of the next call. For a compute block that is coming up use ensure_endpoint_up(wait_s=90).
 
     It only reads: it starts, stops and bills nothing, and a running command keeps running if you stop waiting."""
     return await _heartbeat(ctx, _call(ctx).wait_for(ids, wait_s), "wait_for")

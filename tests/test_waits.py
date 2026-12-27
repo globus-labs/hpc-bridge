@@ -6,12 +6,14 @@ command out polled each in turn. The rules a wait keeps, each with its test here
 
 - it holds nothing while it rests: a connect_facility or a teardown_endpoint goes through at once, and ends it for the
   ids of that facility;
-- one read of a facility's scheduler serves all that is waited for there, every SCHEDULER_S, and none is sent while a
-  command holds hpc-bridge's login channel; ids of a facility not connected are read from the ledger alone;
-- it takes nothing: a command's output is still poll_task's, also once the call was stopped (Esc);
+- one read of a facility's scheduler serves all that is waited for there, by every wait of the session, every
+  SCHEDULER_S, and none is sent while a command holds hpc-bridge's login channel; ids of a facility not connected are
+  read from the ledger alone;
+- it takes nothing: a command's output is still poll_task's, also once the call was stopped (Esc), and how it ended is
+  said in poll_task's own word;
 - what is unknown, over, or new at the first look answers at once;
-- a row or an array task that ends cleanly does not end it; one more error, a change of state, a swarm's node ready and
-  the end of the whole do;
+- a row or an array task that ends cleanly does not end it, nor an array that waits between two tasks, nor an error
+  taken back; one more error, a change of state, a swarm's node ready and the end of the whole do;
 - a swarm's worker learns nothing of an id outside its swarm, nor the session's spend;
 - the answer's `session_spend` is that of after the wait;
 - a read that fails or hangs on one facility neither ends nor holds up the wait on the others.
@@ -27,7 +29,19 @@ from types import SimpleNamespace
 
 import pytest
 
-from hpc_bridge import bring_up, governance, ledger_session, sched_channel, server, swarm_nodes, waits, work_queue
+from hpc_bridge import (
+    bring_up,
+    envs,
+    governance,
+    ledger_session,
+    sched_channel,
+    server,
+    session_shell,
+    swarm_nodes,
+    waits,
+    warmth,
+    work_queue,
+)
 from hpc_bridge.agents import Agent
 from hpc_bridge.commands import LoginWorker
 from hpc_bridge.context import AppCtx
@@ -224,6 +238,106 @@ async def test_one_read_of_a_scheduler_a_cycle_serves_every_job_there(rests, tic
     wait.cancel()
 
 
+async def test_waits_side_by_side_and_one_after_another_share_a_facilitys_reads(rests, ticks):
+    """Six sub-agents that wait at once had sent six reads at once, and filled the login node's two workers."""
+    assert 5 <= waits.JOIN_S <= waits.SCHEDULER_S <= 10
+    session, _bound = _facilities("alpha", "beta")
+    env, jobs = _jobs(session, "alpha", 6)
+    _env, [other] = _jobs(session, "beta")
+    outs = await asyncio.gather(*(session.call(facility=f).wait_for([j, other], 0.3)
+                                  for j, f in zip(jobs, ["alpha", "beta"] * 3, strict=True)))
+    assert all(o.timed_out and "not read" not in o.model_dump_json() for o in outs), outs
+    assert [c for c in ticks.calls if c[0] == "alpha"] == [("alpha", (env,))] and len(ticks.calls) == 2, ticks.calls
+    for wait_s in (0, 0.1):                               # …and one just after has that read too
+        assert (await _done(_waiting(session.call().wait_for([jobs[0]], wait_s)))).timed_out
+    assert len(ticks.calls) == 2, ticks.calls
+
+
+async def test_a_wait_that_joins_a_read_under_way_gets_one_of_its_own_envelope(rests, ticks, monkeypatch):
+    monkeypatch.setattr(waits, "JOIN_S", 0.2)
+    session, _bound = _facilities("alpha")
+    mine = [_jobs(session, "alpha") for _ in range(4)]
+    go = asyncio.Event()
+
+    async def held():
+        await go.wait()
+
+    ticks.then["alpha"] = held
+    first = _waiting(session.call().wait_for([mine[0][1][0]], 90))
+    await rests()
+    joined = [_waiting(session.call().wait_for([ident], 0)) for ident in (mine[1][1][0], mine[2][0], mine[3][1][0])]
+    await rests(10)
+    assert ticks.calls == [("alpha", (mine[0][0],))] and not any(w.done() for w in joined), ticks.calls
+    go.set()
+    outs = [await _done(w) for w in joined]               # `wait_s=0`: each answers once a read of its own came back
+    assert [o.timed_out for o in outs] == [True] * 3 and "not read" not in str(outs), outs
+    assert ticks.calls[1:] == [("alpha", tuple(sorted(env for env, _ in mine)))] and ticks.most == 1, ticks.calls
+    assert not first.done()
+    first.cancel()
+
+
+@pytest.mark.parametrize("how", ["stopped", "over"])
+async def test_a_wait_that_ends_leaves_the_read_another_one_waits_for(how, rests, ticks, monkeypatch):
+    monkeypatch.setattr(waits, "SCHEDULER_S", 0.05)
+    monkeypatch.setattr(waits, "GRACE_S", 0.05)
+    session, _bound = _facilities("alpha")
+    env, [job, other] = _jobs(session, "alpha", 2)
+    led, go, ends = session.app.ledger, asyncio.Event(), []
+
+    async def held():
+        await go.wait()
+        if ends:
+            led.update_job(other, state="running", sched_state="RUNNING")
+
+    ticks.then["alpha"] = held
+    first = _waiting(session.call().wait_for([job], 90))   # it sends the read…
+    await rests()
+    second = _waiting(session.call().wait_for([other], 90))
+    await rests()
+    if how == "stopped":
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+    else:
+        led.update_job(job, state="done", sched_state="COMPLETED", exit_code=0)
+        assert (await _done(first)).woke == [job]
+    await rests()
+    assert ticks.calls == [("alpha", (env,))] and ticks.out == 1, ticks.calls
+    go.set()                                              # …which the other wait has, and more after it
+    while len(ticks.calls) < 4:
+        await _still_waits(rests, second)
+    ends.append(True)
+    out = await _done(second)
+    assert (out.woke, out.items[0].state) == ([other], "running") and ticks.most == 1, out
+    await asyncio.wait_for(asyncio.gather(*session.app.reconciler.running(waits._READ)), LIMIT_S)
+    sent = len(ticks.calls)
+    await asyncio.sleep(0.2)                              # nobody waits: nobody asks
+    assert len(ticks.calls) == sent and session.app.reconciler.running(waits._READ) == [], ticks.calls
+
+
+async def test_a_read_cut_off_by_a_re_bind_is_not_taken_for_one(rests, ticks, monkeypatch):
+    """The endpoint changed under it: it read nothing, so a wait that began since asks again."""
+    monkeypatch.setattr(waits, "JOIN_S", 0.05)
+    session, _bound = _facilities("alpha")
+    env, [job] = _jobs(session, "alpha")
+    go = asyncio.Event()
+
+    async def cut():
+        await go.wait()
+        return governance.Tick(False, error="the endpoint changed", rebound=True) if len(ticks.calls) == 1 else None
+
+    ticks.then["alpha"] = cut
+    before = _waiting(session.call().wait_for([job], 90))
+    await rests()
+    session.app.state.endpoint_id = "another-eid"
+    assert (await _done(before)).items[0].error == "endpoint_changed"
+    after = _waiting(session.call().wait_for([job], 0))
+    await rests()
+    go.set()
+    out = await _done(after)
+    assert out.timed_out and "not read" not in out.items[0].note and ticks.calls == [("alpha", (env,))] * 2, out
+
+
 async def test_no_scheduler_read_is_sent_while_a_command_holds_the_login_channel(rests, ticks, monkeypatch):
     monkeypatch.setattr(waits, "SCHEDULER_S", 0.01)
     session, _bound = _facilities("alpha", "beta")
@@ -288,6 +402,58 @@ async def test_a_command_that_ends_wakes_the_wait_and_its_output_is_still_poll_t
     assert (read.phase, read.stdout) == ("complete", "slept\n"), read
 
 
+@pytest.mark.parametrize(("ends", "state", "note"), [
+    (lambda f: f.finish(_Res(0, "slept\n", "")), "complete", "exit code 0"),
+    (lambda f: f.finish(_Res(3, "", "no such file\n")), "complete", "exit code 3"),   # (as poll_task: it ran)
+    (lambda f: f.fail(RuntimeError("the worker was lost")), "failed", "no result came back"),
+    (lambda f: f.cancel(), "failed", "cancelled"),
+], ids=["exit 0", "exit 3", "failed", "cancelled"])
+async def test_a_command_ends_in_poll_tasks_own_word(ends, state, note, rests):
+    session, runner, task = await _long_command()
+    wait = _waiting(session.call().wait_for([task], 90))
+    await rests()
+    ends(runner.futures[-1])
+    [item] = (await _done(wait)).items
+    assert (item.state, item.done, item.changed) == (state, True, True) and note in item.note, item
+    assert (await session.call().poll_task(task)).phase == state
+
+
+@pytest.mark.parametrize("how", ["read by another call", "its block was stopped"])
+async def test_a_command_no_longer_held_here_is_never_said_to_be_complete(how, rests):
+    session, runner, task = await _long_command()
+    wait = _waiting(session.call().wait_for([task], 90))
+    await rests()
+    if how == "read by another call":                     # (its poll_task, between two looks of the wait)
+        runner.futures[-1].finish(_Res(3, "", "no such file\n"))
+        assert warmth._resolve_task(session.app, task).exit_code == 3
+    else:
+        warmth._drop_all_shapes(session.app, bank=True)   # (as a teardown and a re-connect do)
+    [item] = (await _done(wait)).items
+    assert (item.state, item.done, item.changed) == ("failed", True, True), item
+    if how == "read by another call":
+        assert "not known here" in item.note and "read by another call" in item.note and item.error is None, item
+    else:
+        assert item.error == "endpoint_changed", item
+    assert (await session.call().poll_task(task)).phase == "failed"
+
+
+@pytest.mark.parametrize("by", ["guard", "env"])
+async def test_a_command_refused_on_its_node_is_not_said_to_have_run(by, rests):
+    """It reached another job than its block's, or its environment would not start: poll_task says what to do next."""
+    session, runner, task = await _long_command()
+    handle, nonce = session.app.tasks[task], "ab" * 8
+    if by == "guard":
+        handle.guard = session_shell.Guard(job="1001", nonce=nonce)
+        res = _Res(session_shell.WRONG_BLOCK_EXIT, "", f"{session_shell.WRONG_BLOCK_MARKER} {nonce} 1002\n")
+    else:
+        handle.env = (nonce, None)
+        res = _Res(envs.ENV_RC, "", f"{envs.REFUSED} {nonce} gone {'cd' * 8} no such directory\n")
+    runner.futures[-1].finish(res)
+    [item] = (await _done(_waiting(session.call().wait_for([task], 90)))).items
+    assert (item.state, item.done) == ("failed", True) and "did not run" in item.note, item
+    assert task in session.app.tasks                      # only looked at
+
+
 async def test_a_wait_stopped_by_the_user_takes_nothing_and_leaves_its_read_to_finish(rests, ticks):
     """Esc: the command's output stays, and a scheduler read under way is not cut short (what it reads is written to the
     ledger; cut, its command would still hold the login channel)."""
@@ -350,10 +516,10 @@ async def test_what_the_first_read_finds_new_answers_at_once(rests, ticks):
 
 
 async def test_a_look_with_no_wait_makes_the_first_read_all_the_same(rests, ticks):
-    session, _bound = _facilities("alpha")
-    _env, [job] = _jobs(session, "alpha")
     for wait_s in (0, -5, math.nan):
         ticks.calls.clear()
+        session, _bound = _facilities("alpha")            # (one just after another has the other's read)
+        _env, [job] = _jobs(session, "alpha")
         out = await _done(_waiting(session.call().wait_for([job], wait_s)))
         assert out.timed_out and len(ticks.calls) == 1, (wait_s, out)
 
@@ -366,6 +532,7 @@ async def test_news_in_hand_waits_for_the_first_reads_only_so_long(rests, ticks,
     ticks.then["alpha"] = asyncio.Event().wait            # never answers
     out = await _done(_waiting(session.call().wait_for([job, "compute-9"], 90)))
     assert out.woke == ["compute-9"] and out.waited_s < LIMIT_S, out
+    assert "not read just now (no answer yet)" in _by_id(out)[job].note, out
     await session.app.reconciler.close()
 
 
@@ -412,6 +579,60 @@ async def test_array_tasks_that_end_cleanly_do_not_end_a_wait(rests, ticks):
     wait.cancel()
 
 
+async def test_a_throttled_array_between_two_tasks_does_not_end_a_wait(rests, ticks):
+    """An array that runs one task at a time reads PENDING whenever one ended and the next has not begun."""
+    session, _bound = _facilities("alpha")
+    counts = [{"RUNNING": 1, "PENDING": 3}, {"COMPLETED": 1, "PENDING": 3}, {"COMPLETED": 1, "RUNNING": 1, "PENDING": 2},
+              {"COMPLETED": 2, "PENDING": 2}]
+    env, [job] = _jobs(session, "alpha", state="running", sched_state="RUNNING", tasks=4,
+                       array_counts=json.dumps(counts[0]))
+    wait = _waiting(session.call().wait_for([job, env], 90))
+    await rests()
+    for now in counts[1:]:
+        state = ("running", "RUNNING") if "RUNNING" in now else ("queued", "PENDING")
+        session.app.ledger.update_job(job, state=state[0], sched_state=state[1], array_counts=json.dumps(now))
+        await _still_waits(rests, wait)
+    session.app.ledger.update_job(job, array_counts=json.dumps({"PENDING": 4}))    # the whole of it is requeued
+    assert (await _done(wait)).woke == [job]
+
+
+async def test_a_running_job_put_back_in_the_queue_ends_a_wait(rests, ticks):
+    session, _bound = _facilities("alpha")
+    _env, [job] = _jobs(session, "alpha", state="running", sched_state="RUNNING",
+                        array_counts=json.dumps({"RUNNING": 1}))
+    wait = _waiting(session.call().wait_for([job], 90))
+    await _still_waits(rests, wait)
+    session.app.ledger.update_job(job, state="queued", sched_state="PENDING")      # (squeue's word: no counts)
+    out = await _done(wait)
+    assert (out.woke, out.items[0].state) == ([job], "queued"), out
+
+
+async def test_an_error_taken_back_does_not_end_a_wait(rests, ticks):
+    """A task that failed and was requeued, a row given up for lost whose result came after all."""
+    session, _bound = _facilities("alpha")
+    env, [job] = _jobs(session, "alpha", state="running", sched_state="RUNNING", tasks=8,
+                       array_counts=json.dumps({"RUNNING": 5, "FAILED": 3}))
+    wait = _waiting(session.call().wait_for([job, env], 90))
+    await rests()
+    for failed in (1, 3):                                 # …and back to what it was when the wait began
+        session.app.ledger.update_job(job, array_counts=json.dumps({"RUNNING": 8 - failed, "FAILED": failed}))
+        await _still_waits(rests, wait)
+    session.app.ledger.update_job(job, array_counts=json.dumps({"RUNNING": 4, "FAILED": 4}))
+    assert (await _done(wait)).woke == [job, env]
+
+    app, _rt, _runner = await _batch_app(workers=3)
+    batch = (await _start(app, n=6)).batch_id
+    row = app.ledger.tasks(batch)[0]
+    assert app.ledger.settle(batch, row["idx"], row["attempt"], "presumed_lost")
+    wait = _waiting(Core(app).call().wait_for([batch], 90))
+    await rests()
+    assert app.ledger.settle(batch, row["idx"], row["attempt"], "done")
+    await _still_waits(rests, wait)
+    row = app.ledger.tasks(batch)[1]
+    assert app.ledger.settle(batch, row["idx"], row["attempt"], "failed")
+    assert (await _done(wait)).woke == [batch]
+
+
 @pytest.mark.parametrize("bad", ["FAILED", "TIMEOUT", "OUT_OF_MEMORY", "NODE_FAIL", "CANCELLED"])
 async def test_an_array_task_that_ends_badly_ends_a_wait(bad, rests, ticks):
     session, _bound = _facilities("alpha")
@@ -454,6 +675,29 @@ async def test_an_envelope_ends_a_wait_with_its_last_job_not_with_each(rests, ti
     out = await _done(wait)
     assert out.woke == [env] and "0 of its 2 jobs queued or running" in out.items[0].note, out
     assert not out.items[0].done                          # it is open: a later job may still go in
+
+
+@needs_bash
+@pytest.mark.parametrize("state", ["open", "paused"])
+async def test_an_envelope_ends_a_wait_once_its_campaign_has_nothing_out(state, world, rests):
+    """What the campaign's pool may still cost is held in the envelope to its end: that is no job of it."""
+    app = world.app
+    c = (await _opened(app, {**POOL, "max_blocks": 1})).campaign
+    led, env = app.ledger, c.envelope_id
+    assert [j["source"] for j in led.jobs(envelope_id=env)] == ["campaign"]
+    out = await _done(_waiting(Core(app).call().wait_for([env], 90)))
+    assert out.woke == [env] and "0 of its 0 jobs" in out.items[0].note and not out.items[0].done, out
+    await _rows(app, c.campaign_id, 1)
+    if state == "paused":
+        led.update_campaign(c.campaign_id, state="paused", pause_reason="drain")
+    wait = _waiting(Core(app).call().wait_for([env], 90))
+    await _still_waits(rests, wait)                       # its row is out
+    [runner] = _pool_runners(world, c.token)
+    runner.run_queued(world)
+    while led.campaign_counts(c.campaign_id)["done"] < 1:
+        await server._status(app, c.campaign_id)          # (its own loop collects it, in its own time)
+    out = await _done(wait)
+    assert out.woke == [env] and led.campaign(c.campaign_id)["state"] == state, out
 
 
 @needs_bash
@@ -635,9 +879,8 @@ async def test_a_read_that_fails_on_one_facility_neither_ends_nor_holds_up_the_o
     session.app.ledger.update_job(other, state="running", sched_state="RUNNING")
     out = await _done(wait)
     assert out.woke == [other] and _by_id(out)[job].error is None, out
-    if how != "hangs":
-        why = "OSError: the network is down" if how == "raises" else "slurmctld did not answer"
-        assert f"not read just now ({why})" in _by_id(out)[job].note, out
+    why = {"raises": "OSError: the network is down", "refused": "slurmctld did not answer", "hangs": "no answer yet"}[how]
+    assert f"not read just now ({why})" in _by_id(out)[job].note, out
     await session.app.reconciler.close()
 
 
@@ -649,6 +892,7 @@ async def test_a_first_read_that_hangs_ends_with_the_wait(rests, ticks, monkeypa
     ticks.then["alpha"] = asyncio.Event().wait
     out = await _done(_waiting(session.call().wait_for([job], 0)))
     assert out.timed_out and 0.2 <= out.waited_s < LIMIT_S, out
+    assert "not read just now (no answer yet)" in out.items[0].note, out
     await session.app.reconciler.close()
 
 
@@ -716,6 +960,19 @@ async def test_status_waits_for_a_job_and_for_an_envelope(rests, ticks):
         session.app.ledger.update_job(job, state="submit_unknown")
         out = await _done(wait)
         assert out.reason != "endpoint_changed", out
+
+
+async def test_a_batchs_status_says_that_another_pass_runs_to_the_end_of_its_wait(rests, monkeypatch):
+    """The loop is alive, and stuck in that pass: the answer is the record as it stands."""
+    app, _rt, _runner = await _batch_app(workers=3)
+    batch = (await _start(app, n=6)).batch_id
+    monkeypatch.setattr(work_queue, "LOCK_WAIT_S", 0.05)
+    app.batch_autoloop = True
+    q = work_queue._queue(app, batch)
+    async with q.passing:
+        out = await _done(_waiting(server._status(app, batch, wait_s=0.6)))
+        assert q.loop is not None and not q.loop.done()
+    assert "background loop is still running" in (out.notice or ""), out
 
 
 async def test_status_of_what_nothing_here_reads_answers_at_once(rests, ticks):
