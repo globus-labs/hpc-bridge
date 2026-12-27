@@ -18,6 +18,8 @@ OpenPBS is agentic/fakecluster/bin/node_samplers_cell.py):
    ends with its job (its exit code, its steward's silence); with telemetry off it ends at once, sending nothing.
 5. **job.sh tells the job's commands where to write their own numbers** (`HPCB_METRICS_FILE`, `HPCB_METRICS_DIR`): the
    file its node's samples read, one a node and an array task, whatever the session or the job's env had there.
+6. **…and where to name what they serve** (`HPCB_SERVICES_FILE`, `HPCB_SERVICES_DIR`), and the address other nodes reach
+   their node by (`HPCB_FABRIC_HOST`): the installed node program's answer, else the node's name, never a failed job.
 """
 from __future__ import annotations
 
@@ -111,7 +113,8 @@ def test_a_job_s_monitors_go_out_as_its_own_facility_does_whichever_wrote_the_ho
     ways = on.home / "ways"
     ways.touch()
     node_home.program(nh / node_install.NODE_PYTHON,                 # notes how each role was told to go out, and ends
-                      '#!/bin/sh\necho "$3=${HPCB_COUNTERPART_PROXY-unset} by ${HPCB_COUNTERPART_IFACE-unset}" '
+                      '#!/bin/sh\ncase "$*" in *--fabric-host) exit 0;; esac\n'
+                      'echo "$3=${HPCB_COUNTERPART_PROXY-unset} by ${HPCB_COUNTERPART_IFACE-unset}" '
                       f'>> "{ways}"\n'
                       f'exit {sched_jobs.ATTACH_STOP}\n')
     launcher = {"slurm": tmp_path / "bin" / "srun", "pbs": tmp_path / "pals" / "bin" / "mpiexec"}[sched]
@@ -606,17 +609,22 @@ async def test_the_shipped_sampler_sends_nothing_with_telemetry_off_or_before_it
 
 # ---- 5. the job's own numbers ----------------------------------------------------------------------------------------
 
-def _run(on, *, task: str = "", steward: str | None = None, **kw) -> tuple[subprocess.CompletedProcess, Path]:
-    """A one-node job's script, run under bash as its scheduler would (its array task's index where `task`), and its
-    directory; its session had set the metrics variables itself."""
+TOLD = ("HPCB_METRICS_DIR", "HPCB_METRICS_FILE", "HPCB_SERVICES_DIR", "HPCB_SERVICES_FILE", "HPCB_FABRIC_HOST")
+
+
+def _run(on, *, task: str = "", steward: str | None = None, path: Path | None = None,
+         **kw) -> tuple[subprocess.CompletedProcess, Path]:
+    """A one-node job's script, run under bash as its scheduler would (its array task's index where `task`; `path`
+    first on its PATH), and its directory; its session had set what hpc-bridge tells a job itself."""
     spec = _spec(on.app, nodes=1, array="0-9" if task else None, **kw)
     text = sched_jobs.job_script(on.app, job_id=JOB, envelope_id="env-0123456789ab", spec=spec, deadline=time.time(),
                                  steward=steward)
     d = Path(sched_jobs.job_dir(on.app, JOB))
     d.mkdir(parents=True, exist_ok=True)
-    (d / "session.env").write_text("export HPCB_METRICS_FILE=/elsewhere/x.json\nexport HPCB_METRICS_DIR=/elsewhere\n")
+    (d / "session.env").write_text("".join(f"export {k}=/elsewhere\n" for k in TOLD))
     index = "SLURM_ARRAY_TASK_ID" if on.app.facility.profile.scheduler == "slurm" else "PBS_ARRAY_INDEX"
-    env = {"PATH": os.environ["PATH"], "HOME": str(on.home), **({index: task} if task else {})}
+    env = {"PATH": os.pathsep.join([*([str(path)] if path else []), os.environ["PATH"]]), "HOME": str(on.home),
+           **({index: task} if task else {})}
     return subprocess.run([BASH], input=text, text=True, capture_output=True, timeout=60, env=env), d
 
 
@@ -636,9 +644,73 @@ def test_a_job_s_commands_write_their_numbers_where_their_node_s_samples_read_th
     assert counterpart.read_metrics(*node.metrics_at)["custom"] == {"loss": -0.5}, os.listdir(d / "metrics")
 
 
-def test_a_metrics_directory_that_cannot_be_made_costs_the_job_nothing(on):
+def test_a_directory_that_cannot_be_made_for_them_costs_the_job_nothing(on):
     d = Path(sched_jobs.job_dir(on.app, JOB))
     d.mkdir(parents=True)
-    (d / "metrics").write_text("in the way")
+    for name in ("metrics", "services"):
+        (d / name).write_text("in the way")
     p, _ = _run(on, command="echo ran; exit 3")
     assert (p.returncode, p.stdout, p.stderr) == (3, "ran\n", "") and (d / "exit_code").read_text() == "3\n"
+
+
+# ---- 6. what serves on its nodes: the file its commands name it in, and the address other nodes reach them by ---------
+
+@pytest.mark.parametrize("steward", [BOX, None], ids=["a steward", "no steward"])
+@pytest.mark.parametrize("task", ["", "3"], ids=["a job", "a task"])
+@pytest.mark.parametrize("sched", ["slurm", "pbs"])
+def test_a_job_s_commands_name_their_services_where_their_node_s_program_looks_for_them(on, sched, task, steward):
+    """As its numbers: the script says the path, the node program works the same one out for itself."""
+    on.app.facility.profile.scheduler = sched
+    p, d = _run(on, task=task, steward=steward,
+                command='echo "$HPCB_SERVICES_DIR"; echo "$HPCB_FABRIC_HOST"; sh -c \'echo "[]" > "$HPCB_SERVICES_FILE"\'')
+    assert p.returncode == 0 and p.stdout.splitlines() == [str(d / "services"), os.uname().nodename], (p.stdout, p.stderr)
+    assert stat.S_IMODE((d / "services").stat().st_mode) == 0o700
+    where = {"mailbox": BOX, "record": JOB, "dir": str(d), "host": counterpart.node_name()}
+    ident = {"SLURM_JOB_ID": "77", **({"SLURM_ARRAY_JOB_ID": "76", "SLURM_ARRAY_TASK_ID": task} if task else {})}
+    st = counterpart.Steward(**where, walltime_s=60, env=ident, payload=True)
+    node = counterpart.JobNode(**where, lead=None, task=task, env={})
+    assert node.services_at == st.services_at == (str(d / "services"), os.listdir(d / "services")[0])
+    assert Path(*node.services_at).read_text() == "[]\n"
+
+
+def _node_program(on, says: str, *, timeout: bool = True, tmp: Path) -> Path:
+    """The node program installed in the job's home as `says` (shell), noting how it was asked, and a directory with a
+    `timeout` that notes its bound and runs its command (or fails as a missing one does). A wrapper in tmp each."""
+    nh = on.home / node_install.COUNTERPART_DIR
+    node_home.program(nh / node_install.NODE_PYTHON, f'#!/bin/sh\necho "$HPCB_COUNTERPART_IFACE $*" >> "{tmp}/asked"\n{says}\n')
+    node_home.program(tmp / "bin" / "timeout", f'#!/bin/sh\necho "$1 $2 $3" >> "{tmp}/bound"; shift 3\nexec "$@"\n'
+                      if timeout else "#!/bin/sh\nexit 127\n")
+    return tmp / "bin"
+
+
+@pytest.mark.parametrize("steward", [BOX, None], ids=["a steward", "no steward"])
+@pytest.mark.parametrize("named,word", [("hsn0", "hsn0"), (None, ""), ("${HPCB_IF:-hsn0}", "")])
+def test_a_job_s_commands_are_told_the_address_other_nodes_reach_its_node_by(on, tmp_path, named, word, steward):
+    """The node program's answer, asked once, before the session's environment, with the interface the facility's entry
+    names (a plain name, or none), and never waited for longer than its bound."""
+    on.app.facility.profile.interface = named
+    p, _ = _run(on, steward=steward, command='echo "$HPCB_FABRIC_HOST"; env | grep -c HPCB_COUNTERPART_',
+                path=_node_program(on, "echo 10.4.0.9", tmp=tmp_path))
+    assert p.stdout == "10.4.0.9\n0\n" and p.stderr == "", (p.stdout, p.stderr)
+    nh = on.home / node_install.COUNTERPART_DIR
+    assert (tmp_path / "asked").read_text() == f"{word} -I -S {nh}/counterpart.py --fabric-host\n"
+    assert (tmp_path / "bound").read_text() == f"-k 1 {sched_jobs.FABRIC_ASK_S}\n"
+
+
+@pytest.mark.parametrize("says,there", [
+    ("exit 2", True), ("echo 10.4.0.9; exit 124", True), ("exit 0", True), ("echo '10.4.0.9; rm x'", True),
+    ("echo 10.4.0.9; echo 10.4.0.10", True), ("echo 'Traceback' >&2; exit 1", True), ("echo 10.4.0.9", False)],
+    ids=["an older one", "out of time", "nothing", "not an address", "two", "a fault", "no timeout here"])
+def test_an_address_the_node_program_cannot_tell_costs_the_job_only_that(on, tmp_path, says, there):
+    """The node's own name then, which is what a command would have used without it."""
+    p, d = _run(on, command='echo "$HPCB_FABRIC_HOST"; exit 3',
+                path=_node_program(on, says, timeout=there, tmp=tmp_path))
+    assert (p.returncode, p.stdout, p.stderr) == (3, f"{os.uname().nodename}\n", ""), p
+    assert (d / "exit_code").read_text() == "3\n"
+
+
+def test_the_shipped_node_program_answers_its_job_script(on, tmp_path):
+    path = _node_program(on, f'exec "{sys.executable}" "$@"', tmp=tmp_path)
+    (on.home / node_install.COUNTERPART_DIR / "counterpart.py").write_bytes(node_install.shipped())
+    p, _ = _run(on, command='echo "$HPCB_FABRIC_HOST"', path=path)
+    assert p.stdout.strip() == counterpart.fabric_host(None) and p.stderr == "", (p.stdout, p.stderr)

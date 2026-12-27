@@ -182,6 +182,8 @@ DROP_IN_S = 2.0            # a read of such a file is waited for this long, at m
 DROP_IN_BACKOFF_S = 120.0  # …and one that took longer is not tried again for this long
 DROP_IN_THREADS = 4        # threads reading them at once, at most, in a process: apart from the samples' own
 DROP_IN_AGAIN_S = 0.05     # one caught half written is read once more, this much later
+# the services a node's commands say they run, each in one such file of its node
+SERVICES_DIR = "services"  # …under the job's directory: `HPCB_SERVICES_DIR`, the file in it `HPCB_SERVICES_FILE`
 # ---- the address other nodes reach this node by (`fabric_host`), which its commands are told as HPCB_FABRIC_HOST ----
 INTERFACE_VAR = "HPCB_COUNTERPART_IFACE"   # each launch's own word: the network interface its facility's entry names
 _INTERFACE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,14}")   # a Linux interface's name (the kernel's 15 characters)
@@ -378,7 +380,7 @@ class Node:
                  deadline: float, native: str, scheduler: str = "pbs", lead: bool = False, host: str = "",
                  proxy: str | None = None, clock: Callable[[], float] = time.time, grace_s: float = GRACE_S,
                  mailbox: str | None = None, idle_s: float = 0.0, whole_node: bool = True,
-                 lead_only: bool = False, scratch: str | None = None) -> None:
+                 lead_only: bool = False, scratch: str | None = None, interface: str | None = None) -> None:
         self.id = str(uuid.uuid4())
         self.mailbox = mailbox   # the swarm's own, on the exchange: its one "started" message goes there (`started`)
         self.swarm_id, self.job_id, self.node, self.dir = swarm_id, job_id, int(node), dir
@@ -387,6 +389,7 @@ class Node:
         self.shell = self.lead or not lead_only   # it runs commands (`lead_only`: only the lead does)
         self.scratch = scratch   # the user's scratch root, where results may be kept too (`_place`)
         self.proxy = proxy   # for the counterpart's own traffic to the exchange only
+        self.interface = interface   # what its facility's workers use, as its launch says (`fabric_host`)
         self.own_env_keys: set[str] = set()   # variables main() set for its own client: never a command's
         self.clock = clock
         self.grace_s = float(grace_s)
@@ -422,11 +425,13 @@ class Node:
 
     # ---- its start ------------------------------------------------------------------------------------------------
     def announce(self) -> None:
-        """Up: its id written where hpc-bridge reads it (`_record`), and the directory its commands may write their
-        own numbers in made (`metrics_at`); one started past the deadline stops at once."""
+        """Up: its id written where hpc-bridge reads it (`_record`), and the directories its commands may write their
+        own numbers in (`metrics_at`) and name their services in (`services_at`) made; one started past the deadline
+        stops at once."""
         self._record()
-        with contextlib.suppress(OSError):
-            make_dirs(os.path.join(self.dir, METRICS_DIR))
+        for at in (self.metrics_at, self.services_at):
+            with contextlib.suppress(OSError):
+                make_dirs(at[0])
         if self.started_late:
             self.stop_now()
 
@@ -497,6 +502,11 @@ class Node:
         name). Every session of the node, and every row of a campaign's chunk running on it, is told this same file."""
         return os.path.join(self.dir, METRICS_DIR), f"node{self.node}.json"
 
+    @property
+    def services_at(self) -> tuple[str, str]:
+        """Where its commands may name the services they run on this node (`read_services`), as `metrics_at`."""
+        return os.path.join(self.dir, SERVICES_DIR), f"node{self.node}.json"
+
     def _env(self, session: str) -> dict[str, str]:
         env = {k: v for k, v in os.environ.items()
                if not k.startswith(_OWN_VARS) and k not in self.own_env_keys}
@@ -504,6 +514,9 @@ class Node:
         env[WORK_MARKER] = f"{self.id}/{session}"
         env["HPCB_METRICS_DIR"] = self.metrics_at[0]
         env["HPCB_METRICS_FILE"] = os.path.join(*self.metrics_at)
+        env["HPCB_SERVICES_DIR"] = self.services_at[0]
+        env["HPCB_SERVICES_FILE"] = os.path.join(*self.services_at)
+        env["HPCB_FABRIC_HOST"] = this_fabric(self.interface)
         return env
 
     def _place(self, asked: Any, separate: bool) -> Place | str:
@@ -1311,6 +1324,11 @@ class Steward:
         by its OWN job's directory and task, never by this process's environment, which is another job's where the
         node's one process serves several. None for a block's: its commands are told no file."""
         return (os.path.join(self.dir, METRICS_DIR), metrics_name(self.host, self.task)) if self.payload else None
+
+    @property
+    def services_at(self) -> tuple[str, str] | None:
+        """Where its job's command may name the services it runs on this node (`read_services`), as `metrics_at`."""
+        return (os.path.join(self.dir, SERVICES_DIR), metrics_name(self.host, self.task)) if self.payload else None
 
     # ---- what the node's shared process keeps of it, beside job.sh (a later process goes on as the same agent) -----
     def _take_state(self) -> None:
@@ -2678,7 +2696,8 @@ _DROP_INS = DropIns()
 
 
 def metrics_name(host: str, task: str | None) -> str:
-    """The metrics file of a job's node `host` (its `uname -n`), and of its array task: as job.sh names it."""
+    """The metrics file of a job's node `host` (its `uname -n`), and of its array task: as job.sh names it (and the
+    services file, in a directory of its own)."""
     return f"{host}{'.' + task if task else ''}.json"
 
 
@@ -2969,6 +2988,17 @@ def fabric_host(asked: Any, net: Net | None = None) -> str:
             return got
     name = net.hostname()
     return next((a for find in (lambda: net.lookup(name), net.route) for t in find() if (a := _usable(t))), name)
+
+
+_FABRIC: dict[str | None, str] = {}   # what `fabric_host` said, by the interface asked: found once in a process
+
+
+def this_fabric(asked: str | None) -> str:
+    """`fabric_host` of this node, found once, so what its commands are told and what hpc-bridge is told are the same.
+    Off the event loop the first time: the lookup of the node's own name may take RESOLVE_S."""
+    if asked not in _FABRIC:
+        _FABRIC[asked] = fabric_host(asked)
+    return _FABRIC[asked]
 
 
 # ================================================================================================================
@@ -3858,13 +3888,15 @@ def run_swarm(argv: list[str]) -> None:   # pragma: no cover
     catch_hangups()
     kw = parse_args(argv)
     cfg = read_config()
-    node = Node(**kw, host=socket.gethostname(), proxy=cfg.get("proxy"))
+    node = Node(**kw, host=socket.gethostname(), proxy=cfg.get("proxy"),
+                interface=plain_interface(os.environ.get(INTERFACE_VAR)))
     node.telemetry_s = telemetry_period(cfg)   # the telemetry role's period (none: no samples, looked at again)
     end_when_cancelled(node)
     watch = CredentialWatch(credential_path(), {})
     guard_listen(reopen=True)
     clock = threading.Thread(target=keep_time, args=(node,), name="keep_time", daemon=True)
     clock.start()
+    this_fabric(node.interface)   # found before the loop starts: its first command waits for no lookup
     try:
         asyncio.run(_swarm_main(cfg, node, watch, f"hpcb-{kw['swarm_id']}-{kw['node']}",
                                 hosted=cfg.get("exchange") == DEFAULT_EXCHANGE_URL))
@@ -4483,6 +4515,12 @@ class JobNode:
         """Where its job's ranks on THIS node may write their own numbers (`read_metrics`): beside its steward's node's
         file, by this node's name."""
         return os.path.join(self.dir, METRICS_DIR), metrics_name(self.host, self.task)
+
+    @property
+    def services_at(self) -> tuple[str, str]:
+        """Where a command of the job on this node may name the services it runs here (`read_services`): job.sh's own
+        file on the first node, and one a rank names from `HPCB_SERVICES_DIR` on another."""
+        return os.path.join(self.dir, SERVICES_DIR), metrics_name(self.host, self.task)
 
     def sample_event(self, body: Mapping[str, Any]) -> dict[str, Any] | None:
         """A steward's sample's shape plus `lead`; None before it is registered or knows its steward, or once ending."""

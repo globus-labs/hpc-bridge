@@ -687,6 +687,7 @@ _STUB = r"""#!/bin/sh
 # never ends (an exchange down this run: it keeps trying); `hang` and `noreg` give up after 60 s, so a test that dies
 # early leaves no process behind. It runs under the keeper, whose TERM is ignored (it may serve other jobs): a SIGTERM
 # to the job reaches it as job.sh's marker, steward.term, as it reaches the real node process
+case "$*" in *--fabric-host) exit 2;; esac                # job.sh's question of the node's address: an older build's answer
 dir=""; prev=""
 for a in "$@"; do [ "$prev" = "--dir" ] && dir="$a"; prev="$a"; done
 printf '%s\n' "$*" >> "$HOME/steward.argv"

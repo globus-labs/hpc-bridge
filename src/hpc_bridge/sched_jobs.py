@@ -482,7 +482,8 @@ def job_script(app: AppCtx, *, job_id: str, envelope_id: str, spec: Spec, deadli
     """The job's frozen script: the facility's own directives (`facility_directives`), the header from the terms (every
     value checked: none can become code), the session's cwd and env as they were at submit (copied beside the script
     by the call that writes it), where the command may write numbers of its own for its node's samples
-    (HPCB_METRICS_FILE), the command (base64), its exit code written beside the script. A Slurm job's
+    (HPCB_METRICS_FILE) and name the services it runs (HPCB_SERVICES_FILE), the address other nodes reach the node by
+    (HPCB_FABRIC_HOST), the command (base64), its exit code written beside the script. A Slurm job's
     `--deadline` is DEADLINE_MARK here: the writing call says the deadline in the cluster's own local time (sbatch
     reads it so, and no TZ is forced on sbatch). `steward`: the job's mailbox when a steward was placed for it
     (hpc_bridge.stewards) — its lines (`steward_lines`) start it beside the payload; None, and the script is exactly
@@ -509,8 +510,16 @@ def job_script(app: AppCtx, *, job_id: str, envelope_id: str, spec: Spec, deadli
     if samples_every_node(spec, steward, steward_host):   # a sampler on each of its nodes (#395), beside the steward
         lines += sampler_lines(job_id, str(steward), spec.walltime_s, sched=sched, nodes=spec.nodes, proxy=proxy,
                                interface=meta.interface, gpus=spec.gpus, whole_node=bool(spec.whole_node))
+    nh = f'"$HOME/{node_install.COUNTERPART_DIR}/{{}}"'
     scrub = session_shell.ENDPOINT_VENV_SCRUB.rstrip("\n").split("\n")
     lines += [
+        # asked here, before the session's env could change what the node program's Python loads; -S: it needs nothing
+        # of its venv's. `timeout` is what bounds it, so where there is none it is not asked
+        "# the address other nodes reach this one by, as the node program finds it; else this node's name",
+        f"__hpcb_fab=$({node_install.interface_word(meta.interface)} timeout -k 1 {FABRIC_ASK_S} "
+        f"{nh.format(node_install.NODE_PYTHON)} -I -S {nh.format('counterpart.py')} --fabric-host "
+        "2>/dev/null </dev/null) || __hpcb_fab=",
+        'case "$__hpcb_fab" in ""|*[!A-Za-z0-9.:_-]*) __hpcb_fab=$(uname -n);; esac',
         "# hpc-bridge's own endpoint venv is never the job's (session_shell.ENDPOINT_VENV_SCRUB)",
         *scrub,
         "# the session's cwd and env as they were when the job was submitted (copied beside it then, read-only)",
@@ -528,11 +537,17 @@ def job_script(app: AppCtx, *, job_id: str, envelope_id: str, spec: Spec, deadli
                                          env_mod.nonce_for(spec.env_rec, job_id)).rstrip("\n").split("\n")]
     lines += [
         # said after the session's env and the job's, so neither can say another; the node program works the same path
-        # out for itself (counterpart.metrics_name). $HPCB_METRICS_DIR is for a job's ranks on its other nodes
+        # out for itself (counterpart.metrics_name). $HPCB_METRICS_DIR and $HPCB_SERVICES_DIR are for a job's ranks on
+        # its other nodes, which inherit this node's file names and address: there, each names its own node's file, and
+        # the program on that node adds that node's address
         "# the job's own numbers, for its node's samples: one JSON object of names and numbers",
         'export HPCB_METRICS_DIR="$__hpcb_dir/metrics"',
         'export HPCB_METRICS_FILE="$HPCB_METRICS_DIR/$(uname -n)${__hpcb_task:+.$__hpcb_task}.json"',
-        'mkdir -p -m 700 "$HPCB_METRICS_DIR" 2>/dev/null || :',
+        "# the services it runs on this node: one JSON list of names and ports",
+        'export HPCB_SERVICES_DIR="$__hpcb_dir/services"',
+        'export HPCB_SERVICES_FILE="$HPCB_SERVICES_DIR/${HPCB_METRICS_FILE##*/}"',
+        'export HPCB_FABRIC_HOST="$__hpcb_fab"',
+        'mkdir -p -m 700 "$HPCB_METRICS_DIR" "$HPCB_SERVICES_DIR" 2>/dev/null || :',
         f'( eval "$(printf %s {b64} | base64 --decode)" )',
         "__hpcb_rc=$?",
         'echo "$__hpcb_rc" > "$__hpcb_dir/exit_code${__hpcb_task:+.$__hpcb_task}"',
@@ -542,6 +557,7 @@ def job_script(app: AppCtx, *, job_id: str, envelope_id: str, spec: Spec, deadli
     return "\n".join(lines) + "\n"
 
 
+FABRIC_ASK_S = 5      # the most job.sh waits for the node program to say its node's address (~0.2 s)
 STEWARD_WAIT_S = 15   # the most job.sh waits for a registered steward to report the exit, by the clock
 STEWARD_KEEP_S = 5    # how often a job's keeper looks that its node's shared steward process still runs…
 STEWARD_KEEP_MAX_S = 300   # …backing off, doubling, never past this, while its attaches leave no node process it sees

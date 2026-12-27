@@ -519,6 +519,26 @@ def test_every_command_of_a_node_is_told_its_nodes_metrics_file_and_a_session_ne
     assert _node(tmp_path, node=2).metrics_at == (str(mdir), "node2.json")   # one file a node
 
 
+def test_every_command_of_a_node_is_told_where_to_name_its_services_and_the_address_they_are_reached_at(
+        tmp_path, monkeypatch):
+    """As its metrics: one file a node, in a directory of the job. The address is the one other nodes reach THIS node
+    by, looked up once with the interface its launch names, which is the program's own word and never a command's."""
+    from hpc_bridge import counterpart
+
+    asked: list[str | None] = []
+    monkeypatch.setattr(counterpart, "fabric_host", lambda nic, net=None: asked.append(nic) or "10.4.0.9")
+    monkeypatch.setattr(counterpart, "_FABRIC", {})
+    monkeypatch.setenv("HPCB_COUNTERPART_IFACE", "hsn0")
+    n = _node(tmp_path, node=1, interface="hsn0")
+    n.announce()
+    sdir = tmp_path / "job" / "services"
+    assert n.services_at == (str(sdir), "node1.json") and sdir.stat().st_mode & 0o777 == 0o700
+    show = 'echo "$HPCB_SERVICES_DIR $HPCB_SERVICES_FILE $HPCB_FABRIC_HOST ${HPCB_COUNTERPART_IFACE-unset}"'
+    for session in ("a", "a", "b"):
+        assert _wait_exit(n, _run(n, session, show))["tail"] == f"{sdir} {sdir}/node1.json 10.4.0.9 unset\n"
+    assert asked == ["hsn0"]
+
+
 def test_a_command_is_a_ticket_polled_to_its_exit_and_its_tail_is_cut_to_the_end(tmp_path):
     from hpc_bridge import counterpart
 
