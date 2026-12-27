@@ -182,6 +182,13 @@ DROP_IN_S = 2.0            # a read of such a file is waited for this long, at m
 DROP_IN_BACKOFF_S = 120.0  # …and one that took longer is not tried again for this long
 DROP_IN_THREADS = 4        # threads reading them at once, at most, in a process: apart from the samples' own
 DROP_IN_AGAIN_S = 0.05     # one caught half written is read once more, this much later
+# ---- the address other nodes reach this node by (`fabric_host`), which its commands are told as HPCB_FABRIC_HOST ----
+INTERFACE_VAR = "HPCB_COUNTERPART_IFACE"   # each launch's own word: the network interface its facility's entry names
+_INTERFACE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,14}")   # a Linux interface's name (the kernel's 15 characters)
+FAST_NICS = ("hsn", "ib", "bond")   # with none named, or not on this node: Slingshot, InfiniBand, then a bond
+VIRTUAL_NICS = ("docker", "virbr", "veth", "br-", "cni", "flannel", "tap")   # never another node's way in (nor `lo`)
+SIOCGIFADDR = 0x8915       # Linux's ioctl: an interface's IPv4 address
+RESOLVE_S = 2.0            # the node's own name is looked up for this long, at most
 log = logging.getLogger("hpc_bridge.steward")
 
 
@@ -2835,6 +2842,133 @@ async def swarm_samples(node: Node | JobNode, push: Callable[[dict[str, Any]], A
 
 
 # ================================================================================================================
+# The services a node says it runs: its address on the fabric, what it tells hpc-bridge of them
+# ================================================================================================================
+# A job's command that serves something (a model, a database) says so in one small file of its node; what makes it of
+# use elsewhere is the address other nodes reach this one by, which only the node can tell.
+
+class Net:
+    """What `fabric_host` reads of this node's own network (Linux's; elsewhere each raises OSError or reads nothing).
+    Nothing is sent to any other node, but for the lookup of this node's own name."""
+
+    def nics(self) -> list[str]:
+        return os.listdir("/sys/class/net")
+
+    def ipv4(self, nic: str) -> str:
+        """`nic`'s IPv4 address. OSError: no such interface (ENODEV), or it has none (EADDRNOTAVAIL)."""
+        import fcntl
+        import socket
+        import struct
+
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            got = fcntl.ioctl(s.fileno(), SIOCGIFADDR, struct.pack("256s", nic.encode()))
+        return socket.inet_ntoa(got[20:24])
+
+    def inet6(self) -> str:
+        with open("/proc/net/if_inet6") as fh:
+            return fh.read(READ_MAX)
+
+    def lookup(self, host: str) -> list[str]:
+        """What `host` resolves to, waited for RESOLVE_S at most (a name service may hang)."""
+        import socket
+
+        got: list[str] = []
+
+        def ask() -> None:
+            with contextlib.suppress(OSError, UnicodeError):
+                got.extend(str(a[4][0]) for a in socket.getaddrinfo(host, None, type=socket.SOCK_STREAM))
+
+        t = threading.Thread(target=ask, name="hpcb-lookup", daemon=True)
+        t.start()
+        t.join(RESOLVE_S)
+        return list(got)
+
+    def route(self) -> list[str]:
+        """The addresses its default routes leave from: a UDP socket connected (which sends nothing) to an address
+        kept for documentation."""
+        import socket
+
+        got = []
+        for family, far in ((socket.AF_INET, "192.0.2.1"), (socket.AF_INET6, "2001:db8::1")):
+            with contextlib.suppress(OSError), socket.socket(family, socket.SOCK_DGRAM) as s:
+                s.connect((far, 9))
+                got.append(str(s.getsockname()[0]))
+        return got
+
+    def hostname(self) -> str:
+        import socket
+
+        return socket.gethostname()
+
+
+def plain_interface(name: Any) -> str | None:
+    """`name` when it is one plain interface name, else None: an entry may hold a list there, or an expression."""
+    return name if isinstance(name, str) and _INTERFACE.fullmatch(name) else None
+
+
+def _ip(text: str) -> Any:
+    """The address `text` writes (an IPv4 one written as IPv6 is that IPv4 one), or None."""
+    import ipaddress
+
+    try:
+        ip = ipaddress.ip_address(text)
+    except ValueError:
+        return None
+    return getattr(ip, "ipv4_mapped", None) or ip
+
+
+def _usable(text: str) -> str | None:
+    """`text` when it is an address another node may reach this one by (no loopback or link-local one), else None."""
+    ip = _ip(text)
+    return None if ip is None or ip.is_loopback or ip.is_link_local or ip.is_unspecified or ip.is_multicast else str(ip)
+
+
+def _nic_address(nic: str, net: Net) -> str | None:
+    """Interface `nic`'s address: its IPv4 one, else its first global IPv6 one (/proc/net/if_inet6)."""
+    with contextlib.suppress(OSError):
+        if (v4 := _usable(net.ipv4(nic))) is not None:
+            return v4
+    with contextlib.suppress(OSError):
+        for line in net.inet6().splitlines():
+            f = line.split()
+            if (len(f) == 6 and f[5] == nic and len(f[0]) == 32
+                    and (v6 := _usable(":".join(f[0][i:i + 4] for i in range(0, 32, 4)))) is not None):
+                return v6
+    return None
+
+
+def _in_order(nic: str) -> list[Any]:
+    """Interfaces by name, their numbers as numbers (hsn2 before hsn10)."""
+    return [int(p) if p.isdigit() else p for p in re.split(r"([0-9]+)", nic)]
+
+
+def _kind(nic: str) -> str:
+    """An interface's kind, by its name: the letters it starts with (hsn1, hsn0.561: `hsn`)."""
+    return re.split(r"[^A-Za-z]", nic, maxsplit=1)[0]
+
+
+def fabric_host(asked: Any, net: Net | None = None) -> str:
+    """The address other nodes reach this node by. That of interface `asked`, which the facility's entry names (the one
+    its workers use); where it is not on this node or has no address, another of its kind (hsn1: hsn0), then a fast
+    network's (FAST_NICS); then what the node's own name resolves to, or the address its default route leaves from; and
+    the node's name when there is nothing better. Never a loopback or link-local address, nor a virtual interface's."""
+    net = net or Net()
+    nic = plain_interface(asked)
+    try:
+        there = sorted((n for n in net.nics() if n != "lo" and not n.startswith(VIRTUAL_NICS)), key=_in_order)
+    except OSError:
+        there = []
+    order = [*([nic] if nic else []),
+             *(n for n in there if nic and _kind(n) == _kind(nic)),
+             *(n for fast in FAST_NICS for n in there if n.startswith(fast))]
+    for n in dict.fromkeys(order):
+        if (got := _nic_address(n, net)) is not None:
+            return got
+    name = net.hostname()
+    return next((a for find in (lambda: net.lookup(name), net.route) for t in find() if (a := _usable(t))), name)
+
+
+# ================================================================================================================
 # The shared core: every role's
 # ================================================================================================================
 
@@ -4521,10 +4655,16 @@ def pin_venv() -> None:
 def main(argv: list[str] | None = None) -> int:   # pragma: no cover - runs on the facility, with academy installed
     """The role's start, its venv build pinned (`pin_venv`), its logs redacted (`redact_logs`) — what escapes a role is
     logged through them too, said by `why`, its traceback redacted: exit status 1. Otherwise the role's own status (a
-    steward's attach: ATTACH_STOP ends its keeper's looks), else 0."""
+    steward's attach: ATTACH_STOP ends its keeper's looks), else 0. `--fabric-host` is no role but a question: its one
+    line is `fabric_host`'s answer, which job.sh gives its command as HPCB_FABRIC_HOST (an older build of this file
+    refuses it: exit status 2)."""
+    args = list(argv) if argv is not None else sys.argv[1:]
+    if args == ["--fabric-host"]:
+        print(fabric_host(os.environ.get(INTERFACE_VAR)))
+        return 0
     pin_venv()
     redact_logs()
-    role, rest = role_of(list(argv) if argv is not None else sys.argv[1:])
+    role, rest = role_of(args)
     try:
         rc = ROLES[role](rest)
     except Exception as exc:   # logged through the redacted handlers, never the interpreter's own print
