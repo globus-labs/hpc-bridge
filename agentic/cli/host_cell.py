@@ -28,6 +28,7 @@ from typing import TYPE_CHECKING, Any
 from agentic.cli import REPO, RUNS, cell, facility_plan, say
 from agentic.cli.facility_plan import Plan, Refused
 from agentic.harness.output import outlive_the_reader
+from agentic.harness.spec import ScenarioSpec, UnknownScenario
 from agentic.harness.spec import load as load_spec
 from agentic.harness.world import real_facility
 from agentic.harness.world.real_facility import FacilityRun
@@ -81,7 +82,7 @@ def main(target: str, scenario: str, *, dry_run: bool, stopper: Stopper) -> int:
     cell.load_env_file(ENV_FILE, env)
     try:
         asked = _asked(env)
-        spec = load_spec(scenario)
+        spec = _scenario(scenario)
         plan = facility_plan.make_plan(target, replace(spec, persona=asked.persona or spec.persona), asked.operator,
                                        runid=asked.runid, settings=asked.settings, root=asked.root,
                                        month=time.strftime("%Y-%m", time.gmtime()))
@@ -105,6 +106,15 @@ def _refused(why: str) -> int:
 
 
 # ---- what was asked, and whether this machine is ready for it ----------------------------------------------------------
+
+def _scenario(name: str) -> ScenarioSpec:
+    try:
+        return load_spec(name)
+    except UnknownScenario:
+        raise
+    except Exception as exc:
+        raise Refused(f"scenario '{name}' could not be read ({type(exc).__name__}: {exc})") from exc
+
 
 def _asked(env: MutableMapping[str, str]) -> Asked:
     root = Path(env.get("HPC_BRIDGE_LIVE_DIR") or live.default_root()).expanduser().resolve()

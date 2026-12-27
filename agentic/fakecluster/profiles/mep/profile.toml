@@ -18,7 +18,7 @@ base = "site"
 [capabilities]
 mep = "consent-free"                 # a root-run Globus Compute MEP; the mapped user needs no fresh consent
 mep_schemas = ["strict", "open"]
-mep_mapped_user = "hpcbmep"          # every mapped run executes as this account (WARM_BLOCK_USER for the node gate)
+mep_mapped_user = "hpcbmep"          # every mapped run executes as this account (`warm_block_user` for the node gate)
 
 [catalog]
 # Prints the seed-format catalog naming this cluster's MEP UUIDs (both entries). cli/cell.py runs it on the host

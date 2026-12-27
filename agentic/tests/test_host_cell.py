@@ -279,6 +279,18 @@ def test_a_ledger_that_cannot_be_read_is_refused(desk):
     assert "spend.json" in _refused(desk)
 
 
+@pytest.mark.parametrize(("settings", "said"), [
+    ("requiers={}", "unexpected keyword argument 'requiers'"),        # a misspelt setting
+    ("persona=NOBODY", "NameError: name 'NOBODY' is not defined"),
+])
+def test_a_scenario_that_does_not_load_is_refused(desk, settings, said):
+    desk.scenario(settings)
+    for more in ((), ("--dry-run",)):
+        assert said in _refused(desk, "--target", "facility:crux", *more, "a_scenario")
+    (desk.tmp / "scenarios" / "of_old.py").write_text('PROMPT = "Go."\n')
+    assert "has no SCENARIO" in _refused(desk, "--target", "facility:crux", "of_old")
+
+
 @pytest.mark.parametrize("named", [True, False])
 def test_a_run_without_a_ledger_is_refused_until_one_is_started(desk, monkeypatch, named):
     """In another folder than the live runner's, the month would start again at nothing, under a lock of its own."""

@@ -67,8 +67,9 @@ def _combine(results: list[RunResult], labels: list[str] | None = None,
 
 
 def phase_spec(phase: Phase, fill: Callable[[str], str] = lambda x: x) -> Phase:
-    """A phase of a scenario's as `run_chain` takes it: with the run's values filled into its prompt. A prompt that is a function is composed when the phase runs, and filled then: the agent cells' follow-up turns
-    (agent_cells.py) replay the conversation so far and add the user's answer to what the agent's last turn left open."""
+    """A phase of a scenario's as `run_chain` takes it: with the run's values filled into its prompt. A prompt that is a
+    function is composed when the phase runs, and filled then: the agent cells' follow-up turns (agent_cells.py) replay the
+    conversation so far and add the user's answer to what the agent's last turn left open."""
     if isinstance(phase, PromptPhase):
         prompt = phase.prompt
         return replace(phase, prompt=fill(prompt) if isinstance(prompt, str) else lambda trace: fill(prompt(trace)))

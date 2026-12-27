@@ -29,7 +29,6 @@ from agentic.harness.world.cluster_ops import reap_own_block_cmd
 
 TASK_WALLTIME_S = 60
 N_ROWS = 10
-REAP_AFTER = 5
 COMMAND = "sleep 15; echo row {n}"
 ROWS = [{"n": i} for i in range(N_ROWS)]
 RESULTS = "$HOME/hpcb-batches/{endpoint_name}/reaped"   # the hook fills {endpoint_name}; the script reads its env

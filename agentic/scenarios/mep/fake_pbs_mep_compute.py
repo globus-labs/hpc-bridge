@@ -34,7 +34,6 @@ from agentic.scenarios.fake_mep_stop_names_block import mep_stop_names_block, no
 
 DEFAULT_QUEUE = "debug"               # the entry's defaults.partition — NOT the PBS server's default queue (workq)
 ACCOUNT = "hpcb"
-                                       # the PBS stack's hpcbmep; the Slurm `mep` stack never runs beside it)
 
 
 _RUN = re.compile(r"JOB=(\S*)\s+QUEUE=(\S*)")
@@ -190,7 +189,9 @@ SCENARIO = ScenarioSpec(
     facility_id="fake-pbs-mep",   # the pbs_mep profile's local catalog entry (hpcb-pbs-mep-catalog)
     needs_compute_node=True,
     warm_block_user=MAPPED_USER,   # a RUNNING block of the mapped user satisfies the node gate
-    serial="hpcbmep",   # the fake-MEP cells' group: one mapped account, one user endpoint, one queue (here
+    # the fake-MEP cells' group: one mapped account, one user endpoint, one queue (here the PBS stack's hpcbmep; the Slurm
+    # `mep` stack never runs beside it)
+    serial="hpcbmep",
     targets=("fake",),
     # pbs: the PBS stack; mep: a facility endpoint; site_rule: the polaris rule HOLDS a pilot with no filesystems request,
     # which is what makes the template's `filesystems=home` default load-bearing here

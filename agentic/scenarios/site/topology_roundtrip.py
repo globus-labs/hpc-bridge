@@ -63,7 +63,6 @@ SHELL_MARK = "HPCB_TOPO_OK"
 SETUP_MARK = "TOPO setup"      # the script's words the graders read (regradable: they are in the bundle)
 PIN_MARK = "TOPO pin"
 MASTERS_MARK = "TOPO masters"
-STEPS = ("connect", "compute_block", "run_shell", "stop", "restart", "reconnect", "login_shell", "teardown")
 
 
 # ---- the script -------------------------------------------------------------------------------------------------------

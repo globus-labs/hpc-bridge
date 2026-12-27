@@ -26,7 +26,7 @@ base = "polaris"
 [capabilities]
 mep = "consent-free"                 # a root-run Globus Compute MEP; the mapped user needs no fresh consent
 mep_schemas = ["pbs-strict"]         # one manager: hpcb-mep-pbs (strict schema, queue + account required)
-mep_mapped_user = "hpcbmep"          # every mapped run executes as this account (WARM_BLOCK_USER for the node gate)
+mep_mapped_user = "hpcbmep"          # every mapped run executes as this account (`warm_block_user` for the node gate)
 
 [catalog]
 # Prints the seed-format catalog naming this cluster's MEP UUID (entry `fake-pbs-mep`). cli/cell.py runs it on the

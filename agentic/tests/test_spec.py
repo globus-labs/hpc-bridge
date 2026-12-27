@@ -35,18 +35,13 @@ def test_every_scenario_says_its_settings_in_its_record_alone(name):
 
 
 def test_every_setting_the_harness_reads_is_a_field():
-    """`scen.x` in the harness, and `getattr(mod, "X", …)` in the host's tools: x is a setting, so a scenario may set it."""
+    """`scen.x` in the harness: x is a setting, so a scenario may set it."""
     read = set()
     known = {f.name for f in dataclasses.fields(ScenarioSpec)} | {n for n, v in vars(ScenarioSpec).items() if isinstance(v, property)}
     for path in [*HARNESS.rglob("*.py"), *AGENTIC.glob("*.py")]:
         for node in ast.walk(ast.parse(path.read_text())):
             if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "scen":
                 read.add(node.attr)
-            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "getattr"
-                    and isinstance(node.args[0], ast.Name) and node.args[0].id in ("scen", "mod")
-                    and isinstance(node.args[1], ast.Constant) and str(node.args[1].value).isupper()
-                    and node.args[1].value != "SCENARIO"):
-                read.add(str(node.args[1].value).lower())
     assert {"prompt", "expect_ok", "requires"} <= read <= known, read - known
 
 
@@ -75,7 +70,7 @@ def test_a_scenario_is_read_as_it_stands_and_a_scripted_one_needs_no_model(a_cel
 
 
 @pytest.mark.parametrize(("source", "error", "says"), [
-    ("", TypeError, "its SCENARIO is None, not a ScenarioSpec"),
+    ("", TypeError, "scenario 'a_cell' has no SCENARIO"),
     ("SCENARIO = {'name': 'a_cell'}\n", TypeError, "its SCENARIO is {'name': 'a_cell'}, not a ScenarioSpec"),
     ("SCENARIO = ScenarioSpec(name='another')\n", ValueError, "named 'another', and a scenario's name is its file's"),
     ("SCENARIO = ScenarioSpec(name='a_cell', requiers={})\n", TypeError, "unexpected keyword argument 'requiers'"),

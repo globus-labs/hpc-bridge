@@ -15,7 +15,7 @@ from agentic.harness.checks import batch_checks as bc
 from agentic.harness.checks import swarm_checks as sc
 from agentic.harness.spec import ScriptOps, script_scenario
 
-COORD, W1 = "coordinator-1", "worker-1"
+COORD = "coordinator-1"
 TERMS = {"agents": 2, "walltime": "00:30:00"}
 
 

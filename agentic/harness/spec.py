@@ -289,6 +289,8 @@ def load(name: str) -> ScenarioSpec:
     if hasattr(mod, "__path__"):   # a domain's folder
         raise UnknownScenario(f"unknown scenario {name!r}")
     declared = getattr(mod, "SCENARIO", None)
+    if declared is None:
+        raise TypeError(f"scenario {file!r} has no SCENARIO = ScenarioSpec(…)")
     if not isinstance(declared, ScenarioSpec):
         raise TypeError(f"scenario {file!r}: its SCENARIO is {declared!r}, not a ScenarioSpec")
     if declared.name != file:

@@ -37,9 +37,6 @@ from agentic.scenarios.mep_hand_batch_job import (
     submitted_job,
 )
 
-# The twin's world and coupling, unchanged: the same facility, node need, identity and checks.
-
-
 # Hyphens and dashes as models write them (gpt-oss: "45‑minute", U+2011) read as "-" before any matching.
 _DASHES = re.compile("[‐-―−]")
 # A question ABOUT THE BATCH JOB (not the block): it names the job, the script or sbatch — or the job's walltime (below:

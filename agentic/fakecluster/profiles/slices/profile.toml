@@ -12,4 +12,4 @@ base = "default"
 
 [capabilities]
 partitions = ["main", "shared", "whole"]
-slices = "per_core+whole_node"   # a per-core partition beside a whole-node one (REQUIRES of the slice scenarios)
+slices = "per_core+whole_node"   # a per-core partition beside a whole-node one (`requires` of the slice scenarios)
