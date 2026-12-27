@@ -1929,8 +1929,8 @@ class TelemetryHolder(_OmitsEmpty):
     `unit`; a block's or a campaign's bill is in words (`billing`)."""
 
     id: str = Field(description=(
-        "its id, as `id` takes it: job-…, camp-…, block (block at <facility>: another facility's); for a swarm's "
-        "worker, swm-…"))
+        "its id, as `id` takes it: job-…, camp-…, block (or block at <facility>, with its scheduler id where there are "
+        "two); for a swarm's worker, swm-…"))
     kind: Literal["job", "block", "campaign", "swarm"]
     facility: str | None = None
     partition: str | None = None
@@ -1941,7 +1941,8 @@ class TelemetryHolder(_OmitsEmpty):
     scheduler_id: str | None = None
     swarm: str | None = Field(default=None, description="the swarm whose job this is")
     nodes_held: int | None = Field(default=None, description="nodes it holds, or held until it ended")
-    nodes_requested: int | None = Field(default=None, description="nodes a queued one waits for: it holds none yet")
+    nodes_requested: int | None = Field(default=None, description=(
+        "nodes asked for by one that holds none: it is queued, or ended with no sign that it ran"))
     nodes_reporting: int | None = Field(default=None, description="nodes with a recent sample")
     not_sampled: int | None = Field(default=None, description="nodes held that no sample came from; left out when none")
     not_sampled_why: str | None = None

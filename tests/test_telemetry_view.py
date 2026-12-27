@@ -121,8 +121,8 @@ def _sampled(s, ref: str, bodies: list[dict | None], *, kind: str = "job", minut
 
 
 def _block(s, facility: str = "beta", request: str = "blk-1", *, up: float | None = 1800, job: str = "3001",
-           **over) -> str:
-    eid = f"ep-{facility}"
+           endpoint: str = "", **over) -> str:
+    eid = endpoint or f"ep-{facility}"
     s.led.record_block(eid, request, **{
         "facility": facility, "entry": None, "mep": False, "scheduler": "slurm", "uec_hash": "h", "partition": "cpu",
         "account": None, "walltime_s": 4 * HOUR, "session": "s1", "owner_host": "h", "owner_pid": 1,
@@ -323,6 +323,33 @@ async def test_block_is_the_compute_block_of_the_current_facility_or_the_one_nam
     assert h.id == "block at alpha"                                              # alone, but not the current one's
 
 
+async def test_every_name_a_block_is_given_shows_that_block_and_no_other(s):
+    """An idle release and a new block, both in the window: each has its scheduler's id in its name."""
+    _sampled(s, _block(s), [BUSY], kind="block", last=300)
+    s.led.end_blocks("ep-beta", ["blk-1"], how="released", now=T0 - 200)
+    _sampled(s, _block(s, request="blk-2", job="3002", up=150), [BUSY], kind="block", minutes=2)
+    names = {h.scheduler_id: h.id for h in (await _ask(s)).holders}
+    assert names == {"3001": "block at beta (3001)", "3002": "block at beta (3002)"}
+    for job, name in names.items():
+        [h] = (await _ask(s, id=name)).holders
+        assert h.scheduler_id == job, name
+        [again] = (await _ask(s, id=h.id)).holders                               # …by the name that answer has for it
+        assert again.scheduler_id == job, h.id
+    assert (await _ask(s, id="block")).holders[0].scheduler_id == "3002"         # the one that is up
+    assert (await _ask(s, id="block at beta (blk-1)")).holders[0].scheduler_id == "3001"
+    for name in ("block at beta (9999)", "block at beta ()", "block at alpha (3001)"):
+        assert (await _ask(s, id=name)).reason == "unknown_id", name
+
+
+@pytest.mark.parametrize("facility, name", [("alpha", "block at alpha"), ("beta", "block at beta")])
+async def test_a_block_on_an_earlier_endpoint_of_its_facility_is_found_by_its_name(s, facility, name):
+    _sampled(s, _block(s, facility, "blk-9", job="3009", endpoint="ep-old"), [BUSY], kind="block")
+    [h] = (await _ask(s)).holders
+    assert (await _ask(s, id=h.id)).holders[0].scheduler_id == "3009", h.id
+    assert (await _ask(s, id=name)).holders[0].scheduler_id == "3009"
+    assert (await _ask(s, id="block", facility=facility)).holders[0].scheduler_id == "3009"
+
+
 async def test_block_with_none_up_shows_the_last_there_was_or_says_there_is_none(s):
     out = await _ask(s, id="block")
     assert out.phase == "empty" and "No compute block at 'beta' is up, or was in the last hour." in out.notice
@@ -398,6 +425,28 @@ async def test_a_job_still_queued_holds_no_node_yet_and_bills_nothing(s):
     assert (h.phase, h.nodes_reporting, h.not_sampled, h.rate_per_hour, h.walltime_left_s) == (
         "queued", None, None, None, None) and out.nodes == []
     assert (h.nodes_held, h.nodes_requested) == (None, 2) and "looks further back" not in out.notice
+
+
+@pytest.mark.parametrize("state", ["cancelled", "refused"])
+async def test_a_job_that_ended_before_it_ran_held_no_node(s, state):
+    _job(s, state="queued", nodes=2)
+    s.led.update_job(JOB, state=state, ended_at=T0 - 60)
+    [h] = (await _ask(s, id=JOB)).holders
+    assert (h.phase, h.outcome, h.nodes_held, h.nodes_requested) == ("ended", state, None, 2)
+
+
+async def test_a_job_cancelled_while_it_ran_held_its_nodes(s):
+    _job(s, nodes=2)
+    s.led.update_job(JOB, state="cancelled", ended_at=T0 - 60, charged=0.5)
+    [h] = (await _ask(s, id=JOB)).holders
+    assert (h.outcome, h.nodes_held, h.nodes_requested) == ("cancelled", 2, None)
+
+
+async def test_a_block_that_never_came_up_held_no_node(s):
+    _block(s, up=None)
+    s.led.end_blocks("ep-beta", ["blk-1"], how="rejected", now=T0 - 60)
+    [h] = (await _ask(s, id="block")).holders
+    assert (h.phase, h.nodes_held, h.nodes_requested) == ("ended", None, 1)
 
 
 async def test_a_job_that_samples_before_the_meter_read_its_start_runs(s):

@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import sqlite3
 from collections import Counter
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, NoReturn
 
@@ -118,8 +118,7 @@ async def answer(app: AppCtx, agent: Agent, *, id: str | None = None, facility: 
         look = _Look(app, led, agent, ask)
         unread = await _refreshed(app, led, look.scope())
         # what may be seen is decided again now: while it waited, a worker's node may have gone to another worker
-        here = None if app.here.implicit else app.here.key
-        return _view(led, ask, look.scope(), unread, telemetry._now(), here=here)
+        return _view(led, ask, look.scope(), unread, telemetry._now(), look.named)
     except _Refused as exc:
         return TelemetryView(phase="refused", reason=exc.reason, notice=exc.notice)
     except (LedgerError, sqlite3.Error) as exc:
@@ -281,10 +280,12 @@ class _Look:
         kind = ident.partition("-")[0]
         if ident == "block":
             return self._this_block(self.ask.facility)
-        if ident.startswith(_BLOCK_AT):   # as an answer names one that is not the current facility's (`_names_of`)
-            at = ident.removeprefix(_BLOCK_AT).partition(" (")[0]
+        if ident.startswith(_BLOCK_AT):   # as an answer names one that is not just "block" (`_names_of`)
+            at, one, which = ident.removeprefix(_BLOCK_AT).partition(" (")
             self._at(ident, at)
-            return self._this_block(at)
+            if one:
+                return self._block_of(ident, at, which.removesuffix(")"))
+            return self._compute_block(None, self._key(at))
         if kind == "job":
             return self._job(ident)
         if kind == "swm":
@@ -370,8 +371,32 @@ class _Look:
         if ctx is not None and ctx.implicit:
             raise _Refused("no_facility", "No facility is connected, so there is no compute block to show: "
                            "connect_facility binds one, or name one with facility=.")
-        return self._compute_block(ctx.state.endpoint_id if ctx is not None else None,
-                                   ctx.key if ctx is not None else str(name))
+        here = self._compute_block(None, ctx.key if ctx is not None else str(name))
+        mine = self._compute_block(ctx.state.endpoint_id, ctx.key) if ctx is not None else here
+        return mine if mine.only else here   # (none on its endpoint: one that an earlier endpoint of it left up)
+
+    def _key(self, name: str) -> str:
+        """The facility's name in the records."""
+        ctx = self._bound(name)
+        return name if ctx is None else ctx.key
+
+    def _block_of(self, ident: str, facility: str, which: str) -> _Scope:
+        """The one block of the facility whose scheduler's id, or whose request, is `which`: up or not, and whenever."""
+        key = self._key(facility)
+        blocks = [b for b in self.led.open_blocks(since=0.0)
+                  if b.get("facility") == key and which and which in (b.get("job"), b["request"])]
+        if not blocks:
+            self._unknown(ident)
+        return self._blocks(blocks[-1:])
+
+    def named(self, name: str) -> frozenset[_Key]:
+        """The records that `name`, a block's in an answer, stands for when it is given as an id."""
+        try:
+            scope = self._this_block(None) if name == "block" else self._compute_block(
+                None, self._key(name.removeprefix(_BLOCK_AT)))
+        except _Refused:   # no facility is the current one
+            return frozenset()
+        return scope.only or frozenset()
 
     def _compute_block(self, endpoint_id: Any, facility: str) -> _Scope:
         """The compute block up on an endpoint (one not known: at the facility); none up, the last one there was."""
@@ -402,7 +427,8 @@ class _Row:
     h: Holding
 
 
-def _view(led: Ledger, ask: _Ask, scope: _Scope, unread: str, now: float, *, here: str | None) -> TelemetryView:
+def _view(led: Ledger, ask: _Ask, scope: _Scope, unread: str, now: float,
+          named: Callable[[str], frozenset[_Key]]) -> TelemetryView:
     start = now - ask.hours * 3600.0
     notes = [*ask.clamped, *scope.notes, unread]
     holders: list[dict[str, Any]] = []
@@ -427,7 +453,7 @@ def _view(led: Ledger, ask: _Ask, scope: _Scope, unread: str, now: float, *, her
     left = len(rows) - len(page)
     after = ask.offset + len(page)
     shown = _holders_shown(holders, rows, page)
-    names = _names_of(holders, shown, scope, here)
+    names = _names_of(holders, shown, scope, named)
     whole = len(page) <= CUSTOM_WHOLE_NODES
     nodes = [_node(r.h, now, holder=names[r.holder] if len(shown) > 1 else None, most=None if whole else CUSTOM_EACH,
                    series=_full(led, scope, r.h, start, now) if ask.series else None) for r in page]
@@ -491,10 +517,14 @@ def _kills(sample: Mapping[str, Any] | None) -> float:
 
 
 def _killed_around(led: Ledger, scope: _Scope, h: Holding) -> bool:
-    """A worker's node: the kills counted rose between the last sample before it was given and the first one after, so
-    whose process it was cannot be told."""
-    at = (scope.given or {}).get((h.ref, int((h.node or {}).get("idx") or 0)))
-    return at is not None and _kills(led.sample_from(str(h.agent), at)) > _kills(led.sample_before(str(h.agent), at))
+    """A worker's node that another handle had before: the kills counted rose between the last sample before it was
+    given and the first one after, so whose process it was cannot be told."""
+    idx = int((h.node or {}).get("idx") or 0)
+    at, sw = (scope.given or {}).get((h.ref, idx)), led.swarm_of_job(h.ref)
+    if at is None or sw is None or not any(
+            x["idx"] == idx and x["assigned_at"] < at for x in led.swarm_handles(str(sw["id"]))):
+        return False
+    return _kills(led.sample_from(str(h.agent), at)) > _kills(led.sample_before(str(h.agent), at))
 
 
 def _since(led: Ledger, h: Holding, given: float, now: float) -> Holding | None:
@@ -543,23 +573,31 @@ def _holders_shown(holders: Sequence[Mapping[str, Any]], rows: Sequence[_Row], p
 
 
 def _names_of(holders: Sequence[Mapping[str, Any]], shown: Sequence[int], scope: _Scope,
-              here: str | None) -> dict[int, str]:
-    """Each record's id in the answer. A compute block has none of its own: "block" where it is the only one and at the
-    current facility (`here`), else with its facility, as `_of_id` takes it, and with its scheduler's id where one
-    facility has two."""
+              named: Callable[[str], frozenset[_Key]]) -> dict[int, str]:
+    """Each record's id in the answer. A compute block has none of its own: "block" where it is the only one here; else
+    with its facility; and with its scheduler's id where that facility has two. The first of these that, given as an id,
+    shows this block and no other (`named`)."""
     out: dict[int, str] = {}
-    blocks = [i for i in shown if holders[i]["kind"] == "block"]
-    where = Counter(holders[i]["fac"] for i in blocks)
+    where = Counter(hd["fac"] for hd in holders if hd["kind"] == "block")
     for i in shown:
         hd = holders[i]
         if hd["kind"] != "block":
             out[i] = str(hd["swarm"]["id"]) if scope.given is not None and hd["swarm"] else str(hd["ref"])
-        elif len(blocks) == 1 and hd["fac"] == here:
-            out[i] = "block"
         else:
-            out[i] = f"{_BLOCK_AT}{hd['fac']}" + (
-                f" ({hd['native'] or hd['ref'].split('/', 1)[-1]})" if where[hd["fac"]] > 1 else "")
+            at = f"{_BLOCK_AT}{hd['fac']}"
+            short = [n for n, alone in (("block", where.total() == 1), (at, where[hd["fac"]] == 1)) if alone]
+            out[i] = next((n for n in short if named(n) == {("block", hd["ref"])}),
+                          f"{at} ({hd['native'] or hd['ref'].split('/', 1)[-1]})")
     return out
+
+
+def _holds_none(hd: Mapping[str, Any]) -> bool:
+    """It is still queued, or it ended with no sign that it ever ran."""
+    if hd["phase"] != "ended" or hd["holdings"]:
+        return bool(hd["phase"] == "queued")
+    if hd["kind"] == "block":
+        return bool(hd["sinceWhat"] == "submitted")   # (it never came up)
+    return hd["outcome"] in ("cancelled", "refused") and not hd["billed"]
 
 
 def _known(v: Any) -> str | None:
@@ -586,7 +624,7 @@ def _now_of(h: Holding) -> tuple[float | None, float | None, bool, bool]:
 
 def _holder(hd: Mapping[str, Any], name: str, nodes: Sequence[Holding], scope: _Scope, now: float) -> TelemetryHolder:
     part = scope.nodes.get(str(hd["ref"]))
-    live, queued = bool(hd["live"]), hd["phase"] == "queued"
+    live, none_yet = bool(hd["live"]), _holds_none(hd)
     reporting = [h for h in nodes if telemetry.reports(h, now)]
     held = len(part) if part is not None else hd["nodesHeld"]
     missing = (len(part) - len(nodes) if live else 0) if part is not None else int(hd["notSampled"])
@@ -601,8 +639,8 @@ def _holder(hd: Mapping[str, Any], name: str, nodes: Sequence[Holding], scope: _
     out = TelemetryHolder(
         id=name, kind="swarm" if worker else hd["kind"], facility=_known(hd["fac"]), partition=_known(hd["part"]),
         phase=hd["phase"] or None, outcome=hd["outcome"] or None,
-        nodes_held=held if isinstance(held, int) and not queued else None,
-        nodes_requested=held if isinstance(held, int) and queued else None,
+        nodes_held=held if isinstance(held, int) and not none_yet else None,
+        nodes_requested=held if isinstance(held, int) and none_yet else None,
         nodes_reporting=len(reporting) if live else None,
         not_sampled=missing or None, not_sampled_why=why if missing else None,
         flag_counts=dict(Counter(f.key for h in nodes for f in h.flags)),

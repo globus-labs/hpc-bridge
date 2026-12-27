@@ -589,9 +589,10 @@ async def test_a_worker_given_a_used_node_sees_nothing_of_whoever_had_it(tmp_pat
     assert "around the time the node was given to you" not in out.get("notice", "")
 
 
-async def test_a_kill_around_a_node_s_hand_over_is_said_to_be_nobody_s_for_sure(tmp_path, monkeypatch):
+@pytest.mark.parametrize("held_before", [True, False])
+async def test_a_kill_around_a_node_s_hand_over_is_said_to_be_nobody_s_for_sure(tmp_path, monkeypatch, held_before):
     """The count rose between the last sample before the node was given and the first after: it is shown, since it may
-    be the new worker's own process, and said to be as likely the last one's."""
+    be the new worker's own process, and said to be as likely the last one's — where somebody had the node before."""
     w, sid, _ = await _watched(tmp_path, monkeypatch)
     node = next(n for n in w.exchange.nodes.values() if n.node == 0)
     seq = max(s["seq"] for s in _ledger().samples_of(node.id, 0))
@@ -606,12 +607,17 @@ async def test_a_kill_around_a_node_s_hand_over_is_said_to_be_nobody_s_for_sure(
     w.clock.advance(50)
     _ledger()._con.execute("update swarm_handle set agent_id = ?, assigned_at = ? where swarm_id = ? and idx = 0",
                            ("conv-worker-0009", w.clock.t, sid))
+    if held_before:
+        _ledger()._con.execute("insert into swarm_handle (handle, swarm_id, idx, worker, agent_id, assigned_at, "
+                               "released_at) values ('hnd-aaaaaaaaaaaa', ?, 0, 'carol', ?, ?, ?)",
+                               (sid, WORKER1, w.clock.t - 300, w.clock.t - 5))
     w.clock.advance(10)
     kept(1)
     for _ in range(7):                                                   # …and still, once that sample is not shown
         out = await _asked(w, "conv-worker-0009")
-        assert out["nodes"][0]["oom_kills"] == 1 and HOSTS[0] in out.get("notice", "")
-        assert "killed for memory around the time the node was given to you" in out["notice"]
+        assert out["nodes"][0]["oom_kills"] == 1 and "oom_kill" in out["nodes"][0]["flags"]
+        said = f"On {HOSTS[0]} a process was killed for memory around the time the node was given to you"
+        assert (said in out.get("notice", "")) is held_before
         w.clock.advance(60)
         kept(1)
 
