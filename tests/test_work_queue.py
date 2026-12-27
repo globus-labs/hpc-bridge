@@ -866,6 +866,7 @@ async def test_two_waits_on_one_campaign_do_not_keep_each_other_awake(world, mon
 
     _c, b = await _with_rows(world, 10)
     app = _new_app(world).app
+    await server._status(app, b.batch_id)   # taken over, which pauses it: news to a wait, once
     passes: list[str] = []
     real = work_queue._pass
 
