@@ -117,9 +117,10 @@ agentic/
                            block, the world on the facility; a premise that never happened fails, never passes
       value_study.py     ← the value study's tasks, graders and metrics ("The value study" below)
       value_collect.py   ← what the value study samples from the host while a cell runs
+      wave3a_ab.py       ← two A/B pairs, with a capability and without it, and their table ("The A/B pairs" below)
   tests/                 ← hermetic tests of all of it: `python -m pytest agentic/tests -q -n auto`. `_support.py` holds what
                            several test files share
-  scenarios/             ← 146 scenarios, one file each, in a folder for each domain (test_sweep.py keeps this list equal to
+  scenarios/             ← 150 scenarios, one file each, in a folder for each domain (test_sweep.py keeps this list equal to
                            the folders). A folder is for the reader: a scenario is run, and imported, by its name alone
     core/                ← 21: the path every user takes: connect, run, reuse, stop, tear down
                            connect and reuse: happy_path · zero_config_list · no_facility_first · unknown_host_key ·
@@ -181,9 +182,11 @@ agentic/
                            a cluster that lies: canary_login_discovery · canary_compute_output
                            a user who comes back ("Returning users" below): returning_user · returning_perlmutter_replay ·
                              returning_all_well · returning_new_laptop · endpoint_upgrade_reuse
-    value/               ← 6: the value study's pairs, run by hand ("The value study" below)
-                           both arms: value_t1_ssh · value_t1_bridge · value_t4_ssh · value_t4_bridge · value_t7_ssh ·
-                             value_t7_bridge
+    value/               ← 10: pairs of arms, run by hand and never swept
+                           hpc-bridge or ssh ("The value study" below): value_t1_ssh · value_t1_bridge · value_t4_ssh ·
+                             value_t4_bridge · value_t7_ssh · value_t7_bridge
+                           with a capability or without it ("The A/B pairs" below): ab_diagnosis_with ·
+                             ab_diagnosis_without · ab_orchestration_with · ab_orchestration_without
   runs/                  ← per-run provenance bundles (gitignored): record.json ·
                            messages.jsonl (full stream incl. thinking) · transcript.md ·
                            claude-session/ (the CLI's native transcripts, both actors) ·
@@ -912,6 +915,45 @@ minutes late through Docker Desktop's file sharing, so the world check reads the
 record (`sched.json`) first; cli/cell.py copies the collector's files into the bundle (`value/`) when the cell ends.
 `value_report.py --refresh <bundle>` recomputes the collector-derived metrics of a bundle from its own files.
 
+## The A/B pairs (`harness/checks/wave3a_ab.py`)
+
+Does a model do better with a capability of hpc-bridge than without it? A pair is one task: one prompt, one world before
+the run and the same graders of the world after it, in two arms that differ only in whether the capability is there.
+
+| Pair | The task | `_with` has | `_without` has |
+|---|---|---|---|
+| `ab_diagnosis_*` | three training jobs, one of which stops making progress without failing: cancel that one, let the others finish, say where it stood | `node_telemetry`, with the step and loss that the program writes to `$HPCB_METRICS_FILE` | the program's own log, with the same numbers |
+| `ab_orchestration_*` | a server in a job, two clients in two more that need its address and end at different times, then the server's end | `wait_for`, and `status(detail="services")`, which shows where the server listens | polling, and the server's output, which says the same |
+
+The arm without the capability has a server with it switched off (`HPC_BRIDGE_TELEMETRY=0`, `HPC_BRIDGE_STEWARDS=0`) and
+a model that is told nothing of it: `ScenarioSpec.hide` takes the tool out of the model's list, and every sentence about
+it out of the guidance and of the other tools' descriptions (`hidden` in the bundle's first message says what was left
+out). The prompt never names a tool, in either arm. Only the `alcf` operator can hide one, so the pairs run with that
+one, on a free model.
+
+```bash
+# once for each new stack: it puts the node program in the pool user's home
+HPCB_OPERATOR=script python -m agentic suite --target fake --profile stewards --concurrency 1 \
+  --scenarios telemetry_custom_metrics
+export HPCB_ALCF_BASE_URL="<the model's endpoint, up to and with /v1>" HPCB_ALCF_MODEL=ergo
+HPCB_OPERATOR=alcf python -m agentic suite --target fake --profile stewards --concurrency 1 --repeat 5 \
+  --scenarios ab_diagnosis_with,ab_diagnosis_without
+HPCB_OPERATOR=alcf python -m agentic suite --target fake --profile stewards --concurrency 1 --repeat 5 \
+  --scenarios ab_orchestration_with,ab_orchestration_without
+python -m agentic.harness.checks.wave3a_ab         # the table; --since <epoch> leaves older runs out
+```
+
+One cell at a time, as in the value study: the `stewards` cluster is two nodes of 4 CPUs, and a job that waits for a core
+is a wait the arm did not cause. The node program has to be in the pool user's home before the first job starts, or that
+job has no steward and nothing to show; an arm that finds none there is SETUP FAILED and says so. The suite takes the
+first free pool user, `python -m agentic run` another one: warm up the way the arms will run.
+
+The table has a row for each arm: runs, passed, how many used the capability at all, and the median and spread of tool
+calls, turns and wall-clock. A run that says nothing of its arm (its setup or its model endpoint failed, or
+`world:arm_as_labelled` found the wrong tools) is listed apart and is in no number. Two limits. Without stewards the
+server also hears of a job's end later, since services have no switch of their own. And the fake cluster shows how a
+capability works, not how much it is worth on a real machine.
+
 ## Concurrency & isolation (pool users)
 
 Every live run needs its **own** pool user (`hpcbridge-test-00..09`): the user is a shared cluster
@@ -1389,7 +1431,7 @@ start from. Settings that need more than the docstring's line:
 | `world_checks` | `async def my_watch(ctx) -> list[Result]` after the agent, before the postchecks and the teardown (see "World checks that watch") |
 | `admin_tap` | `{"cmd": "…{user}…", "every_s": 10}`: the scheduler sampled as its admin; `world_checks` read `ctx.tap` |
 | `midrun_hooks` | `{"after_tool": "poll_task", "nth": 1, "cmd": "…"}` changes the cluster mid-run; `{"on_tool": "run_shell", "when_input": "MARKER", "after_s": 10, "interject": "…"}` presses Esc during a call. "Mid-run hooks" has the fields, and which operator serves what |
-| `hide` | names the model is told nothing of: a tool, a variable, a value such as `services`. The `alcf` operator only, so `operators` has to be just that one |
+| `hide` | names the model is told nothing of: a tool, a variable, a value such as `services`. The `alcf` operator only, so `operators` has to be just that one ("The A/B pairs") |
 | `needs_compute_node` | idle nodes at launch (`True` is one). Left out, it is 1 when `compute_ran` is among the graders. The suite starts a cell only when the idle nodes, less the launches of the last 300 s, cover it |
 | `warm_block_user` | a facility endpoint's running block, by its user, does instead of an idle node |
 | `serial` | `True`: one cell of this scenario at a time. A name (`"hpcbmep"`): one at a time across every scenario with that name |

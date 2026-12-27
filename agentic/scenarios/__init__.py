@@ -16,7 +16,7 @@ DOMAINS = (
     "swarm",      # agents on a shared job's nodes
     "stewards",   # what a job's steward reports, and what the server does without one
     "site",       # one site's own ways: sign-ins, bans, login pools, modules, hostile output, a user who comes back
-    "value",      # the value study's pairs, run by hand (agentic/harness/checks/value_study.py)
+    "value",      # pairs of arms, run by hand (agentic/harness/checks/value_study.py, wave3a_ab.py)
 )
 
 __path__ += [str(Path(__file__).parent / domain) for domain in DOMAINS]
