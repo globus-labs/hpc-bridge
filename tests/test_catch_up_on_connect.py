@@ -33,6 +33,7 @@ from hpc_bridge import (
     stewards,
     swarm_nodes,
 )
+from hpc_bridge.ledger import JOB_LIVE
 from hpc_bridge.models import ConnectFacilityResult, PartitionShape
 from tests.fake_sched import FakeSched
 from tests.test_batch_phase2a import _app, _confirmed
@@ -131,8 +132,8 @@ def _days_ago(app, env: str, days: float) -> None:
     led.update_envelope(env, created_at=e["created_at"] - d, deadline=e["deadline"] - d,
                         metered_at=e["metered_at"] - d if e.get("metered_at") else None)
     for j in led.jobs(envelope_id=env):
-        led.update_job(j["id"], **{k: j[k] - d for k in ("created_at", "metered_at", "live_seen_at", "deadline")
-                                   if j.get(k)})
+        led.update_job(j["id"], **{k: j[k] - d for k in ("created_at", "metered_at", "live_seen_at", "listed_at",
+                                                         "deadline") if j.get(k)})
 
 
 def _hold(app, env: str) -> float:
@@ -679,6 +680,108 @@ async def test_decision_1_on_slurm_unlisted_by_sacct_and_an_answering_squeue_rea
     row = led.job(a.job.job_id)
     assert (row["state"], row["meter_source"]) == ("ended", governance.RAN_OUT), (st.phase, row)
     assert governance.job_hold(row) == pytest.approx(row["worst_case"]), row
+
+
+# ---- …and one nothing ever saw running, or with no time limit of its own (a Crux stop, 2026-12-26) -----------------
+# An adopted job the ledger held as UNKNOWN / `missing`, with no walltime or start known, had no bound at all: 16 days
+# on, and read by a listing and an accounting that both answered and knew it no more, it was still live, and a stop
+# would not release the session's own billing block until it was told jobs="keep".
+
+async def _adopted_never_seen(w, *, days: float, limit: bool = False, state: str = "running",
+                              deadline_in_s: float = 5 * DAY) -> tuple[str, str]:
+    """An envelope holding a job adopted `days` ago that no reading ever listed: no start, and no time limit of its own
+    (its `walltime_s` is then its envelope's horizon) unless `limit`. The scheduler knows no such job."""
+    led = governance._ledger(w.app)
+    env = led.add_envelope("env-0f0f0f0f0f0f", facility=sched_channel.facility_key(w.app), account=None,
+                           unit="node-hours", cap=100.0, deadline=time.time() + deadline_in_s,
+                           approved_by=w.app.session_token, owner=ledger_session.owner_of(w.app),
+                           endpoint_id=w.app.state.endpoint_id)
+    job = "job-0f0f0f0f0f0f"
+    led.reserve_job(env, job, session=w.app.session_token, worst_case=12.0, partition="workq", source="adopt",
+                    native_id="777001.pbsserver", state=state, walltime_s=12 * H, rate=1.0, scheduler="pbs",
+                    unheld=int(limit), ignore_owner=True)
+    led.update_job(job, created_at=time.time() - days * DAY)
+    return env, job
+
+
+@pytest.mark.parametrize("state", ["running", "queued", "held"])
+@pytest.mark.parametrize("limit", [False, True])
+async def test_an_old_adopted_job_never_seen_running_and_listed_no_more_reads_ended_its_hold_kept(pbs, state, limit):
+    env, job = await _adopted_never_seen(pbs, days=16, limit=limit, state=state)
+    led = governance._ledger(pbs.app)
+    st = await sched_jobs.status(pbs.app, job)
+    row = led.job(job)
+    assert (row["state"], row["meter_source"], row["exit_code"]) == ("ended", governance.RAN_OUT, None), row
+    assert row["reason"] == governance.GONE_REASON, row["reason"]
+    assert governance.job_hold(row) == pytest.approx(12.0) and led.envelope(env)["committed"] == pytest.approx(12.0)
+    # what is said of it is what is known: the scheduler lists it no more — never that it was read running, nor that a
+    # time limit nobody knows ran out
+    assert st.phase == "ended" and "has ended (unconfirmed)" in st.notice and "lists it" in st.notice, st.notice
+    assert "as running" not in st.notice and "time limit" not in st.notice, st.notice
+    whole = (await sched_jobs.status(pbs.app, env)).notice or ""
+    assert "time limit" not in whole and f"{job} (777001.pbsserver) has ended" in whole, whole
+
+
+@pytest.mark.parametrize("limit", [False, True])
+async def test_a_fresh_adopted_job_listed_no_more_is_not_ended_yet(pbs, limit):
+    """An hour after its adoption, in an open envelope: one reading that lists it nowhere is not enough."""
+    _env, job = await _adopted_never_seen(pbs, days=1 / 24, limit=limit)
+    st = await sched_jobs.status(pbs.app, job)
+    row = governance._ledger(pbs.app).job(job)
+    assert row["state"] == "running" and row["meter_source"] == "missing" and st.phase == "running", (st.phase, row)
+    assert [j["id"] for j in await sched_jobs.billing_jobs(pbs.app)] == [job]
+
+
+async def test_a_fresh_adopted_job_listed_no_more_is_ended_once_its_envelopes_deadline_has_passed(pbs):
+    _env, job = await _adopted_never_seen(pbs, days=1 / 24, deadline_in_s=-10 * 60)
+    await sched_jobs.status(pbs.app, job)
+    row = governance._ledger(pbs.app).job(job)
+    assert row["state"] == "ended" and governance.job_hold(row) == pytest.approx(12.0), row
+
+
+@pytest.mark.parametrize("wrong", [{"qselect_fail": True}, {"listed": True}])
+async def test_an_old_adopted_job_is_kept_while_the_listing_fails_or_still_lists_it(pbs, wrong):
+    """Only its absence from a listing that answered ends it: not a failed read, and not its age."""
+    _env, job = await _adopted_never_seen(pbs, days=16)
+    led = governance._ledger(pbs.app)
+    if wrong.pop("listed", False):
+        nid = pbs.sched.add_job(name="mine", state="PENDING", timelimit_min=600)
+        led.update_job(job, native_id=f"{nid}.pbsserver", state="queued")
+    pbs.sched.knob(**wrong)
+    await sched_jobs.status(pbs.app, job)
+    assert led.job(job)["state"] in JOB_LIVE, led.job(job)
+
+
+async def test_an_old_adopted_job_squeue_alone_lists_is_kept_from_when_it_was_last_listed(slurm):
+    """A job queued behind a dependency may be in squeue's listing and not in sacct's, which alone moves `metered_at`.
+    One listing that lacked it, seconds after one that had it, ended it two days after its adoption, and a stop then
+    said `down` beside a job that could still start. Its day counts from its last listing, after a revival too."""
+    nid = slurm.sched.add_job(name="mine", state="PENDING", reason="Dependency", timelimit_min=600)
+    _env, job = await _adopted_never_seen(slurm, days=2, limit=True, state="queued")
+    led = governance._ledger(slurm.app)
+    led.update_job(job, native_id=nid)
+    slurm.sched.knob(hide_sacct=[nid])
+    for _ in range(2):   # (the second time as a job that came back)
+        assert (await sched_jobs.status(slurm.app, job)).phase == "queued" and led.job(job)["metered_at"] is None
+        slurm.sched.knob(hide_sacct=[nid], hide_squeue=[nid])
+        await sched_jobs.status(slurm.app, job)
+        assert led.job(job)["state"] in JOB_LIVE, led.job(job)
+        assert [j["id"] for j in await sched_jobs.billing_jobs(slurm.app)] == [job]
+        led.update_job(job, listed_at=time.time() - 25 * H)
+        await sched_jobs.status(slurm.app, job)
+        assert led.job(job)["state"] == "ended", led.job(job)
+        slurm.sched.knob(hide_sacct=[nid], hide_squeue=[])
+
+
+async def test_an_old_adopted_job_ended_so_is_live_again_once_the_scheduler_lists_it(pbs):
+    _env, job = await _adopted_never_seen(pbs, days=16)
+    led = governance._ledger(pbs.app)
+    await sched_jobs.status(pbs.app, job)
+    assert led.job(job)["state"] == "ended"
+    nid = pbs.sched.add_job(name="mine", state="RUNNING", start_time=time.time() - H, timelimit_min=600)
+    led.update_job(job, native_id=f"{nid}.pbsserver")
+    st = await sched_jobs.status(pbs.app, job)
+    assert st.phase == "running" and led.job(job)["ended_at"] is None, (st.phase, led.job(job))
 
 
 # ==== the maintainer's decision 2 (2026-12-17): an abort at the deadline cancels only what the reading lists live ====

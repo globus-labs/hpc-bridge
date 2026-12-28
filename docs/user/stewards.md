@@ -242,7 +242,8 @@ its `node_telemetry` tool, which reads the newest samples from the exchange firs
   adopted it) whose walltime has run out since. It is in no figure of now, but the scheduler has not said how it
   ended, and where it could have run it again (a job you adopted, or one whose script allowed a rerun) the page says
   "may have re-run: not confirmed": it may still be running and billing. The page says when it was last seen. A job
-  adopted with no time limit of its own is never ended this way. A job still within its walltime but last read more
+  adopted with no time limit of its own ends this way only once the scheduler lists it no more, and the page says
+  so. A job still within its walltime but last read more
   than 15 minutes ago says "last read 3 h ago": hpc-bridge reads the scheduler only while a session runs.
 - **Never read** (the same group): a job hpc-bridge holds as running that nothing has ever seen running. Whether it
   runs is unknown, so it is in no figure of now either; the summary line says how many there are.

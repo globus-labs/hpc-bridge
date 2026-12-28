@@ -956,6 +956,8 @@ def _record(led: Ledger, kind: str, ref: str, now: float) -> dict[str, Any]:
                 # a reading saw it run (its start is on the row only until the accounting reads it ended)
                 "ran": any(j.get(k) is not None for k in ("run_started_at", "live_seen_at")),
                 "ran_out": ran_out, "may_rerun": adopted or not j.get("no_requeue"), "adopted": adopted,
+                # ended because the scheduler lists it no more, not because a known walltime ran out
+                "unlisted": j.get("reason") == governance.GONE_REASON,
                 "walltime_s": j.get("walltime_s"), "since": j.get("created_at"),
                 "since_what": "adopted" if adopted else "submitted",
                 "native": j.get("native_id"), "envelope": j.get("envelope_id"), "shell": j.get("session_id"),
@@ -1393,6 +1395,7 @@ def by_holder(led: Ledger, now: float, *, hours: float, start: float,
                 "phase": f.get("phase") or "", "outcome": f.get("outcome") or "", "lastRead": f.get("last_read"),
                 "ran": bool(f.get("ran")),
                 "ranOut": f.get("ran_out"), "mayRerun": bool(f.get("may_rerun")), "adopted": bool(f.get("adopted")),
+                "unlisted": bool(f.get("unlisted")),
                 "walltime": f.get("walltime_s"),
                 "since": f.get("since"), "sinceWhat": f.get("since_what") or "", "native": f.get("native"),
                 "envelope": f.get("envelope"), "shell": f.get("shell"), "tasks": f.get("tasks") or 1,

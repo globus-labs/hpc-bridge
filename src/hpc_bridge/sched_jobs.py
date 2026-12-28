@@ -67,6 +67,7 @@ from .context import (
 )
 from .governance import (
     BINDS,
+    GONE_REASON,
     MAX_CAP,
     RAN_OUT,
     RESERVATIONS,
@@ -1551,7 +1552,11 @@ async def status(app: AppCtx, ident: str) -> BatchStatus:
         info = job_info(row, app)
         note = (f"{ident} ({'a compute block, ' if row['source'] == 'pool_block' else ''}{native_words(row)}): "
                 f"{info.state}")
-        if info.state == "ENDED" and info.meter_source == RAN_OUT:   # (`end_ran_out`): held, never "more" (#368)
+        if info.state == "ENDED" and info.reason == GONE_REASON:   # (`end_ran_out`, by the scheduler's own listing)
+            note = (f"{ident} ({row.get('native_id')}) has ended (unconfirmed): the scheduler lists it neither queued "
+                    f"nor running, so it bills nothing more; up to {fig_up(info.charged + info.committed)} {info.unit} "
+                    "is held until the accounting lists it.")
+        elif info.state == "ENDED" and info.meter_source == RAN_OUT:   # (…by its bound): held, never "more" (#368)
             note = (f"{ident} ({row.get('native_id')}) has ended (unconfirmed): it was "
                     f"{_last_read(_seen_at(row), sched_channel._now())} as running, and its time limit has run out "
                     f"since, so it bills nothing more; up to {fig_up(info.charged + info.committed)} {info.unit} is "

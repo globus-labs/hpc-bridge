@@ -402,7 +402,8 @@ async def test_the_headline_names_the_bound_facility_and_the_shape(monkeypatch):
     app = _warm_app("ok")
     app.machine = "anvil"
 
-    async def fake_run(app_, command, session_id, shape, *, agent_call=False, confirm_spend=False, agent=None):
+    async def fake_run(app_, command, session_id, shape, *, agent_call=False, confirm_spend=False, agent=None,
+                       sync_wait=None):
         return ShellOutcome(phase="complete", block_state="warm", exit_code=0)
 
     monkeypatch.setattr("hpc_bridge.commands._run_shell", fake_run)

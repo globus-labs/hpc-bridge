@@ -473,6 +473,7 @@ class TaskHandle:
     # Its env's activation and that dispatch's nonce (block environments: (nonce, envs.Activation)); None: no env. A
     # result its env refused ran nothing: it is said as run_shell says it, however late it is polled (review S9).
     env: Any = None
+    asked_wait_s: float | None = None   # the sync-wait its call asked for (run_shell's `wait_s`), for its notices
 
 
 @dataclass
@@ -587,6 +588,9 @@ class Call:
     # The facility the call named (its key), with facility= or by the id of something of ours there; None: it named
     # none, so it is on its agent's default (`default_facility`)
     named: str | None = None
+    # connect_facility: whether its answer may say what the session has cost (not to a swarm's worker:
+    # calls._may_know_the_spend)
+    tells_spend: bool = True
     # connect_facility: the facility this call bound; None until it does, and for one that bound nothing
     bound: FacilityContext | None = None
 

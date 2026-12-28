@@ -81,7 +81,9 @@
   # proposed it (Polaris's, byte for byte): it only activates `{venv}-endpoint-<gce>-py<X.Y>`, which the bring-up builds
   # over SSH with uv, re-keyed to the client's endpoint version and Python when read (facility/endpoint_venv.py). Every
   # ALCF login takes a MobilePASS+ passcode: `mfa-otp`. No allocation listing: `sbank` has no parser yet.
-  # scheduler_options: the facility template's default, `filesystems=home` (the venv and the scratch are on /home). The
+  # scheduler_options: a job names the filesystems it uses (Crux's qsub refuses one that names none). `home` holds the
+  # venv and the scratch, `eagle` the projects' data and environments. The check of `verified_on` ran with
+  # `filesystems=home`, the facility template's default; `home:eagle` has not been checked live on this route. The
   # probe read every queue as per-core: 12 of Crux's nodes are single users' own (sharing=default_shared, tied to their
   # queues by a custom `queue_tags` resource the probe does not read), so the entry's whole-node partitions stand.
   # `defaults` are merged over the entry's. `verified_on`: the free live check of 2026-12-10 — the bring-up on a login
@@ -97,7 +99,7 @@
       interface: hsn0
       env_setup: '__hb_b="{venv}"; __hb_v="$__hb_b-endpoint-4.18.0-py3.13"; unset PYTHONHOME; [ -e "$__hb_v" ] || [ ! -e "$__hb_b" ] || __hb_v=$__hb_b; [ -z "${SLURM_JOB_ID:-}${PBS_JOBID:-}" ] || "$__hb_v/bin/globus-compute-endpoint" version >/dev/null || { echo "hpc-bridge: endpoint venv $__hb_v (built on $(cat "$__hb_v/.hpcb-arch" 2>/dev/null || echo unknown)) does not run on $(hostname) ($(uname -m))" >&2; exit 1; }; export VIRTUAL_ENV="$__hb_v" PATH="$__hb_v/bin:$PATH"'
       scratch_root: "/home/{user}/.hpc-bridge"
-      scheduler_options: "#PBS -l filesystems=home"
+      scheduler_options: "#PBS -l filesystems=home:eagle"
     defaults:
       partition: debug              # → the PBS queue; whole nodes (the entry's partitions)
       walltime: "00:30:00"

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import functools
 import math
+import sqlite3
 import time
 from collections.abc import Awaitable, Callable
 from typing import Any, Literal, ParamSpec, TypeVar
@@ -31,6 +32,7 @@ from .context import (
     facility_key,
 )
 from .cost import _billable
+from .ledger import LedgerError
 from .models import (
     BatchStatus,
     BlockTerms,
@@ -48,7 +50,7 @@ from .notices.outcomes import (
 from .notices.spend import (
     _terms_line,
 )
-from .spend_view import with_session_spend, write_clocks
+from .spend_view import with_session_spend, without_session_spend, write_clocks
 from .terms import (
     beyond,
     block_terms,
@@ -78,6 +80,24 @@ def _app_of(args: tuple[Any, ...], kwargs: dict[str, Any]) -> AppCtx | None:
     return None
 
 
+def _asker(args: tuple[Any, ...], kwargs: dict[str, Any]) -> Agent | None:
+    """The agent a tool call answers: its ToolCall's, or the one an inner tool was given. None: no agent's call (the
+    login runner's, a stop's own reads)."""
+    for a in (kwargs.get("agent"), *(getattr(a, "agent", None) for a in args)):
+        if isinstance(a, Agent):
+            return a
+    return None
+
+
+def _may_know_the_spend(app: AppCtx, agent: Agent | None) -> bool:
+    """Whether an answer to `agent` may say what the session has cost and why that grows: not to a swarm's worker, nor
+    where the ledger, which says who is one, cannot be read."""
+    try:
+        return agent is None or not swarm.worker_in(app, agent)
+    except (LedgerError, sqlite3.Error):
+        return False
+
+
 def _fills_spend(tool: Callable[_P, Awaitable[_R]]) -> Callable[_P, Awaitable[_R]]:
     """The tool boundary of every answer that carries `session_spend` (ShellOutcome, EndpointStatus, BatchStatus,
     WaitResult): the figure is filled here, once the tool has answered (a wait's is that of after it), from the
@@ -87,8 +107,8 @@ def _fills_spend(tool: Callable[_P, Awaitable[_R]]) -> Callable[_P, Awaitable[_R
     are settled first (warmth._settle_left_behind).
     While D9's clock runs with its earlier work out, the tool's own answer — never an inner helper's, which the login
     runner and the stops read and quote (review round 5, F1) — says why the block is counted and what would end it
-    (warmth._behind_note). A swarm's worker is told nothing of the session's blocks: an answer that says so of its asker
-    is left as it is (`_tells_spend`: a wait's, a listing's, the refusal of an id that is none of its own)."""
+    (warmth._behind_note). A swarm's worker is told nothing of the session's blocks, whatever it called
+    (`_may_know_the_spend`, asked once the tool has answered: the call can be what made its agent a worker)."""
     @functools.wraps(tool)
     async def answered(*args: _P.args, **kwargs: _P.kwargs) -> _R:
         if (before := _app_of(args, kwargs)) is not None:
@@ -96,20 +116,21 @@ def _fills_spend(tool: Callable[_P, Awaitable[_R]]) -> Callable[_P, Awaitable[_R
         # every scheduler read or cancel that went over an SSH connection already open meanwhile — a stop's question,
         # a block's admission, an adoption — is said in this answer (jobmode.says_ssh_rides; review round 1, E)
         out = await sched_channel.says_ssh_rides(tool)(*args, **kwargs)
-        if isinstance(out, (WaitResult, BatchStatus)) and not out._tells_spend:
-            return out
         if (isinstance(out, (ShellOutcome, EndpointStatus, BatchStatus, WaitResult))
                 and (app := _app_of(args, kwargs)) is not None):
             for on in app.views():   # the figure is the session's, every facility's blocks
                 warmth._settle_left_behind(on)
             write_clocks(app)
-            with_session_spend(app, out)
             outer = not any(isinstance(a, AppCtx) for a in (*args, *kwargs.values()))   # a ToolCall's own
+            if outer and isinstance(agent := getattr(args[0], "agent", None), Agent):
+                note_stated(app, agent, getattr(out, "block", None))
+            if not _may_know_the_spend(app, _asker(args, kwargs)):
+                without_session_spend(out)
+                return out
+            with_session_spend(app, out)
             for note in _behind_notes(app) if outer else []:
                 if note not in (out.notice or ""):
                     out.notice = f"{out.notice} {note}" if out.notice else note
-            if outer and isinstance(agent := getattr(args[0], "agent", None), Agent):
-                note_stated(app, agent, getattr(out, "block", None))
             if outer and (woke := warmth.take_wake_note(app)) is not None:   # said once, at the head of the answer
                 out.notice = f"{woke} {out.notice}" if out.notice else woke
         return out

@@ -41,7 +41,7 @@ function fromPayload() {
                live: !!x.live, hi, nodes: [], billsGpu: !!x.billsGpu, unit: x.unit, rate: x.rate == null ? null : x.rate,
                perNode: known ? x.perNode : null, rateWhy: x.rateWhy || "", why: x.why || "",
                phase: x.phase || (x.live ? "running" : "ended"), outcome: x.outcome || "", lastRead: x.lastRead,
-               ranOut: x.ranOut, mayRerun: !!x.mayRerun, adopted: !!x.adopted, walltime: x.walltime, since: x.since,
+               ranOut: x.ranOut, mayRerun: !!x.mayRerun, adopted: !!x.adopted, unlisted: !!x.unlisted, walltime: x.walltime, since: x.since,
                sinceWhat: x.sinceWhat || "",
                native: x.native, envelope: x.envelope, shell: x.shell,
                nodesHeld: x.nodesHeld, heard: x.heard || 0, notSampled: x.notSampled || 0, notSampledWhy: x.notSampledWhy || "",

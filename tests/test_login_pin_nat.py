@@ -233,6 +233,7 @@ def test_a_pinned_target_keeps_the_aliass_port_user_and_proxyjump(monkeypatch, t
         # the key is checked under the name known_hosts keeps for the alias — `[host]:port` off port 22
         assert f"HostKeyAlias={trusted}" in _opts(cli.target.argv("true"))
         assert f"HostKeyAlias={trusted}" in _opts(cli.target.preauth_argv())
+        assert "ControlPersist=8h" in _opts(cli.target.preauth_argv())   # one sign-in lasts a working day's gaps
         # the master socket is keyed by what ssh connects to: the alias's own and the pinned node's never collide,
         # and `ssh -O check` finds the pinned one (same ControlPath, same destination, same HostName)
         assert cli.target.control_argv("check")[-1] == f"u@{alias}"

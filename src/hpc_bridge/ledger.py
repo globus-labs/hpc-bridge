@@ -1020,6 +1020,9 @@ _ADDED_COLUMNS = {"batch": [("owner_start", "text"), ("want_at", "real"),
                           # sacct/qstat read)
                           ("live_seen_at", "real"), ("limit_s", "real"), ("no_requeue", "integer default 0"),
                           ("revived_at", "real"),
+                          # when any reading last listed it, in whatever state (squeue's alone too): what an adopted
+                          # job no longer listed is kept from (governance.adopted_stale_at)
+                          ("listed_at", "real"),
                           # it holds its nodes alone (whole nodes: PBS place=excl, Slurm --exclusive): every GPU there
                           # is its own (#395; the node telemetry page's GPU billing, telemetry._record)
                           ("whole_node", "integer default 0"),
@@ -2310,8 +2313,8 @@ class Ledger:
 
     # what a row says of its scheduler job, which the row that counts that job from then on takes over
     _OF_ITS_JOB = ("native_id", "mailbox", "lead_agent", "lead_started_at", "script_path", "script_hash", "state",
-                   "sched_state", "reason", "live_seen_at", "run_started_at", "run_counted_s", "limit_s", "deadline",
-                   "whole_node", "no_requeue", "charged", "committed", "meter_source")
+                   "sched_state", "reason", "live_seen_at", "listed_at", "run_started_at", "run_counted_s", "limit_s",
+                   "deadline", "whole_node", "no_requeue", "charged", "committed", "meter_source")
 
     def take_over_job(self, earlier: str, row: str, *, reason: str) -> bool:
         """The scheduler job of row `earlier` is counted on `row` from now on, whole, and on that one alone: `row`, the

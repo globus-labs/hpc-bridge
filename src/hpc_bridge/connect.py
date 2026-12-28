@@ -998,7 +998,9 @@ class _Rebound:
     job left in its scheduler (`ssh_left`). `here`: the new binding's endpoint id when it is a facility endpoint (None:
     an SSH facility, whose id comes with its bring-up)."""
 
-    spent: str                   # the session's spend so far, as a sentence says it (spend_view.Bill), or "" for none
+    # the session's spend so far, as a sentence says it (spend_view.Bill), or "" for none; None: not to be said to who
+    # asked (`Call.tells_spend`)
+    spent: str | None
     left: LeftBlock | None
     scheduler: str | None
     endpoint_id: str | None
@@ -1017,8 +1019,8 @@ class _Rebound:
         the session (`beside` says the spend then)."""
         if self.new or (not self.spent and self.left is None):
             return ""
-        return _prior_note(self.spent or "none", self.left, self.scheduler, same=same, old_gc=self.gc,
-                           factor_ends=self.factor_ends)
+        return _prior_note("none" if self.spent == "" else self.spent, self.left, self.scheduler, same=same,
+                           old_gc=self.gc, factor_ends=self.factor_ends)
 
     def beside(self, res: ConnectFacilityResult) -> ConnectFacilityResult:
         """The connect's answer, whatever came of it, ending with the session's other facilities (`others`)."""
@@ -1062,7 +1064,7 @@ async def _rebind(app: AppCtx, facility: str, entry: CatalogEntry, fac, *, offer
         app.earlier.pop(old_eid, None)
     spend_view.write_clocks(app)      # …and its block's row says how far it is counted, before the figure is read
     bill = spend_view.session_bill(app)
-    spent = bill.words() if any(bill.amounts.values()) else ""
+    spent = None if not app.call.tells_spend else bill.words() if any(bill.amounts.values()) else ""
     # …and a repair of it, cancelled there: unwound before this binding brings anything up (review round 2)
     await warmth._settle_env_repairs(app)
     # Blocks a facility stop, detach or switch left belong to THAT endpoint: a reconnect to it keeps them (the next
@@ -1090,7 +1092,7 @@ async def _rebind(app: AppCtx, facility: str, entry: CatalogEntry, fac, *, offer
     app.facility_manager.bind(app.here)
     connected(app)
     # (the spend: said by `prior_note` for a facility the session was bound to)
-    others, others_up = elsewhere.kept_words(app, spent if new else "")
+    others, others_up = elsewhere.kept_words(app, spent if new and spent else "")
     others += f" {_FACTOR_ENDS}" if new and factor_ends else ""
     return _Rebound(new=new, others=others if new or others_up else "", others_up=others_up,
                     spent=spent, left=left, scheduler=sched, endpoint_id=old_eid,
@@ -1310,19 +1312,20 @@ _FACTOR_ENDS = ("HPC_BRIDGE_CHARGE_FACTOR prices a node-hour of one facility, an
                 "once a block bills here, session_spend no longer prices the session by it.")
 
 
-def _prior_note(spent: str, left: LeftBlock | None, scheduler: str | None, *, same: bool,
+def _prior_note(spent: str | None, left: LeftBlock | None, scheduler: str | None, *, same: bool,
                 old_gc: bool, factor_ends: bool = False) -> str:
     """What a re-bind did to the facility's previous binding's blocks, with the session spend so far, in words (the
-    re-bind keeps it: the next answers' session_spend says the same figure, or more). Where the compute block is a job
-    of hpc-bridge's own the shapes are closed (nothing is cancelled: `_left_job_note` says what is left); a block
-    behind Globus Compute (`old_gc`) is NOT — nothing here cancels it (#178): it bills until its idle-release, so the
-    note names it (and a stop on the same endpoint names it again). `factor_ends`: the figure is priced by a charge
-    factor of another facility, which never prices this one's node-hours (cost._factor) — said."""
+    re-bind keeps it: the next answers' session_spend says the same figure, or more; None: it is not said). Where the
+    compute block is a job of hpc-bridge's own the shapes are closed (nothing is cancelled: `_left_job_note` says what
+    is left); a block behind Globus Compute (`old_gc`) is NOT — nothing here cancels it (#178): it bills until its
+    idle-release, so the note names it (and a stop on the same endpoint names it again). `factor_ends`: the figure is
+    priced by a charge factor of another facility, which never prices this one's node-hours (cost._factor) — said."""
     factor = f"{_FACTOR_ENDS} " if factor_ends else ""
+    so_far = "" if spent is None else f" (session spend so far {spent})"
     if not old_gc:
-        return f"the previous facility's shapes were closed (session spend so far {spent}). {factor}"
+        return f"the previous facility's shapes were closed{so_far}. {factor}"
     where = "this endpoint" if same else "the previous facility's endpoint"
-    note = f"the previous session on {where} was closed (session spend so far {spent})"
+    note = f"the previous session on {where} was closed{so_far}"
     if left is None:
         return f"{note}. {factor}"
     return (f"{note}, but {_left_block_clause(left, scheduler)}" + ("; stop_endpoint names it. " if same else ". ")

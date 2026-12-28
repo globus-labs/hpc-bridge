@@ -158,20 +158,22 @@ def _reserved_session_outcome(session_id: str) -> ShellOutcome:
 def _running_outcome(app: AppCtx, task_id: str, ceiling_s: float, *, client_cancelled: bool = False,
                      reset: bool = False, block_state: BlockState = "warm",
                      block_left_s: float | None = None, kills: bool = True,
-                     from_start: bool = False, stop: str | None = None) -> ShellOutcome:
+                     from_start: bool = False, stop: str | None = None,
+                     asked_wait_s: float | None = None) -> ShellOutcome:
     """`block_state`: "cold" once the block it went to was released under it (the shape is gone). `block_left_s`: what
     is left of the block's walltime (`_block_left_s`), when its start is known — a task never outlives its block —
     counted from its job's start as the scheduler reports it (`from_start`: `Block.scheduler_start`), else from its
     first answer.
     `kills`: a billed shape's ceiling kills the task (runner._under_ceiling); the free login shape's only stops the
-    worker waiting for it."""
+    worker waiting for it. `asked_wait_s`: the shorter wait its call asked for (run_shell's `wait_s`)."""
     state = "the reset is still queued or running" if reset else "still running"
     if client_cancelled and stop is not None:   # a login-node command hpc-bridge stops with its call
         return ShellOutcome(
             phase="running", block_state=block_state, task_id=task_id,
             notice=f"{state} ({cancelled_words(stop)}). Poll for its result with poll_task({task_id!r}).",
         )
-    why = f"({cancelled_words(stop)})" if client_cancelled else f"past the ~{int(SYNC_WAIT_S)}s sync-wait"
+    why = (f"({cancelled_words(stop)})" if client_cancelled else f"past the ~{int(SYNC_WAIT_S)}s sync-wait"
+           if asked_wait_s is None else f"past the {asked_wait_s:g} s its call waited")
     if not kills:
         runs = (f"On the free login shape it is not killed at a ceiling: past ~{int(ceiling_s)}s the worker stops "
                 "waiting for it and answers exit 124, while the command itself runs on to its end")

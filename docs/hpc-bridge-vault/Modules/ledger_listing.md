@@ -10,7 +10,7 @@
 > [!warning] A listing is a read
 > It never ticks, admits, collects or leases, so it never starts work; a record that looks abandoned is said to be, never changed.
 
-- **A swarm's worker** (`swarms`, the ones it is of: `waits._own`, from [[core]] `_status`) is shown its own swarm's entry and nothing else, and told the number of nothing else. `_status` then returns without the look at the login node (`_with_footprint`): what others left running there is not a worker's to see, nor is the session's spend ([[core]] `_may_know_the_spend`). Where the ledger cannot be read, whether a worker asks cannot be known: the answer says so (`unread`), and the login node is not looked at.
+- **A swarm's worker** (`swarms`, the ones it is of: [[swarm]] `worker_in`, by way of `waits._own`, from [[core]] `_status`) is shown its own swarm's entry and nothing else, and told the number of nothing else. `_status` then returns without the look at the login node (`_with_footprint`): what others left running there is not a worker's to see, nor is the session's spend ([[calls]] `_may_know_the_spend`). Where the ledger cannot be read, whether a worker asks cannot be known: the answer says so (`unread`), and the login node is not looked at.
 
 ## What it doesn't do
 - Answer `status(id)` ([[work_queue]], [[sched_jobs]], [[swarm]]).

@@ -90,8 +90,10 @@ address pin (or any pin) is a ROUTE to a node; it does not say which node a conn
   `ControlPath` is hpc-bridge's `cm` dir on purpose, so the user's `ssh crux` IS hpc-bridge's connection — and a
   teardown that closed it ended the user's MFA sign-in (Crux, 2026-12-10; on Perlmutter a closed master had needed a
   fresh MFA login, 2026-12-02). Its own `ControlPersist` ends it: 60 s idle for one hpc-bridge's ssh opened
-  (`HPC_BRIDGE_SSH_CONTROL_PERSIST`), an hour for one the sign-in command opened (`preauth_argv`), the user's own
-  config's for theirs. The report's
+  (`HPC_BRIDGE_SSH_CONTROL_PERSIST`), 8 h idle for one the sign-in command opened (`preauth_argv`, `PREAUTH_PERSIST`;
+  an hour until 2026-12-27, which ran out between two runs of a working day and cost a second one-time code), the
+  user's own config's for theirs. The price of 8 h: any program run as the user on that computer can use the open
+  connection for as long. The report's
   `ssh_kept` is the command that closes it now (`ssh -O exit …`, "" with multiplexing off), and the `down` notice
   says the connection was left open and gives it as the user's to run (an agent that ran it would end the sign-in).
 

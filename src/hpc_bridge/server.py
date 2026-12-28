@@ -931,8 +931,14 @@ async def login_shell(command: str, ctx: Context, facility: _OnFacility = None) 
                             state=_doing("command running on the login node"))
 
 
+# run_shell's `wait_s`
+_CommandWait = Annotated[float | None, Field(description=(
+    "How long this call waits for the command to end before it answers phase=\"running\" with its task_id, in seconds: "
+    "0 to about 120. Default: about 120."))]
+
+
 async def run_shell(command: str, ctx: Context, session_id: str = "default", shape: str = DEFAULT_SHAPE,
-                    facility: _OnFacility = None) -> ShellOutcome:
+                    facility: _OnFacility = None, wait_s: _CommandWait = None) -> ShellOutcome:
     """Run a shell command on the warm HPC compute block.
 
     `shape` picks the execution target on the same endpoint: "compute" runs on a
@@ -949,8 +955,12 @@ async def run_shell(command: str, ctx: Context, session_id: str = "default", sha
     still running past the sync-wait comes back phase="running" with a task_id; poll it with
     poll_task(task_id) until phase="complete". The task runs up to the block walltime and keeps the
     block warm while it runs, so it won't be cut or idle-released — but a *detached* process is not a
-    task, so the block would idle-release out from under it (issue #21)."""
-    return await run_shell_reach(command, ctx, session_id, shape, facility=facility)
+    task, so the block would idle-release out from under it (issue #21).
+
+    A PROGRAM THAT RUNS ON (a server, a daemon): run it as a command too, with a short `wait_s` (5, say), in a
+    session_id of its own: the call comes back with its task_id in seconds, on a block that is up. status(detail=
+    "services") then says where it listens, and wait_for([task_id]) waits for its end."""
+    return await run_shell_reach(command, ctx, session_id, shape, facility=facility, wait_s=wait_s)
 
 
 # run_shell with the reach tools on (HPC_BRIDGE_REACH=1): an envelope's yes and a swarm's node, after its own words
@@ -961,16 +971,17 @@ _RUN_SHELL_REACH_DOC = """
 
     In a swarm, `node` is a node handle ("hnd-…", from assign_node): the command runs on that node of the swarm's job,
     in `session_id`'s shell there, through the node's counterpart (never a block); a long one is polled with
-    poll_task("hnd-….n"). phase="no_answer": the node's answer did not come back in time, so what the command did is
-    unknown (not failed) — the notice says what to do. The node is your own: give it back with cancel("hnd-…")."""
+    poll_task("hnd-….n"). `wait_s` there: 20 unless said, 60 at most. phase="no_answer": the node's answer did not come
+    back in time, so what the command did is unknown (not failed) — the notice says what to do. The node is your own:
+    give it back with cancel("hnd-…")."""
 
 
 async def run_shell_reach(
     command: str, ctx: Context, session_id: str = "default", shape: str = DEFAULT_SHAPE, confirm_spend: bool = False,
-    node: str | None = None, facility: _OnFacility = None,
+    node: str | None = None, facility: _OnFacility = None, wait_s: _CommandWait = None,
 ) -> ShellOutcome:
     call = _call(ctx, facility)
-    return await _heartbeat(ctx, call.run_shell(command, session_id, shape, confirm_spend, node), "run_shell",
+    return await _heartbeat(ctx, call.run_shell(command, session_id, shape, confirm_spend, node, wait_s), "run_shell",
                             state=lambda t: _command_words(call.app, shape, t))
 
 
