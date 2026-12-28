@@ -1449,7 +1449,7 @@ def _priced(app: AppCtx, uec: dict[str, Any], wall: float) -> _Price | None:
     if got is None or not wall:
         return None
     rate, unit, _per = got
-    min_h = sh.min_charge_h if sh is not None else None
+    min_h = resources.min_hours(sh, rate if unit == UNIT else None)
     return _Price(size, rate, unit, min_h, rate * resources.billed_hours(wall, min_h))
 
 

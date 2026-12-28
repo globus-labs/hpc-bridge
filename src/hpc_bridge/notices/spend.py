@@ -99,9 +99,12 @@ def _terms_line(app: AppCtx, t: BlockTerms, *, compute_note: bool = True, lead: 
     if t.walltime:
         nh = t.max_node_hours
         # the charge allowance said once, with the node-hours: the cost's basis counts the same hours
+        hours = f"the walltime and {resources.ALLOWANCE_WORDS}"
+        if t.min_charge_h and t.min_charge_h * 3600 > resources.bill_bound_s(config._parse_hhmmss(t.walltime)):
+            hours = (f"{resources.span(t.min_charge_h * 3600)}, the queue's minimum charge for this size, more than "
+                     f"{hours}")
         said = [w for w in (_WALLTIME_FROM.get(t.walltime_source or ""),
-                            f"at most {nh:g} node-hour{'' if nh == 1 else 's'}: the walltime and "
-                            f"{resources.ALLOWANCE_WORDS}{charged}" if nh else None) if w]
+                            f"at most {nh:g} node-hour{'' if nh == 1 else 's'}: {hours}{charged}" if nh else None) if w]
         size += f" for up to {t.walltime}" + (f" ({'; '.join(said)})" if said else "")
     else:
         size += " for the facility's default walltime"

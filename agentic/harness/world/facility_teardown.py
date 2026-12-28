@@ -258,7 +258,7 @@ def _remove_endpoint(run: real_facility.FacilityRun, budget: teardown._Budget) -
     record = _endpoint_record(run)
     pin = str(record.get("login_host") or "") or None
     # where ssh lands, and the login node hpc-bridge kept for the endpoint, unless ssh lands on that one
-    nodes = [None, pin] if pin and pin != _landed_on(budget) else [None]
+    nodes = [None, pin] if pin and not _is_there(pin, str(record.get("login_node") or ""), budget) else [None]
 
     _rc, out = _ssh(endpoint_uuid_cmd(name), LOOK_S if budget.bounded else 30, budget)
     found = [postchecks.UUID_RE.search(out), postchecks.UUID_RE.fullmatch(str(record.get("endpoint_id") or ""))]
@@ -306,13 +306,16 @@ def _remove_endpoint(run: real_facility.FacilityRun, budget: teardown._Budget) -
     return logs, (left, unseen)
 
 
-def _landed_on(budget: teardown._Budget) -> str | None:
-    """The address of the login node the open sign-in is on, by that node's own word. hpc-bridge keeps an endpoint's
-    login node by its address, and ssh does not take the open connection for the same machine under another name: it
-    would sign in anew, which a site that asks a person for a code refuses."""
-    _rc, out = _ssh("echo \"HPCB_LANDED $SSH_CONNECTION\"", LOOK_S if budget.bounded else 30, budget)
-    said = next((ln.split() for ln in out.splitlines() if ln.startswith("HPCB_LANDED ")), [])
-    return said[3] if len(said) == 5 else None   # HPCB_LANDED <client> <port> <server> <port>
+def _is_there(pin: str, home: str, budget: teardown._Budget) -> bool:
+    """Is the open sign-in on the endpoint's own login node? hpc-bridge keeps that node by the name it has there (`home`),
+    and by what ssh reached it under (`pin`): its address, or a name. Asked for the same machine under another name, ssh does
+    not take the open connection: it signs in anew, which a site that asks a person for a code refuses."""
+    _rc, out = _ssh("echo \"HPCB_LANDED $(hostname || echo -) $SSH_CONNECTION\"", LOOK_S if budget.bounded else 30, budget)
+    said = next((ln.split()[1:] for ln in out.splitlines() if ln.startswith("HPCB_LANDED ")), [])
+    if not said:
+        return False
+    name, address = said[0], said[3] if len(said) == 5 else None   # <name> <client> <port> <server> <port>
+    return pin == address or _short(home or pin) == _short(name)
 
 
 def _endpoint_record(run: real_facility.FacilityRun) -> dict[str, Any]:

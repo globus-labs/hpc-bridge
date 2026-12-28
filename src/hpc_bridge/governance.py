@@ -2351,9 +2351,10 @@ def _block_price(app: AppCtx, uec: dict[str, Any]) -> tuple[_Price | None, float
         return None, 0.0
     counts = ceiling_unit() if ceiling() is not None else UNIT if sh is not None and sh.billing else NODE_HOURS
     rate, unit = float(size.nodes), NODE_HOURS
-    if counts == UNIT and (got := resources.rate_of(size, sh, scheduler_of(app))) is not None:
+    got = resources.rate_of(size, sh, scheduler_of(app))
+    if counts == UNIT and got is not None:
         rate, unit = got[0], got[1]
-    min_h = sh.min_charge_h if sh is not None else None
+    min_h = resources.min_hours(sh, got[0] if got is not None and got[1] == UNIT else None)
     return _Price(size, rate, unit, min_h, rate * resources.billed_hours(wall, min_h)), wall
 
 

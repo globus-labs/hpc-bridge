@@ -74,19 +74,18 @@ def test_the_seeds_name_their_quick_start_queues_and_describe_each():
 
 
 def test_the_quick_start_queues_carry_the_facts_read_live():
-    """Expanse `debug`: 30 min, 2 nodes, billed as `shared` (only `shared` carries the weights: `debug`'s node is not
-    described, so hpc-bridge counts its SU as cores × hours). Delta `gpuA40x4-interactive`: 1 h, 4 nodes, twice gpuA40x4's weights under MAX_TRES. DeltaAI
+    """Expanse `debug`: 30 min, 2 nodes, billed as `shared`, and like it no job for less than 1 SU. Delta `gpuA40x4-interactive`: 1 h, 4 nodes, twice gpuA40x4's weights under MAX_TRES. DeltaAI
     `ghx4-interactive`: 2 h, 2 nodes, twice ghx4's, summed (the seed's max_tres: false reasoning stands). Anvil
     `gpu-debug`: its 16 GPU nodes, 30 min (its QOS), GRES/gpu=1.0."""
     def shape(eid: str, name: str) -> PartitionShape:
         return next(p for p in _entry(eid).defaults.partitions or () if p.name == name)
 
     debug = shape("expanse", "debug")
-    assert (debug.max_walltime, debug.max_nodes_per_job, debug.billing, debug.kind) == ("00:30:00", 2, None, None)
-    # `shared` carries its weights (PR #383's review round 2: a memory there bills); `debug` not yet (its node is not
-    # described, so its weights could not price a block)
-    assert (shape("expanse", "shared").billing, shape("expanse", "shared").max_tres) == ({"cpu": 3600, "mem_gb": 1800},
-                                                                                       True)
+    assert (debug.max_walltime, debug.max_nodes_per_job, debug.kind) == ("00:30:00", 2, "per_core")
+    for name in ("shared", "debug"):
+        s = shape("expanse", name)
+        assert (s.billing, s.max_tres, s.min_charge) == ({"cpu": 3600, "mem_gb": 1800}, True, 3600), s
+        assert (s.cores, s.memory_gb, s.mem_per_core_mb, s.max_mem_per_core_known) == (128, 243.3, 1024, True), s
     lane, base = shape("delta", "gpuA40x4-interactive"), shape("delta", "gpuA40x4")
     assert (lane.max_walltime, lane.max_nodes_per_job, lane.billing, lane.max_tres) == (
         "01:00:00", 4, {"cpu": 62.5, "mem_gb": 16.0, "gpu": 1000.0}, True)
@@ -122,7 +121,7 @@ def test_a_block_on_anvils_gpu_debug_is_priced_at_its_gpus_never_less():
 def test_list_facilities_says_each_routes_quick_start_queue_in_one_line():
     lines = {(e.id, s.route): s.quick_start for e in BundledCatalog(SEEDS).entries() for s in e.summary().routes}
     assert lines[("expanse", "personal")] == ("For a short test, partition 'debug' usually starts sooner: ≤30 min, "
-                                              "≤2 nodes, its rate not known here.")
+                                              "≤2 nodes, at the same rate as 'shared'.")
     delta = ("For a short test, partition 'gpuA40x4-interactive' usually starts sooner: ≤1 h, ≤4 nodes, at twice the "
              "rate of 'gpuA40x4'.")
     assert lines[("delta", "facility")] == lines[("delta", "personal")] == delta
@@ -239,13 +238,13 @@ async def test_no_quick_start_queue_where_the_facility_takes_no_partition(monkey
 
 
 async def test_connect_facility_states_the_quick_start_queue_with_the_next_blocks_terms(monkeypatch):
-    """Expanse, connected over SSH: the next block's terms (on `shared`) name `debug`, with its limits; its rate is not
-    known (no weights curated for either), so nothing claims it is the same."""
+    """Expanse, connected over SSH: the next block's terms (on `shared`) name `debug`, with its limits and its
+    rate, the same."""
     monkeypatch.setattr("tests.test_spend_terms._SshLike", _Real)   # the real facility's partitions and quick queues
     _app, res = await _ssh_connect(monkeypatch, _entry("expanse"))
     assert res.block is not None and res.block.quick_partition == "debug", res
-    assert ("For a short test, partition 'debug' usually starts sooner: ≤30 min, ≤2 nodes, its rate not known "
-            "here.") in res.notice, res.notice
+    assert ("For a short test, partition 'debug' usually starts sooner: ≤30 min, ≤2 nodes, at the same rate as "
+            "'shared'.") in res.notice, res.notice
 
 
 # ---- B. the estimated start: the commands, under a real shell --------------------------------------------------------

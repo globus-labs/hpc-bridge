@@ -240,7 +240,7 @@ def pool_plan(app: AppCtx, spec: PoolSpec, deadline: float, backstop: str | None
                           "— name cores= (or the partition hpc-bridge discovered) so a block's rate can be read",
                           reason="unbounded")
     rate, unit, _per = got
-    min_h = shape.min_charge_h if shape is not None else None
+    min_h = resources.min_hours(shape, rate if unit == resources.BILLING_UNITS else None)
     idle = max(float(spec.max_idletime or POOL_IDLE_S), float(min_h or 0.0) * 3600)
     workers = spec.workers_per_node or spec.gpus or size.gpus or size.cores or None
     uec = pool_config(app, spec, workers=workers, idle_s=idle)

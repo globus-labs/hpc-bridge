@@ -69,6 +69,107 @@ async def test_a_compute_blocks_terms_count_the_walltime_and_the_allowance_said_
     assert said in res.notice and res.notice.count(ALLOW) == 1, res.notice
 
 
+# ---- a minimum charge that is an amount (SDSC Expanse: no job is charged less than 1 SU) ----------------------------------
+# `min_charge`, in the partition's billing units. A job reaches it after a time that depends on its own rate, so every
+# figure counts it as hours of that job's billing (`resources.min_hours`), as it counts a `min_charge_h`.
+
+def _floor(**kw):
+    """A partition of 4-core nodes where a core bills 1 an hour, and no job less than 2."""
+    from hpc_bridge.models import PartitionShape
+
+    return PartitionShape(**{"name": "floor", "kind": "per_core", "cores": 4, "billing": {"cpu": 1.0}, "min_charge": 2.0, **kw})
+
+
+@pytest.fixture
+def floored(tmp_path, monkeypatch):
+    node_block.quick(monkeypatch, tmp_path)
+    return _jobs_app(tmp_path, FakeSched(tmp_path / "sched", user="u"), partitions=[_floor()]).test_world
+
+
+def test_an_amount_is_the_time_a_job_takes_to_bill_it():
+    from hpc_bridge import resources
+    from hpc_bridge.models import PartitionShape
+
+    assert resources.min_hours(_floor(), 1.0) == pytest.approx(2.0)
+    assert resources.min_hours(_floor(), 4.0) == pytest.approx(0.5)
+    assert resources.min_hours(_floor(min_charge_h=1.0), 4.0) == pytest.approx(1.0)      # both: the longer
+    assert resources.min_hours(_floor(min_charge_h=1.0), None) == pytest.approx(1.0)     # billing not known: the time alone
+    assert resources.min_hours(_floor(), None) is None and resources.min_hours(None, 4.0) is None
+    # with no weights a rate is Slurm's default billing, its CPUs: not the unit the amount is in
+    assert resources.min_hours(_floor(billing=None), 4.0) is None
+    assert resources.min_hours(PartitionShape(name="p", billing={"cpu": 1.0}), 4.0) is None
+    for bad in ("soon", -1, 0, True):
+        assert PartitionShape.model_validate({"name": "p", "min_charge": bad}).min_charge is None, bad
+
+
+async def test_a_short_blocks_terms_are_never_under_the_least_a_job_is_charged(tmp_path, monkeypatch):
+    from hpc_bridge import governance
+    from hpc_bridge.server import _ensure_endpoint_up
+    from tests.test_resource_requests import _app
+
+    node_block.quick(monkeypatch, tmp_path)
+    w = node_block.equip(_app(partitions=(_floor(name="shared"),)), tmp_path, FakeSched(tmp_path / "sched", user="u"))
+    res = await _ensure_endpoint_up(w.app, shape="compute", walltime="00:10:00", cores=1)
+    b = res.block
+    assert (b.max_charge, b.charge_basis, b.max_node_hours, b.min_charge_h) == (2.0, "1 core × 2 h", 2.0, 2.0), b
+    said = (f"at most 2 node-hours: 2 h, the queue's minimum charge for this size, more than the walltime and {ALLOW}; "
+            "at most 2 billing units: 1 core × 2 h")
+    assert said in res.notice, res.notice
+    price, _wall = governance._block_price(w.app, {"partition": "shared", "cores_per_node": 1, "exclusive": False,
+                                                   "walltime": "00:10:00", "compute": True})
+    assert (price.worst, price.min_h) == (2.0, 2.0), price                       # what the budget keeps for it
+    long = (await _ensure_endpoint_up(w.app, shape="compute", walltime="02:00:00", cores=2)).block
+    assert (long.max_charge, long.max_node_hours) == (4.1, 2.05), long           # past the minimum: the walltime's
+
+
+async def test_a_minimum_in_hours_raises_a_blocks_terms_too(tmp_path, monkeypatch):
+    from hpc_bridge.server import _ensure_endpoint_up
+    from tests.test_batch_phase2a import PREEMPT
+    from tests.test_resource_requests import _app
+
+    node_block.quick(monkeypatch, tmp_path)
+    w = node_block.equip(_app(partitions=(PREEMPT,)), tmp_path, FakeSched(tmp_path / "sched", user="u"))
+    b = (await _ensure_endpoint_up(w.app, shape="compute", partition="preempt", walltime="00:30:00")).block
+    assert (b.max_charge, b.max_node_hours) == (8.0, 2.0), b                     # 4 an hour, for at least 2 h
+
+
+async def test_a_job_an_array_and_an_adopted_job_are_held_and_charged_at_the_least(floored):
+    from hpc_bridge import server
+
+    ask = {"command": "sleep 60", "partition": "floor", "walltime": "00:10:00"}
+    one = await _submit(floored.app, cores=1, **ask)
+    assert (one.terms.worst_case, one.terms.min_charge_h) == (2.0, 2.0), one.terms
+    assert f"× 2 h (the queue's minimum charge, more than 10 min walltime + {ALLOW})" in one.terms.basis, one.terms.basis
+    assert (await _submit(floored.app, cores=2, **ask)).terms.worst_case == pytest.approx(2.0)
+    assert (await _submit(floored.app, cores=1, array="0-2", **ask)).terms.worst_case == pytest.approx(6.0)   # each its own
+    out = await _confirmed(floored.app, cores=1, envelope={"cap": 20}, **ask)
+    floored.sched.set(out.job.native_id, state="COMPLETED", elapsed=60, billing=1)
+    job = (await server._status(floored.app, out.job.job_id)).job
+    assert (job.charged, job.committed) == (2.0, 0.0), job
+    native = floored.sched.add_job(name="mine", state="PENDING", timelimit_min=10, billing=1, partition="floor")
+    mine = await _submit(floored.app, adopt=native, confirm_spend=True)
+    assert mine.phase == "queued" and mine.job.worst_case == pytest.approx(2.0), mine
+
+
+async def test_a_budget_in_node_hours_holds_a_short_block_for_as_long_as_it_is_charged(floored, monkeypatch):
+    from hpc_bridge import governance, sched_channel
+
+    uec = {"compute": True, "partition": "floor", "walltime": "00:10:00"}        # a node of 4 cores bills 2 in half an hour
+    assert sched_channel._priced(floored.app, uec, 600.0).worst == pytest.approx(2.0)
+    monkeypatch.setenv("HPC_BRIDGE_ENVELOPE_MAX", "10 node-hours")
+    price, _wall = governance._block_price(floored.app, uec)
+    assert (price.unit, price.worst) == ("node-hours", 0.5), price
+
+
+async def test_a_campaigns_blocks_are_each_charged_the_least(tmp_path):
+    from tests.test_campaign_phase3a import _open, _world
+
+    # a block of 4 cores bills the least in 2 h
+    w = _world(tmp_path, partitions=(_floor(name="main", kind="whole_node", min_charge=8.0),))
+    t = (await _open(w.app)).terms
+    assert t.min_charge_h == pytest.approx(2.0) and t.max_idletime_s >= 7200, t
+
+
 # ---- the session spend: where a walltime bounds a bill ------------------------------------------------------------------
 
 async def test_a_blocks_release_bound_and_its_walltime_presumption_bill_to_the_walltime_and_the_allowance():

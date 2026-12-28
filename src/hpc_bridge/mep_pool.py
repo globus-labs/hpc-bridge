@@ -499,7 +499,6 @@ class MepPool(PoolBackend):
         shape = resources.shape_of(parts, partition)
         if (why := gpu_line_refusal(app, seed, shape)) is not None:   # the entry's own GPU line, GPU-less partition
             raise PoolRefusal(why)
-        min_h = shape.min_charge_h if shape is not None else None
         node_gpus = None if shape is None else shape.node_gpus
         if spec.gpus and node_gpus == 0:
             raise PoolRefusal(f"gpus={spec.gpus}: queue {partition!r} has no GPUs (its nodes, as the registry knows "
@@ -507,9 +506,12 @@ class MepPool(PoolBackend):
         if spec.gpus and node_gpus is not None and spec.gpus > node_gpus:
             raise PoolRefusal(f"gpus={spec.gpus}: a node of queue {partition!r} has {node_gpus} GPUs — ask for gpus="
                               f"{node_gpus} or fewer (one worker each)")
-        fit = fit_facility_pool(app, spec, pool_token=None, min_charge_h=min_h)
+        fit = fit_facility_pool(app, spec, pool_token=None)
         size, _shape = block_size(app, fit.runtime)
         got = resources.rate_of(size, shape, fit.scheduler)
+        min_h = resources.min_hours(shape, got[0] if got is not None and got[1] == resources.BILLING_UNITS else None)
+        if min_h:   # the idle release raised to it, which leaves the size as it is
+            fit = fit_facility_pool(app, spec, pool_token=None, min_charge_h=min_h)
         # none known (a whole node whose cores are not): its one node an hour — nothing meters a facility pool's blocks
         # in another unit, so the envelope opens in node-hours
         rate, unit = (got[0], got[1]) if got is not None and got[0] else (1.0, sched_channel.NODE_HOURS)

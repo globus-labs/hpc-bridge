@@ -64,8 +64,8 @@ def test_the_scripted_cells_that_run_on_more_than_one_scheduler():
     """A cell that also runs on `default` could drop out of these unnoticed, so they are pinned."""
     pbs = SCHEDULE["pbs"].scripted   # one of each family that has a block of hpc-bridge's own, then PBS's hand submission
     assert pbs == ("repl_core_scripted", "repl_two_nodes_scripted", "batch_abort_midrun", "campaign_abort_with_backlog",
-                   "stop_asks_every_kind", "hand_submit_gated_adopted", "services_live")   # the last two are PBS's alone
-    assert set(pbs[:-2]) <= set(SCHEDULE["default"].scripted)
+                   "stop_asks_every_kind", "hand_submit_gated_adopted", "services_live", "expanse_live")   # the last three are PBS's alone
+    assert set(pbs[:-3]) <= set(SCHEDULE["default"].scripted)
     assert set(SCHEDULE["stewards_pbs"].scripted) < set(SCHEDULE["stewards"].scripted)
     assert SCHEDULE["mep"].scripted == ("reap_replaced_block", "mep_batch_fanout", "two_facilities", "wait_for_federated")
     assert SCHEDULE["pbs_mep"].scripted == ("mep_campaign_drain_only", "mep_campaign_min_blocks_refused")

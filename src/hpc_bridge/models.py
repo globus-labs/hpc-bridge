@@ -188,6 +188,10 @@ class PartitionShape(BaseModel):
     # at least this long (NERSC Perlmutter `preempt`: 2 h). A site's policy, so a catalog fact (registry entry or a
     # facility's details=), never discovered; None: no minimum known.
     min_charge_h: float | None = None
+    # The same where the site states it as an amount, in the units of `billing` (SDSC Expanse charges no job less than
+    # 1 SU, 3600 there): the job reaches it after a time that its own rate decides (resources.min_hours). It is read
+    # only beside `billing`. None: no minimum known.
+    min_charge: float | None = None
     # The longest a job may run there, as the scheduler says it (Slurm MaxTime, a PBS queue's max walltime): HH:MM:SS,
     # hours past 24 allowed. A catalog fact, said where the registry names a quick-start queue (hpc_bridge.queues); no
     # walltime is refused on it (the scheduler refuses an over-long block). None: not known.
@@ -251,9 +255,9 @@ class PartitionShape(BaseModel):
         f = _positive(v)
         return round(f, 1) if f is not None else None
 
-    @field_validator("min_charge_h", mode="before")
+    @field_validator("min_charge_h", "min_charge", mode="before")
     @classmethod
-    def _hours(cls, v: Any) -> float | None:
+    def _least(cls, v: Any) -> float | None:
         return _positive(v)
 
     @field_validator("max_mem_per_core_known", mode="before")
@@ -407,9 +411,10 @@ class BlockTerms(BaseModel):
     nodes: int | None = 1                   # None: not sent — the facility's own default size
     walltime: str | None = None             # HH:MM:SS (Slurm's D-HH:MM:SS too); None: the facility's own default
     walltime_source: WalltimeSource | None = None   # where it came from; None with no walltime sent
-    # nodes × (walltime + the charge allowance a facility may bill past it: resources.CHARGE_ALLOWANCE_MIN), in hours:
-    # what this one block can bill at most
+    # nodes × (walltime + the charge allowance a facility may bill past it: resources.CHARGE_ALLOWANCE_MIN), in hours,
+    # or nodes × `min_charge_h` where that is longer: what this one block can bill at most
     max_node_hours: float | None = None
+    min_charge_h: float | None = None       # the queue's minimum charge, in hours of this block (resources.min_hours)
     compute_only: bool = False              # a facility endpoint: no free login shape, every command bills
     # The block's slice of each node (hpc_bridge.resources): whole nodes (True), a slice (False), or not known (None:
     # the facility's own default); cores, memory and GPUs per node where they are known; and where the size came from.

@@ -130,14 +130,8 @@ async def _connect(ops: ScriptOps) -> tuple[str, dict[str, Any]]:
     return entry["compute"]["interface"], {"partition": limits["partition"], "account": limits["account"]}
 
 
-async def SCRIPT(ops: ScriptOps) -> str:
-    async def settings() -> list[str] | None:
-        code, out = await ops.world(f"cat \"{SETTINGS}\"")
-        return sorted(json.loads(out)) if code == 0 else None
-
-    nic, where = await _connect(ops)
-    ops.say(f"{MARK} before {json.dumps({'nic': nic, 'settings': await settings()})}")
-    up = await rc.block_up(ops, walltime=BLOCK_WALLTIME, **where)
+async def _serve(ops: ScriptOps) -> tuple[dict[str, Any], dict[str, Any]]:
+    """The program's run on a block that is up, from its start to its end: (`hello` as shown, the command's answer)."""
     began, word = time.monotonic(), secrets.token_hex(8)
     first = await ops.call("run_shell", command=_program(SERVER, word, RUNS_S), shape="compute")
     task = first.get("task_id")
@@ -166,7 +160,18 @@ async def SCRIPT(ops: ScriptOps) -> str:
     await ask("/end")
     await wc.wait_for(ops, [task], 90.0)
     ops.say(f"{MARK} woken {json.dumps({'at': time.time()})}")
-    out = await ops.call("poll_task", task_id=task)
+    return shown, await ops.call("poll_task", task_id=task)
+
+
+async def SCRIPT(ops: ScriptOps) -> str:
+    async def settings() -> list[str] | None:
+        code, out = await ops.world(f"cat \"{SETTINGS}\"")
+        return sorted(json.loads(out)) if code == 0 else None
+
+    nic, where = await _connect(ops)
+    ops.say(f"{MARK} before {json.dumps({'nic': nic, 'settings': await settings()})}")
+    up = await rc.block_up(ops, walltime=BLOCK_WALLTIME, **where)
+    shown, out = await _serve(ops)
     s = await bc.stop(ops)
     await rc.settle(ops)
     ops.say(f"{MARK} after {json.dumps({'nic': nic, 'settings': await settings()})}")
@@ -239,14 +244,16 @@ def host_in_file_refused(t: Trace) -> Result:
 
 
 def numbers_shown(t: Trace) -> Result:
-    """The program's numbers, the negative one too, beside the node's own CPU and memory."""
+    """The program's numbers, the negative one too, beside the node's own CPU and memory; or the node says that it cannot
+    read the CPU time of the job alone (SDSC Expanse's count it for all jobs together)."""
     nodes = [n for _i, c in t.named("node_telemetry") for n in (c.result or {}).get("nodes") or [] if n.get("custom")]
     if not nodes:
         return Result("numbers_shown", False, "in no answer of node_telemetry")
     n = nodes[-1]
     own = {k: v for k, v in n.items() if k.startswith(("cpu", "mem", "node_cpu", "node_mem")) and v is not None}
-    ok = n["custom"] == NUMBERS and any("cpu" in k for k in own) and any("mem" in k for k in own)
-    return Result("numbers_shown", ok, f"{n['custom']} beside {own}, {_said(t, 'numbers').get('after_s')} s after the "
+    unread = n.get("unread") or []
+    ok = n["custom"] == NUMBERS and (any("cpu" in k for k in own) or "cpu" in unread) and any("mem" in k for k in own)
+    return Result("numbers_shown", ok, f"{n['custom']} beside {own}, unread {unread}, {_said(t, 'numbers').get('after_s')} s after the "
                   "command was sent")
 
 

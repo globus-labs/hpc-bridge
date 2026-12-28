@@ -763,6 +763,19 @@ def billed_hours(walltime_s: float, min_charge_h: float | None = None) -> float:
     return max(bill_bound_s(walltime_s) / 3600, float(min_charge_h or 0.0))
 
 
+def min_hours(shape: PartitionShape | None, billing: float | None) -> float | None:
+    """The least a job on partition `shape` is charged, in hours of its own billing: the longer of the partition's
+    `min_charge_h` and the time in which a job that bills `billing` units an hour (None: not known in them) bills its
+    `min_charge`. None: no minimum is known. A partition whose weights are not known has no `min_charge`: a rate
+    there is Slurm's default, the CPUs, which is not what the amount counts."""
+    if shape is None:
+        return None
+    found = [shape.min_charge_h] if shape.min_charge_h else []
+    if shape.min_charge and shape.billing and billing:
+        found.append(shape.min_charge / billing)
+    return max(found, default=None)
+
+
 def span(seconds: float) -> str:
     """A duration as the terms say it: `1 h`, `1 h 30 min`, `20 min`, `45 s`."""
     s = max(0, round(float(seconds)))

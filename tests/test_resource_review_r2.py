@@ -3,7 +3,7 @@ reviewer's probe (scratchpad rv-resources-r2/probes) turned into an assertion �
 
 N1. `exclusive: false` is a slice only on a partition known to hand one out (per core): elsewhere — a partition Anvil's
     seed does not describe (then `wide`, `gpu`, `highmem`, `standard`, described since 2026-12-09), Expanse's `gpu`,
-    `debug`, `large-shared` — the partition's own default, costed as a whole node where its shape is known; so is a
+    `large-shared` — the partition's own default, costed as a whole node where its shape is known; so is a
     slice asked there (cores=), which the wire still asks for;
 N2. a facility endpoint claims a slice only where its published template renders `exclusive` (a schema listing the key
     is not enough; with no template read, the terms keep the whole node), and Anvil's seed sends no `exclusive: false`;
@@ -96,7 +96,7 @@ async def test_n1_a_slice_of_anvils_per_core_partition_is_claimed_where_the_temp
 async def test_n1_expanses_exclusive_false_is_no_slice_where_the_seed_does_not_describe_the_partition(tmp_path):
     w = on_node(_expanse(), tmp_path)
     app = w.app
-    for part in ("gpu", "debug", "large-shared"):
+    for part in ("gpu", "large-shared"):
         r = await _ensure_endpoint_up(app, shape="compute", partition=part)
         assert r.block.whole_node is None, part                          # it read "a slice of the scheduler's default"
         assert "a slice of the scheduler's default size" not in r.notice
@@ -104,8 +104,9 @@ async def test_n1_expanses_exclusive_false_is_no_slice_where_the_seed_does_not_d
                 "node)") in r.notice
     await yes(w, partition="gpu")
     assert "--partition=gpu" in asks(w) and "--exclusive" not in asks(w)   # the registry's default still reaches the job
-    shared = await _ensure_endpoint_up(app, shape="compute", partition="shared")
-    assert (shared.block.whole_node, shared.block.size_source) == (False, "proposed")   # per core: the slice stands
+    for part in ("shared", "debug"):
+        slice_ = await _ensure_endpoint_up(app, shape="compute", partition=part)
+        assert (slice_.block.whole_node, slice_.block.size_source) == (False, "proposed"), part   # per core: the slice stands
 
 
 async def test_n1_a_slice_asked_on_a_partition_not_known_to_share_is_costed_as_the_whole_node(tmp_path):

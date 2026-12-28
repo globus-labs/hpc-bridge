@@ -570,6 +570,26 @@ def test_a_pinned_address_the_open_sign_in_is_already_on_is_not_connected_to_aga
     _theirs_is_untouched(site)
 
 
+@pytest.mark.parametrize("pin", ["login1.example.org", "login1.the-inside.example.org"])
+def test_a_pinned_name_the_open_sign_in_is_already_on_is_not_connected_to_again(site, pin):
+    """SDSC Expanse's record holds the login node's name, and Crux's its address. Both are the machine that ssh is on; under
+    another name ssh signs in anew, and a site that asks for a code refuses."""
+    site.go()
+    site.endpoint(pin=pin)
+    _logs, probe = site.teardown()
+    assert site.did == [f"gce stop {NAME}", f"gce delete {NAME} --yes"] and probe == ([], [])
+    assert not [c for c in site.calls if any(a.startswith("HostName=") for a in c)]
+    _theirs_is_untouched(site)
+
+
+def test_a_pinned_name_all_login_nodes_share_is_not_taken_for_the_node_that_ssh_is_on(site):
+    """The name says nothing of which machine it reaches; the endpoint's own node does."""
+    site.go()
+    site.endpoint(node="login2.example.org", pin="login.example.org")
+    _logs, _probe = site.teardown()
+    assert [c for c in site.calls if "HostName=login.example.org" in c and "HPCB_STOP" in c[-1]]
+
+
 def test_an_endpoint_on_a_login_node_out_of_reach_is_not_called_gone(site):
     site.go()
     site.endpoint(node="login2.example.org")

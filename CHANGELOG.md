@@ -12,6 +12,13 @@ installed plugin only when that version changes); git tags mark releases.
   nothing, and a block that is up stays up. It answers `needs_confirmation` with the bigger block's own terms, and the
   next yes starts it. A smaller block, or a first call that names its block where no terms were stated yet, starts as
   before. The driving-hpc skill tells the agent to get a bigger block's terms first, so the user is asked once.
+- **SDSC Expanse's minimum charge is in the terms.** SDSC charges at least 1 SU for any job, and the scheduler's record does
+  not show it: a 10-minute block of two cores was quoted 0.44 SU and cost 1. A block's terms, a job's, a campaign's and the
+  budgets that hold them now count it on Expanse's `shared` and `debug`. A registry entry states such a minimum with a
+  partition's new `min_charge`, in the units of its charge weights. A minimum in hours (`min_charge_h`) now counts in a
+  block's terms too, which had left it out.
+- **Expanse's `debug` queue has a price.** Its node size, default memory and charge weights are in the registry, so its terms
+  state a cost, also for a block that asks for memory, and propose a few cores as on `shared`.
 - **A block that came and went between two calls is now counted and named.** On a facility endpoint, `ensure_endpoint_up` could
   answer `provisioning`, and its block could then start, wait out its idle window and end before the next call. That block
   billed the allocation, but no answer named it and `session_spend` left it out, and the next call started another one on the

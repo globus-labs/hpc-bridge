@@ -243,6 +243,12 @@ class Billed(HpcBridge):
         w = (shape.billing or {}).get("gpu") if shape is not None else None
         return float(w) if w else None
 
+    def shape(self, app: Any, queue: str | None) -> Any:
+        """The registry's row of the block's partition, where it has one: the least a job is charged there."""
+        from hpc_bridge import resources
+
+        return resources.shape_of(getattr(app.facility, "partitions", None), queue)
+
     def node_block(self, app: Any) -> NodeSeen | None:
         """A look at a personal route's block, as hpc-bridge knows it now (it asks nothing of the node or the
         scheduler); None for a block that Globus Compute runs."""
@@ -319,14 +325,16 @@ class Ask:
 @dataclass(frozen=True)
 class Price:
     """A block's worst case in the cap's unit, from hpc-bridge's terms, and so its rate: what a node-hour (or a second)
-    of it costs in that unit by hpc-bridge's own pricing; and what its bill is read by: the registry's billing units in
-    one unit of the cap's (`per_unit`, `Billed.per_unit`), else main's rules, with one GPU's weight (`gpu_weight`)."""
+    of it costs in that unit by hpc-bridge's own pricing; and what its bill is read by (`bill_of`): the registry's
+    billing units in one unit of the cap's (`per_unit`, `Billed.per_unit`), else main's rules, with one GPU's weight
+    (`gpu_weight`), and never under the least its partition charges a job (`shape`)."""
     unit: str
     worst: float
     node_hours: float      # the terms' max_node_hours (nodes × (walltime + the 3 min charge allowance))
     nodes: int
     per_unit: float | None = None
     gpu_weight: float | None = None
+    shape: Any = None      # hpc_bridge.models.PartitionShape
 
     @property
     def rate_s(self) -> float:
@@ -337,7 +345,8 @@ class Price:
         return node_hours * self.worst / self.node_hours
 
 
-def price_of(terms: Any, unit: str, per_unit: float | None = None, gpu_weight: float | None = None) -> Price | None:
+def price_of(terms: Any, unit: str, per_unit: float | None = None, gpu_weight: float | None = None,
+             shape: Any = None) -> Price | None:
     """The block's worst case in `unit` from hpc-bridge's terms, or None when they cannot say it (never a guess):
     - node-hours: `max_node_hours`;
     - where the terms converted the cost to the registry's allocation unit (`per_unit` set, a charge quoted:
@@ -348,7 +357,7 @@ def price_of(terms: Any, unit: str, per_unit: float | None = None, gpu_weight: f
       hours where no memory can raise them (no memory sent, or the partition's share known) — the larger; GPU-hours,
       the GPUs it holds × its hours, and `max_charge` over one GPU's billing weight where that is known — the larger.
     None for a GPU-hours cap on a block that holds no GPU, and where the node-hours are not known (a size the facility
-    decides). `per_unit` and `gpu_weight` ride along on the Price, for the bill (`charge`)."""
+    decides). `per_unit`, `gpu_weight` and `shape` ride along on the Price, for the bill (`bill_of`)."""
     nh, nodes = getattr(terms, "max_node_hours", None), getattr(terms, "nodes", None)
     if not nh or nh <= 0 or not nodes:
         return None
@@ -376,7 +385,7 @@ def price_of(terms: Any, unit: str, per_unit: float | None = None, gpu_weight: f
                 candidates.append(float(charge) / gpu_weight)
     if not candidates:
         return None
-    return Price(unit, max(candidates), float(nh), int(nodes), per_unit, gpu_weight)
+    return Price(unit, max(candidates), float(nh), int(nodes), per_unit, gpu_weight, shape)
 
 
 def refusal(terms: Any, cfg: RunsConfig, price: Price | None, *, spent: float, gpu_ok: bool) -> str | None:
@@ -688,19 +697,30 @@ def parse_cpu_weight(partition: str, stdout: str) -> tuple[float | None, str]:
     return weight, f"partition {partition}'s CPU billing weight {weight:g} (TRESBillingWeights={spec.group(1)})"
 
 
-def charge(acct: Acct, unit: str, per_unit: float | None = None, gpu_weight: float | None = None) -> float | None:
+def bill_of(acct: Acct, price: Price) -> float | None:
+    """What the scheduler's record says a block or a job of this price cost."""
+    return charge(acct, price.unit, price.per_unit, price.gpu_weight, price.shape)
+
+
+def charge(acct: Acct, unit: str, per_unit: float | None = None, gpu_weight: float | None = None,
+           shape: Any = None) -> float | None:
     """What the scheduler's record says the job cost, in `unit`, over all its runs, or None when it does not say:
     - node-hours: its nodes × elapsed;
     - read by the registry's factor (`per_unit`, `Billed.per_unit`: the one the terms quoted the block by), SU and
       GPU-hours alike: its billing (Slurm's billing TRES) × elapsed over it; with no billing in the record, not known
       — its CPUs or GPUs are another unit than the allocation's (an A40 hour is half of Delta's GPU-hours);
     - else main's rules: SU, its billing (else its CPUs) × elapsed; GPU-hours, its GPUs × elapsed, or its billing over
-      one GPU's weight (`gpu_weight`) where larger."""
+      one GPU's weight (`gpu_weight`) where larger.
+    The scheduler knows nothing of a site's minimum charge, so a run that started counts for at least as long
+    as it takes to reach the least its partition (`shape`) charges, as the registry has it: Expanse's 1 SU
+    (resources.min_hours)."""
+    from hpc_bridge import resources
+
     if not acct.runs:
         return None
     total = 0.0
     for r in acct.runs:
-        h = r.elapsed_s / 3600
+        h = max(r.elapsed_s / 3600, resources.min_hours(shape, r.billing) or 0.0) if r.elapsed_s > 0 else 0.0
         rate: float | None
         if unit == "node-hours":
             rate = r.nodes
@@ -899,7 +919,7 @@ def settle(o: Outcome, acct: Acct | None, why: str, ledger: Ledger) -> Outcome:
         return o
     o.later = None
     per = blk.price.per_unit
-    sched = charge(acct, blk.price.unit, per, blk.price.gpu_weight) if acct is not None else None
+    sched = bill_of(acct, blk.price) if acct is not None else None
     if acct is not None and sched is None and not why:
         why = "no charge in the record"
     try:
@@ -1218,7 +1238,8 @@ async def run_runs(api: Any, t: Target, ask: Ask, ctx: Ctx, *, sleep: Callable[[
                         step = "budget"
                         unit = ask.cfg.cap.unit
                         price = price_of(terms, unit, api.per_unit(app, terms, unit),
-                                         api.gpu_weight(app, terms.queue) if unit == "GPU-hours" else None)
+                                         api.gpu_weight(app, terms.queue) if unit == "GPU-hours" else None,
+                                         api.shape(app, terms.queue))
                         month = ctx.month()   # the month this block starts in (UTC): checked and booked in it
                         # the check and the booking under one hold of the ledger's lock (the workers share it)
                         kind, entry, spent = check_and_book(ctx.ledger, terms, ask.cfg, price, gpu_ok=ask.gpu_ok,

@@ -736,6 +736,17 @@ def test_what_the_run_cost_is_written_or_its_whole_cap_stays(desk, route, does, 
         assert "4242.made-up" in call[-1] and call[-2] == "my-crux-alias" and "-i" not in call
 
 
+def test_a_short_job_costs_the_least_that_its_facility_charges(desk):
+    """SDSC charges no job less than 1 SU: 75 s on two cores are 0.0417 SU in the scheduler's record."""
+    desk.settings(expanse={"ssh_host": "my-expanse-alias", "accounts": {"personal": "abc123"},
+                           "runs": {"personal": {"partition": "debug", "cores": 2, "cap": "1 SU"}}})
+    (desk.tmp / "ssh.answer").write_text("4242|COMPLETED|75|1|billing=7200,cpu=2,mem=2G,node=1\nHPCB_SACCT_RC=0\n")
+    desk.child_does = _APPROVED + _job("4242")
+    assert desk.run("--target", "facility:expanse:personal", "a_scenario") == 0, desk.out
+    [entry] = desk.entries
+    assert (entry["unit"], entry["worst"], entry["spend"]) == ("SU", 1.0, pytest.approx(1.0)), desk.out
+
+
 def _on_a_facility_endpoint(*answers: tuple[str, dict[str, Any]]) -> str:
     return _APPROVED + _job(None) + _answers(*answers)
 
