@@ -443,7 +443,7 @@ async def test_the_name_answers_give_a_personal_route_connects_to_it(monkeypatch
     first, _ = await _connect(app, monkeypatch, entries=entries, facility=fid, route="personal")
     name = facility_key(app)
     assert first.phase == "needs_account" and name == f"{fid}-personal", first
-    for given in ({}, {"route": "personal"}, {"ssh_host": "login.example.edu"}):    # (the registry's host, as by `fid`)
+    for given in ({}, {"route": "personal"}, {"ssh_host": app.bound_entry.ssh_host}):
         app = _routes_app()
         res, seen = await _connect(app, monkeypatch, entries=entries, facility=name, **given)
         assert res == first and [e.id for e in seen] == [name], res
@@ -508,6 +508,44 @@ async def test_a_configuration_of_the_users_own_keeps_such_a_name(monkeypatch):
         assert on.route_chosen == {}
 
 
+async def test_a_host_named_beside_such_a_name_is_the_one_reached(monkeypatch):
+    """A cluster of the user's own by that name, in a later session: the call names its host, as the tool asks of a
+    reconnect. It is never answered with the registry's machine, whether or not a configuration is saved for the host."""
+    from hpc_bridge.models import ConnectFacilityResult, FacilityDetails
+
+    asked = []
+
+    async def ask(facility, ssh_host, *a, **k):
+        asked.append((facility, ssh_host))
+        return ConnectFacilityResult(phase="needs_facility_details", facility=facility, notice="asked")
+
+    monkeypatch.setattr(connect, "_propose_or_ask", ask)
+    res, seen = await _connect(_routes_app(), monkeypatch, facility="anvil-personal", ssh_host="h.example.edu")
+    assert seen == [] and asked == [("anvil-personal", "h.example.edu")], res
+    details = FacilityDetails(ssh_host="h.example.edu", interface="ib0", env_setup="true", scratch_root="/s/{user}",
+                              partition="main")
+    first = _routes_app()
+    await _connect(first, monkeypatch, facility="anvil-personal", details=details)
+    binding._facility_store().put("h.example.edu", details.model_dump())                 # (as a proven one is saved)
+    app = _routes_app()
+    res, seen = await _connect(app, monkeypatch, facility="anvil-personal", ssh_host="h.example.edu")
+    assert res.phase == "needs_account" and [e.ssh_host for e in seen] == ["h.example.edu"], res
+    assert app.route_chosen == {} and len(asked) == 1
+
+
+async def test_such_a_name_never_means_the_users_own_cluster_by_the_plain_one(monkeypatch):
+    """A cluster of the user's own that this session holds as `anvil` has no other route, and records that say
+    `anvil-personal` are of the registry's machine."""
+    from hpc_bridge.models import FacilityDetails
+
+    app = _routes_app()
+    details = FacilityDetails(ssh_host="h.example.edu", interface="ib0", env_setup="true", scratch_root="/s/{user}",
+                              partition="main")
+    await _connect(app, monkeypatch, facility="anvil", details=details)
+    res, seen = await _connect(app, monkeypatch, facility="anvil-personal")
+    assert (res.phase, seen, app.route_chosen) == ("needs_facility_details", [], {}), res
+
+
 async def test_in_an_outage_such_a_name_is_read_from_the_offline_copy(monkeypatch):
     """One read of the registry, whose retries take 11–22 s; what an earlier connect kept of the facility serves."""
     cat = _CountingCatalog([_two()], fail=99)
@@ -534,6 +572,8 @@ def test_the_re_bind_guard_knows_the_facility_by_such_a_name(monkeypatch):
     key = {(n, r): connect.target_key(app, n, None, None, r) for n, r in (
         ("anvil-personal", None), ("anvil-personal", "personal"), ("anvil-personal", "facility"),
         ("expanse-personal", None), ("lab-personal", None))}
+    assert connect.target_key(app, "anvil-personal", "h.example.edu", None, None) is None        # another host's: not it
+    assert connect.target_key(app, "anvil-personal", "anvil.rcac.purdue.edu", None, None) == "anvil-personal"
     assert key == {("anvil-personal", None): "anvil-personal", ("anvil-personal", "personal"): "anvil-personal",
                    ("anvil-personal", "facility"): None, ("expanse-personal", None): None,
                    ("lab-personal", None): "lab-personal"}
@@ -1368,6 +1408,21 @@ async def test_a_read_that_failed_before_a_login_landed_is_read_again(monkeypatc
     app.login_flow = _StubFlow(required=True, wait_result="done")
     res = await connect._connect_facility(app, "globus1", run_login=_run_login)
     assert res.phase == "needs_account" and cat.reads == 2 and [e.id for e in seen] == ["globus1"], res
+
+
+async def test_a_personal_routes_name_is_read_again_after_such_a_login_too(monkeypatch):
+    """…as the facility it is of: the read made again looked for the whole name alone, which no entry has."""
+    from tests.test_login import _StubFlow
+
+    cat = _CountingCatalog([_two()], fail=1)
+    monkeypatch.setattr(binding, "make_catalog", lambda: cat)
+    seen: list = []
+    monkeypatch.setattr(binding, "_facility_from_entry", _builder(seen))
+    app = _routes_app()
+    app.login_flow = _StubFlow(required=True, wait_result="done")
+    res = await connect._connect_facility(app, "anvil-personal", run_login=_run_login)
+    assert (res.phase, res.facility) == ("needs_account", "anvil") and [e.id for e in seen] == ["anvil-personal"], res
+    assert app.route_chosen == {"anvil": "personal"} and app.unlisted_facilities == {} and cat.reads == 3
 
 
 # --- N2: an early answer clears a proposal, as every connect does -----------------------------------------------------

@@ -147,10 +147,12 @@ one; everything after the pick sees one route's plain entry (`CatalogEntry.route
   id, so the connect answered `needs_facility_details`. Now, where the registry has nothing by the whole name and two
   routes for what comes before `-personal`, the connect goes on as `connect_facility('crux', route='personal')`, and
   everything after the route step is keyed by `crux` (`_Route.facility`). `route="facility"` with such a name is refused.
-  An entry of that very name wins, a facility with one route has no second name, and a configuration of the user's own
-  that this session has by that name (given now, held, dropped) stays theirs. As for any name the registry knows, an
-  `ssh_host=` beside it changes nothing. It costs a second registry read, after the first has answered; in an outage the
-  facility is looked for in the offline copy only.
+  It is not taken so, and the connect goes on as for any other name, where an entry has that very name, where the
+  facility has one route, where this session has a configuration of the user's own by either name (given now, held,
+  dropped), and where `ssh_host=` names another host than the route's (`_has_personal`): a cluster of the user's own may
+  have the name, and its host is never answered with the registry's machine. `HPC_BRIDGE_SSH_HOST` alone does not
+  count: it is a default for clusters the registry does not know. It costs a second registry read, after the first has
+  answered; in an outage the facility is looked for in the offline copy only.
   `target_key` reads the name the same way, so the guard above holds new calls off.
 - **Read once, success or failure.** What the registry read gave rides `_Route` into `_ladder_entry` — its entry, no
   such facility, or its failure (`_Route.error`) — which takes it instead of reading again: an outage is said after

@@ -433,12 +433,12 @@ async def _connect_facility(
     and the connect resolves again — never running the config that other call just dropped (review 2026-10-20). A
     Globus login that landed during the first pass is still named in the answer (`_Again.login_note`)."""
     app.proposed_facility = None  # a draft belongs to the connect that made it: even a route's question clears it
-    step = await _route_step(app, facility, route, details)
+    step = await _route_step(app, facility, route, details, ssh_host)
     if isinstance(step, ConnectFacilityResult):
         return step
-    facility = step.facility or facility
     carried = ""
     for _ in range(2):
+        facility = step.facility or facility
         failed = app.failed_details.get(facility) if details is None else None
         res = await _connect(app, facility, ssh_host, details, run_login=run_login, failed=failed, carried=carried,
                              step=step)
@@ -486,13 +486,20 @@ class _Route:
 def _personal_base(app: AppCtx, facility: str) -> str | None:
     """`crux` of `crux-personal`, the id that answers and records give a two-route facility's personal route
     (`CatalogEntry.route`) and that no registry entry has: a connect of that name means that route, where the registry
-    has nothing by the whole name and two routes for this one. None: a name of another form, or one this session has a
-    configuration of the user's own by, dropped ones too."""
+    has nothing by the whole name and `_has_personal` holds of what it has by this one. None: a name of another form, or
+    one this session has a configuration of the user's own by, dropped ones too — or has by this one, which is then no
+    name of the registry's."""
     base = facility.removesuffix(PERSONAL_SUFFIX)
-    if base in ("", facility) or any(facility in own for own in (app.session_facilities, app.failed_details,
-                                                                 app.from_cache)):
+    if base in ("", facility) or base in app.session_facilities or any(
+            facility in own for own in (app.session_facilities, app.failed_details, app.from_cache)):
         return None
     return base
+
+
+def _has_personal(entry: CatalogEntry | None, ssh_host: str | None) -> bool:
+    """Whether a connect by the id of `entry`'s personal route is of that route: it has two, and the call names no other
+    host. One it names is where a cluster of the user's own is, and is never answered with the registry's machine."""
+    return entry is not None and entry.personal is not None and ssh_host in (None, "", entry.personal.ssh_host)
 
 
 def _settle_route(app: AppCtx, facility: str, entry: CatalogEntry, route: str | None) -> str | ConnectFacilityResult:
@@ -539,7 +546,7 @@ def target_key(app: AppCtx, facility: str, ssh_host: str | None, details: Facili
         entry = binding.local_catalog_entry(facility)
     if entry is None and (base := _personal_base(app, facility)) is not None:   # (as `_route_step` takes such a name)
         whole = binding.local_catalog_entry(base)
-        if whole is not None and len(whole.routes()) > 1:
+        if whole is not None and _has_personal(whole, ssh_host):
             return whole.route("personal").id if route != "facility" else None
     if entry is None:   # the BYO cache rung (`_ladder_entry`), read only
         host = ssh_host or app.from_cache.get(facility) or config.ssh_host()
@@ -597,7 +604,7 @@ def busy(facility: str, other: sched_channel.InFlight) -> ConnectFacilityResult:
 
 
 async def _route_step(
-    app: AppCtx, facility: str, route: str | None, details: FacilityDetails | None,
+    app: AppCtx, facility: str, route: str | None, details: FacilityDetails | None, ssh_host: str | None = None,
 ) -> _Route | ConnectFacilityResult:
     """The facility's route, settled BEFORE anything is done, the Globus login gate included (Planned/Facility routes,
     D3): a facility with two routes and no route named (nor one this session chose) answers choose_route; a route that
@@ -631,7 +638,7 @@ async def _route_step(
     except Exception as exc:  # noqa: BLE001 - an outage is said after the gate, where the facility is resolved
         error = exc
         whole = binding.local_catalog_entry(base) if base is not None else None
-    if base is not None and whole is not None and len(whole.routes()) > 1:
+    if base is not None and whole is not None and _has_personal(whole, ssh_host):
         if route == "facility":
             return _route_refused(facility, f"{facility!r} is the personal route of {base!r}. For the facility's own "
                                             f"endpoint, call connect_facility({base!r}, route='facility')")
@@ -674,9 +681,11 @@ async def _connect(
     if step.error is not None and login_note != carried:
         # a login landed in THIS pass (the gate added its note to what an earlier pass carried): the read before it may
         # have failed on the stored login it replaced, so it is made again. The step goes on with the pass
-        # (`_Again.step`), so a later pass never takes the stale failure; in a rare race (a login, then another
-        # pass) that pass may read the registry once more.
-        step = _Route(step.route)
+        # (`_Again.step`), so a later pass never takes the stale failure.
+        again = await _route_step(app, facility, step.route, details, ssh_host)
+        if isinstance(again, ConnectFacilityResult):
+            return again
+        step, facility = again, again.facility or facility
     resolved = await _resolve_entry(app, facility, ssh_host, details, failed, step)
     if isinstance(resolved, ConnectFacilityResult):
         return resolved
