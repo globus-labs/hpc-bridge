@@ -2,9 +2,8 @@
 # where a facility block's steward can report (vault `Planned/Stewards.md` §14, step 5): HPC_BRIDGE_STEWARDS=1 for the
 # cell's server (`stewards = "on"`, harness/world/setup.py); the cell's own exchange (cli/cell.py, as on every profile) has no
 # auth, so no exchange token and no credential file. Its template PREPENDS a user worker_init
-# to the facility's own, so the steward's line rides first (stewards.facility_renders). The node program's venv is laid
-# on the mapped account's facility home from the login node before a cell's first block (the cell's own step): a
-# facility block's lay-down task then finds it ready and builds nothing on a compute node.
+# to the facility's own, so the steward's line rides first (stewards.facility_renders). The node program comes by the
+# block's own lay-down task, which builds and downloads nothing: nothing is prepared on the facility home beforehand.
 # Needs what `pbs_mep` needs: HPCB_MEP_EMAIL and the owner's Globus login (HPCB_MEP_GLOBUS_DB / HPCB_TEST_GLOBUS_DB).
 name = "stewards_pbs_mep"
 description = "pbs_mep + stewards on (HPC_BRIDGE_STEWARDS=1): a facility block's steward"
@@ -12,6 +11,3 @@ base = "pbs_mep"
 
 [capabilities]
 stewards = "on"               # the cell's server runs with HPC_BRIDGE_STEWARDS=1 (harness/world/setup.py)
-
-[repo_files]                  # copied from the checkout by profile.py build: the boot build's constraints and academy pin
-"node_constraints.txt" = "src/hpc_bridge/node_constraints.txt"

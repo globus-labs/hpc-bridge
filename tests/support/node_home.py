@@ -1,6 +1,9 @@
 """The node program's directory in a facility home (`~/.hpc-bridge/counterpart`), as an install finds and leaves it: the
-files staged there, a venv per machine architecture. For tests that run the install or a launch for real, in a home of
-their own under tmp. Every program written here is a plain file of the test's own, never a link."""
+files staged there, a Python recorded per machine architecture. For tests that run the install or a launch for real, in a home of
+their own under tmp. Every program written here is a plain file of the test's own, never a link.
+
+The Pythons are stand-ins. The machine's own never run the node program in a test: tests/conftest.py names a system
+Python that is not there (`node_install.SYSTEM_PYTHONS`), and a test of the system's names its own."""
 from __future__ import annotations
 
 import os
@@ -15,18 +18,22 @@ OTHER = "riscv64"           # an architecture this machine is not
 # on this machine is another architecture's); that question is no call a test counts
 UV_VERSION = '[ "$1" = --version ] && { echo "uv 0.0.0 (a stub)"; exit 0; }\n'
 
+# the first line of every stand-in Python: `node-python` and the install ask it whether it can run the node program
+# (`-I -S -c …`), and it can. That question is no start a test counts
+CAN_RUN = '[ "$1 $2 $3" = "-I -S -c" ] && exit 0\n'
+
 
 def root(home: Path) -> Path:
     return home / node_install.COUNTERPART_DIR
 
 
-def venv(home: Path, arch: str = ARCH) -> Path:
-    """What a launch on a machine of `arch` runs from: that architecture's `venv` link."""
-    return root(home) / arch / "venv"
+def recorded(home: Path, arch: str = ARCH) -> Path:
+    """The Python recorded for machines of `arch`: what a launch there runs, where the system has none."""
+    return root(home) / arch / "python"
 
 
 def staged(home: Path, name: str) -> Path:
-    """Where the shipped `name` (counterpart.py, constraints.txt) is staged, under the sha256 of this package's file."""
+    """Where the shipped `name` (counterpart.py) is staged, under the sha256 of this package's file."""
     (full,) = [n for n in node_install.shipped_files() if n.endswith("-" + name)]
     return root(home) / "staged" / full
 
@@ -59,16 +66,20 @@ def program(path: Path, text: str) -> Path:
     return path
 
 
-def whole_venv(home: Path, arch: str = ARCH, *, tag: str | None = None, python: str = "#!/bin/sh\nexit 0\n") -> Path:
-    """`arch`'s venv as a finished build of this version leaves it: its build directory, the link to it, a stand-in
-    python (`python`: what it does) and the marker (`tag`: another build's)."""
-    link = venv(home, arch)
-    build = link.parent / node_install.venv_dir()
-    program(build / "bin" / "python", python)
-    (build / ".ready").write_text((node_install.venv_tag() if tag is None else tag) + "\n")
-    if not link.is_symlink():
-        link.symlink_to(build.name)
-    return link
+def python(path: Path, does: str = "exit 0\n") -> Path:
+    """A stand-in Python at `path` that can run the node program; started with it, it does `does`."""
+    return program(path, "#!/bin/sh\n" + CAN_RUN + does)
+
+
+def record(home: Path, arch: str = ARCH, does: str = "exit 0\n") -> Path:
+    """`arch`'s Python as an earlier install recorded it: a link to a stand-in, kept elsewhere in the home (`does`: what
+    it does when it is started with the node program). The stand-in."""
+    link, target = recorded(home, arch), home / "pythons" / arch / "python3"
+    python(target, does)
+    link.parent.mkdir(parents=True, exist_ok=True)
+    link.unlink(missing_ok=True)
+    link.symlink_to(target)
+    return target
 
 
 def uname_stub(stubs: Path, machine: str) -> Path:

@@ -560,7 +560,7 @@ def job_script(app: AppCtx, *, job_id: str, envelope_id: str, spec: Spec, deadli
 def fabric_lines(interface: str | None) -> list[str]:
     """The job.sh lines that ask the node program, once, for the address other nodes reach this one by: in a job with a
     steward, since only then does anything read what services it names. The node's name stands where it cannot say.
-    Run before the session's env could change what the program's Python loads (-S: it needs nothing of its venv's).
+    Run before the session's env could change what the program's Python loads.
     `timeout` is what bounds it, so where there is none it is not asked."""
     nh = f'"$HOME/{node_install.COUNTERPART_DIR}/{{}}"'
     return ["# ...or as the node program finds it",
@@ -601,8 +601,8 @@ def steward_lines(job_id: str, mailbox: str, walltime_s: float, *, proxy: str | 
     same agent. While its attaches leave no node process it can see, it backs off, doubling, its wait never past
     STEWARD_KEEP_MAX_S — slept in slices of STEWARD_KEEP_S, each looking that the job script still runs, so the keeper
     outlives it by one slice at most; an attach that says none can run here (ATTACH_STOP: no spool, or a home that
-    takes no lock) ends its looks, and so does `node-python` finding no venv in the facility home that runs on this
-    node (node_install.NO_VENV_EXIT: why is in steward.log). Without `host_ok` the
+    takes no lock) ends its looks, and so does `node-python` finding no Python that runs the node program on this
+    node (node_install.NO_PYTHON_EXIT: why is in steward.log). Without `host_ok` the
     keeper attaches once and is gone: the job's steward runs once a job that may carry the node's process starts one
     there.
     The keeper ignores TERM and INT (the node's process may serve other jobs) and ends with the job script, or once the
@@ -651,7 +651,7 @@ def steward_lines(job_id: str, mailbox: str, walltime_s: float, *, proxy: str | 
                 f'[ -z "$up" ] || w={STEWARD_KEEP_S}; '
                 'if [ "$n" = 0 ] || [ -z "$up" ]; then '
                 f'[ "$n" = 0 ] || w=$((w * 2)); [ "$w" -le {STEWARD_KEEP_MAX_S} ] || w={STEWARD_KEEP_MAX_S}; '
-                f'{attach}; case "$?" in {ATTACH_STOP}|{node_install.NO_VENV_EXIT}) return 0;; esac; fi; n=1; i=$w; '
+                f'{attach}; case "$?" in {ATTACH_STOP}|{node_install.NO_PYTHON_EXIT}) return 0;; esac; fi; n=1; i=$w; '
                 f'while [ "$i" -gt 0 ] && kill -0 "$1" 2>/dev/null; do s={STEWARD_KEEP_S}; [ "$i" -ge "$s" ] || s=$i; '
                 'sleep "$s"; i=$((i - s)); done; done; }')
     else:         # it may not carry the node's process: one attach, and gone
@@ -709,9 +709,8 @@ def sampler_lines(job_id: str, mailbox: str, walltime_s: float, *, sched: str, n
     swarm's launcher is not in it either), and the one choice within PBS is read from the node itself.
 
     Only where the job's keeper started (the node program is installed: `__hpcb_sw`), the installed
-    counterpart.py has the sampler role (SAMPLER_ROLE_MARK: an older one would refuse it) and the home has a venv for
-    this node's architecture (else every node's `node-python` would refuse, into the user's .e under pbsdsh);
-    otherwise `samplers.log`
+    counterpart.py has the sampler role (SAMPLER_ROLE_MARK: an older one would refuse it) and `node-python` finds a
+    Python on this node (else every node's would refuse, into the user's .e under pbsdsh); otherwise `samplers.log`
     says which, as the page's words for its nodes not sampled promise (telemetry.SAMPLERS_SILENT). With telemetry off
     (counterpart.json names no sampling period) they start too, and sample nothing: each says the services the job
     names on its node, and waits without a connection until there is one. An earlier run's
@@ -774,8 +773,8 @@ def sampler_lines(job_id: str, mailbox: str, walltime_s: float, *, sched: str, n
             'if [ -z "$__hpcb_sw" ]; then __hpcb_why="the node program is not installed here"',
             f"elif ! grep -q '{SAMPLER_ROLE_MARK}' \"$__hpcb_nh/counterpart.py\" 2>/dev/null; then "
             '__hpcb_why="the node program installed here is an older one, with no sampler role"',
-            'elif [ ! -x "$__hpcb_nh/$(uname -m)/venv/bin/python" ]; then '
-            '__hpcb_why="the facility home has no node program venv that runs on $(uname -m)"; fi',
+            f'elif ! "$__hpcb_nh/{node_install.NODE_PYTHON}" -c pass </dev/null >/dev/null 2>&1; then '
+            '__hpcb_why="no Python 3.10 or later on $(uname -n) runs the node program"; fi',
             f'if [ -n "$__hpcb_why" ]; then echo "no sampler on its other nodes: $__hpcb_why" >>{log}; else',
             *launch, "fi",
             'if [ -n "$__hpcb_lp" ]; then echo "$__hpcb_lp" >"$__hpcb_dir/samplers$__hpcb_s.pid"; '

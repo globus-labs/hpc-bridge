@@ -38,6 +38,7 @@ from hpc_bridge.ledger_session import ledger_of
 from hpc_bridge.profile import Profile
 from hpc_bridge.server import AppCtx
 from tests.fakes import FakeFacility
+from tests.support import node_home
 from tests.swarm_world import BASH, EID, HOSTS, counterpart_dir, pbs_world, slurm_world
 from tests.test_node_roles import _node_args, _swarm_script
 
@@ -251,10 +252,10 @@ def _ran(tmp_path, setup: str, *rows: str, rc: int = 0) -> tuple[list[str], str]
     own log. The node program's interpreter is this one, started as the installed launcher starts it."""
     app, home = _app(tmp_path, "pbs"), tmp_path / "home"
     cp, job = home / node_install.COUNTERPART_DIR, Path(sched_jobs.job_dir(app, JOB))
-    python = cp / os.uname().machine / "venv" / "bin" / "python"
+    python = node_home.recorded(home)
     for d in (python.parent, job):
         d.mkdir(parents=True)
-    for path, text in ((cp / node_install.NODE_PYTHON, node_install._NODE_PYTHON),
+    for path, text in ((cp / node_install.NODE_PYTHON, node_install.launcher()),
                        (python, f'#!{BASH}\nexec "{sys.executable}" "$@"\n')):
         path.write_text(text)
         path.chmod(0o755)
@@ -519,11 +520,10 @@ async def test_the_jobs_directory_says_why_its_node_could_not_run_the_program(w)
     d = os.path.dirname(w.sched.job(native)["script_path"])
     host = HOSTS[0]
     with open(os.path.join(d, f"refused.{host}.0.json"), "w") as fh:
-        json.dump({"refused": "no_venv", "host": host, "machine": "riscv64", "built": "x86_64"}, fh)
+        json.dump({"refused": "no_python", "host": host, "machine": "riscv64"}, fh)
     got = await node_job.look(w.app, JOB)
     assert isinstance(got, node_job.Refused) and got.host == host
-    assert got.why == node_install.refusal({"refused": "no_venv", "host": host, "machine": "riscv64",
-                                            "built": "x86_64"})
+    assert got.why == node_install.refusal({"refused": "no_python", "host": host, "machine": "riscv64"})
 
 
 async def test_a_directory_that_cannot_be_read_is_no_answer(pbs, monkeypatch):
@@ -928,11 +928,11 @@ async def test_a_first_install_still_running_is_said_and_waited_for_by_the_next_
 
 
 async def test_an_install_that_failed_says_what_it_said(pbs):
-    (pbs.home / ".pypi_needs_proxy").write_text("")                  # the stub uv has no route to PyPI
+    (pbs.home / ".github_needs_proxy").write_text("")                # the stub uv can get no Python
     got = await stewards.make_ready(pbs.app, walltime_s=HOUR)
-    assert (got.state, got.mailbox) == ("failed", None) and "venv.log" in got.why
+    assert (got.state, got.mailbox) == ("failed", None) and "python.log" in got.why
     assert not (counterpart_dir(pbs) / "credential").exists() and pbs.exchange.boxes == {}
-    (pbs.home / ".pypi_needs_proxy").unlink()
+    (pbs.home / ".github_needs_proxy").unlink()
     assert (await stewards.make_ready(pbs.app, walltime_s=HOUR)).state == "ready"   # and it is tried again
 
 

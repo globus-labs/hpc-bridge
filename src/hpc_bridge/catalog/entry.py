@@ -804,7 +804,7 @@ class Compute(BaseModel):
     # directives (`ssh_scheduler_options`); a facility endpoint's are `defaults.extra`'s, for its own template
     scheduler_options: str | None = None
     # the compute nodes' proxy for outbound traffic (swarm phase 3, A8; ALCF Aurora/Polaris: http://proxy.alcf.anl.gov:
-    # 3128): a swarm's counterparts and the login node's build of their venv use it — never a job script or a command
+    # 3128): the node program and its install use it — never a job's own commands
     node_proxy: str | None = None
 
     @field_validator("node_proxy")

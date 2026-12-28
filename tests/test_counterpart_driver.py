@@ -53,6 +53,7 @@ from hpc_bridge import (
     sizing,
     stewards,
     stopping,
+    swarm_sched,
     telemetry,
     warmth,
     work_queue,
@@ -845,16 +846,22 @@ async def test_a_wait_ends_when_the_node_says_it_started(w, monkeypatch):
     assert time.monotonic() - t0 < 15
 
 
-async def test_a_node_that_cannot_run_the_program_is_said_and_its_block_is_over(w):
+async def test_a_node_that_cannot_run_the_program_is_said_and_its_block_is_over(w, monkeypatch):
     st = await _yes(w)
     job = w.sched.job(st.block_job_id)
-    rec = {"refused": "no_venv", "host": HOSTS[0], "machine": "riscv64", "built": "x86_64"}
+    rec = {"refused": "no_python", "host": HOSTS[0], "machine": "riscv64"}
     with open(os.path.join(os.path.dirname(job["script_path"]), f"refused.{HOSTS[0]}.0.json"), "w") as fh:
         json.dump(rec, fh)
     w.sched.set(st.block_job_id, state="FAILED")
     st = await bring_up._ensure_endpoint_up(w.app)
     assert st.status == "needs_confirmation" and node_install.refusal(rec) in st.notice, st
     assert _row(w)["state"] not in JOB_LIVE and len(_submits(w)) == 1
+    # the user does what it says: the next block's install looks again, and records the Python now there
+    installs = []
+    real = swarm_sched.install
+    monkeypatch.setattr(swarm_sched, "install", lambda *a, **kw: installs.append(1) or real(*a, **kw))
+    await _yes(w)
+    assert len(_submits(w)) == 2 and installs == [1]
 
 
 def _aged(w, native, seconds) -> None:

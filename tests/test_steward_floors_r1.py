@@ -14,10 +14,8 @@
   8 SU an hour). Every expected bill here is figured from the seed's TRESBillingWeights alone.
 - D2: the ALCF facility routes reach the exchange through ALCF's proxy too; both routes of one facility write one
   facility home's counterpart.json, so the proxy is a fact of the facility (the entry's compute), and both write the same.
-- Finding 4 / round 2, F2: a facility block under the first build's 4 GB never builds the node program's venv in its own
-  allocation: a steward there only where the facility home's venv is known ready — this process's lay-down said so, or
-  the ledger does (`steward_home`, for this build) — else `small_install`, and that block sends a check-only lay-down,
-  so a session of small blocks alone reaches ready once the home is built.
+- Finding 4: a facility block of any size over the floor has its steward from its first placement: the node program's
+  install builds nothing, so no block is too small for it.
 - Round 5: on a facility endpoint, a server restarted with the stewards flag flipped is honest, not seamless — it names
   the earlier open block, asks before a new one and does not take it over (the block memory differs); rounds 3–4's block
   memory pin is gone. (A personal block is a job of its own: the restarted server takes it over.)
@@ -25,7 +23,6 @@
 from __future__ import annotations
 
 import asyncio
-import inspect
 import json
 import math
 import re
@@ -38,7 +35,6 @@ from hpc_bridge import node_install, resources, sizing, stewards
 from hpc_bridge.catalog.bundled import BundledCatalog
 from hpc_bridge.catalog.entry import CatalogEntry, personal_raw_problems
 from hpc_bridge.models import PartitionShape
-from tests.support import node_home
 from tests.test_resource_templates import _asks
 
 ALCF_PROXY = "http://proxy.alcf.anl.gov:3128"
@@ -375,112 +371,17 @@ async def test_a_personal_route_takes_the_facilitys_reach_and_may_not_say_anothe
     assert not any("node_proxy" in p for p in personal_raw_problems(row))
 
 
-# ---- finding 4 and round 2, F2: a small facility block builds nothing, and checks ----------------------------------
+# ---- finding 4: a small facility block has its steward too -----------------------------------------------------------
 
-@pytest.mark.parametrize(("memory_gb", "ready", "ok"), [
-    (1.8, False, False),         # 1.8 GB, the home not known ready: never built in this block
-    (1.8, True, True),           # the home's venv known whole: nothing is built
-    (4.0, False, True),          # 4 GB: may build (the first build's floor)
-])
-def test_a_small_facility_block_builds_nothing(monkeypatch, memory_gb, ready, ok):
-    from hpc_bridge import terms
-
-    shape = PartitionShape(name="shared", kind="per_core", cores=128, memory_gb=251.4, mem_per_core_mb=1896)
-    size = resources.Size(whole_node=False, cores=1, memory_gb=memory_gb, send_mem=memory_gb)
-    monkeypatch.setattr(terms, "block_size", lambda a, uec: (size, shape))
-    monkeypatch.setattr(stewards, "home_ready", lambda a: ready)
-    assert stewards.facility_builds_ok(SimpleNamespace(), {}) is ok
-    assert stewards.BUILD_MIN_MEM_MB == 4096 and "small_install" in stewards.WHY_NONE
-
-
-def test_home_ready_checks_and_writes_nothing(tmp_path, monkeypatch):
-    """The check-only task's function: whether this node's architecture's venv/.ready is there, built for this build
-    (steward hardening: its marker holds node_install.venv_tag()) — nothing written, nothing built."""
-    monkeypatch.setenv("HOME", str(tmp_path))
-    rel, tag = node_install.COUNTERPART_DIR, node_install.venv_tag()
-    assert node_install.home_ready(rel, tag) == {"ready": False}
-    assert not (tmp_path / rel).exists()
-    node_home.whole_venv(tmp_path)                                            # whole: its marker and its python
-    assert node_install.home_ready(rel, tag) == {"ready": True}
-
-
-def _builds(sent: tuple) -> bool:
-    """Whether the lay-down task `sent` (its function, its arguments) may build the venv."""
-    bound = inspect.signature(sent[0]).bind(*sent[1])
-    bound.apply_defaults()
-    return bound.arguments["build"]
-
-
-async def _settled(app) -> None:
-    loc = stewards.local(app)
-    for fut in list(loc.laid.values()) + list(loc.checked.values()):
-        await asyncio.wait_for(fut, 10)
-
-
-async def test_a_session_of_small_blocks_alone_reaches_ready_once_the_home_is_built(monkeypatch):
-    """Round 2, F2. Anvil's facility route: its default block is one core of `shared` (1896 MB, under 4 GB), so each
-    is placed `small_install` and builds nothing — but sends a CHECK-ONLY lay-down. While the facility home has no venv
-    the check says so; once it is built (here: by the personal route's login install, the same home), the next block's
-    check finds it, the ledger says so for this build, and the next fresh placement — another block's terms — carries
-    a steward. A new server (none of this process's memory) reads it from the ledger."""
-    from hpc_bridge.ledger import Ledger
-    from tests.support.runners import _DoneFuture
+async def test_a_small_facility_block_is_placed_a_steward_and_told_why_not_only_under_the_floor(monkeypatch):
+    """Anvil's facility route: its default block is one core of `shared`, 1896 MB. It was refused a steward
+    (`small_install`) until some larger install had built the node program's environment in the facility home; the
+    install builds nothing now, so the block's own lay-down is enough. The words for that reason stay, for a record an
+    earlier version wrote, and nothing writes it any more."""
+    from hpc_bridge import counterpart, telemetry, warmth
     from tests.swarm_world import FakeClock, FakeExchange
     from tests.test_facility_cores import ANVIL_SCHEMA, ANVIL_TEMPLATE
-    from tests.test_stewards_mep import _box, _mep, _ok, _stop_endpoint, _uec, _yes
-
-    hub = FakeExchange(FakeClock())
-    monkeypatch.setattr("hpc_bridge.login.exchange_token", lambda app_factory=None: None)
-    app = await _mep(monkeypatch, hub, on=True, footprint=False, template=ANVIL_TEMPLATE, schema=ANVIL_SCHEMA,
-                     eid="anvil")
-    lay, home = app.lay, {"built": False}
-    submitted = lay.submit_function
-
-    def submit_function(fn, *args):
-        if fn is node_install.home_ready:
-            assert args == (node_install.COUNTERPART_DIR, node_install.venv_tag())   # this build's venv, checked
-            lay.functions.append((fn, args))
-            return _DoneFuture({"ready": home["built"]})
-        return submitted(fn, *args)
-
-    lay.submit_function = submit_function
-    eid, sha = app.state.endpoint_id, stewards.home_build()
-    names = lambda: [fn.__name__ for fn, _a in lay.functions]  # noqa: E731
-
-    await _yes(app)                                                          # block 1: the home has no venv
-    await _settled(app)
-    assert stewards.KEY not in _uec(app) and _box(app)["why_none"] == "small_install"
-    assert names() == ["home_ready"] and not Ledger.open().steward_home_ready(eid, sha)   # checked; nothing built
-
-    home["built"] = True                                                      # the home is built (not by a block)
-    await _stop_endpoint(app)
-    lay._canary = _ok("42")                                                   # the next block is another job
-    await _yes(app, walltime="00:20:00")                                      # block 2, other terms: still not known
-    await _settled(app)
-    assert _box(app)["why_none"] == "small_install" and names() == ["home_ready", "home_ready"]
-    assert Ledger.open().steward_home_ready(eid, sha)                         # its check found it
-
-    await _stop_endpoint(app)
-    lay._canary = _ok("43")
-    await _yes(app, walltime="00:25:00")                                      # block 3: a steward, nothing to build
-    await _settled(app)
-    box = _box(app)
-    assert box["mailbox"] and box["why_none"] is None and isinstance(_uec(app).get(stewards.KEY), dict)
-    assert names()[-1] == "lay_down"                                           # its lay-down finds the venv ready
-    assert _builds(lay.functions[-1]) is False   # …and builds none where this block's nodes are of an architecture the
-    #                                              home has no venv for: the block is too small for it
-
-    app.steward_local = None                                                  # a new server: no process memory
-    assert stewards.home_ready(app) is True                                   # the ledger says so, for this build
-    monkeypatch.setattr(stewards, "shipped_sha", lambda: "another-build")
-    assert stewards.home_ready(app) is False                                  # another node program: checked again
-
-
-async def test_a_small_facility_blocks_placement_says_small_install(monkeypatch):
-    from hpc_bridge import warmth
-    from tests.swarm_world import FakeClock, FakeExchange
-    from tests.test_facility_cores import ANVIL_SCHEMA, ANVIL_TEMPLATE
-    from tests.test_stewards_mep import _mep
+    from tests.test_stewards_mep import _box, _mep, _uec, _yes
 
     hub = FakeExchange(FakeClock())
     monkeypatch.setattr("hpc_bridge.login.exchange_token", lambda app_factory=None: None)
@@ -488,9 +389,14 @@ async def test_a_small_facility_blocks_placement_says_small_install(monkeypatch)
                      eid="anvil")
     uec = {**warmth._seed_uec(app, "compute"), "account": "abc"}          # the entry's default: one core on `shared`
     assert uec.get("cores_per_node") == 1 and uec.get("partition") == "shared", uec
-    assert stewards.block_footprint(app, uec) is True                     # 1896 MB: a block's floor met
-    got = await stewards.prepare_block(app, "compute", uec, confirm_spend=True, changes=True)
-    assert got is not None and got.placement == stewards.Placement(None, "small_install"), got
+    assert stewards._block_memory(app, uec) == (False, 1896)
+    await _yes(app)
+    for fut in list(stewards.local(app).laid.values()):
+        await asyncio.wait_for(fut, 10)
+    box = _box(app)
+    assert box["mailbox"] and box["why_none"] is None and isinstance(_uec(app).get(stewards.KEY), dict)
+    assert [fn for fn, _args in app.lay.functions] == [counterpart.lay_down]    # one task, and no check before it
+    assert "small_install" in stewards.WHY_NONE and "small_install" in telemetry._NO_STEWARD
 
 
 # ---- round 5: a restart with the stewards flag flipped is honest, not seamless ----------------------------------------
@@ -558,14 +464,14 @@ async def test_a_facility_restart_with_the_flag_flipped_names_the_earlier_block_
     box = Ledger.open().steward_box("block", stewards.facility_ref(s2, eid, _uec(s2)))
     if second:                                                            # placed by the config it sends: 2 GB
         assert stewards._block_memory(s2, _uec(s2)) == (False, 2048)
-        assert box is not None and box["why_none"] == "small_install", box   # over the block floor, under the build's
-        for on, mb, why in ((True, 2048, "small_install"), (False, 1000, "small")):   # the rule, at either memory
+        assert box is not None and box["mailbox"] and box["why_none"] is None, box   # over the block floor
+        for on, mb, why in ((True, 2048, None), (False, 1000, "small")):      # the rule, at either memory
             stewards.bind_facility(s2.facility, on)                       # (off: the same config, no block memory)
             uec = _uec(s2)
             assert stewards._block_memory(s2, uec) == (False, mb)
             got = await stewards.prepare(s2, "block", walltime_s=1800, footprint_ok=stewards.block_footprint(s2, uec),
-                                         facility=True, builds=stewards.facility_builds_ok(s2, uec))
-            assert got.mailbox is None and got.why_none == why, (mb, got)
+                                         facility=True)
+            assert bool(got.mailbox) is (why is None) and got.why_none == why, (mb, got)
         stewards.bind_facility(s2.facility, True)
     else:
         assert box is None                                                # stewards off: nothing placed

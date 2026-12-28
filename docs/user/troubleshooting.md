@@ -130,19 +130,19 @@ fails until you log in again, and a connect to a facility-run endpoint may add t
 readable. Nothing is wrong with the facility, its configuration or the partition. Ask the agent to force a fresh
 Globus login (`authenticate(force=True)`), complete it in the browser, then carry on.
 
-**The block's job ends with "has no node program venv that runs on <architecture>"**, or says the Python it was built
-with is not on the node. The node program's environment is built on the login node, and the compute node is a different
-CPU type (x86 login nodes with Arm compute nodes, say) or lacks that Python. Choose a partition of the login node's
-type, or for a missing Python put one in your home there (`uv python install 3.12`) and remove the directory the message
-names, so it is built again. A facility-run endpoint, where there is one, brings its own environment.
+**The block's job ends with "has no Python 3.10 or later to run the node program"**. The compute node's own Python is
+too old, and there is none for its CPU type in your home. hpc-bridge puts one there when the login node needs it too, so
+this happens where the two differ: a login node with a newer Python than the compute nodes, or x86 login nodes with Arm
+compute nodes. Run `uv python install 3.12` on a login node of the compute node's type and start the block again:
+hpc-bridge finds that Python and records it. Or choose a partition whose nodes have a newer Python.
 
 **"never reached the Academy exchange"**. The job runs, and bills, but its node program could not connect, so no command
 can go to it. The compute nodes most likely have no way out to the internet. Stop it (`stop_endpoint`), read what the
 job wrote in the directory the message names, and ask the facility whether nodes need a proxy. Another block would most
 likely do the same.
 
-**"hpc-bridge's node program is still being installed"**. The first block on a facility builds the program's environment
-in your home there. Nothing bills until the job is submitted; wait, or call again.
+**"hpc-bridge's node program is still being installed"**. The first block on a facility puts the program in your home
+there, and a Python for it where the system's is too old. Nothing bills until the job is submitted; wait, or call again.
 
 ## During and after work
 

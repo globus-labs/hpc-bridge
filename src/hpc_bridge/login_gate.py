@@ -106,7 +106,7 @@ def take_landed(app: AppCtx) -> str:
 
 
 # What a consent that holds lets happen — never more: a placement can still have none for its own reasons (`small`,
-# `unreachable`, `not_rendered`, `small_install`, `token_short`…; review round 1 of #399).
+# `unreachable`, `not_rendered`, `token_short`…; review round 1 of #399).
 CONSENT_ON = "stewards are on: work placed from now on gets one where its facility and size allow"
 COMPUTE_ON = "compute blocks and campaigns can start on an endpoint hpc-bridge set up"
 # What stands without one: on a facility endpoint only its stewards stay off.

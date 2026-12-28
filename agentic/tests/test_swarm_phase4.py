@@ -382,6 +382,12 @@ def test_one_meter_passes_on_a_good_run_and_fails_each_way():
     assert "dropped" in sc.one_meter(_meter_good(l2=[_look("R", 0.005, _nodes(0.003, 0.002))])).detail
     assert "sum to" in sc.one_meter(_meter_good(l2=[_look("R", 0.5, _nodes(0.012, 0.008))])).detail   # 2 meters
     assert "premise" in sc.one_meter(_meter_good(l2=[])).detail       # one look while the job ran is not a meter
+    # its nodes are up and bill, the scheduler not read since: a look at the running job, held to the same rules
+    unread = [_look("PENDING", 0.01, _nodes(0.005, 0.005))]
+    assert sc.one_meter(_meter_good(l1=unread)).ok, sc.one_meter(_meter_good(l1=unread)).detail
+    assert "dropped" in sc.one_meter(_meter_good(l1=[_look("PENDING", 0.03, _nodes(0.02, 0.01))])).detail
+    queued = [_look("PENDING", 0.0, [{"node": i, "state": "starting"} for i in range(2)])]
+    assert "premise" in sc.one_meter(_meter_good(l1=queued)).detail
     off = _look("F", 0.2, _nodes(0.1, 0.1), phase="closed", job={"charged": 0.1, "unit": "SU"},
                 envelope={"spent": 0.1, "unit": "SU"})
     assert "meter read" in sc.one_meter(_meter_good(closed=[off])).detail   # not the job's reading at the rate
@@ -645,6 +651,9 @@ def test_started_after_restart_against_a_stand_in_kills_hides_and_brings_the_nod
     mod = _mod("swarm_started_after_restart")
     stand = _Restartable(lose=lose)
     _user(monkeypatch, stand.user_confirm)
+    acts: list[tuple[str, str, str | None, bool]] = []   # each action on the queue, and whether the first server lived
+    monkeypatch.setattr(mod.NodeActions, "run", lambda self, action, host, *, arg=None: (
+        acts.append((action, host, arg, victim.poll() is None)), (0, f"HPCB_QUEUE {arg}"))[1])
     victim = subprocess.Popen(["sleep", "60"])           # the first server's pid: what the restart SIGKILLs
     try:
         server = _Server(stand.server().answers, pid_of=lambda n: victim.pid if n == 1 else 60_000 + n)
@@ -654,6 +663,8 @@ def test_started_after_restart_against_a_stand_in_kills_hides_and_brings_the_nod
         victim.kill()
     assert not res.final.is_error, res.final.result
     assert server.opened == 2 and stand.hidden
+    assert mod.SCENARIO.node_actions and acts == [("queue_hold", "pbsserver", "capacity", True),
+                                                  ("queue_release", "pbsserver", "capacity", False)]   # after the kill
     got = _gated(mod, res.trace)
     if lose:
         assert not got["swarm_started_after_restart"] and "lost" in _details(mod, res.trace)[

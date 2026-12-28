@@ -38,6 +38,7 @@ import signal
 import subprocess
 import sys
 import time
+import types
 from pathlib import Path
 
 import pytest
@@ -594,21 +595,35 @@ def test_the_credential_path_is_the_facility_homes_or_the_named_file(monkeypatch
     assert counterpart.credential_path() == str(tmp_path / "c")
 
 
-def test_the_stewards_client_holds_the_watched_headers_and_never_starts_a_globus_login():
-    """The rewrite reaches the exchange only through the factory's own dict (A7), and on the hosted exchange a 403
-    must not start Academy's Globus login on a compute node: its retry then opens a session from that dict."""
-    from academy.exchange.cloud.client import DEFAULT_EXCHANGE_URL
-
+def test_the_nodes_client_sends_the_watched_credential_until_it_is_refused(tmp_path):
+    """The rewrite reaches the exchange through the watch alone (A7), and only once the exchange refuses what was sent:
+    a request already under way, and a stream, go on with the one they began with. With none in the home it sends none
+    (and never starts a login: there is nothing here that could)."""
     from hpc_bridge import counterpart
 
-    headers = {"Authorization": "Bearer tok-1"}
-    f = counterpart.steward_factory({"exchange": DEFAULT_EXCHANGE_URL}, headers)
-    assert f._info.additional_headers is headers                     # the SAME dict: a re-read reaches every session
-    assert f._auth_method is None                                     # Academy's own choice for this URL: "globus"
-    assert f._info.retries == counterpart.RETRIES and f.config.heartbeat_interval == counterpart.EXCHANGE_HB_S
+    path = tmp_path / "credential"
+    path.touch(0o600)
+    path.write_text("tok-1\n")
+    watch = counterpart.CredentialWatch(str(path), {})
+    ex = counterpart.connect({"exchange": counterpart.DEFAULT_EXCHANGE_URL}, watch)
+    assert (ex.auth, ex.tls, ex.proxy) == ("Bearer tok-1", True, None)
+    assert not ex.newer("Bearer tok-1")                               # refused, and nothing newer in the file
+    path.write_text("tok-22\n")
+    assert watch.check() and ex.auth == "Bearer tok-1"                 # read again, but not sent yet
+    assert ex.newer("Bearer tok-1") and ex.auth == "Bearer tok-22"
+    assert ex.newer("Bearer tok-1")                                   # another request's refusal of the old one, late
+    path.write_text("tok-333\n")
+    assert ex.newer("Bearer tok-22") and ex.auth == "Bearer tok-333"   # one the watch had not looked at yet
+    path.write_text("tok-4444\n")
+    ex.renew()                                                        # a run begins: what the watch holds
+    assert ex.auth == "Bearer tok-333" and watch.check()
+    ex.renew()
+    assert ex.auth == "Bearer tok-4444"
+    none = counterpart.connect({"exchange": "http://127.0.0.1:1"}, counterpart.CredentialWatch(str(tmp_path / "x"), {}))
+    assert none.auth is None and not none.newer(None)
 
 
-# ---- (j) the #347 filter, PDEATHSIG off Linux, no job ------------------------------------------------------------------
+# ---- (j) the redaction, PDEATHSIG off Linux, no job --------------------------------------------------------------------
 
 def test_the_redaction_never_makes_a_logging_call_raise():
     """Review round 2: a record whose message's str() raises made getMessage() fail, and the fallback str() raised out
@@ -624,18 +639,6 @@ def test_the_redaction_never_makes_a_logging_call_raise():
     assert rec.getMessage() == counterpart.UNLOGGABLE and rec.stack_info is None and rec.exc_info is None
     odd = logging.LogRecord("x", logging.INFO, __file__, 1, "%s %s", (1,), None)   # arguments that do not format
     assert counterpart.Redact().filter(odd) and odd.getMessage() == "%s %s"
-
-
-def test_the_cancelled_error_record_of_academys_client_is_dropped_and_nothing_else():
-    from hpc_bridge import counterpart
-
-    def rec(exc: BaseException | None) -> logging.LogRecord:
-        info = (type(exc), exc, None) if exc is not None else None
-        return logging.LogRecord("academy.exchange.cloud.client", logging.ERROR, __file__, 1, "x", None, info)
-
-    assert counterpart.quiet_cancelled(rec(asyncio.CancelledError())) is False
-    assert counterpart.quiet_cancelled(rec(ConnectionResetError("reset"))) is True
-    assert counterpart.quiet_cancelled(rec(None)) is True
 
 
 def _agent(tmp_path: Path, monkeypatch, answers: list[bool]):
@@ -675,6 +678,34 @@ async def test_started_and_exit_go_twice_with_one_seq_and_heartbeats_once(tmp_pa
     assert all(b <= counterpart.CALL_S for _, b, _t in pushes)
     await agent._beat()
     assert len(pushes) == 5                                             # none after its exit
+
+
+@pytest.mark.parametrize("how", ["ending", "exit"])
+async def test_an_end_that_comes_while_started_goes_is_reported_once(tmp_path, monkeypatch, how):
+    """A signal, or the payload's exit, in the second between `started` and its copy: what claimed it sent the terminal
+    event, and `report` found it claimed and sent another, one `seq` on (seen once a steward was up within a second)."""
+    from hpc_bridge import counterpart
+
+    agent, st, pushes = _agent(tmp_path, monkeypatch, [])
+    over = asyncio.Event()
+    agent.run = types.SimpleNamespace(over=over)
+    monkeypatch.setattr(counterpart, "exit_within", lambda s: None)          # (never this process's end)
+    monkeypatch.setattr(counterpart, "TWICE_GAP_S", 0.2)
+    monkeypatch.setattr(counterpart, "EXIT_POLL_S", 0.01)
+    loops = [asyncio.ensure_future(agent.report(over)), asyncio.ensure_future(agent.watch_exit(over))]
+    try:
+        while not pushes:
+            await asyncio.sleep(0.01)
+        if how == "exit":
+            Path(st._exit_path).write_text("0\n")
+        else:
+            agent.signalled("TERM", time.time())
+        await asyncio.wait_for(asyncio.gather(*loops), 10)
+        await asyncio.gather(*agent._pending)
+    finally:
+        for t in loops:
+            t.cancel()
+    assert [(p[0]["kind"], p[0]["seq"]) for p in pushes] == [("started", 1)] * 2 + [(how, 2)] * 2
 
 
 async def test_an_exit_never_waits_behind_a_heartbeat_in_flight(tmp_path, monkeypatch):
@@ -722,21 +753,12 @@ async def test_the_copy_follows_only_a_sent_event_its_failure_changes_nothing_an
 
 
 def test_why_says_an_exchange_error_by_its_type_status_and_path_only():
-    import aiohttp
-    from multidict import CIMultiDict, CIMultiDictProxy
-    from yarl import URL
-
     from hpc_bridge import counterpart
 
-    info = aiohttp.RequestInfo(URL("http://h/mailbox/heartbeat"), "POST",
-                               CIMultiDictProxy(CIMultiDict({"Authorization": "Bearer tok-in-repr"})),
-                               URL("http://h/mailbox/heartbeat"))
-    err = aiohttp.ClientResponseError(info, (), status=502, message="Bad Gateway")
-    assert "tok-in-repr" in repr(err)                                  # what aiohttp's repr carries
+    err = counterpart.ClientResponseError(502, "/mailbox/heartbeat")
     assert counterpart.why(err) == "ClientResponseError 502 /mailbox/heartbeat"
+    assert counterpart.why(counterpart.ProxyError(407)) == "ProxyError 407"
     assert counterpart.why(ConnectionRefusedError("refused: tok-in-str")) == "ConnectionRefusedError"
-    group = ExceptionGroup("loops", [err, ValueError("tok-in-str")])
-    assert counterpart.why(group) == "ExceptionGroup(ClientResponseError 502 /mailbox/heartbeat, ValueError)"
 
 
 # What both roles' logs go through, run as a role runs: the swarm's (no handler of its own: logging's last resort) and

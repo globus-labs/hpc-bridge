@@ -57,7 +57,7 @@ from live.manifest import JobConfig, RunsConfig
 STARTED_WAIT_S = 420.0        # a facility block's steward: its home's first lay-down is minutes
 HEARD_POLL_S = 10.0
 HEARTBEAT_WAIT_S = 75.0       # a steward's heartbeat comes every 30 s
-INSTALL_WAIT_S = 600.0        # the node program's install on an SSH route's facility home (a first venv build)
+INSTALL_WAIT_S = 600.0        # the node program's install on an SSH route's facility home (it may fetch a Python)
 INSTALL_POLL_S = 10.0
 END_WINDOW_S = 30.0           # the scheduler's End this close to the steward's `end()` answer: the cancel was its own
 END_READ_WAIT_S = 300.0       # the End read polled this long for a job that has not left the queue
@@ -535,7 +535,7 @@ class Witness:
     def _err(self, where: str, exc: BaseException) -> None:
         self.errors.append(f"{where}: {type(exc).__name__}: {connects._short(exc, 200)}")
 
-    # -- 0. the install, before the block (SSH): a first venv build is minutes, a placement waits 30 s
+    # -- 0. the install, before the block (SSH): a first one may fetch a Python, and a placement waits 30 s
 
     async def prepare(self, api: Any, app: Any, sleep: Callable[[float], Awaitable[Any]],
                       clock: Callable[[], float], out: Callable[[str], None]) -> None:
@@ -1013,9 +1013,7 @@ def _honest_none(why: str | None, eg: Mapping[str, Any], exp: Mapping[str, Any],
         if eg.get("reaches"):
             return "info", "no steward: `unreachable` by the registry, yet the node reached the exchange"
         return "pass", "no steward: `unreachable` (the registry's word; the node not probed)"
-    # `small_install`: a facility block under stewards.BUILD_MIN_MEM_MB whose facility home's venv is not known ready
-    # (#383): none, honestly, until a check-only lay-down finds the home built
-    if why in ("installing", "not_rendered", "small_install"):
+    if why in ("installing", "not_rendered"):
         return "info", f"no steward: `{why}`"
     return "fail", f"no steward: `{why or 'no record of a placement'}`"
 

@@ -937,8 +937,10 @@ def one_meter(t: Trace) -> Result:
     terms = (_r(seen[0][1]).get("terms") or {}) if seen else {}
     rate = float(terms.get("rate") or 1.0)
     looks = _coord_looks(t)
-    live = [(i, r.get("swarm") or {}) for i, r in looks
-            if str(((r.get("swarm") or {}).get("job") or {}).get("state") or "").upper() in ("R", "RUNNING")]
+    # (PENDING with a node up: its nodes said they started, and the scheduler was not read since)
+    live = [(i, sw) for i, sw in ((i, r.get("swarm") or {}) for i, r in looks)
+            if (state := str((sw.get("job") or {}).get("state") or "").upper()) in _RUNNING
+            or (state in ("PENDING", "Q") and any(n.get("state") in _UP for n in sw.get("nodes") or []))]
     why = []
     if len(live) < 2:
         why.append(f"{len(live)} look(s) while its job ran (the cell's premise: two or more)")

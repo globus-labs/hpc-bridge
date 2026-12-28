@@ -2,11 +2,11 @@
 swarms.md` §13 "Phase 3, as built").
 
 What it pins, each written failing first against 983d9f8:
-1. academy-py is a required dependency (the user's ruling), at the version the counterpart's venv installs; the
+1. academy-py is a required dependency (the user's ruling), at the version pyproject pins; the
    exchange client connects with no token (the token comes with the user's confirmation); a submit with no token for
    the exchange is refused, nothing submitted.
 2. `node_proxy` is a facility-details (catalog `compute`) field, the one way in; it reaches the counterpart alone —
-   never job.sh, never an agent's command — and lets the login node's venv build reach PyPI when it needs the proxy.
+   never job.sh, never an agent's command — and lets the login node's `uv` fetch a Python when that needs the proxy.
 3. The user's `hpc-bridge confirm` sign-in also asks for the exchange's scope (academy-py's own
    `AcademyExchangeScopes`): one sign-in for the consent and the exchange token, kept with the confirmation for the
    swarm's life (the ledger, 0600), written to the counterparts and used by hpc-bridge's own exchange client.
@@ -37,14 +37,12 @@ def _reset_all(w) -> None:
 
 # ---- 1. academy-py, required -----------------------------------------------------------------------------------------
 
-def test_academy_py_is_a_required_dependency_at_the_version_the_nodes_install():
-    from hpc_bridge import node_install
-
+def test_academy_py_is_a_required_dependency_at_one_version_the_locks():
     deps = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["dependencies"]
     pinned = [d for d in deps if d.replace(" ", "").startswith("academy-py")]
-    assert pinned == [node_install.ACADEMY], (pinned, node_install.ACADEMY)     # one version, here and on the nodes
+    assert len(pinned) == 1 and "==" in pinned[0], pinned
     lock = (ROOT / "uv.lock").read_text()
-    version = node_install.ACADEMY.split("==")[1]
+    version = pinned[0].split("==")[1]
     assert f'name = "academy-py"\nversion = "{version}"' in lock
 
 
@@ -104,13 +102,13 @@ async def test_the_proxy_reaches_the_counterpart_alone_never_a_command(tmp_path,
     _reset_all(w)
 
 
-async def test_the_login_nodes_venv_build_reaches_pypi_through_the_proxy_when_it_must(tmp_path, monkeypatch):
+async def test_the_login_nodes_uv_gets_a_python_through_the_proxy_when_it_must(tmp_path, monkeypatch):
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path, node_proxy=PROXY)
-    (w.home / ".pypi_needs_proxy").write_text("")                              # no direct route to PyPI here
-    await _open(w, g)                                                          # the counterpart's venv: built
+    (w.home / ".github_needs_proxy").write_text("")                            # no direct route for uv here
+    await _open(w, g)                                                          # a Python for the nodes: recorded
     calls = (w.home / "uv.calls").read_text()
-    assert "pip install" in calls and (node_home.venv(w.home) / "bin" / "python").exists(), calls
+    assert calls.count("uv python install") == 2 and node_home.recorded(w.home).exists(), calls   # directly, then so
     assert f"https_proxy={PROXY}" in (w.home / "uv.env").read_text()           # the retry went through the proxy
 
 

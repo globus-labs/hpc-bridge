@@ -48,6 +48,22 @@ def test_build_materialises_base_files_plus_overlay_and_a_flat_manifest(tmp_path
     assert not (out / "stale").exists()
 
 
+def test_a_node_on_two_networks_names_each_ones_interface():
+    """Docker gives eth0 and eth1 out in any order: `service_advertise_lifecycle`, which asks for eth1, failed whenever a
+    node had them the other way round. (The `priority` of a network does not decide it: Docker's own reference.)"""
+    import yaml
+
+    nodes = {}
+    for f in sorted((FC / "profiles").glob("*/compose.override.yml")):
+        for name, service in (yaml.safe_load(f.read_text()).get("services") or {}).items():
+            on = service.get("networks") or {}
+            if len(on) > 1:
+                nodes[f"{f.parent.name}/{name}"] = {n: (on[n] or {}).get("interface_name") if isinstance(on, dict) else None
+                                                    for n in on}
+    assert set(nodes) == {f"site/{n}" for n in ("c1", "c2", "c3", "login", "login02")}
+    assert all(nics == {"default": "eth0", "data": "eth1"} for nics in nodes.values()), nodes
+
+
 def test_unknown_profile_and_cycles_are_refused():
     with pytest.raises(SystemExit):
         profile.manifest("moon")

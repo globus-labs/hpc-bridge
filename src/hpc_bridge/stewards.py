@@ -100,11 +100,6 @@ STEWARD_MIN_MEM_MB = 1000     # a job may CARRY its node's shared steward proces
 # the pool there, 1000 − pool_mb(2), the steward ~15 % of it; those partitions' blocks ask 2000 MB where it is free:
 # `PartitionShape.block_memory_mb`). It was 4 GB (§13 Q2's first build), which no one-core block reached.
 BLOCK_MIN_MEM_MB = STEWARD_MIN_MEM_MB + pool_mb(2)
-# A facility endpoint's block builds the node program's venv itself where the facility home has none yet (its
-# lay-down, `lay_down_soon`: academy-py, ~100–300 MB while it builds, inside the block's own allocation). Only at the
-# first build's floor, 4 GB a node (2 %); under it, a steward only where the home's venv is known ready, so nothing is
-# built there (`facility_builds_ok`, `small_install`: PR #383's review round 1).
-BUILD_MIN_MEM_MB = 4096
 PLACE_BUDGET_S = 30.0         # the whole placement, at most
 BREAKER_FAILURES = 3          # the exchange failing this many placements in a row (no mailbox made: `mailbox`)…
 BREAKER_COOL_S = 600.0        # …skips every placement this long (`exchange_unavailable`, at once); then they try again
@@ -131,9 +126,9 @@ REASONS = ("end", "walltime", "signal", "script_exited")
 # Why a record has no steward (steward_box.why_none). `no_exchange_consent` (NO_CONSENT): no exchange token from the
 # login — the user has not given the optional consent (or none could be refreshed); asked once per server
 # (login_gate.ask_exchange_consent). `not_rendered`: a facility endpoint whose template cannot carry the steward's
-# worker_init as an added line (`facility_renders`). `small_install`: a facility block under BUILD_MIN_MEM_MB whose
-# facility home's venv is not known ready — it would build it in its own allocation. `exchange_unavailable`: placed
-# while the breaker is open (`_breaker_open`: the exchange failed the placements before).
+# worker_init as an added line (`facility_renders`). `exchange_unavailable`: placed while the breaker is open
+# (`_breaker_open`: the exchange failed the placements before). `small_install` is only read, in rows hpc-bridge 0.2.0
+# and earlier wrote: a facility block too small to build what the node program then needed. Nothing is built now.
 NO_CONSENT = "no_exchange_consent"
 WHY_NONE = ("unreachable", "small", NO_CONSENT, "token_short", "installing", "install_failed", "mailbox",
             "not_rendered", "small_install", "exchange_unavailable")
@@ -168,7 +163,7 @@ class Local:
     on (by endpoint), the endpoints where the install answered ready, and the exchange token it holds (the login's, or
     one handed in) with its expiry. On a facility endpoint: each block's lay-down task (`laid`, by `<endpoint>/<job>`:
     the credential and the install, sent once the block's first worker answered), the last one that landed by endpoint
-    (`landed`: the credential's expiry, and the install's answer), and the stewards whose `end()` was accepted
+    (`landed`: until when its credential is good), and the stewards whose `end()` was accepted
     (`ended`: never called again)."""
 
     install: dict[str, asyncio.Future[Any]] = field(default_factory=dict)
@@ -176,9 +171,8 @@ class Local:
     ready: set[str] = field(default_factory=set)
     token: tuple[str, float | None] | None = field(default=None, repr=False)
     laid: dict[str, asyncio.Future[Any]] = field(default_factory=dict)
-    checked: dict[str, asyncio.Future[Any]] = field(default_factory=dict)   # small blocks' check-only lay-downs
     sent: dict[str, Any] = field(default_factory=dict)       # each block's newest task of ours (lay-down, rotation)
-    landed: dict[str, tuple[float | None, str]] = field(default_factory=dict)
+    landed: dict[str, float | None] = field(default_factory=dict)
     ended: set[str] = field(default_factory=set)
     ending: dict[str, float] = field(default_factory=dict)   # block records a stop is ending → until (monotonic)
     # rotation (step 6): by endpoint, when this process last wrote its facility home's credential, and until when the
@@ -403,7 +397,7 @@ async def place(app: AppCtx, kind: str, ref: str, *, walltime_s: float, footprin
 
 async def prepare(app: AppCtx, kind: str, *, walltime_s: float, footprint_ok: bool,
                   token: tuple[str, float | None] | None = None, facility: bool = False, rendered: bool = True,
-                  needs_landed: bool = False, builds: bool = True) -> Placement:
+                  needs_landed: bool = False) -> Placement:
     """`place`'s answer, with no row written: for a record whose ref is not known yet — a block's request, drawn
     under app.lock (`use_facility_block` writes its row), a campaign's id (work_queue._record_open writes it). Stewards
     off: `Placement()`, nothing reached. Bounded at PLACE_BUDGET_S; never call it under app.lock.
@@ -412,15 +406,13 @@ async def prepare(app: AppCtx, kind: str, *, walltime_s: float, footprint_ok: bo
     the steward's worker_init (`not_rendered`, the mode's rule, `facility_renders`). There is no install or credential
     step: both come later, by one confirmed task on the block itself (`lay_down_soon`), and the steward waits for them.
     `needs_landed` (a facility pool, which sends no such task of its own): the install and a credential covering the
-    walltime and an hour must have landed by this process's last lay-down on this endpoint, else `installing`.
-    `builds` False (a facility session block, `facility_builds_ok`): its lay-down would build the venv in a block
-    under BUILD_MIN_MEM_MB — `small_install`."""
+    walltime and an hour must have landed by this process's last lay-down on this endpoint, else `installing`."""
     if not app.stewards:
         return Placement()
     if token is not None:
         hand_token(app, *token)
     return await _placed(app, kind, walltime_s=walltime_s, footprint_ok=footprint_ok, facility=facility,
-                         rendered=rendered, needs_landed=needs_landed, builds=builds)
+                         rendered=rendered, needs_landed=needs_landed)
 
 
 async def _placed(app: AppCtx, kind: str, *, walltime_s: float, footprint_ok: bool, **rules: bool) -> Placement:
@@ -553,8 +545,7 @@ def _cover(walltime_s: float, *, rotates: bool) -> float:
 
 
 async def _place(app: AppCtx, kind: str, *, walltime_s: float, footprint_ok: bool, step: list[str],
-                 facility: bool = False, rendered: bool = True, needs_landed: bool = False,
-                 builds: bool = True) -> Placement:
+                 facility: bool = False, rendered: bool = True, needs_landed: bool = False) -> Placement:
     deadline = time.monotonic() + PLACE_BUDGET_S
 
     def left() -> float:
@@ -566,8 +557,6 @@ async def _place(app: AppCtx, kind: str, *, walltime_s: float, footprint_ok: boo
         return Placement(None, "not_rendered")
     if not footprint_ok and kind != "job":   # a job's steward is an agent of its node's shared process (step 6)
         return Placement(None, "small")
-    if facility and not builds:              # never a venv built in a small facility block (review round 1, #383)
-        return Placement(None, "small_install")
     if _breaker_open(app):                   # the exchange failed the placements before: none tried for a while
         return Placement(None, "exchange_unavailable")
     may_host = footprint_ok if kind == "job" else True
@@ -894,7 +883,7 @@ async def _rotate_facility(app: AppCtx, shape: str, rt: Any, eid: str, job: str,
     until_t = node_install.good_until(got, exp)
     local(app).written[eid] = (_now(), until_t)
     if eid in local(app).landed:
-        local(app).landed[eid] = (until_t, local(app).landed[eid][1])
+        local(app).landed[eid] = until_t
     return "rotated"
 
 
@@ -1053,59 +1042,6 @@ def block_footprint(app: AppCtx, uec: Mapping[str, Any]) -> bool:
     return whole or (mb is not None and mb >= floor_mb(block=True))
 
 
-def _facility_eid(app: AppCtx) -> str | None:
-    eid = app.state.endpoint_id or facility_meta(app).endpoint_id
-    return str(eid) if eid else None
-
-
-def home_build() -> str:
-    """The build a facility home is known ready for (the ledger's `steward_home`): this node program (`shipped_sha`) on
-    this venv (node_install.venv_tag: the academy pin and the constraints' hash). A new academy or dependency set is
-    another build, whose venv the next install builds again, so a home is checked again for it."""
-    return f"{shipped_sha()} {node_install.venv_tag()}"
-
-
-def home_ready(app: AppCtx) -> bool:
-    """The bound facility endpoint's facility home holds the node program's venv whole, as this build knows it: this
-    process's last lay-down there answered `ready`, or the ledger says so for this build (`home_build`; `steward_home`:
-    a lay-down, or a small block's check-only lay-down, of this server or an earlier one)."""
-    eid = _facility_eid(app)
-    if eid is None:
-        return False
-    got = local(app).landed.get(eid)
-    if got is not None and got[1] == "ready":
-        return True
-    try:
-        return ledger_session.ledger_of(app).steward_home_ready(eid, home_build())
-    except Exception:  # noqa: BLE001 - not read: not known ready
-        return False
-
-
-def _mark_home_ready(app: AppCtx, eid: str) -> None:
-    try:
-        ledger_session.ledger_of(app).mark_steward_home(eid, home_build(), now=_now())
-    except Exception:  # noqa: BLE001 - not written: a later block checks again
-        pass
-
-
-def facility_builds_ok(app: AppCtx, uec: Mapping[str, Any]) -> bool:
-    """Whether a facility endpoint's block of config `uec` may carry a steward as far as its venv goes: the facility
-    home's node program known ready (`home_ready`: nothing would be built), or the block at least BUILD_MIN_MEM_MB a
-    node (or whole nodes), where its lay-down may build it. Under it, with the home not known ready, its lay-down
-    would build academy-py's venv (~100–300 MB while it runs) inside the block's own allocation: no steward
-    (`small_install`) — and that block sends a check-only lay-down instead (`lay_down_soon`), so once the home is
-    built the next fresh placement on the endpoint carries one."""
-    return home_ready(app) or _may_build(app, uec)
-
-
-def _may_build(app: AppCtx, uec: Mapping[str, Any]) -> bool:
-    """Whether a block of config `uec` has the memory to build the node program's venv in. Its lay-down is told
-    (counterpart.lay_down's `build`): a home known ready is known so for one architecture, and a small block's nodes
-    may be of another, whose venv the install would build there."""
-    whole, mb = _block_memory(app, uec)
-    return whole or (mb is not None and mb >= BUILD_MIN_MEM_MB)
-
-
 # ---- a compute block's steward: placed before the lock, taken under it --------------------------------------------
 
 @dataclass
@@ -1149,8 +1085,7 @@ async def prepare_block(app: AppCtx, shape: str, uec: Mapping[str, Any], *, conf
             pass
     rendered = await asyncio.to_thread(facility_renders, app, dict(uec))
     got = await prepare(app, "block", walltime_s=float(_parse_hhmmss(uec.get("walltime")) or UNKNOWN_WALLTIME_S),
-                        footprint_ok=block_footprint(app, uec), facility=True, rendered=rendered,
-                        builds=facility_builds_ok(app, uec))
+                        footprint_ok=block_footprint(app, uec), facility=True, rendered=rendered)
     return Prepared(got, exchange.exchange_of(app).url if got.mailbox else None)
 
 
@@ -1473,8 +1408,6 @@ def use_facility_block(app: AppCtx, shape: str, rt: Any) -> None:
     got = prep.placement
     if got.mailbox and not block_footprint(app, uec):
         got = Placement(None, "small")
-    elif got.mailbox and not facility_builds_ok(app, uec):
-        got = Placement(None, "small_install")
     trial = dict(uec)
     if got.mailbox:
         set_key(trial, key_of(got.mailbox, facility_label(got.mailbox)))
@@ -1494,14 +1427,11 @@ def lay_down_soon(app: AppCtx, shape: str, rt: Any) -> None:
     ahead of the command a run_shell's own provisioning step is about to submit — that one is counted (`inflight`)
     before the lock is let go, and the lay-down waits for the next idle moment. It returns at once (the install runs on
     in the background, counterpart.lay_down). A stop sends no `end()` while it is out (`lay_down_done`,
-    stopping._facility_drained): a task still queued would make the user endpoint start another block (A4). A block with
-    no key because it was too small to build the venv (`small_install`) gets a check-only task instead
-    (`_check_home_soon`)."""
+    stopping._facility_drained): a task still queued would make the user endpoint start another block (A4)."""
     if not app.stewards or shape == "login" or facility_caps(app).has_login_channel:
         return
     uec = getattr(rt, "user_endpoint_config", None) or {}
     if not isinstance(uec.get(KEY), Mapping):
-        _check_home_soon(app, shape, rt, uec)   # a block too small to build the venv: whether the home has it
         return
     eid, job = app.state.endpoint_id, rt.block.job
     if not eid or not job or not callable(getattr(rt.runner, "submit_function", None)):
@@ -1570,13 +1500,11 @@ async def _send_when_idle(app: AppCtx, shape: str, rt: Any, job: str, fn: Any, a
 
 async def _lay_down(app: AppCtx, shape: str, rt: Any, eid: str, job: str, walltime_s: float) -> str:
     """The lay-down task (`lay_down_soon`): the token held (refreshed from the login when short), the files the install
-    puts in place (node_install.shipped_files) and its command (node_install.install_cmd, its venv by the worker's own
-    Python where `uv` is missing), all in one function task (counterpart.lay_down: the files are ~64 KB, so a second
-    task on the block to ask whether the home has them already would cost more than it saves) sent at an idle moment
-    (`_send_when_idle`), its Compute future kept (`Local.sent`: what `lay_down_done` reads) and its answer awaited at
-    most LAY_DOWN_S. Returns the install's answer ("ready",
-    "started"), or why not (`no_exchange_consent`, `token_short`, `not_sent`, `install_failed`, `needs_build` — its
-    nodes' architecture has no venv there and the block is too small to build one (`_may_build`) —, `pending` — none in
+    puts in place (node_install.shipped_files) and its command (node_install.install_cmd), all in one function task
+    (counterpart.lay_down: the node program is ~100 KB compressed, so a second task on the block to ask whether the home
+    has it already would cost more than it saves) sent at an idle moment (`_send_when_idle`), its Compute future kept
+    (`Local.sent`: what `lay_down_done` reads) and its answer awaited at most LAY_DOWN_S. Returns the install's answer
+    ("started"), or why not (`no_exchange_consent`, `token_short`, `not_sent`, `install_failed`, `pending` — none in
     time: the task may still be queued); what landed is kept (`Local.landed`), for a pool's placement. Never raises; the
     token is never shown."""
     from . import counterpart
@@ -1589,12 +1517,11 @@ async def _lay_down(app: AppCtx, shape: str, rt: Any, eid: str, job: str, wallti
         if why is not None:
             return why
         exp = loc.token[1] if tok is not None and loc.token is not None else None
-        cmd = node_install.install_cmd(node_install.node_config(app, exchange.exchange_of(app).url), python=True)
+        cmd = node_install.install_cmd(node_install.node_config(app, exchange.exchange_of(app).url))
         whose = await exchange.token_owner(app)   # ("" where the login cannot be read: `lay_down`'s own default)
         fut = await _send_when_idle(app, shape, rt, job, counterpart.lay_down,
                                     (node_install.COUNTERPART_DIR, node_install.shipped_files(), tok or "", exp, cmd,
-                                     shipped_sha(), LAID, node_install.venv_tag(),
-                                     _may_build(app, rt.user_endpoint_config or {}), *([whose] if whose else [])),
+                                     shipped_sha(), LAID, *([whose] if whose else [])),
                                     time.monotonic() + walltime_s,
                                     keep=f"{eid}/{job}")
     except Exception:  # noqa: BLE001 - never sent: nothing of it is out (a send that raised kept nothing)
@@ -1607,63 +1534,12 @@ async def _lay_down(app: AppCtx, shape: str, rt: Any, eid: str, job: str, wallti
         return "pending"   # no answer in time: the task may still be queued — `lay_down_done` stays False
     except Exception:  # noqa: BLE001 - the task failed: it is done, nothing of it is out
         return "install_failed"
-    said = str(got.get("install")) if isinstance(got, dict) else ""
-    if said not in ("ready", "started", "needs_build"):
+    if not isinstance(got, dict) or got.get("install") != "started":
         return "install_failed"
     until = node_install.good_until(got, exp)   # (one already there good for longer was kept)
     loc.written[eid] = (_now(), until)   # the rotation counts from it (`rotation_due`)
-    if said != "needs_build":
-        loc.landed[eid] = (until, said)
-    if said == "ready":
-        _mark_home_ready(app, eid)
-    return said
-
-
-def _check_home_soon(app: AppCtx, shape: str, rt: Any, uec: Mapping[str, Any]) -> None:
-    """A facility block with no steward because it was too small to build the node program's venv (its record's
-    `small_install`): ONE check-only task to it once it answered (node_install.home_ready: the home's venv whole or
-    not — nothing written, nothing built), sent at an idle moment as a lay-down is (`_send_when_idle`, the same drain
-    rule: `lay_down_done`). Where it answers ready, the ledger says so for this build (`steward_home`), so the next
-    fresh placement on the endpoint — this server's or a later one's — carries a steward. Once per block job; nothing
-    once the home is known ready."""
-    eid, job = app.state.endpoint_id, rt.block.job
-    if not eid or not job or not callable(getattr(rt.runner, "submit_function", None)) or home_ready(app):
-        return
-    loc = local(app)
-    if f"{eid}/{job}" in loc.checked:
-        return
-    try:
-        row = ledger_session.ledger_of(app).steward_box("block", facility_ref(app, str(eid), uec))
-    except Exception:  # noqa: BLE001 - its record unread: nothing to check for
-        return
-    if row is None or row.get("why_none") != "small_install":
-        return
-    walltime_s = float(_parse_hhmmss(uec.get("walltime")) or UNKNOWN_WALLTIME_S)
-    loc.checked[f"{eid}/{job}"] = app.reconciler.start(
-        "steward home check", _check_home(app, shape, rt, str(eid), str(job), walltime_s), key=f"{eid}/{job}")
-
-
-async def _check_home(app: AppCtx, shape: str, rt: Any, eid: str, job: str, walltime_s: float) -> str:
-    """The check-only task (`_check_home_soon`): "ready" (marked in the ledger), "not_ready", or why not
-    (`not_sent`, `pending` — no answer in time, `failed`). Never raises."""
-    try:
-        fut = await _send_when_idle(app, shape, rt, job, node_install.home_ready,
-                                    (node_install.COUNTERPART_DIR, node_install.venv_tag()),
-                                    time.monotonic() + walltime_s, keep=f"{eid}/{job}")
-    except Exception:  # noqa: BLE001 - never sent
-        return "not_sent"
-    if fut is None:
-        return "not_sent"
-    try:
-        got = await asyncio.wait_for(asyncio.to_thread(fut.result, LAY_DOWN_S), LAY_DOWN_S + 5.0)
-    except (TimeoutError, concurrent.futures.TimeoutError):
-        return "pending"
-    except Exception:  # noqa: BLE001 - the task failed: it is done
-        return "failed"
-    if isinstance(got, dict) and got.get("ready") is True:
-        _mark_home_ready(app, eid)
-        return "ready"
-    return "not_ready"
+    loc.landed[eid] = until
+    return "started"
 
 
 def lay_down_done(app: AppCtx, eid: str | None, job: str | None) -> bool:
@@ -1679,10 +1555,10 @@ def _landed_covers(app: AppCtx, cover_s: float) -> bool:
     """This process's last lay-down on the bound facility endpoint landed (the install answered), with a credential
     good for `cover_s` more seconds (its expiry unknown: taken as good; no token needed: an exchange with no auth)."""
     eid = app.state.endpoint_id or facility_meta(app).endpoint_id
-    got = local(app).landed.get(str(eid))
-    if got is None:
+    landed = local(app).landed
+    if str(eid) not in landed:
         return False
-    exp = got[0]
+    exp = landed[str(eid)]
     return exchange.exchange_scope() is None or exp is None or float(exp) >= _now() + cover_s
 
 

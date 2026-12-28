@@ -161,8 +161,10 @@ python -m live.run --only crux --level runs --dry-run     # show partition, size
 - Sophia: find out whether its compute nodes reach the exchange.
 - **A stop from another machine that shares one state directory** can take a running block for a closed session's, and
   end it. Liveness of a session is judged on this computer. The teardown check has the same limit.
-- The node program's environment is in the facility home (`~/.hpc-bridge/counterpart/`). `venv_dir` does not move it.
-  Its first install needs PyPI from the login node.
+- The node program is in the facility home (`~/.hpc-bridge/counterpart/`). `venv_dir` does not move it. Where the login
+  node's own Python is older than 3.10, its first install needs a way for `uv` to fetch one (from GitHub).
+- **A login node with a new enough Python records none for the compute nodes.** Where theirs is older, a block's job ends
+  at once and says to run `uv python install 3.12` on the login node. No registry facility is known to need it.
 - A block or campaign left by an older version is named, never cancelled or reused. It bills until it ends.
 - **Two machines with one `$HOME` need endpoint names of their own.** The default name has the machine in it. With one
   `HPC_BRIDGE_ENDPOINT_NAME` for both, the second connect finds the first's endpoint there and waits on it.
@@ -243,7 +245,7 @@ sources across a fleet), #343 to #347 and #353 (Academy upstream), #357 (data sh
   `tests/test_sched_layers.py` checks the three `sched_*` / `governance` layers.
 - **In tests,** `FakeFacility` names no scheduler, so it stands for a user-run endpoint. `tests/support/node_block.py`
   has the node job.
-- **Node code needs a Linux run** (`/proc`, signals, GNU tools): the `HPCB_TEST_LINUX_IMAGE` tests, the fake cluster or
+- **Node code needs a Linux run** (`/proc`, signals, GNU tools): the unit tests in a Linux container, the fake cluster or
   CI. CI meets both GNU and uutils coreutils.
 - **The node program:** an older one ignores a new argument of a call, so check that `poll` has the field. It does not
   start with a new flag, so install first. `poll` says `running` until a command's result file is written.
@@ -251,8 +253,9 @@ sources across a fleet), #343 to #347 and #353 (Academy upstream), #357 (data sh
   annotations must be builtins.
 - **A refused swarm node hears no renewal,** so the swarm's dead-man time bounds its wait.
 - **`row_wrapper.sh` is read once and cached.** Restart the server after editing it.
-- **A version bump needs `uv lock` in the same commit,** or CI's lockfile job fails. The `academy-py` pin moves in both
-  `pyproject.toml` and `node_install.ACADEMY`.
+- **A version bump needs `uv lock` in the same commit,** or CI's lockfile job fails. The `academy-py` pin is
+  hpc-bridge's own side only: the node program speaks the exchange's HTTP API itself, so move the pin with the three
+  real-exchange test files (`test_exchange_cut.py`, `test_steward_exchange.py`, `test_counterpart_exchange_blips.py`).
 - Commit trailer and PR footer: see `CLAUDE.md`. Work on a branch and open a PR. Never commit secrets.
 - A stacked PR closes when its base branch is deleted on merge. Retarget the child first.
 

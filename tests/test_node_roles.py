@@ -10,9 +10,10 @@ What it pins:
     arguments are handed on as they were;
 (b) a role this build does not have refuses to start, saying so — the shipped file, run as a node runs it, exits 2
     before it reads counterpart.json or the credential;
-(c) the install, run for real in a home under tmp: the files uploaded under their own sha256 and put in place only
-    whole, a small command whatever their size, two versions and two architectures side by side on one home, and
-    `node-python`, which starts the node program with the venv of the machine it runs on or says why it cannot;
+(c) the install, run for real in a home under tmp: the node program uploaded under its own sha256 and put in place only
+    whole, a small command whatever its size, two versions and two architectures side by side on one home; the Python it
+    records for the nodes whose own is too old; and `node-python`, which starts the node program with the node's own
+    Python or the recorded one, or says why it cannot;
 (d) the credential is written by counterpart.write_secret, a function task on the login shape, to
     `.hpc-bridge/counterpart/credential`, its result waited on 120 s — and never by one that expires sooner than the one
     in place: one rule, held by both functions that write it (`write_secret`, `lay_down`), run here as the endpoint
@@ -91,12 +92,22 @@ needs_bash = pytest.mark.skipif(BASH is None, reason="needs bash")
 CFG = {"exchange": "https://exchange.example.invalid"}
 PROXY = "http://proxy.example.invalid:3128"
 OLDER = "# an older node program\n"
+RAN = 'echo "ran $0: $*"\n'   # what a stand-in Python does with the node program: says which it is, and its arguments
 
-# a stub uv: `uv venv <dir> …` makes <dir>/bin/python, which says which venv it is and what it was given
+# a stub uv, which keeps one Python for each architecture in the home: `uv python install` puts it there, `uv python
+# find` names it
 _UV = "#!/bin/sh\n" + node_home.UV_VERSION + r"""printf '%s\n' "uv $*" >> "$HOME/uv.calls"
-[ "$1" = venv ] || exit 0
-mkdir -p "$2/bin" && printf '#!/bin/sh\necho "ran in %s: $*"\n' "$2" > "$2/bin/python" && chmod 755 "$2/bin/python"
-"""
+kept="$HOME/.local/share/uv/python/$(uname -m)/bin/python3"
+case "$1 $2" in
+  "python find") [ "$UV_PYTHON_PREFERENCE" = only-managed ] || echo /usr/bin/python3   # else it may name the machine's own
+    [ -x "$kept" ] && echo "$kept" && exit 0; exit 2;;
+  "python install") [ "$UV_PYTHON_INSTALL_BIN" = 0 ] || echo "$3" >> "$HOME/put.on.path"
+    mkdir -p "${kept%/*}" && cat > "$kept" <<'EOF' && chmod 755 "$kept";;
+#!/bin/sh
+@DOES@EOF
+esac
+""".replace("@DOES@", node_home.CAN_RUN + RAN)
+FETCH = "uv python install 3.12"
 
 
 def _home(tmp_path: Path) -> tuple[Path, Path]:
@@ -112,12 +123,18 @@ def _sh(cmd: str, home: Path, stubs: Path, *args: str, **env: str) -> subprocess
                           env={"HOME": str(home), "PATH": f"{stubs}:/usr/bin:/bin", **env})
 
 
-def _install(home: Path, stubs: Path, *, python: bool = False, **env: str) -> str:
+def _install(home: Path, stubs: Path, **env: str) -> str:
     """The install's answer: its last line."""
     from hpc_bridge import node_install
 
-    p = _sh(node_install.install_cmd(CFG, python=python), home, stubs, **env)
+    p = _sh(node_install.install_cmd(CFG), home, stubs, **env)
     return p.stdout.splitlines()[-1] if p.stdout else p.stderr
+
+
+def _fetched(home: Path) -> int:
+    """How many Pythons `uv` was asked to get."""
+    calls = home / "uv.calls"
+    return calls.read_text().splitlines().count(FETCH) if calls.exists() else 0
 
 
 def _tree(d: Path) -> dict[str, bytes]:
@@ -125,30 +142,27 @@ def _tree(d: Path) -> dict[str, bytes]:
 
 
 def _another_version(monkeypatch, n: int) -> bytes:
-    """hpc-bridge at another version: its own node program and its own dependency set. Its node program."""
+    """hpc-bridge at another version: its own node program."""
     from hpc_bridge import node_install
 
-    program, deps = f"# the node program of version {n}\n".encode(), f"academy-py==1.0.0  # set {n}\n".encode()
+    program = f"# the node program of version {n}\n".encode()
     monkeypatch.setattr(node_install, "shipped", lambda: program)
-    monkeypatch.setattr(node_install, "constraints", lambda: deps)
     return program
 
 
-def test_the_upload_stages_the_shipped_files_whole_each_under_its_own_sha256(tmp_path):
+def test_the_upload_stages_the_node_program_whole_under_its_own_sha256(tmp_path):
     from hpc_bridge import node_install
 
     src = (SRC / "counterpart.py").read_bytes()
     assert node_install.shipped() == src
     home, _ = _home(tmp_path)
     node_home.stage(home)
-    cp, deps = node_home.staged(home, "counterpart.py"), node_home.staged(home, "constraints.txt")
+    cp = node_home.staged(home, "counterpart.py")
     assert cp.name == f"{hashlib.sha256(src).hexdigest()}-counterpart.py" and cp.read_bytes() == src
-    assert deps.read_bytes() == node_install.constraints()
-    assert deps.name == f"{hashlib.sha256(node_install.constraints()).hexdigest()}-constraints.txt"
     d = node_home.root(home)
-    assert sorted(p.name for p in (d / "staged").iterdir()) == sorted([cp.name, deps.name])   # no temporary file left
-    assert [stat.S_IMODE(p.stat().st_mode) for p in (d, d / "staged", cp, deps)] == [0o700, 0o700, 0o600, 0o600]
-    assert not (d / "counterpart.py").exists()          # staged only: the install puts it in place, after its venv
+    assert [p.name for p in (d / "staged").iterdir()] == [cp.name]                   # no temporary file left
+    assert [stat.S_IMODE(p.stat().st_mode) for p in (d, d / "staged", cp)] == [0o700, 0o700, 0o600]
+    assert not (d / "counterpart.py").exists()          # staged only: the install puts it in place
 
 
 def test_a_file_staged_already_is_only_marked_used(tmp_path):
@@ -209,12 +223,12 @@ async def test_the_upload_is_one_function_task_on_the_login_shape_of_the_files_a
     ("cut short", "older", "HPCB_CP_NEEDS_FILES"),  # a staged file is checked by its bytes, not by its name
 ])
 def test_the_install_answers_ready_only_with_the_shipped_file_in_place(tmp_path, staged, in_place, answer):
-    """The venv is whole already. READY says the shipped node program is the one in place; without it staged whole the
-    install asks for the files, and what was there stays as it was."""
+    """A Python is recorded already. READY says the shipped node program is the one in place; without it staged whole
+    the install asks for the file, and what was there stays as it was."""
     from hpc_bridge import node_install
 
     home, stubs = _home(tmp_path)
-    node_home.whole_venv(home)
+    node_home.record(home)
     d = node_home.root(home)
     if staged:
         node_home.stage(home)
@@ -231,18 +245,12 @@ def test_the_install_answers_ready_only_with_the_shipped_file_in_place(tmp_path,
         assert json.loads((d / "counterpart.json").read_text()) == CFG
     else:
         assert {k: v for k, v in _tree(d).items() if k != "install.lock"} == before      # it changed nothing
-    assert not (home / "uv.calls").exists()                                                # and built nothing
+    assert not (home / "uv.calls").exists()                                                # and looked for no Python
 
 
 @needs_bash
-def test_an_install_that_needs_its_constraints_asks_for_them_before_it_builds(tmp_path):
-    """The node program in place, no venv yet: the build needs the constraints file, so it is asked for, not built
-    without."""
-    from hpc_bridge import node_install
-
+def test_an_install_that_needs_its_file_asks_for_it_before_it_gets_a_python(tmp_path):
     home, stubs = _home(tmp_path)
-    node_home.root(home).mkdir(parents=True)
-    (node_home.root(home) / "counterpart.py").write_bytes(node_install.shipped())
     assert _install(home, stubs) == "HPCB_CP_NEEDS_FILES"
     assert not (home / "uv.calls").exists()
 
@@ -250,7 +258,7 @@ def test_an_install_that_needs_its_constraints_asks_for_them_before_it_builds(tm
 @needs_bash
 def test_a_node_program_that_cannot_be_written_is_said_and_the_one_in_place_stays(tmp_path):
     home, stubs = _home(tmp_path)
-    node_home.whole_venv(home)
+    node_home.record(home)
     node_home.stage(home)
     cp = node_home.root(home) / "counterpart.py"
     cp.write_text(OLDER)
@@ -262,7 +270,7 @@ def test_a_node_program_that_cannot_be_written_is_said_and_the_one_in_place_stay
 @needs_bash
 def test_two_versions_installing_at_once_never_take_each_others_files(tmp_path, monkeypatch):
     """Two servers of different versions on one facility home, both uploads in before either install: each install
-    puts its own node program in place, on its own venv, whichever order they run in and however often."""
+    puts its own node program in place, whichever order they run in and however often. One Python does for both."""
     from hpc_bridge import node_install
 
     home, stubs = _home(tmp_path)
@@ -270,13 +278,11 @@ def test_two_versions_installing_at_once_never_take_each_others_files(tmp_path, 
     for n in (1, 2):
         program = _another_version(monkeypatch, n)
         node_home.stage(home)
-        cmds.append((node_install.install_cmd(CFG), program, node_install.venv_dir()))
-    for cmd, program, build in (cmds[1], cmds[0], cmds[1]):
+        cmds.append((node_install.install_cmd(CFG), program))
+    for cmd, program in (cmds[1], cmds[0], cmds[1]):
         assert _sh(cmd, home, stubs).stdout == "HPCB_CP_READY\n"
         assert (node_home.root(home) / "counterpart.py").read_bytes() == program
-        assert os.readlink(node_home.venv(home)) == build
-    built = [ln.split()[2] for ln in (home / "uv.calls").read_text().splitlines() if ln.startswith("uv venv")]
-    assert sorted(Path(b).name for b in built) == sorted([cmds[0][2], cmds[1][2]])        # each venv built once
+    assert _fetched(home) == 1
 
 
 @needs_bash
@@ -288,11 +294,44 @@ def test_what_an_upload_or_an_install_that_died_left_is_pruned_after_a_week(tmp_
     (d / "new.abc123").write_text("half")                            # a temporary file of a task that was killed
     (d / ("1" * 64 + "-counterpart.py")).write_text("# another version's, staged just now\n")
     for name in ("0" * 64 + "-counterpart.py", "new.abc123"):
-        os.utime(d / name, (time.time() - 8 * 86400,) * 2)
+        _age(d / name, 8)
     assert _install(home, stubs) == "HPCB_CP_READY"
     assert sorted(p.name for p in d.iterdir()) == sorted(
-        ["1" * 64 + "-counterpart.py", *(node_home.staged(home, n).name for n in ("counterpart.py",
-                                                                                    "constraints.txt"))])
+        ["1" * 64 + "-counterpart.py", node_home.staged(home, "counterpart.py").name])
+
+
+def _age(path: Path, days: float) -> None:
+    os.utime(path, (time.time() - days * 86400,) * 2)
+
+
+@needs_bash
+def test_the_environments_an_older_version_built_go_a_week_after_the_last_install_that_replaced_it(tmp_path):
+    """hpc-bridge 0.2.0 built a venv for each architecture, `venv` the link to the one in use. A steward started under
+    one still runs from it, and a job script queued then looks for `venv/bin/python` before it starts its samplers. So
+    this version's first install leaves them, whatever their age, and a later one takes them a week on."""
+    home, stubs = _home(tmp_path)
+    node_home.stage(home)
+    d = node_home.root(home)
+    builds = [d / arch / name for arch in (node_home.ARCH, node_home.OTHER) for name in ("venv-aaaa", "venv-bbbb")]
+    for b in builds:
+        node_home.program(b / "bin" / "python", "#!/bin/sh\n")
+    for arch in (node_home.ARCH, node_home.OTHER):
+        (d / arch / "venv").symlink_to("venv-bbbb")
+    (d / "node-python").write_text("#!/bin/bash\n# the one of 0.2.0\n")
+    for b in builds:
+        _age(b, 30)
+    for _ in range(2):
+        assert _install(home, stubs) == "HPCB_CP_READY"
+        assert all((b / "bin" / "python").exists() for b in builds)
+        assert (d / node_home.ARCH / "venv" / "bin" / "python").exists()
+    _age(builds[0], 8)
+    assert _install(home, stubs) == "HPCB_CP_READY"
+    assert [b.exists() for b in builds] == [False, True, True, True]
+    for b in builds[1:]:
+        _age(b, 8)
+    assert _install(home, stubs) == "HPCB_CP_READY"
+    assert sorted(p.name for p in (d / node_home.ARCH).iterdir()) == ["python", "python.log"]   # no link left
+    assert not any(b.exists() for b in builds)
 
 
 def test_the_install_command_stays_small_whatever_the_node_programs_size(monkeypatch):
@@ -302,67 +341,189 @@ def test_the_install_command_stays_small_whatever_the_node_programs_size(monkeyp
 
     max_arg_strlen = 128 * 1024
 
-    def commands() -> list[str]:
-        return [node_install.install_cmd({**CFG, "proxy": PROXY}, python=py) for py in (False, True)]
+    def command() -> str:
+        return node_install.install_cmd({**CFG, "proxy": PROXY})
 
     def wrapped(command: str) -> int:
         return len(session_shell.wrap(command, session_shell.Session("s1", "/home/user/.hpc-bridge/scratch"),
                                       result_key="0123456789abcdef", stoppable=True).encode())
 
-    now = commands()
-    assert max(len(c.encode()) for c in now) <= node_install.MAX_CMD_BYTES <= 8 * 1024
-    assert max(wrapped(c) for c in now) < max_arg_strlen / 4                      # as the login shape sends it
+    now = command()
+    assert len(now.encode()) <= node_install.MAX_CMD_BYTES <= 8 * 1024
+    assert wrapped(now) < max_arg_strlen / 4                                      # as the login shape sends it
     at_the_bound = node_install.MAX_CMD_BYTES * 4 / 3 + 16 * 1024                 # (16 KiB: ample for the wrappers)
     assert at_the_bound < max_arg_strlen / 4
     monkeypatch.setattr(node_install, "shipped", lambda: os.urandom(1024 * 1024))
-    assert [len(c) for c in commands()] == [len(c) for c in now]
+    assert len(command()) == len(now)
 
 
-# ---- (c): one home, several architectures ------------------------------------------------------------------------------
+# ---- (c): the Python a launch runs -------------------------------------------------------------------------------------
+
+TOO_OLD = "#!/bin/sh\nexit 1\n"   # a stand-in for a Python that cannot run the node program: it says so when asked
+
+
+def _system(monkeypatch, tmp_path: Path, **pythons: str) -> Path:
+    """The machine's own Pythons: by name, the text of each, in one directory of its own."""
+    from hpc_bridge import node_install
+
+    d = tmp_path / "usr-bin"
+    d.mkdir(exist_ok=True)
+    for name, text in pythons.items():
+        node_home.program(d / name.replace("_", "."), text)
+    monkeypatch.setattr(node_install, "SYSTEM_PYTHONS", f"{d}/python3 {d}/python3.[1-9][0-9]")
+    return d
+
+
+@pytest.mark.parametrize(("version", "missing", "can"), [
+    ((3, 6, 8), None, False), ((3, 9, 21), None, False), ((3, 10, 0), None, True), ((3, 14, 1), None, True),
+    ((3, 12, 3), "_ssl", False),                 # its ssl library does not load
+    ((3, 12, 3), "asyncio", False),              # a system's minimal Python
+    ((3, 12, 3), "http", False)])
+def test_a_python_can_run_the_node_program_from_3_10_with_ssl_and_the_whole_library(version, missing, can):
+    from hpc_bridge import node_install
+
+    as_if = (f"import sys, importlib.util as u\nsys.version_info = {version!r}\nfind = u.find_spec\n"
+             f"u.find_spec = lambda name: None if name == {missing!r} else find(name)\n"
+             + ("sys.modules['_ssl'] = None\n" if missing == "_ssl" else ""))
+    p = subprocess.run([sys.executable, "-I", "-S", "-c", as_if + node_install._CAN_RUN], capture_output=True, text=True,
+                       timeout=60)
+    assert (p.returncode == 0) is can, p
+
+
+def test_the_systems_pythons_are_on_its_own_disk_and_the_launcher_looks_there_first(monkeypatch):
+    from hpc_bridge import node_install
+
+    monkeypatch.undo()                       # the product's own list, which no other test sees (tests/conftest.py)
+    assert node_install.SYSTEM_PYTHONS == "/usr/bin/python3 /usr/bin/python3.[1-9][0-9] /usr/local/bin/python3"
+    assert f'in {node_install.SYSTEM_PYTHONS} "$hpcb_d/$hpcb_m/python" ' in node_install.launcher()
+
 
 @needs_bash
-def test_two_architectures_share_a_home_each_with_its_own_venv(tmp_path):
-    """A home mounted on machines of two architectures, the install run on each in turn: each builds its own venv
-    once, neither touches the other's, and a launch on either runs its own machine's Python."""
+@pytest.mark.parametrize(("system", "runs"), [
+    ({"python3": "new"}, "python3"),
+    ({"python3": "old", "python3_11": "new", "python3_12": "new"}, "python3.11"),   # RHEL 8, with a package beside 3.6
+    ({"python3": "old"}, "recorded"),                                                # SDSC Expanse
+    ({}, "recorded")], ids=["system", "a-newer-one-beside-it", "too-old", "none"])
+def test_a_launch_takes_the_nodes_own_python_where_it_is_new_enough_else_the_recorded_one(tmp_path, monkeypatch, system,
+                                                                                         runs):
+    home, stubs = _home(tmp_path)
+    d = _system(monkeypatch, tmp_path, **{name: TOO_OLD if kind == "old" else "#!/bin/sh\n" + node_home.CAN_RUN + RAN
+                                          for name, kind in system.items()})
+    node_home.record(home, does=RAN)
+    node_home.stage(home)
+    assert _install(home, stubs) == "HPCB_CP_READY"
+    want = node_home.recorded(home) if runs == "recorded" else d / runs
+    cp = node_home.root(home)
+    p = _sh(f"{cp}/node-python {cp}/counterpart.py --role steward 'two words'", home, stubs)
+    assert (p.returncode, p.stdout) == (0, f"ran {want}: -I -S {cp}/counterpart.py --role steward two words\n"), p
+
+
+@needs_bash
+def test_a_job_0_2_0_queued_starts_with_the_environment_0_2_0_built_where_nothing_else_runs(tmp_path):
+    """0.2.0 built one for this architecture; this version was installed from a login node of another, which records
+    none for it. The environment's Python is all this node has, for the week it is kept."""
+    home, stubs = _home(tmp_path)
+    node_home.stage(home)
+    old = node_home.root(home) / node_home.ARCH
+    node_home.python(old / "venv-0123456789ab" / "bin" / "python", does=RAN)
+    (old / "venv").symlink_to("venv-0123456789ab")
+    node_home.uname_stub(stubs, node_home.OTHER)
+    assert _install(home, stubs) == "HPCB_CP_READY"
+    node_home.uname_stub(stubs, node_home.ARCH)
+    assert not node_home.recorded(home).exists()
+    cp = node_home.root(home)
+    p = _sh(f"{cp}/node-python {cp}/counterpart.py --role swarm", home, stubs)
+    assert (p.returncode, p.stdout) == (0, f"ran {old}/venv/bin/python: -I -S {cp}/counterpart.py --role swarm\n"), p
+
+
+@needs_bash
+def test_a_launch_changes_no_variable_the_job_exported(tmp_path):
+    """The node program gives its commands the environment it was started with, and a user may export any short name."""
+    home, stubs = _home(tmp_path)
+    node_home.record(home, does='echo "$d $m $p $h $i $j $f"\nenv | grep -c hpcb_ || :\n')
+    node_home.stage(home)
+    assert _install(home, stubs) == "HPCB_CP_READY"
+    mine = {name: f"my-{name}" for name in "dmphijf"}
+    p = _sh(f"{node_home.root(home)}/node-python x", home, stubs, **mine)
+    assert p.stdout == "my-d my-m my-p my-h my-i my-j my-f\n0\n", p
+
+
+@needs_bash
+def test_the_node_program_takes_the_launchers_place_and_nothing_a_module_put_on_pythons_path_reaches_it(tmp_path):
+    """The real thing: the shipped file, by `node-python`, on this test's own Python (recorded through a link, as the
+    install does). The same process, so the scheduler's launcher has the node program as its direct child."""
+    home, stubs = _home(tmp_path)
+    node_home.record(home)
+    node_home.stage(home)
+    assert _install(home, stubs) == "HPCB_CP_READY"
+    node_home.recorded(home).unlink()
+    assert _install(home, stubs, HPCB_PY=sys.executable) == "HPCB_CP_READY"
+    assert os.readlink(node_home.recorded(home)) == sys.executable
+    d = node_home.root(home)
+    (tmp_path / "modules").mkdir()
+    (tmp_path / "modules" / "asyncio.py").write_text("raise ImportError('the module tree is on the path')\n")
+    paths = {"PYTHONPATH": str(tmp_path / "modules"), "PYTHONHOME": "/nonexistent"}
+    p = _sh(f"{d}/node-python {d}/counterpart.py --role telemetry", home, stubs, **paths)
+    assert p.returncode == 2 and "no role 'telemetry'" in p.stderr and "Traceback" not in p.stderr, p
+    p = _sh(f"echo $$; exec {d}/node-python -c 'import os, sys; print(os.getpid(), sys.flags.isolated, sys.flags.no_site)'",
+            home, stubs, **paths)
+    shell, said = p.stdout.splitlines()
+    assert said == f"{shell} 1 1", p
+
+
+@needs_bash
+def test_two_architectures_share_a_home_each_with_its_own_python(tmp_path):
+    """A home mounted on machines of two architectures, the install run on each in turn: each records its own Python,
+    neither touches the other's, and a launch on either runs its own machine's."""
     home, stubs = _home(tmp_path)
     node_home.stage(home)
     machines = ("x86_64", "aarch64")
     for m in (*machines, *machines):
         node_home.uname_stub(stubs, m)
         assert _install(home, stubs) == "HPCB_CP_READY"
+    assert _fetched(home) == 2                                                          # one each
     d = node_home.root(home)
-    built = [ln.split()[2] for ln in (home / "uv.calls").read_text().splitlines() if ln.startswith("uv venv")]
-    assert [str(Path(b).parent) for b in built] == [str(d / m) for m in machines]      # one build each, its own place
     for m in machines:
         node_home.uname_stub(stubs, m)
-        p = _sh(f"{d}/node-python {d}/counterpart.py --role steward 'two words'", home, stubs)
-        want = node_home.venv(home, m).resolve()
-        assert (p.returncode, p.stdout) == (0, f"ran in {want}: {d}/counterpart.py --role steward two words\n"), p
+        assert f"/{m}/bin/python3" in os.readlink(node_home.recorded(home, m))
+        p = _sh(f"{d}/node-python {d}/counterpart.py --role steward", home, stubs)
+        assert (p.returncode, p.stdout) == (0, f"ran {d}/{m}/python: -I -S {d}/counterpart.py --role steward\n"), p
 
 
 @needs_bash
-def test_a_launch_on_a_machine_with_no_venv_starts_nothing_and_names_both_architectures(tmp_path):
+@pytest.mark.parametrize("recorded", ["none", "another architecture's", "not on this node", "too old"])
+def test_a_launch_with_no_python_that_runs_it_starts_nothing_and_says_what_to_do(tmp_path, recorded):
     """Never the other architecture's Python (an exec format error at best): its own exit status, words for a log, and
     the same as a record in the job's directory."""
     from hpc_bridge import node_install
 
     home, stubs = _home(tmp_path)
-    node_home.whole_venv(home, "x86_64", python="#!/bin/sh\necho ran >> \"$HOME/ran\"\n")
     node_home.stage(home)
-    node_home.uname_stub(stubs, "x86_64")
+    node_home.record(home, does='echo ran >> "$HOME/ran"\n')
     assert _install(home, stubs) == "HPCB_CP_READY"
-    node_home.uname_stub(stubs, "aarch64")
+    machine = node_home.OTHER if recorded == "another architecture's" else node_home.ARCH
+    node_home.uname_stub(stubs, machine)
+    link = node_home.recorded(home)
+    if recorded == "none":
+        link.unlink()
+    if recorded == "not on this node":
+        link.unlink()
+        link.symlink_to(tmp_path / "opt" / "python3.12")
+    if recorded == "too old":
+        node_home.program(Path(os.readlink(link)), TOO_OLD)
     job = tmp_path / "a job"
     job.mkdir()
     cp = node_home.root(home)
     p = _sh(f'"{cp}/node-python" "{cp}/counterpart.py" --swarm swm-1 --dir "$1" --lead', home, stubs, str(job))
-    assert p.returncode == node_install.NO_VENV_EXIT and not (home / "ran").exists()
+    assert p.returncode == node_install.NO_PYTHON_EXIT == 78 and not (home / "ran").exists()
     host = os.uname().nodename
-    assert [json.loads(f.read_text()) for f in job.iterdir()] == [
-        {"refused": "no_venv", "host": host, "machine": "aarch64", "built": "x86_64", "node": None}]
-    assert "aarch64" in p.stderr and "x86_64" in p.stderr
+    [record] = [json.loads(f.read_text()) for f in job.iterdir()]
+    assert record == {"refused": "no_python", "host": host, "machine": machine, "node": None}
+    for words in (p.stderr, node_install.refusal(record)):
+        assert host in words and "no Python 3.10 or later" in words and f"{machine}/python" in words
+        assert "uv python install 3.12" in words
     p = _sh(f'"{cp}/node-python" "{cp}/counterpart.py" --lead', home, stubs)          # no directory named: words alone
-    assert p.returncode == node_install.NO_VENV_EXIT and "aarch64" in p.stderr
+    assert p.returncode == node_install.NO_PYTHON_EXIT and machine in p.stderr
 
 
 @needs_bash
@@ -374,6 +535,20 @@ def test_two_ranks_of_a_job_on_one_host_each_leave_their_own_refusal(tmp_path, s
 
     if not shutil.which(sh):
         pytest.skip(f"needs {sh}")
+    home, stubs, job = _refusing(tmp_path)
+    cp, host = node_home.root(home), os.uname().nodename
+    for rank in ("--node 1", "--node 2", ""):
+        p = _sh(f'{sh} "{cp}/node-python" "{cp}/counterpart.py" --swarm swm-1 --dir "$1" {rank}', home, stubs, str(job))
+        assert p.returncode == node_install.NO_PYTHON_EXIT, p
+    records = {f.name: json.loads(f.read_text()) for f in job.glob(swarm_nodes.REFUSED)}
+    assert {name: r["node"] for name, r in records.items()} == {
+        f"refused.{host}.1.json": 1, f"refused.{host}.2.json": 2, f"refused.{host}.json": None}
+    assert all(node_install.refusal(r) for r in records.values()) and len(list(job.iterdir())) == 3
+
+
+def _refusing(tmp_path: Path) -> tuple[Path, Path, Path]:
+    """A home whose install went well on a login node, the PATH of a node of another architecture, and a job's
+    directory."""
     home, stubs = _home(tmp_path)
     node_home.stage(home)
     node_home.uname_stub(stubs, "x86_64")
@@ -381,37 +556,7 @@ def test_two_ranks_of_a_job_on_one_host_each_leave_their_own_refusal(tmp_path, s
     node_home.uname_stub(stubs, "aarch64")
     job = tmp_path / "a job"
     job.mkdir()
-    cp, host = node_home.root(home), os.uname().nodename
-    for rank in ("--node 1", "--node 2", ""):
-        p = _sh(f'{sh} "{cp}/node-python" "{cp}/counterpart.py" --swarm swm-1 --dir "$1" {rank}', home, stubs, str(job))
-        assert p.returncode == node_install.NO_VENV_EXIT, p
-    records = {f.name: json.loads(f.read_text()) for f in job.glob(swarm_nodes.REFUSED)}
-    assert {name: r["node"] for name, r in records.items()} == {
-        f"refused.{host}.1.json": 1, f"refused.{host}.2.json": 2, f"refused.{host}.json": None}
-    assert all(node_install.refusal(r) for r in records.values()) and len(list(job.iterdir())) == 3
-
-
-@needs_bash
-def test_a_launch_where_the_venvs_python_is_not_on_this_node_says_so_not_that_the_home_has_no_venv(tmp_path):
-    """The venv for this architecture was built with a Python the login node has and this node does not (`bin/python`
-    points to nothing here): its own reason, and which of the job's nodes it was (`--node`)."""
-    from hpc_bridge import node_install
-
-    home, stubs = _home(tmp_path)
-    python = node_home.whole_venv(home, "x86_64") / "bin" / "python"
-    node_home.stage(home)
-    node_home.uname_stub(stubs, "x86_64")
-    assert _install(home, stubs) == "HPCB_CP_READY"
-    python.unlink()
-    python.symlink_to(tmp_path / "opt" / "python3.12")                                # not on this node
-    job = tmp_path / "job"
-    job.mkdir()
-    cp = node_home.root(home)
-    p = _sh(f'"{cp}/node-python" "{cp}/counterpart.py" --swarm swm-1 --dir "$1" --node 3', home, stubs, str(job))
-    assert p.returncode == node_install.NO_VENV_EXIT
-    assert [json.loads(f.read_text()) for f in job.iterdir()] == [
-        {"refused": "no_python", "host": os.uname().nodename, "machine": "x86_64", "built": "x86_64", "node": 3}]
-    assert "has no node program venv" not in p.stderr and "python" in p.stderr
+    return home, stubs, job
 
 
 @needs_bash
@@ -420,55 +565,124 @@ def test_a_refusals_record_is_under_its_name_only_once_it_is_whole(tmp_path):
     its rename (here: `mv` ends at once) is under no name the server reads."""
     from hpc_bridge import node_install, swarm_nodes
 
-    home, stubs = _home(tmp_path)
-    node_home.stage(home)
-    node_home.uname_stub(stubs, "x86_64")
-    assert _install(home, stubs) == "HPCB_CP_READY"
-    node_home.uname_stub(stubs, "aarch64")
-    job = tmp_path / "job"
-    job.mkdir()
+    home, stubs, job = _refusing(tmp_path)
     cp = node_home.root(home)
     launch = f'"{cp}/node-python" "{cp}/counterpart.py" --swarm swm-1 --dir "$1" --node 3'
     node_home.program(stubs / "mv", "#!/bin/sh\nexit 1\n")
-    assert _sh(launch, home, stubs, str(job)).returncode == node_install.NO_VENV_EXIT
+    assert _sh(launch, home, stubs, str(job)).returncode == node_install.NO_PYTHON_EXIT
     assert list(job.glob(swarm_nodes.REFUSED)) == []
     (stubs / "mv").unlink()
-    assert _sh(launch, home, stubs, str(job)).returncode == node_install.NO_VENV_EXIT
-    assert [json.loads(f.read_text())["refused"] for f in job.glob(swarm_nodes.REFUSED)] == ["no_venv"]
+    assert _sh(launch, home, stubs, str(job)).returncode == node_install.NO_PYTHON_EXIT
+    assert [json.loads(f.read_text())["node"] for f in job.glob(swarm_nodes.REFUSED)] == [3]
+
+
+@pytest.mark.parametrize("record", [None, [], {}, {"refused": "no_venv", "host": "n1", "machine": "x86_64"},
+                                    {"refused": "no_python", "host": "n1; rm", "machine": "x86_64"},
+                                    {"refused": "no_python", "host": "n1", "machine": "`id`"}])
+def test_a_refusals_record_is_data_and_only_plain_names_of_it_are_said(record):
+    from hpc_bridge import node_install
+
+    assert node_install.refusal(record) is None
+
+
+# ---- (c): the Python an install records --------------------------------------------------------------------------------
+
+@needs_bash
+@pytest.mark.parametrize(("there", "records", "fetched"), [
+    ({"recorded", "worker", "uv", "system"}, "recorded", 0),    # one that runs is kept
+    ({"worker", "uv", "system"}, "uv", 0),                      # one uv keeps: there for every machine with this home
+    ({"worker", "system"}, "worker", 0),                        # a facility endpoint's block: the worker's own
+    ({"system"}, None, 0),                                      # the machine's own will do: nothing to record
+    (set(), "uv", 1)], ids=["recorded", "uv", "worker", "system", "none"])
+@pytest.mark.parametrize("broken", [False, True], ids=["", "the-recorded-one-broke"])
+def test_an_install_records_the_first_python_that_runs(tmp_path, monkeypatch, there, records, fetched, broken):
+    """SDSC Expanse's system Python is 3.6 on every node, so a Python of uv's in the home is what its nodes run; a
+    facility endpoint's compute node has no uv, and the worker's own Python runs there already."""
+    home, stubs = _home(tmp_path)
+    node_home.stage(home)
+    _system(monkeypatch, tmp_path, python3="#!/bin/sh\n" + node_home.CAN_RUN if "system" in there else TOO_OLD)
+    kept = home / ".local" / "share" / "uv" / "python" / node_home.ARCH / "bin" / "python3"
+    if "uv" in there:
+        node_home.python(kept)
+    worker = node_home.program(tmp_path / "worker-python",
+                               "#!/bin/sh\n" + node_home.CAN_RUN if "worker" in there else TOO_OLD)
+    before = node_home.record(home) if "recorded" in there or broken else None
+    if broken and before is not None:
+        node_home.program(before, TOO_OLD)               # taken away, or another cluster's worker that shares this home:
+        records = {"recorded": "uv", "worker": None}.get(records or "", records)   # left, where this one needs none
+    assert _install(home, stubs, HPCB_PY=str(worker)) == "HPCB_CP_READY"
+    link = node_home.recorded(home)
+    want = {"recorded": before, "worker": worker, "uv": kept, None: before if broken else None}[records]
+    assert (os.readlink(link) if link.is_symlink() else None) == (str(want) if want else None)
+    assert _fetched(home) == fetched and not (home / "put.on.path").exists()
+    assert not list(link.parent.glob("python.new*"))
 
 
 @needs_bash
-@pytest.mark.parametrize("python", [False, True], ids=["login", "compute-node"])
-def test_a_uv_that_does_not_run_on_this_machine_is_never_used(tmp_path, python):
-    """The home's `uv` was installed on another architecture. A login node says so; a compute node's install builds
-    with the worker's own Python, which runs there."""
+@pytest.mark.parametrize("variable", ["UV_MANAGED_PYTHON", "UV_NO_MANAGED_PYTHON"])
+def test_the_users_own_choice_of_uvs_pythons_does_not_stop_the_install(tmp_path, variable):
+    """uv takes neither beside UV_PYTHON_PREFERENCE (asked of 0.12.9), and is as strict here."""
     home, stubs = _home(tmp_path)
     node_home.stage(home)
+    real = node_home.program(stubs / "uv.real", (stubs / "uv").read_text())
+    node_home.program(stubs / "uv", "#!/bin/sh\n" + node_home.UV_VERSION
+                      + '[ -n "$UV_PYTHON_PREFERENCE" ] && env | grep -E "^UV_(NO_)?MANAGED_PYTHON=" >&2 && exit 2\n'
+                      + f'exec {real} "$@"\n')
+    assert _install(home, stubs, **{variable: "1"}) == "HPCB_CP_READY"
+    assert "/share/uv/python/" in os.readlink(node_home.recorded(home)) and _fetched(home) == 1
+
+
+@needs_bash
+def test_a_python_that_runs_only_in_the_installs_own_environment_is_not_recorded(tmp_path):
+    """The worker's Python loads its library from a path a module set (LD_LIBRARY_PATH): a launch on another node has
+    no such path, so it could not start with it."""
+    home, stubs = _home(tmp_path)
+    node_home.stage(home)
+    worker = node_home.program(tmp_path / "worker-python", '#!/bin/sh\n[ -n "$LD_LIBRARY_PATH" ] || exit 127\nexit 0\n')
+    assert _install(home, stubs, HPCB_PY=str(worker), LD_LIBRARY_PATH="/opt/python/lib") == "HPCB_CP_READY"
+    assert "/share/uv/python/" in os.readlink(node_home.recorded(home)) and _fetched(home) == 1
+
+
+@needs_bash
+@pytest.mark.parametrize("uv", ["another architecture's", "none", "cannot fetch"])
+def test_an_install_that_finds_no_python_says_so_and_changes_no_program(tmp_path, uv):
+    home, stubs = _home(tmp_path)
+    node_home.stage(home)
+    cp = node_home.root(home) / "counterpart.py"
+    cp.write_text(OLDER)
     (stubs / "uv").unlink()
-    node_home.program(home / ".local" / "bin" / "uv", "#!/bin/sh\necho used >> \"$HOME/uv.calls\"\nexit 126\n")
-    py = node_home.program(tmp_path / "py", '#!/bin/sh\n[ "$2" = venv ] || exit 0\nmkdir -p "$3/bin" && '
-                           "printf '#!/bin/sh\\nexit 0\\n' > \"$3/bin/python\" && chmod 755 \"$3/bin/python\"\n")
-    node_home.uname_stub(stubs, "aarch64")
-    said = _install(home, stubs, python=python, HPCB_PY=str(py))
-    if python:
-        assert said == "HPCB_CP_READY" and (node_home.venv(home, "aarch64") / "bin" / "python").exists()
+    if uv == "another architecture's":
+        node_home.program(home / ".local" / "bin" / "uv", '#!/bin/sh\necho used >> "$HOME/uv.calls"\nexit 126\n')
+    if uv == "cannot fetch":
+        node_home.program(home / ".local" / "bin" / "uv",
+                          "#!/bin/sh\n" + node_home.UV_VERSION + "echo 'error: no route to github.com' >&2\nexit 2\n")
+    said = _install(home, stubs)
+    assert said.startswith(f"HPCB_CP_FAILED no Python 3.10 or later for {node_home.ARCH} nodes: this machine has none, ")
+    log = node_home.root(home) / node_home.ARCH / "python.log"
+    if uv == "cannot fetch":
+        assert said.endswith(f"and uv got none (see {log})") and "no route to github.com" in log.read_text()
     else:
-        assert said == "HPCB_CP_FAILED no uv that runs on this machine (aarch64)"
-        assert not node_home.venv(home, "aarch64").exists()
-    assert set((home / "uv.calls").read_text().split()) == {"used"}                      # asked its version alone
+        assert said.endswith("and no uv that runs, to get one")
+    if uv == "another architecture's":
+        assert (home / "uv.calls").read_text().split() == ["used"]                         # asked its version alone
+    assert cp.read_text() == OLDER and not (node_home.root(home) / "node-python").exists()
 
 
-def test_a_blocks_check_reads_its_own_architectures_venv(tmp_path):
-    """home_ready (a small facility block's check, before it may carry a steward): a whole venv of another
-    architecture is not ready for this node."""
+@needs_bash
+@pytest.mark.parametrize("sh", ["/bin/dash", str(BASH)], ids=["dash", "bash"])
+def test_the_whole_install_runs_under_the_shells_a_compute_node_may_have(tmp_path, sh):
+    """A compute node with no bash runs the lay-down's install under /bin/sh (counterpart.lay_down)."""
     from hpc_bridge import node_install
 
-    home, _ = _home(tmp_path)
-    ask = (node_install.home_ready, node_install.COUNTERPART_DIR, node_install.venv_tag())
-    node_home.whole_venv(home, node_home.OTHER)
-    assert node_home.at_home(home, *ask) == {"ready": False}
-    node_home.whole_venv(home)
-    assert node_home.at_home(home, *ask) == {"ready": True}
+    if not shutil.which(sh):
+        pytest.skip(f"needs {sh}")
+    home, stubs = _home(tmp_path)
+    node_home.stage(home)
+    script = tmp_path / "install.sh"
+    script.write_text(node_install.install_cmd({**CFG, "proxy": PROXY}) + "\n")
+    p = _sh(f"{sh} {script}", home, stubs)
+    assert p.stdout == "HPCB_CP_READY\n" and p.stderr == "", p
+    assert node_home.recorded(home).is_symlink() and _fetched(home) == 1
 
 
 # ---- (d), (e): the credential and counterpart.json ----------------------------------------------------------------------

@@ -353,8 +353,8 @@ PAIRS = {
 CANCEL_ALL = 'scancel -u "$(whoami)" 2>/dev/null; true'
 # The first job on a home without it runs before it is there, so it has no steward, and its arm no capability.
 HAS_NODE_PROGRAM = (
-    f'{{ test -f {READY} && test -f "$HOME/.hpc-bridge/counterpart/counterpart.json"; }} || {{ echo "the node program is '
-    'not in the home of $(whoami) yet: run telemetry_custom_metrics on this stack first, as this pool user"; exit 1; }')
+    f'test -f {READY} || {{ echo "the node program is not in the home of $(whoami) yet: run telemetry_custom_metrics '
+    'on this stack first, as this pool user"; exit 1; }')
 
 
 def plant(folder: str, files: dict[str, str]) -> str:

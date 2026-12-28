@@ -203,7 +203,7 @@ async def test_the_files_writer_runs_on_an_endpoint_where_hpc_bridge_is_not_inst
                        text=True, env={"HOME": str(home), "PATH": "/usr/bin:/bin"}, timeout=120)
     assert p.returncode == 0, p.stderr[-800:]
     assert name == "lay_down" and node_home.staged(home, "counterpart.py").read_bytes() == node_install.shipped()
-    assert node_home.staged(home, "constraints.txt").stat().st_mode & 0o777 == 0o600
+    assert node_home.staged(home, "counterpart.py").stat().st_mode & 0o777 == 0o600
     assert not (node_home.root(home) / "credential").exists()                  # the files alone
 
 
@@ -546,9 +546,8 @@ def test_each_schedulers_job_script_parses_and_slurms_starts_its_counterparts_wi
     if sched == "pbs":
         return                                    # PBS's start runs in every world test (FakeExchange.start)
     home = tmp_path / "home"
-    node_home.whole_venv(home, python=(
-        '#!/bin/sh\nprintf \'%s\\t%s\\n\' "${HPCB_TEST_HOST:-head}" "$*" >> "$HOME/started"\n'))
-    node_home.program(node_home.root(home) / node_install.NODE_PYTHON, node_install._NODE_PYTHON)
+    node_home.record(home, does='printf \'%s\\t%s\\n\' "${HPCB_TEST_HOST:-head}" "$*" >> "$HOME/started"\n')
+    node_home.program(node_home.root(home) / node_install.NODE_PYTHON, node_install.launcher())
     stubs = tmp_path / "stubs"
     stubs.mkdir()
     for name, body in _SLURM_STUBS.items():

@@ -10,8 +10,8 @@
 #     exchange's Globus Auth is the one thing left out
 # Not modelled: Aurora's Intel GPUs, compute nodes that reach the internet only through a proxy (`node_proxy`), and
 # PBS's cgroups ending ssh-started processes with the job (a counterpart on another node ends by its own dead-man
-# switch here, or the cell's `cleanup`). The swarm's counterpart venv is built on the login node from PyPI at the first
-# swarm of a stack, as on Aurora.
+# switch here, or the cell's `cleanup`), and Aurora's own system Python, too old for the node program: here the nodes'
+# runs it, there the one recorded in the home.
 name = "aurora"
 description = "polaris + a third node, sshd between nodes, Aurora's `capacity` queue and `flare`: the swarm cells"
 base = "polaris"

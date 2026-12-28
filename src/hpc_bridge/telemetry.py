@@ -1521,7 +1521,8 @@ NO_BLOCK_RUNS = "none of its blocks is running"
 # a multi-node job whose script starts node samplers (#395), nodes none sampled: none yet, or none could start or run
 SAMPLERS_SILENT = ("no sample from their node samplers (none yet, or none can run there: samplers.log beside job.sh "
                    "says why)")
-# why a record has no steward (steward_box.why_none), in the page's words
+# why a record has no steward (steward_box.why_none), in the page's words; `small_install` and `array` are only in rows
+# an older hpc-bridge wrote
 _NO_STEWARD = {"unreachable": "its facility's compute nodes cannot reach the exchange",
                "small": "too small to carry one (the footprint rule)",
                "small_install": "too small to install the node program there",
