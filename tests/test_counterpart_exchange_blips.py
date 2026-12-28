@@ -1110,8 +1110,9 @@ class Wire:
                     conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n")
                     self.streams.append(conn)
                     return
+                last = self.hangs_up   # (read before it answers: the answer lets the test go on, and set it)
                 conn.sendall(f"HTTP/1.1 {status} x\r\nContent-Length: 2\r\n\r\n{{}}".encode())
-                if self.hangs_up:
+                if last:
                     f.close()
                     conn.close()
                     return
