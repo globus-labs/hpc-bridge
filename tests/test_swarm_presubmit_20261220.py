@@ -16,7 +16,7 @@ the scheduler: it is decided by its receipt or its job's full name and is NEVER 
 What it pins (1–5 written failing first against bfab500a; 6–7 guards, green there too):
 1. S5's case: the install came back cold_start → refused `not_submitted`, the swarm open with nothing held, the
    confirmation kept; the retry submits once, with no new sign-in.
-2. Each step before the qsub, the same way: an install lost twice, the venv build failing, the token's write raising,
+2. Each step before the qsub, the same way: an install lost twice, one that can get no Python, the token's write raising,
    job.sh's write unanswered, the qsub's own login check unanswered.
 3. While it stays open the coordinator's other billed paths stay refused; cancel ends it, nothing submitted.
 4. The retry window ends at the swarm's deadline (counted from the sign-in, as before).
@@ -44,7 +44,7 @@ Review round 1 of #413 (11–16 written failing first against e72ca7f8, the PR's
     next collect submits once (the loop had closed it: "its job never reached the scheduler").
 14. An undecided swarm's later answers (open_swarm, cancel) say its worst case is held, never "nothing of it bills".
 15. A deadline that passes during a collect closes the swarm and says so, never "call again until" a time gone.
-16. A failure a retry cannot fix (the ceiling, the venv build) says what must change first; one that may clear says to
+16. A failure a retry cannot fix (the ceiling, no Python for the nodes) says what must change first; one that may clear says to
     call again, and to cancel if it fails the same way.
 
 Review round 2 of #413 (17–20 written failing first against 01a9725b, round 1's commit):
@@ -85,6 +85,8 @@ The final review of #413 (31–32 written failing first against 5d5aa6b5, round 
 32. C2: a swarm whose undecided submit is mid-close (`sweep` set, no job id yet) is never closed as one with no job.
 """
 from __future__ import annotations
+
+import shutil
 
 import pytest
 
@@ -201,8 +203,8 @@ def _fail_once(step: str, w, monkeypatch) -> None:
 
     if step == "install_lost_twice":     # its dispatch never ran, nor the one resend (`install`)
         _install_never_runs(monkeypatch, 2, notice="Dispatch error: the endpoint went quiet")
-    elif step == "venv_build":           # HPCB_CP_FAILED: no route to PyPI and no node_proxy — then a route again
-        flag = w.home / ".pypi_needs_proxy"
+    elif step == "no_python":            # HPCB_CP_FAILED: no route for uv and no node_proxy — then a route again
+        flag = w.home / ".github_needs_proxy"
         flag.write_text("")
         real_uv = swarm_sched.lay_down
 
@@ -251,7 +253,7 @@ def _fail_once(step: str, w, monkeypatch) -> None:
         raise AssertionError(step)
 
 
-@pytest.mark.parametrize("step", ["install_lost_twice", "files_upload", "venv_build", "credential_write",
+@pytest.mark.parametrize("step", ["install_lost_twice", "files_upload", "no_python", "credential_write",
                                   "job_sh_unanswered", "qsub_check_unanswered"])
 async def test_a_failure_before_the_qsub_leaves_the_swarm_open_and_the_retry_submits_once(tmp_path, monkeypatch,
                                                                                          step):
@@ -671,13 +673,13 @@ async def test_every_failure_before_the_qsub_gets_one_next_step_but_the_ceiling_
     assert "undecided hold cannot be cancelled" in words, words                # 20: another swarm's F2 hold
     assert "in a minute or two" not in words, words                            # waiting alone changes nothing
     monkeypatch.delenv("HPC_BRIDGE_ENVELOPE_MAX")
-    (w.home / ".pypi_needs_proxy").write_text("")                              # the venv build fails
-    import shutil
+    (w.home / ".github_needs_proxy").write_text("")                            # uv can get no Python
+    shutil.rmtree(w.home / ".local", ignore_errors=True)                       # …and keeps none
     shutil.rmtree(w.home / ".hpc-bridge" / "counterpart", ignore_errors=True)
-    venv = await _as(w.app, COORD, "open_swarm", swarm_id=sid)
-    _left_open(venv, sid)
-    assert "the counterpart venv" in _words(venv), venv.notice                 # its own words, quoted…
-    _said_again(venv, sid)                                                     # …and the one next step
+    out = await _as(w.app, COORD, "open_swarm", swarm_id=sid)
+    _left_open(out, sid)
+    assert "no Python 3.10 or later for" in _words(out), out.notice            # its own words, quoted…
+    _said_again(out, sid)                                                      # …and the one next step
     assert _qsubs(w) == []
 
 

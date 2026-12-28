@@ -6,9 +6,9 @@ the samplers (`srun --overlap`). Free: no Globus, no facility, no hpc-bridge ser
 
 What it drives, as the product does but without a server: the node program's install exactly as hpc-bridge does it, as
 a pool user on the login node (the files staged by `counterpart.lay_down`, sent as its source; then
-`node_install.install_cmd`: the shipped counterpart.py, its venv, counterpart.json with `telemetry_s`, and
-another machine's proxy, as one that shares the home leaves there); Academy's own
-exchange server (no auth), run on the login node from that venv; the record's mailbox; and a 2-node whole-node job whose
+`node_install.install_cmd`: the shipped counterpart.py, `node-python`, counterpart.json with `telemetry_s`, and
+another machine's proxy, as one that shares the home leaves there); Academy's own exchange server (no auth), run on the
+login node from a venv of the cell's own; the record's mailbox; and a 2-node whole-node job whose
 script is `sched_jobs.job_script`'s, its steward placed (`steward=<the mailbox>`), submitted with sbatch / qsub as that
 user. Each case reads every node's processes (`ps`, never `pgrep -f`, which matches itself) until each node has its
 sampler, checks the job's other node samples into the mailbox naming the job's steward and that every one of them was
@@ -43,6 +43,7 @@ import subprocess
 import sys
 import time
 import uuid
+from pathlib import Path
 from types import SimpleNamespace
 
 from hpc_bridge import counterpart, node_install, sched_jobs
@@ -54,11 +55,12 @@ ANOTHERS_PROXY = "http://another-machine.invalid:3128"   # what another machine'
 HOME = f"/home/{USER}"
 CELL = f"{HOME}/hpcb-cell"
 NH = f"{HOME}/{node_install.COUNTERPART_DIR}"
-PY = f"{NH}/{node_install.NODE_PYTHON}"   # what every launch starts: the node's own venv's Python
+PY = f"{CELL}/venv/bin/python"   # the cell's own, with academy-py: its exchange server and helper.py (never a node's)
+ACADEMY = re.search(r'"(academy-py==[^"]+)"', (Path(__file__).parents[3] / "pyproject.toml").read_text()).group(1)
 EXCHANGE = "http://login:8700"
 SAMPLER = "--role sampler"
 
-# run on the login node with the node venv's Python (academy-py): a record's mailbox, and the events waiting in one
+# run on the login node with the cell's own Python (academy-py): a record's mailbox, and the events waiting in one
 HELPER = r'''
 import asyncio, contextlib, json, sys, time, uuid
 from academy.agent import Agent
@@ -161,15 +163,20 @@ class Cell:
                            text=True, timeout=60)
         return p.stdout.splitlines()[1:]
 
+    @staticmethod
+    def python(ln: str) -> bool:
+        """Whether this line of ps is a Python's (/usr/bin/python3, or the facility home's <uname -m>/python): the node
+        program itself, never the shell or launcher whose arguments name it."""
+        return len(ln.split()) > 2 and Path(ln.split()[2]).name.startswith("python")
+
     def samplers(self, node: str) -> list[str]:
-        """The sampler processes on `node` (the node program's Python, never the launcher whose arguments name it)."""
-        return [ln for ln in self.procs(node) if SAMPLER in ln and len(ln.split()) > 2
-                and ln.split()[2].endswith("/python")]
+        """The sampler processes on `node`."""
+        return [ln for ln in self.procs(node) if SAMPLER in ln and self.python(ln)]
 
     def told(self, node: str) -> list[str]:
         """The way to the exchange each sampler and steward on `node` was started with, from the running process itself
         (as its own user: another's environment is not readable). "unset": it goes by the home's counterpart.json."""
-        pids = [ln.split()[0] for ln in self.samplers(node) + self.stewards(node) if ln.split()[2].endswith("/python")]
+        pids = [ln.split()[0] for ln in self.samplers(node) + self.stewards(node) if self.python(ln)]
         return self.sh(f"for p in {' '.join(pids)}; do tr '\\0' '\\n' </proc/$p/environ | "
                        "grep ^HPCB_COUNTERPART_PROXY= | cut -d= -f2- | grep . || echo unset; done",
                        container=self.nodes[node], check=False).split()
@@ -190,6 +197,7 @@ class Cell:
             raise RuntimeError(f"install: {out[-2000:]}")
         self.put(f"{CELL}/exchange.toml", 'host = "0.0.0.0"\nport = 8700\n\n[backend]\nkind = "python"\n')
         self.put(f"{CELL}/helper.py", HELPER)
+        self.sh(f"[ -x {PY} ] || {{ uv venv -q {CELL}/venv && uv pip install -q --python {PY} '{ACADEMY}'; }}")
         self.sh(f"pkill -u {USER} -f academy.exchange.cloud || true", check=False)
         subprocess.run(["docker", "exec", "-d", "-u", USER, "-e", f"HOME={HOME}", self.login, "bash", "-lc",
                         f"exec {PY} -m academy.exchange.cloud --config {CELL}/exchange.toml "

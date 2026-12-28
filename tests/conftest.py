@@ -180,6 +180,11 @@ def _isolate_hpc_bridge_state(monkeypatch, tmp_path, request):
         from hpc_bridge import config
 
         monkeypatch.setattr(config, "_CONTROL_PATH_BUDGET", 10_000)
+    # ...and this machine's own Pythons never run the node program: a test's node has those the test gives it (the
+    # stand-ins of tests/support/node_home.py)
+    from hpc_bridge import node_install
+
+    monkeypatch.setattr(node_install, "SYSTEM_PYTHONS", "/nonexistent/python3")
     yield
 
 

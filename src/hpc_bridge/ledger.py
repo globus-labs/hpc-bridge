@@ -867,12 +867,6 @@ create table if not exists steward (
   t_last real
 );
 create index if not exists steward_by_ref on steward (kind, ref);
-create table if not exists steward_home (
-  endpoint text not null,
-  sha text not null,
-  ready_at real not null,
-  primary key (endpoint, sha)
-);
 create table if not exists node_sample (
   agent text not null,
   seq integer not null,
@@ -904,7 +898,8 @@ create index if not exists node_service_by_ref on node_service (kind, ref);
 # - steward_box: one per record a steward was considered for — `kind` job | block | campaign, `ref` job.id |
 #   '<block.endpoint_id>/<block.request>' | campaign.id. `mailbox`: the record's on the exchange (null: no steward,
 #   and `why_none` says why: unreachable | small | no_exchange_consent | token_short | installing | install_failed |
-#   mailbox | not_rendered | small_install | exchange_unavailable; `array`, before step 6, when an array job got none;
+#   mailbox | not_rendered | exchange_unavailable; in older rows also `small_install`, a facility block too small to
+#   build what the node program then needed (0.2.0 and before); `array`, before step 6, when an array job got none;
 #   `consent` before 2026-12-17, for no_exchange_consent). `exchange`: the URL it lives on. `read_at`: our last read
 #   of it that succeeded (our clock); `read_error`: why the last read failed, cleared by a success.
 #   `closed_at`: it and its stewards' mailboxes terminated.
@@ -916,10 +911,6 @@ create index if not exists node_service_by_ref on node_service (kind, ref);
 #   `last_seq`: the newest event taken (one at or below it is a duplicate, dropped); `last_heard`: our clock at the read
 #   that took it; `state`
 #   up | exited | ending (its newest `exit` or `ending`); `rc` from `exit`, `reason` from `ending`.
-# - steward_home: a facility endpoint whose facility home holds the node program's venv whole (its `.ready`), as a
-#   lay-down or a small block's check-only lay-down on it answered, for build `sha` (stewards.home_build: the node
-#   program's sha256 and its venv's tag, node_install.venv_tag) — so a block under stewards.BUILD_MIN_MEM_MB may carry a
-#   steward there without building it, in this server or a later one (PR #383's review round 2, F2).
 STEWARD_STATE = {"started": "up", "heartbeat": "up", "exit": "exited", "ending": "ending"}
 # node_sample (hpc_bridge.telemetry; vault `Planned/Node telemetry.md`): one row per `sample` a steward sent, kept as it
 # was read (written only with telemetry on). `agent`, `seq`: the steward and its event's seq (a copy read twice is
@@ -3080,17 +3071,6 @@ class Ledger:
     def steward_box(self, kind: str, ref: str) -> dict[str, Any] | None:
         r = self._con.execute("select * from steward_box where kind = ? and ref = ?", (kind, ref)).fetchone()
         return None if r is None else dict(r)
-
-    def mark_steward_home(self, endpoint: str, sha: str, now: float | None = None) -> None:
-        """Endpoint `endpoint`'s facility home holds the node program's venv whole, for build `sha` (steward_home)."""
-        at = time.time() if now is None else now
-        with self._tx(immediate=True) as c:
-            c.execute("insert into steward_home (endpoint, sha, ready_at) values (?,?,?) "
-                      "on conflict (endpoint, sha) do nothing", (endpoint, sha, at))
-
-    def steward_home_ready(self, endpoint: str, sha: str) -> bool:
-        return self._con.execute("select 1 from steward_home where endpoint = ? and sha = ?",
-                                 (endpoint, sha)).fetchone() is not None
 
     def open_steward_boxes(self, kind: str) -> list[dict[str, Any]]:
         """The records of `kind` whose mailbox is open (a steward was placed, and it is not closed). Oldest first."""

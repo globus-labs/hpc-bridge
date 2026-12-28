@@ -47,13 +47,14 @@ the steward it stands beside (`JobNode`, `JobEnd`, `run_sampler`). The one on th
 telemetry off, one waits, unconnected, until its job names a service on its node.
 
 This file is shipped as it is to the facility (hpc_bridge.node_install), uploaded by a function task, so its size is
-bounded by no shell's argument limit. It runs with its own venv's Python, the one built for its node's architecture
-(`node-python`), and imports the standard library alone. `Node` is the whole of the swarm role's behaviour, `Steward`
-the steward role's, and they are what the tests drive; `main()` only wires them to the exchange (JSON only: a pickled
-call is refused before it is read). Each call runs off the event loop (`serve`), so a long poll never holds up a
-renewal. It answers calls, and pushes ONE message: at its start, its id, to the swarm's mailbox on the exchange
-(`started`), so its lease is renewed without the login shape — and, where counterpart.json names a period, a `sample`
-of its node once a period (the telemetry role's, never resent), and its node's `services` when they change.
+bounded by no shell's argument limit. It imports the standard library alone, so any Python 3.10 or later runs it: the
+node's own, or the one recorded in the facility home for its architecture (`node-python` picks). `Node` is the whole of
+the swarm role's behaviour, `Steward` the steward role's, and they are what the tests drive; `main()` only wires them to
+the exchange (JSON only: a pickled call is refused before it is read). Each call runs off the event loop (`serve`), so a
+long poll never holds up a renewal. It answers calls, and pushes ONE message: at its start, its id, to the swarm's
+mailbox on the exchange (`started`), so its lease is renewed without the login shape — and, where counterpart.json names
+a period, a `sample` of its node once a period (the telemetry role's, never resent), and its node's `services` when they
+change.
 
 Commands run under bash, as run_shell's do. On a node the job reached over ssh (a login's environment), a command
 still sees the job's own scheduler variables ($PBS_JOBID, $PBS_NODEFILE; Slurm's), from the job's `job.env`, so the
@@ -3582,8 +3583,7 @@ def mark_refused(path: str, rejected: str | None) -> None:
 
 
 def lay_down(rel: str, files: dict[str, bytes], text: str = "", expires_at: float | None = None, cmd: str = "",
-             sha: str = "", laid: str = "", tag: str = "", build: bool = True,
-             whose: str = "") -> dict[str, str]:
+             sha: str = "", laid: str = "", whose: str = "") -> dict[str, str]:
     """What the node program needs on the facility home, by ONE function task, sent as its SOURCE, with
     `write_secret`'s (runner.function_source): `files` and the token are its arguments, never in a shell's text, an
     environment variable or the config. The login shape sends it the files alone (hpc_bridge.node_install.upload,
@@ -3595,10 +3595,11 @@ def lay_down(rel: str, files: dict[str, bytes], text: str = "", expires_at: floa
       is not); one that did not arrive whole raises, and nothing is staged under its name;
     - the exchange token (`text`; `expires_at`, `whose`) into ~/`rel`/credential, by `write_secret`: one there that
       expires later is kept. "": no token (an exchange of the user's own with no auth);
-    - the node program's install (`cmd`: hpc_bridge.node_install.install_cmd, python=True; "": none, and the task ends
-      here) STARTED in the background, its output in install.log, and not waited for: the task returns at once, so it
-      holds a worker for a moment only. The install runs as a child of this worker, so it ends with the block at the
-      latest; an install cut short is done again by the next block's task (the install is idempotent, and locked);
+    - the node program's install (`cmd`: hpc_bridge.node_install.install_cmd; "": none, and the task ends here) STARTED
+      in the background, its output in install.log, and not waited for: the task returns at once, so it holds a worker
+      for a moment only. It is told this worker's own Python (HPCB_PY), which it records for the nodes whose system has
+      none new enough. The install runs as a child of this worker, so it ends with the block at the latest; an install
+      cut short is done again by the next block's task (the install is idempotent, and locked);
     - the lay-down's markers (`laid`), written by that background step only once the install answered READY and the
       counterpart.py in place has the shipped sha256 (`sha`), so after the credential above: THIS block's, in its own
       job directory, ~/`rel`/jobs/<$SLURM_JOB_ID$PBS_JOBID> — the same words as the steward's worker_init line,
@@ -3607,11 +3608,8 @@ def lay_down(rel: str, files: dict[str, bytes], text: str = "", expires_at: floa
       worker. A job directory the worker cannot name (neither variable set), or not there, gets none: no steward.
     Every file is 0600 in a 0700 directory, written whole beside its place and then renamed into it: a reader never
     finds one empty or half written. Returns what it did (`credential`: its mode; `kept` and `expires` where the one in
-    place was kept, as `write_secret` says; `install`: "ready" — this node's architecture's venv was
-    there already, its `.ready` marker saying it was built for `tag`, the server's node_install.venv_tag(); any other
-    is built again by the install — or "started", or, where `build` is false — a block too small to build a venv in —
-    "needs_build": no install started, so no marker either; `laid`: the marker's job, or "" when none will be written),
-    never the token."""
+    place was kept, as `write_secret` says; `install`: "started"; `laid`: the marker's job, or "" when none will be
+    written), never the token."""
     import gzip
     import hashlib
     import os
@@ -3659,15 +3657,6 @@ def lay_down(rel: str, files: dict[str, bytes], text: str = "", expires_at: floa
         out.update({k: wrote[k] for k in ("kept", "expires") if k in wrote})
     if not cmd:
         return out
-    venv = os.path.join(d, os.uname().machine, "venv")
-    try:   # whole, as the install's `whole` reads it: this build's marker and its python
-        with open(os.path.join(venv, ".ready")) as fh:
-            ready = bool(tag) and fh.read().strip() == tag
-        ready = ready and os.access(os.path.join(venv, "bin", "python"), os.X_OK)
-    except OSError:
-        ready = False
-    if not (ready or build):
-        return {**out, "laid": "", "install": "needs_build"}
     script = os.path.join(d, "install.sh")
     put(script, (cmd + "\n").encode())
     plain = bool(laid and sha and "/" not in laid and laid not in (".", ".."))
@@ -3684,10 +3673,8 @@ def lay_down(rel: str, files: dict[str, bytes], text: str = "", expires_at: floa
     with open(os.path.join(d, "install.log"), "ab") as log:
         subprocess.Popen([sh, "-c", step, sh, script, os.path.join(d, "counterpart.py"), sha, home, marker], cwd=d,
                          stdin=subprocess.DEVNULL, stdout=log, stderr=log, close_fds=True,
-                         env={**os.environ, "HPCB_PY": sys.executable})
-    out["laid"] = job if named else ""
-    out["install"] = "ready" if ready else "started"
-    return out
+                         env={**os.environ, "HPCB_PY": sys.executable or ""})
+    return {**out, "laid": job if named else "", "install": "started"}
 
 
 lay_down.sent_with = (lock_credential, unlock_credential, write_secret)   # type: ignore[attr-defined]
@@ -3761,7 +3748,7 @@ def refused(exc: BaseException | None) -> bool:
 def tls_context() -> ssl.SSLContext:
     """What the exchange's certificate is checked against: this Python's own CA certificates, and the system's file of
     them where this Python knows of none that is there (a standalone build, `uv`'s, looks where Debian keeps them: on
-    RHEL and Rocky that directory holds nothing it can use)."""
+    RHEL and Rocky that directory may hold nothing it can use)."""
     ctx = ssl.create_default_context()
     ctx.set_alpn_protocols(["http/1.1"])
     known = ssl.get_default_verify_paths()
@@ -5463,34 +5450,15 @@ def role_of(argv: list[str]) -> tuple[str, list[str]]:
     return str(a.role), rest
 
 
-def pin_venv() -> None:
-    """This process's imports kept in the venv build it started from. An architecture's `venv` in the facility home is a
-    link to one build (`venv-<id>` beside it: hpc_bridge.node_install.install_cmd), and Python reaches a venv's
-    packages through the path it was started by (sys.prefix is the link's path): an install that switched the link to a
-    new build would hand this running process's later imports that build's files. So every path under sys.prefix is
-    pinned to the directory the link names now; the install keeps a build for KEEP_BUILD_DAYS after the link leaves it
-    (and the one before the current one always), so a running steward's files stay. Never raises (unpinned, as
-    before)."""
-    try:
-        pre = sys.prefix
-        real = os.path.realpath(pre)
-        if real != pre:
-            sys.path[:] = [real + p[len(pre):] if p == pre or p.startswith(pre + os.sep) else p for p in sys.path]
-    except Exception:  # noqa: BLE001 - left as it was
-        pass
-
-
 def main(argv: list[str] | None = None) -> int:   # pragma: no cover
-    """The role's start, its venv build pinned (`pin_venv`), its logs redacted (`redact_logs`) — what escapes a role is
-    logged through them too, said by `why`, its traceback redacted: exit status 1. Otherwise the role's own status (a
-    steward's attach: ATTACH_STOP ends its keeper's looks), else 0. `--fabric-host` is no role but a question: its one
-    line is `fabric_host`'s answer, which job.sh gives its command as HPCB_FABRIC_HOST (an older build of this file
-    refuses it: exit status 2)."""
+    """The role's start, its logs redacted (`redact_logs`) — what escapes a role is logged through them too, said by
+    `why`, its traceback redacted: exit status 1. Otherwise the role's own status (a steward's attach: ATTACH_STOP ends
+    its keeper's looks), else 0. `--fabric-host` is no role but a question: its one line is `fabric_host`'s answer,
+    which job.sh gives its command as HPCB_FABRIC_HOST (an older build of this file refuses it: exit status 2)."""
     args = list(argv) if argv is not None else sys.argv[1:]
     if args == ["--fabric-host"]:
         print(fabric_host(os.environ.get(INTERFACE_VAR)), file=sys.stdout)
         return 0
-    pin_venv()
     redact_logs()
     role, rest = role_of(args)
     try:

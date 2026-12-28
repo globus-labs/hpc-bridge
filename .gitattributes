@@ -1,8 +1,6 @@
-# Shipped to facility homes byte for byte and hashed there (stewards.shipped_sha; node_install.venv_tag): LF on every
-# OS, so a Windows checkout with core.autocrlf computes the same hashes and a user on two OSes never rebuilds back and
-# forth.
+# Shipped to facility homes byte for byte and hashed there (stewards.shipped_sha): LF on every OS, so a Windows checkout
+# with core.autocrlf computes the same hash and a user on two OSes never installs it back and forth.
 src/hpc_bridge/counterpart.py text eol=lf
-src/hpc_bridge/node_constraints.txt text eol=lf
 
 # Run by a POSIX shell or `#!/usr/bin/env python3` on every OS (the plugin's hooks, its `bin/` launcher, the scripts
 # shipped to nodes): a CRLF checkout (Windows with core.autocrlf) makes `#!/bin/sh\r` a missing interpreter and every

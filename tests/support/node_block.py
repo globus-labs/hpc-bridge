@@ -106,10 +106,15 @@ def later(w: Any, app: Any, *, first_gone: bool = True) -> SimpleNamespace:
 
 
 def installed(w: Any) -> None:
-    """The node program's venv whole in `w`'s home, as an earlier install left it, its Python the stub that records each
-    start: for a world whose login node has another `uv` than the stub one."""
-    build = node_home.whole_venv(w.home).resolve()
-    subprocess.run([str(w.stubs / "uv"), "venv", str(build)], env=w.login.env(), check=True, capture_output=True)
+    """A Python recorded in `w`'s home, as an earlier install left it: the stub that records each start. For a world
+    whose login node has another `uv` than the stub one."""
+    uv = [str(w.stubs / "uv"), "python"]
+    subprocess.run([*uv, "install"], env=w.login.env(), check=True, capture_output=True)
+    kept = subprocess.run([*uv, "find"], env=w.login.env(), check=True, capture_output=True, text=True).stdout.strip()
+    link = node_home.recorded(w.home)
+    link.parent.mkdir(parents=True, exist_ok=True)
+    link.unlink(missing_ok=True)
+    link.symlink_to(kept)
 
 
 def asked_to_run(w: Any) -> list[str]:

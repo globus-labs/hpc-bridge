@@ -345,7 +345,7 @@ async def test_a_failed_installs_login_session_is_reset(tmp_path, monkeypatch):
 
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
-    (w.home / ".pypi_needs_proxy").write_text("")                              # the venv build fails
+    (w.home / ".github_needs_proxy").write_text("")                            # uv can get no Python
     sid = await _confirmed(w, g)
     # (B8, 2026-12-20: a failure before the qsub leaves the swarm open — `not_submitted` — and its session waits for
     # the swarm's close, which a cancel makes here)

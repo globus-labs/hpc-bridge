@@ -848,7 +848,7 @@ async def test_a_wait_ends_when_the_node_says_it_started(w, monkeypatch):
 async def test_a_node_that_cannot_run_the_program_is_said_and_its_block_is_over(w):
     st = await _yes(w)
     job = w.sched.job(st.block_job_id)
-    rec = {"refused": "no_venv", "host": HOSTS[0], "machine": "riscv64", "built": "x86_64"}
+    rec = {"refused": "no_python", "host": HOSTS[0], "machine": "riscv64"}
     with open(os.path.join(os.path.dirname(job["script_path"]), f"refused.{HOSTS[0]}.0.json"), "w") as fh:
         json.dump(rec, fh)
     w.sched.set(st.block_job_id, state="FAILED")

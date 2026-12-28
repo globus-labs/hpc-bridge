@@ -97,10 +97,36 @@ installed plugin only when that version changes); git tags mark releases.
   to stop until its job ended.
 - `ledger.db` has one more table, `node_service`.
 
+### The program hpc-bridge runs on your nodes
+
+- **It needs no packages any more, only a Python 3.10 or later.** This is the small program behind stewards, telemetry, swarms
+  and compute blocks on your own endpoint. The first install on a facility used to build a Python environment of about 30
+  packages in your home there, and each update of them built another. Now the install copies one file.
+- **It starts with the node's own Python** where that is new enough, read from the node's own disk, so a job on many nodes
+  no longer loads an environment from the shared filesystem on each of them. Where the system's Python is older (Expanse's is
+  3.6), the install records another in `~/.hpc-bridge/counterpart/<architecture>/python`: the one a facility endpoint's worker
+  runs on, or one that `uv` has in your home, or one it fetches with `uv` (about 28 MB to download).
+- **A node with neither starts nothing, and says why.** A compute block or a swarm ends at once, and its answer says what to
+  run (`uv python install 3.12` on a login node of that architecture). A `submit_job` job runs as usual, without its steward.
+- **A small block on a facility's endpoint has a steward from the first time.** Under 4 GB it used to have none until a larger
+  block had built the environment.
+- **A steward no longer reports its job's end twice** when the job ends in the second after the steward came up.
+- **The environments that 0.2.0 built are removed for you**, a week after the first install by this version. Jobs that 0.2.0
+  submitted and that still run or wait in the queue keep theirs until then. Blocks on a facility's endpoint are found again
+  after the upgrade, as before.
+- **What changed on disk:** the note a node leaves when it cannot start the program (`refused.<host>.json` in the job's
+  directory) has one reason, `no_python`, and no `built` field. The table `steward_home` of `ledger.db` is no longer used.
+
 ### For people who work on hpc-bridge
 
+- **`counterpart.py` imports the standard library alone**, and a test holds it to that. It speaks to Academy's exchange with its
+  own client (`http.client`), through a facility's proxy where there is one, with one thread for each agent's listen stream, so
+  a wait ends at once when it is told to. The five workarounds for academy-py on the nodes (#343, #345, #347, #353 and
+  academy-agents/academy#421) are gone; the MCP server still uses academy-py. `hpc_bridge/node_constraints.txt` and
+  `scripts/node_constraints.py` are gone too: a dependency update no longer needs them regenerated.
+- **The fake cluster's `[repo_files]` profile setting is gone**: nothing used it any more.
 - **A node says where its start-up time went.** The `started` message of a swarm's or a campaign block's node carries the
-  five times a steward's does (`timings`: the job's script, the interpreter, Academy imported, registered, running).
+  five times a steward's does (`timings`: the job's script, the interpreter, its client ready, registered, running).
 - **`python -m agentic view`** writes the stored runs as one web page, or serves it on 127.0.0.1: a table of the runs with
   filters, what the live tier last proved of each facility, and for each run a timeline of what it used beside its story,
   with the failed checks first and each at its step. It reads the bundles and the `facility-status` branch, starts

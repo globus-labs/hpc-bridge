@@ -283,13 +283,13 @@ async def test_a_blocks_tasks_say_whose_the_token_is_and_a_later_one_kept_there_
     monkeypatch.setattr(app.lay, "submit_function", keeps)
     await _yes(app)
     await _landed(app)
-    assert stewards.local(app).landed[eid] == (first, "ready") and stewards.local(app).written[eid][1] == first
+    assert stewards.local(app).landed[eid] == first and stewards.local(app).written[eid][1] == first
     stewards.local(app).written[eid] = (time.time(), time.time() + 3600)   # due
     assert await stewards._rotate_facility(app, "compute", app.shapes["compute"], eid, "41",
                                            time.monotonic() + 5) == "rotated"
     assert [(fn, args[-1]) for fn, args in app.lay.functions] == [
         (counterpart.lay_down, "id-a an-exchange"), (counterpart.write_secret, "id-a an-exchange")]
-    assert stewards.local(app).landed[eid] == (second, "ready") and stewards.local(app).written[eid][1] == second
+    assert stewards.local(app).landed[eid] == second and stewards.local(app).written[eid][1] == second
 
 
 async def test_a_facility_rotation_never_goes_later_than_its_ride_nor_onto_a_busy_block(monkeypatch, hub, no_login):
@@ -720,10 +720,10 @@ def test_a_keeper_backs_off_while_its_attaches_leave_no_node_process_it_can_see(
 
 
 @pytest.mark.slow
-@pytest.mark.parametrize("stop", [counterpart.ATTACH_STOP, node_install.NO_VENV_EXIT], ids=["attach", "node-python"])
+@pytest.mark.parametrize("stop", [counterpart.ATTACH_STOP, node_install.NO_PYTHON_EXIT], ids=["attach", "node-python"])
 def test_a_launch_that_says_none_can_run_here_ends_the_keepers_looks(tmp_path, monkeypatch, stop):
-    """The attach itself (ATTACH_STOP), or `node-python` on a node the facility home has no venv for (NO_VENV_EXIT:
-    another architecture's node; no later look would find one but an install's, hours away)."""
+    """The attach itself (ATTACH_STOP), or `node-python` on a node with no Python for the node program (NO_PYTHON_EXIT:
+    no later look would find one but an install's, hours away)."""
     assert counterpart.ATTACH_STOP == sched_jobs.ATTACH_STOP
     assert len(_keeper(tmp_path, monkeypatch, stub=f"exit {stop}", hostname=None, live_host=False)) == 1
 
@@ -788,7 +788,7 @@ async def test_a_facility_block_outliving_the_token_is_laid_down_by_the_rotation
     assert placed.mailbox is not None
     rt = app.shapes["compute"]
     got = await stewards._lay_down(app, "compute", rt, app.state.endpoint_id, str(rt.block.job), 50 * HOUR)
-    assert got in ("ready", "started"), got
+    assert got == "started", got
     (fn, args) = app.lay.functions[-1]
     assert fn is counterpart.lay_down and args[6] == stewards.LAID          # the marker its steward waits for
 

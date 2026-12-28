@@ -8,21 +8,18 @@ in it is a job's own: a job's settings are in its job script's command line. It 
     counterpart.json           the exchange it reaches, and the facility's `node_proxy`
     credential                 the exchange credential (0600, written by a function task: never in a shell's text);
                                beside it its expiry (`.exp`), whose it is (`.for`), a writer's lock (`.lock`)
-    node-python                what every launch starts the node program with: this node's own venv's Python
-    <uname -m>/venv            a link to the venv in use on nodes of that architecture: `venv-<id>` beside it
+    node-python                what every launch starts the node program with: a small script that finds a Python
+    <uname -m>/python          a link to a Python for nodes of that architecture whose system has none new enough
     staged/<sha256>-<name>     the files an install puts in place, as they were uploaded
+
+The node program is one file of the standard library alone, so it needs a Python 3.10 or later and nothing else: no
+package is installed and nothing is built. `node-python` takes the node's own system Python where that is new enough
+(`SYSTEM_PYTHONS`), else the one the install recorded for the node's architecture, else it starts nothing and says why.
 
 Two steps lay it down. The files go first, by a function task (counterpart.lay_down: its arguments are data, so their
 size is bounded by no shell's argument limit), into `staged/`, each under its own sha256: two hpc-bridge versions
 installing at once never cross files. Then the install's command (`install_cmd`), a few KB whatever the node program's
-size, builds the venv and puts the staged files in place, or answers HPCB_CP_NEEDS_FILES where they are not there.
-
-The venv holds academy-py, built with the constraints file this package ships (`CONSTRAINTS`: academy-py and its
-dependencies at the versions uv.lock pins, what CI tests; scripts/node_constraints.py generates it). It is keyed twice:
-by what it was built for (`venv_tag`, in its `.ready` marker: any other marker reads not ready) and by the
-architecture of the machine that built it (`uname -m`), so machines that cannot run each other's programs share a home
-without sharing a venv. A build goes beside the one in use, in a directory of its own (`venv_dir`); the
-architecture's `venv` link is switched to it only once it is whole, and the node program is written only after that.
+size, records a Python and puts the staged files in place, or answers HPCB_CP_NEEDS_FILES where they are not there.
 
 Where the command runs (which login session, or a facility endpoint's compute node) and how a lost or slow install is
 retried are the callers': hpc_bridge.swarm_sched's `install` and hpc_bridge.stewards' `_lay_down`.
@@ -42,7 +39,6 @@ import re
 import secrets
 import shlex
 from collections.abc import Mapping
-from importlib import resources
 from pathlib import Path
 from typing import Any
 
@@ -50,13 +46,21 @@ from . import envs, session_shell
 from .context import AppCtx, facility_meta
 
 COUNTERPART_DIR = ".hpc-bridge/counterpart"   # in the facility home
-ACADEMY = "academy-py==1.0.0"
-CONSTRAINTS = "node_constraints.txt"   # package data beside this module (scripts/node_constraints.py writes it)
-NODE_PYTHON = "node-python"   # in COUNTERPART_DIR: what every launch starts the node program with (`_NODE_PYTHON`)
-NO_VENV_EXIT = 78             # its exit status where no venv of the home runs on the node it was started on
+NODE_PYTHON = "node-python"   # in COUNTERPART_DIR: what every launch starts the node program with (`launcher`)
+NO_PYTHON_EXIT = 78           # its exit status where it finds no Python for the node program on the node
 UPLOAD_S = 60.0               # the longest an upload's answer is waited for
 RESULT_SEEN_S = 30.0          # the login node looks this long for a result file a node says it wrote
 RESULT_READ_S = 60.0          # …and its answer is waited for this much longer
+
+# A node's own Pythons, in the order they are tried: as bash reads them, so the pattern is each version a system has
+# beside its `python3` (RHEL 8's and 9's own are 3.6 and 3.9, often with a python3.11 or python3.12 package installed).
+SYSTEM_PYTHONS = "/usr/bin/python3 /usr/bin/python3.[1-9][0-9] /usr/local/bin/python3"
+FETCHED = "3.12"              # the Python an install has `uv` get where the machine has none new enough
+
+# Whether a Python can run the node program: 3.10 or later, with `ssl` (its library loads here) and the packages of the
+# standard library that a minimal system Python leaves out. Python 3.6 reads this too.
+_CAN_RUN = ("import sys, _ssl, importlib.util as u; "
+            'sys.exit(sys.version_info < (3, 10) or None in map(u.find_spec, ("asyncio", "http")))')
 
 
 def shipped() -> bytes:
@@ -64,26 +68,6 @@ def shipped() -> bytes:
     from . import counterpart
 
     return Path(counterpart.__file__).read_bytes()
-
-
-def constraints() -> bytes:
-    """The node venv's constraints file (`CONSTRAINTS`, from the installed package): academy-py and every dependency of
-    it at the version uv.lock pins — what CI tests. The install builds the venv with it (`-c`), so academy's own
-    dependencies do not float on the nodes."""
-    return resources.files(__package__ or "hpc_bridge").joinpath(CONSTRAINTS).read_bytes()
-
-
-def venv_tag() -> str:
-    """What a whole venv's `.ready` marker holds: what it was built for — ACADEMY and the first 16 hex of the
-    constraints' sha256. Anything else there (no marker, another academy or dependency set) reads not ready, and the
-    install builds the venv again."""
-    return f"{ACADEMY} {hashlib.sha256(constraints()).hexdigest()[:16]}"
-
-
-def venv_dir() -> str:
-    """The directory this build's venv is built in, in its architecture's directory, beside any other: `venv-<the first
-    12 hex of the tag's sha256>`. The architecture's `venv` is a link to the build in use (`install_cmd`)."""
-    return "venv-" + hashlib.sha256(venv_tag().encode()).hexdigest()[:12]
 
 
 def _lock_s() -> int:
@@ -140,8 +124,8 @@ def _sha(body: bytes) -> str:
 def shipped_files() -> dict[str, bytes]:
     """The files an install puts in place, as counterpart.lay_down takes them: each gzip-compressed, under the name it
     is staged by in the facility home (`staged/<its own sha256>-<its name>`), where install_cmd looks for it."""
-    return {f"{_sha(body)}-{name}": gzip.compress(body, mtime=0)
-            for name, body in (("counterpart.py", shipped()), ("constraints.txt", constraints()))}
+    body = shipped()
+    return {f"{_sha(body)}-counterpart.py": gzip.compress(body, mtime=0)}
 
 
 async def upload(app: AppCtx, wait: float) -> None:
@@ -161,183 +145,143 @@ async def upload(app: AppCtx, wait: float) -> None:
 # 27 KiB there (tests/test_node_roles.py checks both).
 MAX_CMD_BYTES = 8 * 1024
 
-KEEP_BUILD_DAYS = 7   # a venv build out of use (the link switched away from it) is kept this long: what a steward
-                      # started under it (pinned to it: counterpart.pin_venv) may still run from; as PRUNE's 7 days
 
-# What every launch starts the node program with: `<home>/node-python counterpart.py --role …`, a small script, so the
-# venv is chosen on the machine that runs it — a job's other nodes, reached by ssh, srun or mpiexec, included — and
-# never on the one that built it or wrote the job script. It is bash's: where /bin/sh is dash, the functions a job's
-# setup exported would not reach its commands. It runs the venv of its machine's architecture in its own
-# place (`exec`: the same process, so the node program is still the launcher's direct child). Where that cannot run
-# here it starts nothing, says why and what to do, leaves the same as `refused.<host>.<node>.json` in the job's
-# directory (its `--dir` argument) and exits NO_VENV_EXIT. `node` is its `--node`: two nodes of a job on one host each
-# leave their own; a launch that names none leaves `refused.<host>.json`, its `node` null. The record is renamed into
-# place, so never read half written. Why is one of:
-# - no_venv: the home has none for this architecture (`built`: those it has one for);
-# - no_python: it has one, but the Python it was built with is not on this node.
-_NODE_PYTHON = f'''#!/bin/bash
-[ -x "${{0%/*}}/$(uname -m)/venv/bin/python" ] && exec "${{0%/*}}/$(uname -m)/venv/bin/python" "$@"
-d=${{0%/*}}; m=$(uname -m); h=$(uname -n); b=; j=; i=
-for r in "$d"/*/venv/.ready; do
-  [ -e "$r" ] && r=${{r%/venv/.ready}} && b="$b${{b:+ }}${{r##*/}}"
+def launcher() -> str:
+    """`node-python`: what every launch starts the node program with (`<home>/node-python counterpart.py --role …`), so
+    its Python is chosen on the machine that runs it — a job's other nodes, reached by ssh, srun or mpiexec, included —
+    and never on the one that installed it or wrote the job script. It tries, in this order, whether each runs the node
+    program here (`_CAN_RUN`):
+    1. the node's own system Python (`SYSTEM_PYTHONS`): on the node's own disk, so a wide job's start reads nothing
+       more from the shared home;
+    2. the one recorded in the facility home for this architecture (`<uname -m>/python`: `install_cmd`);
+    3. none: it starts nothing, says why and what to do, leaves the same as `refused.<host>.<node>.json` in the job's
+       directory (its `--dir` argument; `refusal` reads it) and exits NO_PYTHON_EXIT. `node` is its `--node`: two nodes
+       of a job on one host each leave their own; a launch that names none leaves `refused.<host>.json`, its `node`
+       null. The record is renamed into place, so never read half written.
+    It is bash's: where /bin/sh is dash, the functions a job's setup exported would not reach its commands. The Python
+    takes its place (`exec`: the same process, so the node program is still the launcher's direct child), with `-I -S`:
+    what a module or a user's own site directory puts on Python's path never reaches it."""
+    return f'''#!/bin/bash
+d=${{0%/*}}; m=$(uname -m)
+for p in {SYSTEM_PYTHONS} "$d/$m/python"; do
+  [ -x "$p" ] && "$p" -I -S -c '{_CAN_RUN}' 2>/dev/null && exec "$p" -I -S "$@"
 done
-if [ -e "$d/$m/venv/.ready" ]; then
-  w=no_python
-  t="the facility home has a node program venv for $m, but the Python it was built with is not on this node. Nothing \
-was started. Use nodes that have that Python, or put one in the home (uv python install 3.12) and remove $d/$m: the \
-next install builds the venv again."
-else
-  w=no_venv
-  t="$h is $m, and the facility home has no node program venv that runs on $m (it has one for: ${{b:-none}}). \
-Nothing was started. Use nodes of an architecture it has one for, or have hpc-bridge install on a $m machine: a login \
-node, or a facility endpoint's compute node."
-fi
-echo "hpc-bridge on $h: $t" >&2
+h=$(uname -n); j=; i=
+echo "hpc-bridge on $h: no Python 3.10 or later here to run the node program: none of the system's, and none that runs \
+at $d/$m/python. Nothing was started. Use nodes that have one, or put one in the facility home (uv python install \
+{FETCHED}, on a login node that is $m): hpc-bridge's next install records it there." >&2
 while [ $# -gt 1 ]; do
   case "$1" in --dir) j=$2;; --node) i=$2;; esac
   shift
 done
 f=refused.$h${{i:+.$i}}
-[ -z "$j" ] || {{ printf '{{"refused": "%s", "host": "%s", "machine": "%s", "built": "%s", "node": %s}}\\n' \\
-  "$w" "$h" "$m" "$b" "${{i:-null}}" > "$j/.$f.$$" && mv -f "$j/.$f.$$" "$j/$f.json"; }}
-exit {NO_VENV_EXIT}
+[ -z "$j" ] || {{ printf '{{"refused": "no_python", "host": "%s", "machine": "%s", "node": %s}}\\n' \\
+  "$h" "$m" "${{i:-null}}" > "$j/.$f.$$" && mv -f "$j/.$f.$$" "$j/$f.json"; }}
+exit {NO_PYTHON_EXIT}
 '''
 
 
 def refusal(record: Any) -> str | None:
-    """What a record that `node-python` left (`_NODE_PYTHON`) says, in words. None for anything else: the file is
-    data, whoever wrote it, so only plain names of it are repeated."""
-    if not isinstance(record, dict):
+    """What a record that `node-python` left (`launcher`) says, in words. None for anything else: the file is data,
+    whoever wrote it, so only plain names of it are repeated."""
+    if not isinstance(record, dict) or record.get("refused") != "no_python":
         return None
     host, machine = str(record.get("host")), str(record.get("machine"))
-    built = str(record.get("built") or "").split()
-    if not all(re.fullmatch(r"[\w.-]{1,64}", x) for x in (host, machine, *built)):
+    if not all(re.fullmatch(r"[\w.-]{1,64}", x) for x in (host, machine)):
         return None
-    if record.get("refused") == "no_python":
-        return (f"the facility home has a node program venv for {machine}, but the Python it was built with is not on "
-                f"{host}. Ask for nodes that have that Python, or put one in the home (`uv python install 3.12` on the "
-                f"login node) and remove ~/{COUNTERPART_DIR}/{machine}: the next install builds the venv again")
-    if record.get("refused") == "no_venv":
-        return (f"{host} is {machine}, and the facility home has no node program venv that runs on {machine} (it has "
-                f"one for: {', '.join(built) or 'none'}). Ask for nodes of an architecture it has one for, or have "
-                f"hpc-bridge install it on a {machine} machine (a login node, or a facility endpoint's compute node)")
-    return None
+    return (f"{host} has no Python 3.10 or later to run the node program: none of its system's, and none that runs at "
+            f"~/{COUNTERPART_DIR}/{machine}/python. Ask for nodes that have one, or put one in the facility home "
+            f"(`uv python install {FETCHED}` on a login node that is {machine}): hpc-bridge's next install records it "
+            "there")
 
 
 # The install command's own functions: `fail` ends it with a reason; `is` checks a file by its sha256 (GNU sha256sum,
 # else BSD shasum); `put` writes its input to a file of a given mode, whole or not at all (a temporary file in staged/,
-# the same filesystem, renamed into place); `whole` is a venv's marker (this build's tag) AND an executable python — a
-# marker alone survives a prune cut short after bin/ went, or a prune of a build in progress that uv then half
-# recreates.
+# the same filesystem, renamed into place).
 _FUNCTIONS = ('fail() { echo "HPCB_CP_FAILED $*"; exit 0; }; '
               'is() { [ "$( (sha256sum "$1" 2>/dev/null || shasum -a 256 "$1" 2>/dev/null) | cut -c1-64)" = "$2" ]; }; '
               'put() { n=$(mktemp "$s/new.XXXXXX") && { cat > "$n" && chmod "$2" "$n" && mv -f "$n" "$1" '
-              '|| { rm -f "$n"; false; }; }; }; '
-              'whole() { [ "$(cat "$1/.ready" 2>/dev/null)" = "$t" ] && [ -x "$1/bin/python" ]; }; ')
+              '|| { rm -f "$n"; false; }; }; }; ')
 
-# The switch of this architecture's `venv` link to this build ($a/$v, built whole): a rename (GNU `mv -T`: atomic, so
-# `venv` is never missing), else (BSD) `ln -sfn`; the build it leaves ($p) marked out of use from now (its `.ready`
-# touched). Then a build of this architecture is pruned only if it is neither this one nor the one before AND has been
-# out of use for KEEP_BUILD_DAYS — a running steward keeps its own build's files (counterpart.pin_venv) — or, with no
-# `.ready`, has not changed for as long (a build in progress, another install's, is never touched); its `.ready` goes
-# first, so a prune cut short never leaves a build marked whole.
-_SWITCH_VENV = ('p=$(readlink "$a/venv" 2>/dev/null); '
-                'rm -f "$a/venv.new"; ln -s "$v" "$a/venv.new" && { mv -T "$a/venv.new" "$a/venv" 2>/dev/null '
-                '|| { rm -f "$a/venv.new"; ln -sfn "$v" "$a/venv"; }; } || fail "the counterpart venv not switched"; '
-                '[ -z "$p" ] || [ ! -e "$a/$p/.ready" ] || touch "$a/$p/.ready"; '
-                'for o in "$a"/venv-*; do case "${o##*/}" in "$v"|"$p") ;; *) r="$o/.ready"; [ -e "$r" ] || r="$o"; '
-                f'[ -z "$(find "$r" -maxdepth 0 -mtime +{KEEP_BUILD_DAYS} 2>/dev/null)" ] '
-                '|| { rm -f "$o/.ready"; rm -rf "$o"; };; esac; done; ')
+
+def _python_functions() -> str:
+    """…and those that find a Python for the nodes. `runs`: whether one can run the node program, asked with an empty
+    environment, since a launch has none of the install's (a module's library path, say). `record`: a link to it at
+    <uname -m>/python, put in place only once it runs through the link. `managed`: one that `uv` keeps in the home,
+    recorded: never the machine's own, which its nodes may not have. `system`: this machine has one of its own.
+    `fetch`: one more for `uv` to keep, with no command of it put on the user's PATH."""
+    return (f"runs() {{ [ -x \"$1\" ] && env -i \"$1\" -I -S -c '{_CAN_RUN}'; }}; "
+            'record() { [ -n "$1" ] && l="$a/python.new.$$" && rm -f "$l" && ln -s "$1" "$l" && '
+            '{ runs "$l" && mv -f "$l" "$a/python" || { rm -f "$l"; false; }; }; }; '
+            'managed() { [ -n "$u" ] && record "$(UV_PYTHON_PREFERENCE=only-managed "$u" python find --system '
+            '">=3.10")"; }; '
+            f'system() {{ for p in {SYSTEM_PYTHONS}; do runs "$p" && return 0; done; false; }}; '
+            f'fetch() {{ [ -n "$u" ] && UV_PYTHON_INSTALL_BIN=0 "$u" python install {FETCHED}; }}; ')
+
+
+# The environments hpc-bridge 0.2.0 and earlier built for the node program (<uname -m>/venv, a link, and the venv-<id>
+# beside it): a steward started under one still runs from it, and a job script queued then looks for it. So they are
+# marked used whenever an install replaces another version's `node-python`, and pruned a week after that.
+_OLD_VENVS = 'find "$d" -mindepth 2 -maxdepth 2 -type d -name "venv*"'
 
 # What an install prunes last, after 7 days: a block steward's log and marker under jobs/<its job's id>
 # (stewards.snippet); a job's request in its node's spool (nodes/<host>/agents/, counterpart.run_attach) that no node
-# process ever served and dropped; and a staged file not uploaded again since (an earlier version's, or what an upload
-# or an install that died left)
+# process ever served and dropped; a staged file not uploaded again since (an earlier version's, or what an upload or an
+# install that died left); and `_OLD_VENVS`, with this architecture's link to one.
 PRUNE = ('find "$d/jobs" -mindepth 1 -maxdepth 1 -mtime +7 -exec rm -rf {} + 2>/dev/null; '
          'find "$d/nodes" -path "*/agents/*.json" -mtime +7 -exec rm -f {} + 2>/dev/null; '
-         'find "$s" -type f -mtime +7 -exec rm -f {} + 2>/dev/null; ')
+         'find "$s" -type f -mtime +7 -exec rm -f {} + 2>/dev/null; '
+         f'{_OLD_VENVS} -mtime +7 -exec rm -rf {{}} + 2>/dev/null; '
+         '[ -e "$a/venv" ] || rm -f "$a/venv"; ')
 
 
-def install_cmd(cfg: dict[str, Any], *, python: bool = False) -> str:
+def install_cmd(cfg: dict[str, Any]) -> str:
     """One POSIX command that lays the node program down in the facility home, from the files `shipped_files` stages
-    there: the directories (0700); this machine's architecture's venv with academy-py (built where the command runs,
-    with the user's `uv`, a Python >= 3.10 and the constraints file, once per build, BESIDE the one in use); then
-    counterpart.py (written only when the one in place is not the shipped one, and never before its venv is whole and
-    in use); `node-python`, which every launch starts it with; and counterpart.json (`cfg`). Last, it prunes what is
-    out of use (`_SWITCH_VENV`, `PRUNE`).
+    there: the directories (0700); a Python recorded for this machine's architecture, where one is needed or there;
+    counterpart.py (written only when the one in place is not the shipped one); `node-python`, which every launch
+    starts it with (`launcher`); and counterpart.json (`cfg`). Last, it prunes what is out of use (`PRUNE`).
 
     It answers one of:
     - HPCB_CP_READY, only once the counterpart.py in place hashes as the shipped one;
-    - HPCB_CP_NEEDS_FILES, having changed nothing: a file it needs is not staged. The caller uploads them (`upload`)
-      and sends it again. A home that is ready needs none, so the usual install is this one small command;
-    - HPCB_CP_FAILED and why. A build that fails or is cut short leaves the venv in use, and its node program, as they
-      were.
+    - HPCB_CP_NEEDS_FILES, having changed nothing: the node program is not staged. The caller uploads it (`upload`) and
+      sends the command again. A home that is ready needs none, so the usual install is this one small command;
+    - HPCB_CP_FAILED and why. The node program in place stays as it was.
 
-    The venv: unless the architecture's `venv` link names this build (`venv_dir`), whole, this build's directory is
-    built beside it — unless it is whole there already (two hpc-bridge versions taking turns on one home build nothing)
-    — its `.ready` written last with `venv_tag()`, and only then is the link switched. The build reaches PyPI directly,
-    and when that fails and the facility names a `node_proxy`, once more through it — the proxy is set for that build
+    The Python (`<uname -m>/python`, a link) is for the nodes whose own system has none new enough: SDSC Expanse's is
+    3.6. One recorded that still runs is kept. Else the first of these: `$HPCB_PY`, the worker's own interpreter, which
+    counterpart.lay_down names on a facility endpoint's compute node; one the user's `uv` keeps in the home. With
+    neither, this machine's system Python will do, and nothing is recorded; where it has none either, `uv` fetches one
+    — directly, and when that fails and the facility names a `node_proxy`, once more through it, the proxy set for that
     alone. `uv` counts only if it runs here: one in the home may be another architecture's.
 
-    One install at a time per facility home, where the machine has flock (util-linux): two collects, or a restart's
-    resend, never race on a build or the switch. The second waits for the first — at most an install task's own ceiling,
-    as envs' builds wait — then finds its work done. It may give way (the first is not always killed by then), which is
-    why a build is whole only with its marker and its python, and why the prune never touches a build in progress.
-
-    `python`: it runs on a facility endpoint's compute node (counterpart.lay_down, which sets HPCB_PY to the worker's
-    own interpreter), where `uv` may be missing: with none, the venv is built by `$HPCB_PY -m venv` and its pip."""
-    cp, launcher = _sha(shipped()), _NODE_PYTHON.encode()
-    marker = 'printf \'%s\\n\' "$t" > "$a/$v/.ready"'   # last: what the venv was built for, once it is whole
-    build = ('rm -rf "$a/$v" && "$u" venv "$a/$v" --python ">=3.10" && "$u" pip install --python '
-             f'"$a/$v/bin/python" -c "$c" "{ACADEMY}" && {marker}')
-    if python:
-        build = (f'if [ -n "$u" ]; then {build}; else rm -rf "$a/$v" && "$HPCB_PY" -m venv "$a/$v" && '
-                 f'"$a/$v/bin/python" -m pip install -q -c "$c" "{ACADEMY}" && {marker}; fi')
+    One install at a time per facility home, where the machine has flock (util-linux). The second waits for the first
+    — at most an install task's own ceiling, as envs' builds wait — then finds its work done. It may give way (the
+    first is not always killed by then): every file is renamed into place whole, so neither harms the other."""
+    cp, script = _sha(shipped()), launcher()
+    fetch = "fetch"
     if cfg.get("proxy"):
         p = shlex.quote(str(cfg["proxy"]))
-        build = (f"{{ {build}; }} || ( export https_proxy={p} http_proxy={p} HTTPS_PROXY={p} HTTP_PROXY={p}; "
-                 f"{build} )")
+        fetch = f"{{ fetch || ( export https_proxy={p} http_proxy={p} HTTPS_PROXY={p} HTTP_PROXY={p}; fetch ); }}"
     return (f'umask 077; d="$HOME/{COUNTERPART_DIR}"; s="$d/staged"; m=$(uname -m); a="$d/$m"; {_FUNCTIONS}'
+            f'{_python_functions()}'
             'mkdir -p "$s" "$a" && chmod 700 "$d" "$s" "$a" || fail "cannot create $a"; '
             f'exec 9>"$d/install.lock"; command -v flock >/dev/null 2>&1 && flock -w {_lock_s()} 9; '
-            f't={shlex.quote(venv_tag())}; v={venv_dir()}; h={cp}; f="$s/$h-counterpart.py"; '
-            f'k={_sha(constraints())}; c="$s/$k-constraints.txt"; '
-            # every file it will need, before it changes anything
-            '{ is "$d/counterpart.py" $h || is "$f" $h; } && { whole "$a/venv" || whole "$a/$v" || is "$c" $k; } '
-            '|| { echo HPCB_CP_NEEDS_FILES; exit 0; }; '
-            # the venv, then the switch to it
-            'if ! whole "$a/venv"; then '
-            'if ! whole "$a/$v"; then '
+            f'h={cp}; f="$s/$h-counterpart.py"; '
+            # the file it will need, before it changes anything
+            '{ is "$d/counterpart.py" $h || is "$f" $h; } || { echo HPCB_CP_NEEDS_FILES; exit 0; }; '
+            # a Python for the nodes
             'u=; for x in uv "$HOME/.local/bin/uv"; do "$x" --version >/dev/null 2>&1 && u=$x && break; done; '
-            + ("" if python else '[ -n "$u" ] || fail "no uv that runs on this machine ($m)"; ') +
-            f'{{ {build}; }} >"$a/venv.log" 2>&1 || fail "the counterpart venv (see $a/venv.log)"; fi; '
-            'whole "$a/$v" || fail "the counterpart venv is not whole (see $a/venv.log)"; '
-            f'{_SWITCH_VENV}fi; '
-            # the node program only once its venv is whole and in use, and checked where it is
+            f'{{ runs "$a/python" || record "${{HPCB_PY:-}}" || managed || system || {{ {fetch} && managed; }}; }} '
+            '>"$a/python.log" 2>&1 || fail "no Python 3.10 or later for $m nodes: this machine has none, and '
+            '$([ -n "$u" ] && echo "uv got none (see $a/python.log)" || echo "no uv that runs, to get one")"; '
+            # the node program, checked where it is; then what starts it
             'is "$d/counterpart.py" $h || put "$d/counterpart.py" 600 < "$f"; '
             'is "$d/counterpart.py" $h || fail "counterpart.py not written"; '
-            f'is "$d/{NODE_PYTHON}" {_sha(launcher)} || printf %s {shlex.quote(_NODE_PYTHON)} '
-            f'| put "$d/{NODE_PYTHON}" 700 || fail "{NODE_PYTHON} not written"; '
+            f'is "$d/{NODE_PYTHON}" {_sha(script.encode())} || {{ {_OLD_VENVS} -exec touch {{}} + 2>/dev/null; '
+            f'printf %s {shlex.quote(script)} | put "$d/{NODE_PYTHON}" 700; }} || fail "{NODE_PYTHON} not written"; '
             f'printf %s {shlex.quote(json.dumps(cfg, sort_keys=True))} | put "$d/counterpart.json" 600 '
             '|| fail "counterpart.json not written"; '
             f'{PRUNE}echo HPCB_CP_READY')
-
-
-def home_ready(rel: str, tag: str) -> dict[str, bool]:
-    """On a facility endpoint's block (a function task, sent as its source: self-contained): whether the facility
-    home's node program venv for THIS node's architecture is whole AND built for this build —
-    ~/`rel`/<uname -m>/venv/.ready, which install_cmd writes last, holds `tag` (the server's `venv_tag()`; any other
-    marker is a venv the next install builds again), and its python is there (install_cmd's `whole`). CHECKED ONLY:
-    nothing is written, nothing built, so a block too small to build it may ask (the stewards' check-only lay-down)."""
-    import os
-
-    venv = os.path.join(os.path.expanduser("~"), rel, os.uname().machine, "venv")
-    try:
-        with open(os.path.join(venv, ".ready")) as fh:
-            marked = bool(tag) and fh.read().strip() == tag
-    except OSError:
-        return {"ready": False}
-    return {"ready": marked and os.access(os.path.join(venv, "bin", "python"), os.X_OK)}
 
 
 async def write_credential(app: AppCtx, tok: str, expires_at: float | None = None) -> float | None:

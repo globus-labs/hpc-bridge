@@ -19,8 +19,8 @@ laptop cannot reach:
   (its `stime` the world's clock) and the FROZEN job.sh hpc-bridge submitted runs under bash, with a nodefile,
   `$PBS_JOBID` and the stub launchers on PATH. The stub `ssh` is faithful where it matters on Aurora: the remote
   command runs under `env -i` (a login's environment, none of the job's: no `$PBS_JOBID`), in the home directory, and
-  ssh returns only once the remote stdout and stderr close. Each counterpart is the venv's stub `python` (laid down by
-  the stub `uv`), which records its host and argv in `~/counterparts.started` and, unless it is the lead, lingers like a
+  ssh returns only once the remote stdout and stderr close. Each counterpart is a stub `python` (one the stub
+  `uv` keeps in the home), which records its host and argv in `~/counterparts.started` and, unless it is the lead, lingers like a
   daemon. So a launch line that single-quotes `$PBS_JOBID`, uses a path relative to the job directory, or leaves the
   counterpart's stdio on the ssh fails here as it would on Aurora. Each recorded argv becomes a `Node`
   (`counterpart.parse_args`, plus counterpart.json's `proxy`).
@@ -136,28 +136,33 @@ class LoginRunner(_FakeRunner):
 # ---- the stub commands on the facility's PATH ------------------------------------------------------------------------
 
 _UV = r"""#!/bin/sh
-# a stub uv: `uv venv <dir> …` makes <dir>/bin/python a stub counterpart; `uv pip install …` records and succeeds —
-# unless ~/.pypi_needs_proxy exists (a login node with no direct route to PyPI) and no https_proxy is set
+# a stub uv: `uv python install …` puts a stub counterpart in the home as a Python uv keeps, and `uv python find …`
+# names it — unless ~/.github_needs_proxy exists (a login node with no direct route to where uv gets a Python) and no
+# https_proxy is set
 @UV_VERSION@printf '%s\n' "uv $*" >> "$HOME/uv.calls"
 printf 'https_proxy=%s\n' "${https_proxy:-}" >> "$HOME/uv.env"
-if [ "$1" = pip ] && [ -f "$HOME/.pypi_needs_proxy" ] && [ -z "${https_proxy:-}" ]; then
-  echo "error: no route to pypi.org" >&2; exit 2
+kept="$HOME/.local/share/uv/python/bin/python3"
+if [ "$1 $2" = "python find" ]; then
+  [ -x "$kept" ] && echo "$kept" && exit 0
+  echo "error: No interpreter found" >&2; exit 2
 fi
-if [ "$1" = venv ]; then
-  shift; d=""
-  for a in "$@"; do case "$a" in -*) ;; *) [ -z "$d" ] && d="$a";; esac; done
-  mkdir -p "$d/bin"
-  cat > "$d/bin/python" <<EOF
+if [ "$1 $2" = "python install" ]; then
+  if [ -f "$HOME/.github_needs_proxy" ] && [ -z "${https_proxy:-}" ]; then
+    echo "error: no route to github.com" >&2; exit 2
+  fi
+  mkdir -p "${kept%/*}"
+  cat > "$kept.new" <<EOF
 #!/bin/sh
-# the venv's python, as the swarm's job starts a counterpart with it: record on which host, with what; a counterpart
-# other than the lead then stays up, as the real one does for the job's life
+@CAN_RUN@# the Python the swarm's job starts a counterpart with: record on which host, with what; a counterpart other than
+# the lead then stays up, as the real one does for the job's life
+shift 2   # node-python's own -I -S
 printf '%s\n' "\${HPCB_COUNTERPART_PROXY-not said}" >> "\$HOME/counterparts.way"
 printf '%s\n' "\${HPCB_COUNTERPART_IFACE-not said}" >> "\$HOME/counterparts.iface"
 printf '%s\t%s\n' "\${HPCB_TEST_HOST:-}" "\$*" >> "\$HOME/counterparts.started"
 case " \$* " in *" --lead "*) exit 0;; esac
 sleep $LINGER_S
 EOF
-  chmod 755 "$d/bin/python"
+  chmod 755 "$kept.new" && mv -f "$kept.new" "$kept"
 fi
 exit 0
 """
@@ -207,6 +212,7 @@ def _stubs(root: Path) -> Path:
     d = root / "stubs"
     d.mkdir(parents=True, exist_ok=True)
     uv = _UV.replace("$LINGER_S", str(LINGER_S)).replace("@UV_VERSION@", node_home.UV_VERSION)
+    uv = uv.replace("@CAN_RUN@", node_home.CAN_RUN.replace("$", "\\$"))   # (inside the here-document)
     for name, text in (("uv", uv), ("ssh", _SSH), ("srun", _SRUN), ("mpiexec", _MPIEXEC), ("flock", _FLOCK)):
         p = d / name
         p.write_text(text)

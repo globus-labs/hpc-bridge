@@ -132,6 +132,23 @@ def test_a_facility_with_a_proxy_says_it_to_its_steward_alone_and_one_with_none_
             stewards.snippet(MAILBOX, LABEL, 300, proxy=odd)
 
 
+# The line as hpc-bridge 0.2.0 sent it: its parameters, and its sha256. A facility routes a block by its whole
+# configuration, this line in it, so another byte here is another user endpoint: a server upgraded while a block runs
+# would no longer find that block (earlier.wire_hash), and would start a second billed one beside it.
+_SENT_BY_0_2_0 = [
+    ((LABEL, 300, None), "42f63e409839e5c19ae8f1875b1a0deff61375791ea1468f5b00e7eba40d5950"),
+    ((LABEL, 7200, PROXY), "bb1c7007a0a8fbab4a1eda3cc9b63b2a6acf671016cd0565efa4011dfdb12093"),
+    (("camp-0123456789ab", 3600, None), "fa28dc751fbc44b578fb406c4fb89886e6ca93464f45fd6fd4442c000252d82e")]
+
+
+@pytest.mark.parametrize(("said", "sha"), _SENT_BY_0_2_0, ids=["a block", "through a proxy", "a pool"])
+def test_the_facility_snippet_is_the_earlier_releases_to_the_byte(said, sha):
+    """A change of this line on purpose starts new blocks beside the running ones once, at the upgrade: say so in the
+    CHANGELOG, and only then change these."""
+    record, walltime_s, proxy = said
+    assert hashlib.sha256(stewards.snippet(MAILBOX, record, walltime_s, proxy=proxy).encode()).hexdigest() == sha
+
+
 def test_the_facility_snippet_names_no_version_so_a_build_changes_no_config(monkeypatch):
     """Review round 2, fix B: the config SENT is the user endpoint a facility routes to — so the snippet carries no
     build's mark (round 1's `cp.<sha12>` changed it with every counterpart.py)."""
@@ -155,13 +172,13 @@ _RAN_STUB = ('#!/bin/sh\nd="$HOME/.hpc-bridge/counterpart/jobs/$SLURM_JOB_ID"\n'
 @pytest.mark.skipif(BASH is None, reason="needs bash")
 def test_the_facility_snippet_waits_for_its_own_blocks_lay_down_then_starts_the_steward_as_a_direct_child(tmp_path):
     """The first block on a facility home starts before its lay-down lands — and the home may already hold an OLDER
-    install and an older credential (another version's counterpart.py, a whole venv, counterpart.json, a credential
+    install and an older credential (another version's counterpart.py, a recorded Python, counterpart.json, a credential
     with its expiry: Anvil's home holds step 3-4's), and another job's lay-down marker: the steward waits (a sleeping
     shell) for THIS block's marker, then starts — exec'd, so its parent is the batch shell (PDEATHSIG) — with
     `--cred-wait-s`; and the batch shell's own work goes on meanwhile."""
     home = tmp_path / "home"
     nh = home / ".hpc-bridge" / "counterpart"
-    node_home.whole_venv(home, tag="academy-py==0.9.0 0123456789abcdef")
+    node_home.record(home)
     node_home.program(nh / node_install.NODE_PYTHON, _RAN_STUB)
     for older in ("counterpart.json", "counterpart.py", "laid"):   # an older install, the home's mark
         (nh / older).write_text("{}")
@@ -223,7 +240,7 @@ def test_a_requeued_session_block_starts_its_steward_on_its_earlier_runs_lay_dow
 def test_a_pool_block_waits_for_a_node_program_its_launch_line_can_run_not_an_older_installs_mark(tmp_path):
     """A pool block sends no lay-down of its own: it waits for the home's mark. A home an older version installed on
     has that mark and no `node-python` yet, so a block that starts while this version's first install there still runs
-    waits for `node-python` too (put in place after the venv and counterpart.py), rather than exec'ing a file that is
+    waits for `node-python` too (put in place after its Python and counterpart.py), rather than exec'ing a file that is
     not there and losing its steward for the block's life."""
     nh = tmp_path / "home" / ".hpc-bridge" / "counterpart"
     nh.mkdir(parents=True)
@@ -399,7 +416,7 @@ class _LayRunner(_FakeRunner):
         self.functions.append((fn, args))
         if self.lay_pending:
             return _Unanswered()
-        return _DoneFuture({"dir": "~/.hpc-bridge/counterpart", "credential": "0600", "install": "ready"})
+        return _DoneFuture({"dir": "~/.hpc-bridge/counterpart", "credential": "0600", "install": "started"})
 
 
 async def _mep(monkeypatch, hub, *, on: bool, dead: bool = False, job: str = "41", pending: bool = False,
@@ -619,6 +636,29 @@ async def test_a_restarted_server_of_another_build_takes_its_sessions_key_back(m
     assert len(Ledger.open().open_blocks(eid)) == 1
 
 
+async def test_a_block_an_earlier_version_refused_a_steward_is_taken_back_as_it_is_after_the_upgrade(monkeypatch, hub,
+                                                                                                    no_login):
+    """hpc-bridge 0.2.0 gave a small block none (`small_install`), so its config holds no steward line. This version
+    would place one: a server upgraded while that block runs takes it back on the config it was sent with, no line
+    added, rather than starting a second billed block for the line's sake."""
+    async def refused(app, shape, uec, *, confirm_spend, changes):
+        return stewards.Prepared(stewards.Placement(None, "small_install"), None)
+
+    with monkeypatch.context() as earlier_version:
+        earlier_version.setattr(stewards, "prepare_block", refused)
+        s1 = await _mep(monkeypatch, hub, on=True)
+        await _yes(s1)
+    assert _box(s1)["why_none"] == "small_install" and stewards.KEY not in _uec(s1)
+    eid = s1.state.endpoint_id
+    [record] = Ledger.open().open_blocks(eid)
+    s2 = await _mep(monkeypatch, hub, on=True, dead=True)
+    await _yes(s2)
+    assert stewards.KEY not in _uec(s2) and _sent(s2) == _sent(s1)
+    assert earlier.wire_hash(s2, _uec(s2)) == record["uec_hash"]
+    assert [r["request"] for r in Ledger.open().open_blocks(eid)] == [record["request"]]     # one block, as before
+    assert _box(s2)["why_none"] == "small_install" and s2.lay.functions == []
+
+
 async def test_a_record_whose_key_cannot_be_read_is_asked_about_never_reused(monkeypatch, hub, no_login):
     s1 = await _mep(monkeypatch, hub, on=True)
     await _yes(s1)
@@ -819,16 +859,14 @@ async def test_the_lay_down_is_one_function_task_on_the_block_the_token_its_argu
     await _landed(app)
     (fn, args), = app.lay.functions
     assert fn is counterpart.lay_down
-    rel, files, tok, exp, cmd, sha, laid, tag, build = args
-    assert build is True                                                      # a block with room for its venv's build
+    rel, files, tok, exp, cmd, sha, laid = args
     assert files == node_install.shipped_files()                              # the files, in this one task too
     assert sha == stewards.shipped_sha() and laid == stewards.LAID
-    assert tag == node_install.venv_tag() and f"t={shlex.quote(tag)};" in cmd   # its `ready`: this build's venv
     assert rel == node_install.COUNTERPART_DIR and tok == TOKEN and exp > time.time() + 48 * 3600
     assert TOKEN not in cmd and "HPCB_PY" in cmd and "HPCB_CP_READY" in cmd                # its install, by any Python
     assert TOKEN not in json.dumps(app.built) and all(TOKEN not in c for c in app.lay.commands)
     eid = app.state.endpoint_id
-    assert stewards.local(app).landed[eid][1] == "ready"
+    assert stewards.local(app).landed == {eid: exp}                           # …and until when it is good
     assert app.lay.registered == [False]                                      # its web call (registration): off the lock
     await _yes(app)                                                           # the same block answers again
     assert len(app.lay.functions) == 1                                        # once per block job
@@ -943,17 +981,6 @@ async def test_an_end_not_accepted_clears_the_ending_mark(monkeypatch, hub, no_l
     assert _uec(app)[stewards.KEY] == first                                   # its own user endpoint, as before
 
 
-def test_install_cmd_for_a_compute_node_falls_back_to_the_workers_python_and_the_login_ones_is_unchanged():
-    cfg = {"exchange": "https://exchange.example.invalid/v1"}
-    login_cmd, node_cmd = node_install.install_cmd(cfg), node_install.install_cmd(cfg, python=True)
-    assert "HPCB_PY" not in login_cmd and 'if [ -n "$u" ]; then' not in login_cmd    # the login shape's: uv alone
-    assert 'if [ -n "$u" ]; then' in node_cmd and '"$HPCB_PY" -m venv "$a/$v"' in node_cmd   # its own build's dir
-    assert node_install.install_cmd(cfg, python=False) == login_cmd
-    assert len(node_cmd.encode()) <= node_install.MAX_CMD_BYTES
-    if BASH is not None:
-        assert subprocess.run([BASH, "-n", "-c", node_cmd], capture_output=True).returncode == 0
-
-
 def test_lay_down_writes_the_credential_0600_with_its_expiry_and_starts_the_install_without_waiting(tmp_path,
                                                                                                   monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
@@ -982,11 +1009,12 @@ def test_lay_down_writes_the_credential_0600_with_its_expiry_and_starts_the_inst
 
 
 @pytest.mark.skipif(BASH is None, reason="needs bash")
-@pytest.mark.parametrize("uv", [True, False], ids=["uv", "the-workers-python"])
+@pytest.mark.parametrize("uv", [True, False], ids=["uv", "no-uv"])
 async def test_a_blocks_one_task_carries_the_files_and_installs_them(tmp_path, monkeypatch, hub, no_login, uv):
     """The lay-down as it is sent, run in a facility home of the test's own with nothing in it: the files it carries
-    are what its install puts in place, the venv under this node's architecture, by `uv` where one runs here, else by
-    the worker's own Python; then its job's marker. No second task, and the credential in no text it leaves."""
+    are what its install puts in place, and the worker's own Python is recorded for this node's architecture, with a
+    `uv` in the home or none: nothing is fetched or built on a compute node. Then its job's marker. No second task, and
+    the credential in no text it leaves."""
     app = await _mep(monkeypatch, hub, on=True)
     await _yes(app)
     await _landed(app)
@@ -994,32 +1022,29 @@ async def test_a_blocks_one_task_carries_the_files_and_installs_them(tmp_path, m
     home, stubs = tmp_path / "home", tmp_path / "stubs"
     nh = node_home.root(home)
     (nh / "jobs" / "4242").mkdir(parents=True)                                   # the worker_init line made it
-    made = ('mkdir -p "$d/bin" && { echo "#!/bin/sh"; echo "echo \\"\\$*\\" >> \\"$HOME/pip.calls\\""; } > "$d/bin/python" '
-            '&& chmod 755 "$d/bin/python"\n')
     if uv:
-        node_home.program(stubs / "uv", f'#!/bin/sh\n{node_home.UV_VERSION}echo "uv $*" >> "$HOME/uv.calls"\n'
-                                        f'[ "$1" = venv ] || exit 0\nd=$2; {made}')
-    worker = node_home.program(stubs / "worker-python",   # `python -m venv <dir>`, as the worker's own would answer it
-                               f'#!/bin/sh\necho "$*" >> "$HOME/worker.calls"\n[ "$1 $2" = "-m venv" ] || exit 9\nd=$3; {made}')
+        node_home.program(stubs / "uv", f'#!/bin/sh\n{node_home.UV_VERSION}echo "uv $*" >> "$HOME/uv.calls"\n')
+    worker = node_home.python(tmp_path / "opt" / "worker-python")
     for k in ("PBS_JOBID", "HPCB_PY"):
         monkeypatch.delenv(k, raising=False)
     monkeypatch.setenv("SLURM_JOB_ID", "4242")
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("PATH", f"{stubs}:/usr/bin:/bin")
     monkeypatch.setattr("sys.executable", str(worker))
-    got = fn(*args)
-    assert (got["install"], got["laid"]) == ("started", "4242")
-    deadline = time.monotonic() + 30
-    while not (nh / "jobs" / "4242" / "laid").exists() and time.monotonic() < deadline:
-        time.sleep(0.05)
-    log = (nh / "install.log").read_text()
-    assert (nh / "jobs" / "4242" / "laid").exists() and "HPCB_CP_READY" in log, log
+    laid = nh / "jobs" / "4242" / "laid"
+    for _block in range(2):                                                      # the next block's: the same again
+        laid.unlink(missing_ok=True)
+        got = fn(*args)
+        assert (got["install"], got["laid"]) == ("started", "4242")
+        deadline = time.monotonic() + 30
+        while not laid.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        log = (nh / "install.log").read_text()
+        assert laid.exists() and "HPCB_CP_READY" in log, log
     assert (nh / "counterpart.py").read_bytes() == node_install.shipped()
-    assert (node_home.venv(home) / ".ready").read_text().strip() == node_install.venv_tag()
-    assert (home / "uv.calls").exists() is uv and (home / "worker.calls").exists() is not uv
+    assert os.readlink(node_home.recorded(home)) == str(worker) and not (home / "uv.calls").exists()
     for left in (p for p in nh.rglob("*") if p.is_file() and p.name != "credential"):
         assert TOKEN.encode() not in left.read_bytes(), left
-    assert fn(*args)["install"] == "ready"                                       # the next block's: nothing to build
 
 
 def test_a_steward_waits_for_a_usable_credential_and_never_takes_a_stale_one(tmp_path, monkeypatch):
@@ -1253,10 +1278,10 @@ async def test_a_facility_pools_placement_needs_a_landed_lay_down(monkeypatch, h
     uec = _compute(app)
     got = await stewards.prepare_pool(app, uec, walltime_s=600)
     assert got is not None and got.placement == stewards.Placement(None, "installing") and hub.box_kinds == {}
-    stewards.local(app).landed[app.state.endpoint_id] = (time.time() + 96 * 3600, "ready")
+    stewards.local(app).landed[app.state.endpoint_id] = time.time() + 96 * 3600
     got = await stewards.prepare_pool(app, uec, walltime_s=600)
     assert got is not None and got.placement.mailbox and hub.box_kinds[got.placement.mailbox] == "campaign"
-    stewards.local(app).landed[app.state.endpoint_id] = (time.time() + 600, "ready")   # it would not cover the pool
+    stewards.local(app).landed[app.state.endpoint_id] = time.time() + 600       # it would not cover the pool
     got = await stewards.prepare_pool(app, uec, walltime_s=600)
     assert got is not None and got.placement.why_none == "installing"
 
