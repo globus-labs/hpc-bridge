@@ -286,6 +286,32 @@ async def test_c_a_teardown_with_a_live_job_names_it_is_never_down_and_closes_it
     assert again.status == "draining" and [j.job_id for j in again.jobs] == [JID], again
 
 
+@pytest.mark.slow
+@pytest.mark.parametrize("days", [16, 1 / 24])
+async def test_c_an_old_adopted_job_the_scheduler_lists_no_more_never_holds_the_block(world, site, node_jobs, days):  # noqa: F811
+    """A Crux stop of 2026-12-26: a job adopted 16 days before, `UNKNOWN` ever since (no walltime, no start known), kept
+    the stop from releasing the session's own block until it was called with jobs="keep". The stop's own reading ends it
+    (the scheduler and its accounting both answer and know it no more), so the block is released and the stop is `down`.
+    One adopted an hour ago is asked about, as before."""
+    app = world.app
+    block = await _block(world)
+    led = ledger_session.ledger_of(app)
+    env = _an_envelope(app, CAMP_EID)
+    led.reserve_job(env, JID, session=app.session_token, worst_case=4.0, partition="main", source="adopt",
+                    native_id="777001", state="running", walltime_s=43200.0, rate=4.0, unheld=0)
+    led.update_job(JID, created_at=time.time() - days * 86400, meter_source="missing", sched_state="UNKNOWN",
+                   committed=4.0)
+    st = await server._stop_endpoint(app)
+    if days < 1:
+        assert st.status == "needs_confirmation" and [j.job_id for j in st.jobs] == [JID], st
+        assert world.sched.job(block)["state"] == "RUNNING" and led.job(JID)["state"] == "running"
+        return
+    assert st.status == "down" and st.spend_stopped is True, (st.status, st.notice)
+    assert _cancels(world) == [block] and world.sched.job(block)["state"] == "CANCELLED", _cancels(world)
+    row = led.job(JID)
+    assert row["state"] == "ended" and governance.job_hold(row) == pytest.approx(4.0), row   # its worst case, still counted
+
+
 async def test_c_a_teardown_under_way_names_the_job_on_every_call_and_never_reads_the_scheduler(world, site, monkeypatch):  # noqa: F811
     s1 = world.app
     ops = asyncio.Event()

@@ -127,16 +127,17 @@ function stripCanvas(h, win) {
 }
 
 /* What a job counted in nothing now says of itself, in one line: "last read running Mon 14 Dec 13:25 (3 days ago) ·
-   its 6 h walltime has run out since[ · may have re-run: not confirmed]", or "not read since it was adopted 5 days
-   ago". */
+   its 6 h walltime has run out since[ · may have re-run: not confirmed]", "… · the scheduler lists it no more", or "not
+   read since it was adopted 5 days ago". */
 function goneWords(h) {
   if (h.phase === "unread") {
     return h.since == null ? "never read" : "not read since it was " + (h.adopted ? "adopted" : "submitted") + " " + agoSec(h.since);
   }
   return (h.lastRead == null ? "never read running"
     : (h.seenBy === "adoption" ? "seen running when it was adopted " : "last read running ") + when(h.lastRead) + " (" + agoSec(h.lastRead) + ")")
-    + " · its " + (h.walltime ? span(h.walltime) + " " : "") + "walltime has run out since"
-    + (h.mayRerun ? " · may have re-run: not confirmed" : "");
+    + (h.unlisted ? " · the scheduler lists it no more"
+      : " · its " + (h.walltime ? span(h.walltime) + " " : "") + "walltime has run out since"
+        + (h.mayRerun ? " · may have re-run: not confirmed" : ""));
 }
 
 /* The jobs counted in nothing now, collapsed: those ended but not confirmed, then those never read. */

@@ -96,8 +96,9 @@ function jobNotes(h, s) {
       `hpc-bridge has not read this job since it was ${h.adopted ? "adopted" : "submitted"}${h.since != null ? " " + agoSec(h.since) + " (" + when(h.since) + (TZ ? " " + TZ : "") + ")" : ""}: `
       + "whether it runs, and what it bills, is unknown. It is in no figure of now.");
   } else if (h.phase === "unconfirmed") {
-    li(null, el("b", {text: "Ended, not confirmed. "}),
-      `It was ${h.seenBy === "adoption" ? "seen running when it was adopted" : "last read running"} ${read || "when it was submitted"}, and its ${h.walltime ? span(h.walltime) + " " : ""}walltime has run out since. `
+    li(null, el("b", {text: "Ended, not confirmed. "}), h.unlisted
+      ? `The scheduler lists it neither queued nor running, and its accounting does not say how it ended${read ? `; it was ${h.seenBy === "adoption" ? "seen running when it was adopted" : "last read running"} ${read}` : ""}. It is in no figure of now.`
+      : `It was ${h.seenBy === "adoption" ? "seen running when it was adopted" : "last read running"} ${read || "when it was submitted"}, and its ${h.walltime ? span(h.walltime) + " " : ""}walltime has run out since. `
       + "The scheduler has not listed it since; it is in no figure of now."
       + (h.mayRerun ? ` It may have re-run (${h.adopted ? "an adopted job" : "its script did not ask the scheduler not to rerun it"}): not confirmed.` : ""));
   } else if (h.sampledPastBound || h.sampledNeverRead) {   // a fresh sample beat the page's guess: say what was seen

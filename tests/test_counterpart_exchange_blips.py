@@ -239,7 +239,8 @@ async def test_a_lead_that_starts_during_an_exchange_outage_waits_it_out_past_it
     """Its start: registration was one try (the steward's: REGISTER_TRIES), so a lead whose job started while the
     exchange was unreachable exited at once — its job ended, billed, the swarm's work never begun, after a queue wait.
     Now it registers as the steward does and, past those tries, goes on while the failure may pass, until its dead-man
-    time from its start (D19). Its waits between tries lowered to 0.5 s: four seconds outlast three tries."""
+    time from its start (D19). The exchange comes up only once the lead has said its fourth try failed (its waits between
+    tries lowered to 0.5 s): a fixed four seconds held fewer tries than that on a busy computer."""
     s = socket.socket()
     s.bind(("127.0.0.1", 0))
     port = s.getsockname()[1]
@@ -248,7 +249,8 @@ async def test_a_lead_that_starts_during_an_exchange_outage_waits_it_out_past_it
     run = Run(tmp_path, url, lower={"REOPEN_S = 10.0 ": "REOPEN_S = 0.5 "})
     runner = None
     try:
-        await asyncio.sleep(4.0)
+        await _until(lambda: "registration try 4 did not reach" in run.text() or run.proc.poll() is not None, s=60,
+                     what="no fourth try")
         assert run.proc.poll() is None, f"the lead EXITED (rc {run.proc.returncode}) during the outage: {run.tail()}"
         from academy.exchange.cloud.app import create_app
 
