@@ -8,6 +8,7 @@ import json
 import os
 import shlex
 import subprocess
+import sys
 import time
 from types import SimpleNamespace
 
@@ -290,3 +291,83 @@ async def test_a_transfer_that_answers_late_is_followed_as_hpc_bridge_says(tmp_p
     got = expanse_live.files_moved_whole(trace)
     assert got.ok is whole, got
     assert expanse_live.sl._told(trace, "record") == {"node": "c1"}                        # read whatever was polled before it
+
+
+@pytest.mark.parametrize(("version", "enough"), [
+    ("3.12.1", True), ("3.10.0", True), ("4.0.0", True), ("3.9.18", False), ("3.6.8", False),
+    ("", False), ("3", False), ("3.x", False), ("Permission denied", False), ("[Errno 8] Exec format error: 'python3'", False),
+])
+def test_a_python_that_does_not_say_its_version_is_not_new_enough(version, enough):
+    from agentic.scenarios import expanse_live
+
+    assert expanse_live._new_enough(version) is enough
+
+
+async def test_the_python_a_node_program_runs_on_is_known_through_its_symlinks(tmp_path):
+    """The probe, run as it is: it says where each system Python's name leads, which only the node can. `right_python`
+    then knows the program's by that file, whatever name led to it, and takes no other for it."""
+    from agentic.scenarios import expanse_live
+
+    (tmp_path / "probe.py").write_text(expanse_live.PROBE)
+    real, link = tmp_path / "opt/python3.12", tmp_path / "local/python3"
+    for d in (real.parent, link.parent):
+        d.mkdir()
+    real.write_text("#!/bin/sh\necho 3.12.1\n")
+    real.chmod(0o755)
+    link.symlink_to(real)
+    text = expanse_live.PROBE.replace('["/usr/local/bin/python3"]', f"[{str(link)!r}]").replace('"/proc"', repr(str(tmp_path)))
+    assert text.count(str(link)) == 1
+    (tmp_path / "probe.py").write_text(text)
+    subprocess.run([sys.executable, tmp_path / "probe.py", tmp_path / "found.json"], check=True, timeout=60,
+                   env={**os.environ, "HOME": str(tmp_path)})
+    found = json.loads((tmp_path / "found.json").read_text())
+    assert found["system"][str(link)] == "3.12.1" and found["resolves"][str(link)] == str(real.resolve())
+
+    def judged(exe: str, system: dict[str, str]) -> bool:
+        said = {**found, "system": system, "link": "/home/u/recorded/python3.13",
+                "running": [{"pid": 1, "exe": exe, "python": "3.12.1", "role": "steward"}]}
+        return expanse_live.right_python(Trace([], [f"{expanse_live.sl.MARK} found {json.dumps(said)}"], [0], t0=T0)).ok
+
+    new = {str(link): "3.12.1"}
+    assert judged(str(real.resolve()), new)
+    assert not judged("/home/u/recorded/python3.13", new)                 # the recorded one, where the node has its own
+    assert not judged(str(real.resolve()) + "-other", new)                # a name that only begins like it
+    odd = {str(link): "Permission denied"}                                # it does not run: the recorded one is right
+    assert judged("/home/u/recorded/python3.13", odd) and not judged(str(real.resolve()), odd)
+
+
+@pytest.mark.parametrize("ends", ["whole", "no-block", "no-service"])
+async def test_the_probes_files_are_removed_however_the_script_ends(monkeypatch, ends):
+    """The two files the scenario puts in the facility home are its own to remove: a block that does not come up ends
+    the script, and left them there."""
+    from agentic.scenarios import expanse_live as el
+    from agentic.tests._support import _ScriptOps
+
+    async def connect(_ops):
+        return "eth1", {"partition": "debug", "account": "hpcb"}
+
+    async def block_up(ops, **_args):
+        return ops.abort("the block did not come up") if ends == "no-block" else {"block_job_id": "1"}
+
+    async def serve(ops):
+        if ends == "no-service":
+            ops.abort("the program did not run on")
+
+    async def settle(_ops):
+        return None
+
+    monkeypatch.setattr(el.sl, "_connect", connect)
+    monkeypatch.setattr(el.sl, "_serve", serve)
+    monkeypatch.setattr(el.rc, "block_up", block_up)
+    monkeypatch.setattr(el.rc, "settle", settle)
+    ran = [] if ends == "no-block" else [{"phase": "complete", "exit_code": 0}]
+    ops = _ScriptOps({"transfer_file": [WHOLE, WHOLE], "run_shell": [*ran, WHOLE], "stop_endpoint": [{"status": "stopped"}]})
+    if ends == "whole":
+        await el.SCRIPT(ops)
+    else:
+        with pytest.raises(ScriptAbort):
+            await el.SCRIPT(ops)
+    sent = next(a["remote_path"] for t, a, _r in ops.calls if t == "transfer_file")
+    removes = [(a["command"], a["shape"]) for t, a, _r in ops.calls if t == "run_shell" and a["command"].startswith("rm ")]
+    assert removes == [(f"rm -f ~/{sent} ~/{sent[:-3]}.json", "login")]
+

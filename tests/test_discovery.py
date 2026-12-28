@@ -415,6 +415,22 @@ def test_the_pbs_probe_counts_every_node_of_a_large_cluster(tmp_path):
     assert resources.refusal({resources.NODES: 200}, prod, named=["nodes_per_block"], word="queue") is None
 
 
+def test_the_pbs_probe_reads_the_fewest_nodes_a_queue_takes(tmp_path):
+    """As ALCF Polaris's `qstat -Qf` prints its queues: `prod` takes 10 nodes or more, so it is not the queue proposed
+    for a block, which is one node. The other minimums are not read."""
+    queue = ("Queue: {q}\n    queue_type = Execution\n    resources_max.nodect = {most}\n    resources_max.walltime = 24:00:00\n"
+             "    resources_min.nodect = {least}\n    resources_min.walltime = 00:05:00\n    enabled = True\n\n")
+    (tmp_path / "queues.txt").write_text(queue.format(q="prod", most=496, least=10) + queue.format(q="capacity", most=4, least=1))
+    out = _probe_with(tmp_path, {"qsub": "true", "pbsnodes": "true", "qstat":
+                                 f'case "$1" in -Q) printf "Queue Max\\n----- ---\\nprod 0\\ncapacity 0\\n" ;; '
+                                 f'-Qf) cat "{tmp_path}/queues.txt" ;; esac'})
+    assert [ln for ln in out.splitlines() if "_min." in ln] == ["PQUEUE=prod|resources_min.nodect|10",
+                                                               "PQUEUE=capacity|resources_min.nodect|1"]
+    draft, _ = parse_probe(out, ssh_host="polaris")
+    got = {p.name: (p.min_nodes_per_job, p.max_nodes_per_job) for p in draft.partitions or []}
+    assert got == {"prod": (10, 496), "capacity": (None, 4)} and draft.partition == "capacity"
+
+
 def test_a_few_odd_nodes_do_not_set_a_pbs_queues_gpus(tmp_path):
     # The live Polaris probe of 2026-12-08: every queue came back gpus=3, max_gpus_per_node=7 on 4-GPU nodes — the
     # smallest and the largest ngpus of ANY node serving it — and a request was checked against 7. The queue's node is

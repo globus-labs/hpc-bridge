@@ -42,7 +42,8 @@ the counts make a queue's node its typical node, so a few odd nodes never set it
 probe of 2026-12-08 read 3 GPUs, at most 7, on 4-GPU nodes before that fix; the largest of any node that can run a job
 stays, for the bill only: [[resources]] "A node's shape", "Two GPU counts, two jobs"),
 `PQUEUE=` (`qstat -Qf`
-resources_default/max) and `PSERVER=` (`qstat -Bf`). `parse_probe` classifies them with [[resources]] `classify_slurm` / `classify_pbs` into the draft's
+resources_default/max and resources_min.nodect: a queue that takes no one-node job is not proposed while another one is
+there) and `PSERVER=` (`qstat -Bf`). `parse_probe` classifies them with [[resources]] `classify_slurm` / `classify_pbs` into the draft's
 `partitions` and adds `resources.summary` to the notes. The live Anvil probe is the fixture
 (`tests/resource_fixtures/anvil-probe.txt`).
 

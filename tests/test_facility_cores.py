@@ -43,6 +43,8 @@ ANVIL_TEMPLATE = (LIVE / "anvil.yaml.j2").read_text()
 ANVIL_SCHEMA = json.loads((LIVE / "anvil.schema.json").read_text())
 DELTA_TEMPLATE = (LIVE / "ncsa-delta.yaml.j2").read_text()
 DELTA_SCHEMA = json.loads((LIVE / "ncsa-delta.schema.json").read_text())
+POLARIS_TEMPLATE = (LIVE / "alcf-polaris.yaml.j2").read_text()
+POLARIS_SCHEMA = json.loads((LIVE / "alcf-polaris.schema.json").read_text())
 # Anvil's template with its core count its own: the shape of a facility whose template does not render a core key
 FIXED_TEMPLATE = ANVIL_TEMPLATE.replace("cores_per_node: {{ cores_per_node | default(1) }}", "cores_per_node: 1")
 SEEDS = Path(server.__file__).resolve().parent / "catalog" / "seed"
@@ -117,16 +119,17 @@ async def test_the_default_session_block_on_shared_keeps_its_one_core_slice(monk
 
 # ---- 1. …and a campaign's pool ----------------------------------------------------------------------------------------
 
-async def _campaign_world(tmp_path, monkeypatch, *, template: str = ANVIL_TEMPLATE, workers: int = 128, nproc=None):
-    """Anvil's facility endpoint bound as a session finds it (zero SSH); a campaign's rows run on a "block" that is this
+async def _campaign_world(tmp_path, monkeypatch, *, template: str = ANVIL_TEMPLATE, workers: int = 128, nproc=None,
+                          eid: str = "anvil", schema: dict | None = None):
+    """The facility endpoint of `eid`, Anvil's, bound as a session finds it (zero SSH); a campaign's rows run on a "block" that is this
     machine's bash with a Slurm job's environment, reporting `workers` (PARSL_WORKER_COUNT) and, where given, an
     `nproc` of its own (the CPUs a row sees at its start)."""
-    entry = _seed("anvil").model_copy(update={"compute_mep_uuid": MEP_UUID})
+    entry = _seed(eid).model_copy(update={"compute_mep_uuid": MEP_UUID})
     block = _Block(tmp_path, MEP_UUID, scheduler="slurm", job="22614993", pin=None, workers=workers)
     if nproc is not None:
         (block.bin / "nproc").write_text(f"#!/bin/sh\necho {int(nproc)}\n")
         (block.bin / "nproc").chmod(0o755)
-    app = await _world(tmp_path, monkeypatch, template=template, schema=ANVIL_SCHEMA, entry=entry, block=block)
+    app = await _world(tmp_path, monkeypatch, template=template, schema=schema or ANVIL_SCHEMA, entry=entry, block=block)
     app.facility.endpoint_version = "4.16.0"
     app.batch_autoloop = False
     return app
@@ -188,6 +191,32 @@ async def test_a_pool_slice_of_a_whole_node_partition_is_refused_by_name(tmp_pat
     ask = await _ask(app, {**pool, "cores": 8})
     assert ask.phase == "refused", ask
     assert "hands out whole nodes only" in (ask.notice or "") and "cores=8" in (ask.notice or ""), ask.notice
+
+
+async def test_polariss_facility_route_asks_for_eagle_and_starts_nothing_on_prod(tmp_path, monkeypatch):
+    """ALCF's published template takes `scheduler_options` whole: the value sent stands where its default (`home` alone)
+    would, so the entry's names both filesystems. A block there is one node, and `prod` takes 10 or more: PBS would
+    refuse it, so another queue is named, never nodes=, which a facility endpoint does not take."""
+    def options(wire: dict) -> object:
+        provider = _render(wire, POLARIS_TEMPLATE, "4.9.0")["engine"]["provider"]
+        assert (provider["queue"], provider["select_options"]) == ("debug", "system=polaris")
+        return provider["scheduler_options"]
+
+    default = {"queue": "debug", "account": ACCOUNT}
+    assert options(default) == "#PBS -l filesystems=home"
+    app = await _session(monkeypatch, POLARIS_TEMPLATE, POLARIS_SCHEMA, "polaris", version="4.9.0")
+    no = await _ensure_endpoint_up(app, shape="compute", account=ACCOUNT, partition="prod", confirm_spend=True)
+    said = "takes no job of fewer than 10 nodes, and this one asks for 1: the scheduler refuses it. Ask for another queue ("
+    assert said in no.notice and app.built == [], (no.notice, app.built)
+    await _ensure_endpoint_up(app, shape="compute", account=ACCOUNT, confirm_spend=True)
+    assert options(app.built[-1]) == "#PBS -l filesystems=home:eagle"
+    camps = await _campaign_world(tmp_path, monkeypatch, template=POLARIS_TEMPLATE, workers=4, eid="polaris", schema=POLARIS_SCHEMA)
+    pool = {k: v for k, v in FIELD_POOL.items() if k != "whole_node"}
+    ask = await _ask(camps, {**pool, "partition": "debug"})
+    assert ask.phase == "needs_confirmation", ask
+    assert options(ask.user_endpoint_config) == "#PBS -l filesystems=home:eagle"
+    no = await _ask(camps, {**pool, "partition": "prod"})                         # no size named
+    assert no.phase == "refused" and said in no.notice, no
 
 
 async def test_a_pool_with_more_cores_than_a_node_is_refused_by_name(tmp_path, monkeypatch):
@@ -589,3 +618,22 @@ async def test_s4_gpu_work_is_offered_only_sized_partitions_with_gpus(monkeypatc
         text = r.notice or ""
         assert "can use 1 CPU of the whole node it bills" in text, text
         assert said in text and "shared" not in text.split("For more", 1)[1], text
+
+
+@pytest.mark.usefixtures("node_jobs")
+async def test_a_queue_that_takes_no_small_job_refuses_a_campaign_and_a_job_before_the_ask(tmp_path):
+    """A campaign's block is one node, so a queue of 10 nodes or more (ALCF Polaris's `prod`) never runs one, whether or
+    not its size is named. A job there may ask for more nodes."""
+    from hpc_bridge.models import PartitionShape
+    from tests.test_batch_phase2a import _submit
+
+    main = PartitionShape(name="main", kind="whole_node", cores=4, memory_gb=16, gpus=0)
+    big = main.model_copy(update={"name": "prod", "min_nodes_per_job": 3})
+    app = _ssh(tmp_path, (main, big)).app
+    out = await _ssh_ask(app, {**SSH_POOL, "partition": "prod"})
+    assert out.phase == "refused" and "fewer than 3 nodes" in (out.notice or ""), out
+    assert "nodes=3" not in out.notice and "another partition (main)" in out.notice, out.notice
+    assert (await _ssh_ask(app, SSH_POOL)).phase == "needs_confirmation"
+    job = await _submit(app, partition="prod")
+    assert job.phase == "refused" and "fewer than 3 nodes" in (job.notice or "") and "nodes=3 or more" in job.notice, job
+    assert (await _submit(app, partition="prod", nodes=3)).phase == "needs_confirmation"

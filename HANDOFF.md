@@ -158,7 +158,8 @@ python -m live.run --only crux --level runs --dry-run     # show partition, size
 
 ### Stage 11 and personal-route blocks
 
-- Sophia: find out whether its compute nodes reach the exchange.
+- Sophia: find out whether its compute nodes reach the exchange. The seed names ALCF's proxy (2026-12-28, from ALCF's
+  docs) and leaves `node_exchange` unset until a block there says.
 - **A stop from another machine that shares one state directory** can take a running block for a closed session's, and
   end it. Liveness of a session is judged on this computer. The teardown check has the same limit.
 - The node program is in the facility home (`~/.hpc-bridge/counterpart/`). `venv_dir` does not move it. Where the login
@@ -201,6 +202,8 @@ python -m live.run --only crux --level runs --dry-run     # show partition, size
 
 - Crux's personal route with `filesystems=home:eagle` (the seed's line since 2026-12-27): its live check ran with `home`.
   The registry's own Crux entry has the old line until the next upload.
+- Polaris (both routes) and Sophia with `filesystems=home:eagle` (their seeds' line since 2026-12-28): checked live with
+  `home` only. The registry has their old entries, without Polaris's `prod` minimum too, until the next upload.
 - Lost results after a host sleep: no live check of the recovery (warm session, sleep, then a call).
 - `value_t4_bridge` on the fake cluster has not been re-run since the login-stop fixes.
 - The value study's runner does not expect Claude Code's own background-event turns.

@@ -6,9 +6,10 @@
 # route get`, read 2026-12-11); infinibond0 is the storage fabric. env_setup is hpc-bridge's own venv line as the probe
 # proposed it (Polaris's, byte for byte), re-keyed to the client's endpoint version and Python when read
 # (facility/endpoint_venv.py). Every ALCF login takes a MobilePASS+ passcode: `mfa-otp`. No allocation listing: `sbank`
-# has no parser yet. scheduler_options: `filesystems=home` (the venv and the scratch are on /home). Polaris, Crux and
-# Aurora hold a job that names no filesystems; Sophia defines the same `filesystems` resource, so naming it costs
-# nothing where it is not required. `verification.verified_on`: the free live check of 2026-12-11 — the bring-up on a
+# has no parser yet. scheduler_options: `filesystems=home:eagle` — the venv and the scratch are on /home, the projects'
+# data and the shared model weights on /eagle; it is what the jobs of its users name (qstat -f, read 2026-12-28).
+# Polaris, Crux and Aurora hold a job that names no filesystems; Sophia defines the same `filesystems` resource.
+# `verification.verified_on`: the free live check of 2026-12-11 — the bring-up on a
 # login node, qstat -Q through the login shape, a teardown to `down`; no block has run on this entry, nothing billed.
 - id: sophia
   facility_key: alcf
@@ -28,7 +29,11 @@
     env_setup: '__hb_b="{venv}"; __hb_v="$__hb_b-endpoint-4.18.0-py3.13"; unset PYTHONHOME; [ -e "$__hb_v" ] || [ ! -e "$__hb_b" ] || __hb_v=$__hb_b; [ -z "${SLURM_JOB_ID:-}${PBS_JOBID:-}" ] || "$__hb_v/bin/globus-compute-endpoint" version >/dev/null || { echo "hpc-bridge: endpoint venv $__hb_v (built on $(cat "$__hb_v/.hpcb-arch" 2>/dev/null || echo unknown)) does not run on $(hostname) ($(uname -m))" >&2; exit 1; }; export VIRTUAL_ENV="$__hb_v" PATH="$__hb_v/bin:$PATH"'
     scratch_root: "/home/{user}/.hpc-bridge"
     endpoint_name: hpc-bridge-sophia
-    scheduler_options: "#PBS -l filesystems=home"
+    scheduler_options: "#PBS -l filesystems=home:eagle"
+    # The compute nodes' way out: ALCF's proxy, as on Polaris, Crux and Aurora, by ALCF's own docs for a Sophia job
+    # (read 2026-12-28). No block of hpc-bridge has run on Sophia, so `node_exchange` is left unset until one says how
+    # a node there reaches the exchange.
+    node_proxy: "http://proxy.alcf.anl.gov:3128"
   defaults:
     partition: single-gpu           # → the PBS queue: the smallest (1 node, at most 1 GPU, up to 12 h); by-gpu is the
                                     # server's default queue

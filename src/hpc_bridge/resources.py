@@ -614,6 +614,22 @@ def _per_core_names(partitions: Iterable[PartitionShape], exclude: str | None) -
     return ", ".join(names[:6]) if names else ""
 
 
+def too_few_nodes(nodes: int, shape: PartitionShape | None, *, word: str = "partition",
+                  partitions: Iterable[PartitionShape] = (), one_node: bool = False) -> str | None:
+    """Why a job of `nodes` nodes cannot run on `shape`, which takes no job that small (`min_nodes_per_job`), and what
+    can be asked instead, or None. `one_node`: the block is one node and cannot be more (a campaign's, a facility
+    endpoint's), so only another partition is a way out. The others named are those that take this many nodes, as far
+    as is known."""
+    least = shape.min_nodes_per_job if shape is not None else None
+    if shape is None or not least or nodes >= least:
+        return None
+    others = ", ".join([p.name for p in partitions if p.name != shape.name and (p.min_nodes_per_job or 1) <= nodes
+                        and (p.max_nodes_per_job or nodes) >= nodes][:6])
+    return (f"{word} {shape.name!r} takes no job of fewer than {_n(least, 'node')}, and this one asks for {nodes}: the "
+            f"scheduler refuses it. Ask for {'' if one_node else f'nodes={least} or more, or '}another {word}"
+            + (f" ({others})." if others else "."))
+
+
 def refusal(uec: Mapping[str, Any], shape: PartitionShape | None, *, named: Iterable[str], word: str = "partition",
             partitions: Iterable[PartitionShape] = (), channel: Channel = "ssh",
             chosen: Iterable[str] | None = None, defaulted: Iterable[str] = ()) -> str | None:
@@ -621,13 +637,13 @@ def refusal(uec: Mapping[str, Any], shape: PartitionShape | None, *, named: Iter
     saw (`shape`): a slice on a partition that hands out whole nodes only (on every channel: a facility's template
     cannot slice it either), whole_node=True with fewer cores than a node, more cores, memory or GPUs than a node has
     (GPUs: than its largest node has), more cores than MaxCPUsPerNode, more nodes than the partition has or lets a job
-    have, over a QOS per-job cap (Expanse's `shared`: 127 cores per job on 128-core nodes — such a block pends forever),
-    memory that counts as more cores than a node has. `named`: the size keys (and "partition") this call passed, so
-    the refusal names what to change; a value nothing named is the session's earlier choice, or — `defaulted` — the
-    route's own default, which the session never chose (Delta's personal route asks 1 GPU: "gpus=1 (this route's
-    default …: gpus=0 clears it)"). `chosen`: the size keys the session chose (this call or an earlier one; default
-    `named`) — a registry's `exclusive: false` default is no request for a slice, so a whole-node partition is not
-    refused for it (the partition decides: whole nodes)."""
+    have, fewer than it takes (`too_few_nodes`), over a QOS per-job cap (Expanse's `shared`: 127 cores per job on
+    128-core nodes — such a block pends forever), memory that counts as more cores than a node has. `named`: the size
+    keys (and "partition") this call passed, so the refusal names what to change; a value nothing named is the session's
+    earlier choice, or — `defaulted` — the route's own default, which the session never chose (Delta's personal route
+    asks 1 GPU: "gpus=1 (this route's default …: gpus=0 clears it)"). `chosen`: the size keys the session chose (this
+    call or an earlier one; default `named`) — a registry's `exclusive: false` default is no request for a slice, so a
+    whole-node partition is not refused for it (the partition decides: whole nodes)."""
     named = set(named)
     chosen = named | set(chosen or ())
     defaulted = set(defaulted) - named
@@ -681,6 +697,8 @@ def refusal(uec: Mapping[str, Any], shape: PartitionShape | None, *, named: Iter
         return f"{arg(NODES)} is more nodes than {where} has ({shape.nodes})."
     if shape.max_nodes_per_job and nodes > shape.max_nodes_per_job:
         return f"{arg(NODES)} is over the cap of {where}: at most {_n(shape.max_nodes_per_job, 'node')} per job."
+    if (few := too_few_nodes(nodes, shape, word=word, partitions=partitions, one_node=channel == "mep")) is not None:
+        return few
     # the cores the block asks for: a memory above their per-core share raises them (`cores_for_memory`, as `effective`
     # does), the memory read as the wire sends it (a facility template's whole GB) — a memory asked alone, the
     # proposed slice's cores raised (the Anvil live test of 2026-11-10)
@@ -1320,6 +1338,7 @@ def classify_pbs(*, queues: Iterable[str], nodes: Iterable[str], queue_attrs: It
                     why += f", default place={place or 'excl (by the nodes)'}: a slice asks place=shared"
         counted = [(int(r[0]), r) for r in serving]
         gpus = [(n, _lead_int(r[3]) or 0) for n, r in counted]
+        least = _lead_int(attrs.get("resources_min.nodect")) or 1   # one node: no minimum
         try:
             out.append(PartitionShape(
                 name=q, kind=kind, why=why, cores=_most_nodes((n, _lead_int(r[1])) for n, r in counted),
@@ -1329,6 +1348,7 @@ def classify_pbs(*, queues: Iterable[str], nodes: Iterable[str], queue_attrs: It
                 nodes=sum(n for n, _r in counted) or None,
                 max_cores_per_job=_lead_int(attrs.get("resources_max.ncpus")),
                 max_nodes_per_job=_lead_int(attrs.get("resources_max.nodect")),
+                min_nodes_per_job=least if least > 1 else None,
                 max_gpus_per_job=_lead_int(attrs.get("resources_max.ngpus")),
                 place=need_place,
             ))

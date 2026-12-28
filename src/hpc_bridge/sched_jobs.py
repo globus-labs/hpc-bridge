@@ -317,10 +317,12 @@ def spec_of(app: AppCtx, *, command: Any, session_id: str, account: Any, partiti
             depends.append(str(row["native_id"]).split(".")[0])
     shape = resources.shape_of(facility_meta(app).partitions, part)
     n = int(nodes or 1)
+    from .terms import default_gpus, queue_word
+
+    if (few := resources.too_few_nodes(n, shape, word=queue_word(app), partitions=facility_meta(app).partitions or ())):
+        raise JobRefusal(few)
     # the GPUs asked; none asked: the route's default for this partition (Delta's personal route asks 1 on a GPU
     # partition, which refuses a job that asks none; gpus=0 asks none — review round 2 of the Delta shapes)
-    from .terms import default_gpus
-
     g = int(gpus) if gpus else (default_gpus(app, part) if gpus is None else None)
     slice_ask = whole_node is False or (whole_node is None and (cores is not None or memory_gb is not None))
     if slice_ask and shape is not None and shape.kind == "whole_node":

@@ -58,6 +58,7 @@ for pid in filter(str.isdigit, os.listdir("/proc")):
 found = {"node": platform.node(), "me": platform.python_version(),
          "sha256": hashlib.sha256(open(os.path.abspath(sys.argv[0]), "rb").read()).hexdigest(),
          "system": {n: ask(n, "-c", VERSION)[1] for n in names if os.access(n, os.X_OK)},
+         "resolves": {n: os.path.realpath(n) for n in names},
          "link": os.path.realpath(link) if os.path.islink(link) else "", "link_runs": ask(link, "-I", "-S", "-c", VERSION),
          "link_starts_it": ask(link, "-I", "-S", os.path.join(home, "counterpart.py"), "--help")[0],
          "running": running, "environments": sorted(glob.glob(os.path.join(home, platform.machine(), "venv*")))}
@@ -87,32 +88,38 @@ async def SCRIPT(ops: ScriptOps) -> str:
     with tempfile.TemporaryDirectory(prefix="hpcb-expanse-") as here:
         probe, answer = Path(here, "probe.py"), Path(here, "found.json")
         probe.write_text(PROBE)
-        await _move(ops, "put", probe, f"{name}.py")
-        up = await rc.block_up(ops, walltime=WALLTIME, cores=CORES, **where)
-        ran = await rc.run(ops, f"python3 ~/{name}.py ~/{name}.json")
-        await _move(ops, "get", answer, f"{name}.json")
-        found = json.loads(answer.read_text()) if answer.is_file() else {}
-        ops.say(f"{sl.MARK} found {json.dumps({**found, 'sent': hashlib.sha256(probe.read_bytes()).hexdigest()})}")
-    await sl._serve(ops)
-    s = await bc.stop(ops)
-    await ops.call("run_shell", command=f"rm -f ~/{name}.py ~/{name}.json", shape="login")
+        try:
+            await _move(ops, "put", probe, f"{name}.py")
+            up = await rc.block_up(ops, walltime=WALLTIME, cores=CORES, **where)
+            ran = await rc.run(ops, f"python3 ~/{name}.py ~/{name}.json")
+            await _move(ops, "get", answer, f"{name}.json")
+            found = json.loads(answer.read_text()) if answer.is_file() else {}
+            ops.say(f"{sl.MARK} found {json.dumps({**found, 'sent': hashlib.sha256(probe.read_bytes()).hexdigest()})}")
+            await sl._serve(ops)
+            s = await bc.stop(ops)
+        finally:   # its files in the facility home, however it ended
+            await ops.call("run_shell", command=f"rm -f ~/{name}.py ~/{name}.json", shape="login")
     await rc.settle(ops)
     return f"block {up.get('block_job_id')!r}; the probe {ran.get('phase')!r}; stop {s.get('status')!r}"
 
 
 def _new_enough(version: str) -> bool:
-    return tuple(int(x) for x in version.split(".")[:2]) >= (3, 10)
+    """Whether a Python that said `version` can run the node program. One that said something else ("Permission denied",
+    nothing) did not run."""
+    said = re.fullmatch(r"(\d+)\.(\d+)(\.\d+)*", version)
+    return said is not None and (int(said[1]), int(said[2])) >= (3, 10)
 
 
 def right_python(t: Trace) -> Result:
     """Every node program there runs on the Python that `node-python` should choose: a system one that is new enough,
-    else the one recorded in the facility home."""
+    else the one recorded in the facility home. A program's is known by the file it runs from, so each name is followed
+    to its file, as the probe did on the node: the names are the node's, not this computer's."""
     f = sl._said(t, "found")
     if not f.get("running"):
         return Result("right_python", False, "no node program was seen on the node")
-    new = {n: v for n, v in f["system"].items() if _new_enough(v)}
+    new = {f["resolves"][n] for n, v in f["system"].items() if _new_enough(v)}
     exes = {r["exe"] for r in f["running"]}
-    ok = all(any(e.startswith(n) for n in new) for e in exes) if new else exes == {f["link"]}
+    ok = exes <= new if new else exes == {f["link"]}
     return Result("right_python", ok, f"{f['running']}; the system's {f['system']}; recorded {f['link']}")
 
 

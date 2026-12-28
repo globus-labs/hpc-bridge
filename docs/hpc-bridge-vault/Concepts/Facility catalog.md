@@ -69,7 +69,8 @@ Allocation output is parsed by a **deterministic, plugin-side parser** keyed by 
 **`defaults.partitions` (2026-10-24).** An entry may carry what each partition hands out ([[models]]
 `PartitionShape`: per-core or whole-node, node shape, per-job caps, billing weights), so a curated facility needs no
 probe for the block's default slice, its validation and its cost ([[Resource requests]]). Read leniently, checked
-strictly at ingest (`partitions_raw_problems`). Expanse and Anvil carry theirs since 2026-10-24 (re-ingest pending).
+strictly at ingest (`partitions_raw_problems`). A queue that takes no small job says so with `min_nodes_per_job` (Polaris's
+`prod`: 10), and a block, campaign or job below it is refused before it is submitted ([[resources]] `too_few_nodes`). Expanse and Anvil carry theirs since 2026-10-24 (re-ingest pending).
 
 **`defaults.quick_partition` (2026-12-12).** The queue the facility keeps for short tests (debug / interactive), by
 the partition a block is on — `{gpuA40x4: gpuA40x4-interactive}`, or a lane for CPU work and one for GPU work
