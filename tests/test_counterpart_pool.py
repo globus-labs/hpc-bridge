@@ -104,8 +104,8 @@ def test_the_terms_bound_what_the_blocks_can_cost_and_what_is_shown_is_the_job_e
     t = mine.terms
     assert (mine.rate, mine.min_h, mine.idle_s, mine.workers) == (1.0, min_h, idle_s, 2)
     assert (t.rate, t.min_charge_h, t.max_idletime_s, t.workers_per_node) == (1.0, min_h, idle_s, 2)
-    assert mine.min_life_s == (t.min_life_s or 0.0) == 3600 * (min_h or 0.0)
-    held = f"{idle_s:g} s idle, but not before 7200 s after its start (its queue's minimum charge)"
+    assert mine.min_life_s == (t.min_life_s or 0.0) == (3600.0 if min_h else 0.0)   # 2 h, of a walltime of 1 h
+    held = f"{idle_s:g} s idle, but not before 3600 s after its start (its queue charges that much in any case)"
     assert (held if min_h else f"after {idle_s:g} s idle, and") in mine.life, mine.life
     assert ("minimum charge is used" in t.basis) is (min_h is not None), t.basis
     assert t.worst_case == t.max_charge == pytest.approx(worst[scheduler])
@@ -443,7 +443,7 @@ def test_a_drains_words_say_that_a_block_stays_for_its_queues_minimum_charge(sit
     site.rows(1)
     site.until(lambda: len(site.queued()) == 1, "a block submitted")
     said = site.cancel("drain").notice
-    assert "idle-release after 120 s, but not before 7200 s after their start (their queue's minimum charge)" in said
+    assert "idle-release after 120 s, but not before 7200 s after their start (their queue charges that much in any case)" in said
 
 
 def test_a_drains_words_name_only_what_ends_these_blocks(site):

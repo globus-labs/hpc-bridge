@@ -314,7 +314,7 @@ async def test_the_terms_never_understate_a_pool(tmp_path, partition, walltime):
     assert t.worst_case >= POOL["max_blocks"] * nodes * rate * (horizon_h + wall_h), t
     if shape.min_charge_h:
         assert t.worst_case >= POOL["max_blocks"] * nodes * rate * (horizon_h + shape.min_charge_h), t
-        assert t.min_life_s >= shape.min_charge_h * 3600                # never re-paid on each new block
+        assert t.min_life_s == 3600 * min(shape.min_charge_h, wall_h)   # never re-paid on each new block
 
 
 async def test_a_second_campaign_inside_this_sessions_envelope_is_admitted_or_asked_by_what_is_left(world):

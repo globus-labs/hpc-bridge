@@ -102,6 +102,10 @@ def worst_case(*, max_blocks: int, rate: float, walltime_s: float, idle_s: float
 
         per slot = horizon × max(life + A, minimum) ÷ life + after × max(walltime + A, minimum)
 
+    One block is outside it: a queued one that nothing needs is cancelled after the idle time alone, and one that starts
+    just before its cancel (PBS: a look, then a qdel) is charged the minimum for less slot time. The ledger bounds
+    those: `reserve_block` submits none that the campaign's reservation, this figure, has no room for.
+
     With no minimum that is the horizon × (1 + A ÷ life) plus `after` × (walltime + A). (The pool's own bound, with
     drain_period counted — review 2026-12 — and, the allowance aside, never above round 2's min(n × max(minimum,
     walltime), horizon + after × walltime + n × minimum), n = ⌈horizon ÷ life⌉ + after, which it replaces.)"""
@@ -158,7 +162,7 @@ def shortest_life_s(idle_s: float, drain_s: float | None, walltime_s: float, min
 
 def held_words(idle_s: float, min_life_s: float, whose: str = "its") -> str:
     """What the idle release waits for beside the idle time, to follow it: "" where that alone is long enough."""
-    return (f", but not before {min_life_s:g} s after {whose} start ({whose} queue's minimum charge)"
+    return (f", but not before {min_life_s:g} s after {whose} start ({whose} queue charges that much in any case)"
             if min_life_s > idle_s else "")
 
 
@@ -257,7 +261,8 @@ def pool_plan(app: AppCtx, spec: PoolSpec, deadline: float, backstop: str | None
                           reason="unbounded")
     rate, unit, _per = got
     min_h = resources.min_hours(shape, rate if unit == resources.BILLING_UNITS else None)
-    idle, min_life = float(spec.max_idletime or POOL_IDLE_S), float(min_h or 0.0) * 3600
+    idle = float(spec.max_idletime or POOL_IDLE_S)
+    min_life = min(float(min_h or 0.0) * 3600, float(spec.walltime_s))   # (none lives past its walltime)
     workers = spec.workers_per_node or spec.gpus or size.gpus or size.cores or None
     uec = pool_config(app, spec, workers=workers, idle_s=idle)
     horizon = max(0.0, deadline - _now())

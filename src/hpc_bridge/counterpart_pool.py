@@ -832,7 +832,7 @@ class CounterpartPoolBackend(PoolBackend):
 
     async def _cancel_waiting(self, app: AppCtx, rec: Record, rows: Sequence[Record]) -> None:
         """These blocks cancelled, but for one that has started meanwhile: it runs on, takes rows as the others do, and
-        ends by its own idle time."""
+        ends itself as they do."""
         led = ledger_of(app)
         natives = [str(r["native_id"]) for r in rows if r.get("native_id")]
         names = [str(r["id"]) for r in rows if not r.get("native_id")]
