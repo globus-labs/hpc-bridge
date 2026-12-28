@@ -678,6 +678,7 @@ def facts_of(measure: BlockMeasure | None, shape: Any = None, *, workers_fixed: 
                                 ("max_cores_per_job", shape.max_cores_per_job),
                                 ("max_cores_per_node", shape.max_cores_per_node),
                                 ("max_nodes_per_job", shape.max_nodes_per_job),
+                                ("min_nodes_per_job", shape.min_nodes_per_job),
                                 ("mem_per_core_mb", shape.mem_per_core_mb), ("rows_per_node", WIDTH_CAP))
               if v is not None}
     return BlockFacts(source="partition", cpus=shape.cores, memory_gb=shape.memory_gb, gpus=gpus,

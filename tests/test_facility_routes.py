@@ -778,8 +778,8 @@ async def test_the_polaris_seed_offers_both_routes_its_personal_one_proven_live_
     probe of the login node, the config it proposed as confirmed (`hsn0`, a scratch on the shared /home), the bring-up,
     `qstat -Q` and `pbsnodes -a` through the login shape, a teardown to `down`; nothing billed. Every ALCF login takes a
     MobilePASS+ passcode, so the route is the curated one-time-code login (`mfa-otp`: the handoff comes before any SSH).
-    Its env_setup is hpc-bridge's own venv line, which the bring-up builds over SSH; its blocks name the filesystem
-    they use, as Polaris's queues require (the facility template's default, `filesystems=home`)."""
+    Its env_setup is hpc-bridge's own venv line, which the bring-up builds over SSH; its blocks name the filesystems
+    they use, as Polaris's queues require: `home`, and `eagle` for the projects' data."""
     from hpc_bridge.catalog.bundled import BundledCatalog
     from hpc_bridge.catalog.ingest import ingest
     from hpc_bridge.facility import endpoint_venv
@@ -794,7 +794,7 @@ async def test_the_polaris_seed_offers_both_routes_its_personal_one_proven_live_
     assert (p.compute.scheduler, p.compute.interface) == ("pbs", "hsn0")
     assert p.compute.scratch_root == "/home/{user}/.hpc-bridge"
     assert endpoint_venv.is_line(p.compute.env_setup), p.compute.env_setup      # hpc-bridge's own venv line
-    assert p.compute.scheduler_options == "#PBS -l filesystems=home"
+    assert p.compute.scheduler_options == "#PBS -l filesystems=home:eagle"
     assert (p.defaults.partition, p.defaults.walltime, p.defaults.nodes_per_block, p.defaults.max_blocks) == (
         "debug", "00:30:00", 1, 1)
     debug = next(s for s in p.defaults.partitions or () if s.name == "debug")   # the entry's, inherited: whole nodes
@@ -815,6 +815,30 @@ async def test_the_polaris_seed_offers_both_routes_its_personal_one_proven_live_
     client = type("_Client", (), {"ingest": lambda self, index_id, doc: docs.append(doc)})()
     assert ingest("idx", SEED_DIR / "alcf-polaris.yaml", client) == 1
     assert docs[0]["ingest_data"]["gmeta"][0]["content"]["personal"]["ssh_host"] == "polaris.alcf.anl.gov"
+
+
+@pytest.mark.usefixtures("node_jobs")
+async def test_a_one_node_block_on_polariss_prod_is_refused_not_proposed(tmp_path):
+    """Polaris's `prod` takes 10 nodes or more (qstat -Qf, 2026-12-28: resources_min.nodect = 10). Its facility route's
+    refusal, and the filesystems that route's jobs name: tests/test_facility_cores.py."""
+    from hpc_bridge.catalog.bundled import BundledCatalog
+    from tests.test_resource_requests import _app
+
+    polaris = await BundledCatalog().get("polaris")
+    for route in ("facility", "personal"):
+        shapes = {s.name: s.min_nodes_per_job for s in polaris.route(route).defaults.partitions}
+        assert shapes["prod"] == 10 and not any(v for n, v in shapes.items() if n != "prod"), shapes
+    assert polaris.defaults.extra and polaris.route("personal").defaults.extra is None   # the facility template's key
+    w = on_node(_app(partitions=polaris.defaults.partitions, scheduler="pbs", partition="debug", scheduler_options=None),
+                tmp_path)
+    res = await server._ensure_endpoint_up(w.app, shape="compute", partition="prod")
+    assert "queue 'prod' takes no job of fewer than 10 nodes" in res.notice and submitted(w) == [], res.notice
+    assert "debug, debug-scaling, preemptable, capacity" in res.notice
+    assert res.block is None or res.block.queue != "prod", res.block
+    eight = await server._ensure_endpoint_up(w.app, shape="compute", partition="prod", nodes=8)
+    assert "or another queue (debug-scaling, preemptable)." in eight.notice, eight.notice     # those that take 8
+    ten = await server._ensure_endpoint_up(w.app, shape="compute", partition="prod", nodes=10)
+    assert ten.status == "needs_confirmation" and (ten.block.queue, ten.block.nodes) == ("prod", 10), ten
 
 
 async def test_the_crux_seed_offers_both_routes_proven_live():
@@ -1009,7 +1033,10 @@ async def test_the_sophia_seed_offers_a_personal_route_proven_live_on_2026_12_11
     assert so.account_required and "MyProject" in (so.account_hint or "")
     assert (so.compute.scheduler, so.compute.interface) == ("pbs", "bond0.2210")
     assert endpoint_venv.is_line(so.compute.env_setup), so.compute.env_setup
-    assert so.compute.scheduler_options == "#PBS -l filesystems=home"
+    assert so.compute.scheduler_options == "#PBS -l filesystems=home:eagle"
+    # its compute nodes' way out is ALCF's proxy, by ALCF's docs; no node of ours has said so yet, so the exchange's
+    # place is left unknown (hpc-bridge tries, through the proxy)
+    assert (so.compute.node_proxy, so.compute.node_exchange) == ("http://proxy.alcf.anl.gov:3128", None)
     assert (so.defaults.partition, so.defaults.walltime) == ("single-gpu", "00:30:00")
     shapes = {s.name: s for s in so.defaults.partitions or ()}
     assert set(shapes) == {"single-gpu", "single-node", "by-gpu", "by-node"}

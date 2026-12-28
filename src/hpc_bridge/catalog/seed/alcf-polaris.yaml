@@ -8,8 +8,8 @@
 # ALCF Polaris via its facility-run MULTI-USER endpoint (documented, GA): zero SSH; the facility maps the user's
 # Globus identity (an ALCF identity, MobilePASS+, linked to their Globus login) to their ALCF account through PAM.
 # The facility owns the template (PBSProProvider on the `hsn0` address; `queue` and `account` required;
-# select_options `system=polaris`; scheduler_options default `#PBS -l filesystems=home` — a full override replaces
-# it, so re-include `filesystems=`; max_idletime 240 s; additionalProperties: true, so a misspelt key is silently
+# select_options `system=polaris`; scheduler_options default `#PBS -l filesystems=home` — a value sent replaces it
+# whole, so `defaults.extra` below names both filesystems; max_idletime 240 s; additionalProperties: true, so a misspelt key is silently
 # ignored, not rejected). Workers run the facility's own install: its template appends
 # /opt/globus-compute-agent/venv-py313/bin to PATH after any worker_init, so the entry sends none and the worker
 # matches the user endpoint by construction (no worker_env pin). The client must run Python 3.13 like the workers.
@@ -47,14 +47,25 @@
     nodes_per_block: 1
     init_blocks: 1
     max_blocks: 1
+    # The template's own key (this route's only: `personal` has its compute.scheduler_options): `home`, its default, and
+    # `eagle`, where the projects' data and the shared model weights are. A job sees no filesystem it did not name.
+    extra:
+      scheduler_options: "#PBS -l filesystems=home:eagle"
     # Polaris's compute nodes, all alike (ALCF's system docs): 1 AMD EPYC Milan (32 cores), 512 GB, 4 NVIDIA A100;
-    # jobs get whole nodes. A campaign's gpus= pins one worker per GPU, at most these 4 (batch phase 3b).
+    # jobs get whole nodes. A campaign's gpus= pins one worker per GPU, at most these 4 (batch phase 3b). The fewest and
+    # the most nodes of a job are each queue's own (qstat -Qf, read 2026-12-28: resources_min.nodect and
+    # resources_max.nodect): `prod` takes no job of fewer than 10, and qsub refuses one.
     partitions:
-      - {name: debug, kind: whole_node, cores: 32, memory_gb: 512, gpus: 4, why: "ALCF Polaris: whole nodes, 4 A100s"}
-      - {name: debug-scaling, kind: whole_node, cores: 32, memory_gb: 512, gpus: 4, why: "ALCF Polaris: whole nodes"}
-      - {name: prod, kind: whole_node, cores: 32, memory_gb: 512, gpus: 4, why: "ALCF Polaris: whole nodes"}
-      - {name: preemptable, kind: whole_node, cores: 32, memory_gb: 512, gpus: 4, why: "ALCF Polaris: whole nodes"}
-      - {name: capacity, kind: whole_node, cores: 32, memory_gb: 512, gpus: 4, why: "ALCF Polaris: whole nodes"}
+      - {name: debug, kind: whole_node, cores: 32, memory_gb: 512, gpus: 4, max_nodes_per_job: 2,
+         why: "ALCF Polaris: whole nodes, 4 A100s"}
+      - {name: debug-scaling, kind: whole_node, cores: 32, memory_gb: 512, gpus: 4, max_nodes_per_job: 10,
+         why: "ALCF Polaris: whole nodes"}
+      - {name: prod, kind: whole_node, cores: 32, memory_gb: 512, gpus: 4, min_nodes_per_job: 10, max_nodes_per_job: 496,
+         why: "ALCF Polaris: whole nodes, 10 or more per job"}
+      - {name: preemptable, kind: whole_node, cores: 32, memory_gb: 512, gpus: 4, max_nodes_per_job: 10,
+         why: "ALCF Polaris: whole nodes"}
+      - {name: capacity, kind: whole_node, cores: 32, memory_gb: 512, gpus: 4, max_nodes_per_job: 4,
+         why: "ALCF Polaris: whole nodes"}
   provenance: curated
   last_validated: 2026-12-12
   verification:                    # written by python -m live.run --only <id> --level runs
@@ -73,8 +84,8 @@
   # is re-keyed to the client's endpoint version and Python when read (facility/endpoint_venv.py). Every ALCF login
   # takes a MobilePASS+ passcode: `mfa-otp`, so with no shared connection open a connect hands the login to the user
   # before any SSH, as on Expanse. No allocation listing: `sbank` has no parser yet. scheduler_options: Polaris holds a
-  # job that names no filesystems, and the facility template's default is `filesystems=home` (the venv and the scratch
-  # are on /home); no billed block has run on this route yet. `defaults` are merged over the entry's (its whole-node
+  # job that names no filesystems: `home` has the venv and the scratch, `eagle` the projects' data and the shared model
+  # weights; no billed block has run on this route yet. `defaults` are merged over the entry's (its whole-node
   # partitions inherited). `verified_on`: the free live check of 2026-12-09 — the bring-up on a login node, qstat -Q
   # and pbsnodes -a through the login shape, a teardown to `down`; no block started, nothing billed.
   # Its compute nodes' reach (ALCF's proxy) is the entry's compute's, taken by this route: one facility home.
@@ -87,7 +98,7 @@
       interface: hsn0
       env_setup: '__hb_b="{venv}"; __hb_v="$__hb_b-endpoint-4.18.0-py3.13"; unset PYTHONHOME; [ -e "$__hb_v" ] || [ ! -e "$__hb_b" ] || __hb_v=$__hb_b; [ -z "${SLURM_JOB_ID:-}${PBS_JOBID:-}" ] || "$__hb_v/bin/globus-compute-endpoint" version >/dev/null || { echo "hpc-bridge: endpoint venv $__hb_v (built on $(cat "$__hb_v/.hpcb-arch" 2>/dev/null || echo unknown)) does not run on $(hostname) ($(uname -m))" >&2; exit 1; }; export VIRTUAL_ENV="$__hb_v" PATH="$__hb_v/bin:$PATH"'
       scratch_root: "/home/{user}/.hpc-bridge"
-      scheduler_options: "#PBS -l filesystems=home"
+      scheduler_options: "#PBS -l filesystems=home:eagle"
     defaults:
       partition: debug              # → the PBS queue; whole nodes, 4 A100s (the entry's partitions)
       walltime: "00:30:00"

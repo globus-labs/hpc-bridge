@@ -677,7 +677,9 @@ def parse_accounting(scheduler: str | None, job: str, stdout: str) -> Acct:
         cols = line.split("|")
         if len(cols) < 5 or not cols[0][:1].isdigit() or meter.base_id(cols[0]) != base:
             continue
-        tres, state, elapsed = cols[4], (cols[1].split() or ["UNKNOWN"])[0], _num(cols[2] or "0") or 0.0
+        tres, state, elapsed = cols[4], (cols[1].split() or ["UNKNOWN"])[0], _num(cols[2] or "0")
+        if elapsed is None:   # how long it ran is not said, so neither is whether it ran
+            return Acct(False, False)
         runs.append(Run(elapsed, _num(cols[3]) or meter.tres(tres, "node"), meter.tres(tres, "billing"),
                         meter.tres(tres, "cpu"), meter.tres(tres, "gres/gpu"),
                         meter.started(meter.Row(base, None, "", state, elapsed, None, None))))
@@ -719,7 +721,8 @@ def bill_of(acct: Acct, price: Price) -> float | None:
 
 def charge(acct: Acct, unit: str, per_unit: float | None = None, gpu_weight: float | None = None,
            shape: Any = None) -> float | None:
-    """What the scheduler's record says the job cost, in `unit`, over all its runs, or None when it does not say:
+    """What the scheduler's record says the job cost, in `unit`, over all its runs, or None when it does not say. A run
+    that never started cost nothing (Slurm gives a job cancelled in its queue no billing at all); one that did:
     - node-hours: its nodes × elapsed;
     - read by the registry's factor (`per_unit`, `Billed.per_unit`: the one the terms quoted the block by), SU and
       GPU-hours alike: its billing (Slurm's billing TRES) × elapsed over it; with no billing in the record, not known
@@ -731,17 +734,16 @@ def charge(acct: Acct, unit: str, per_unit: float | None = None, gpu_weight: flo
     (resources.min_hours)."""
     from hpc_bridge import resources
 
-    if not acct.runs:
+    if not acct.runs or unit not in ("node-hours", "SU", "GPU-hours"):
         return None
     total = 0.0
     for r in acct.runs:
-        ran = r.elapsed_s > 0 or r.started
-        h = max(r.elapsed_s / 3600, resources.min_hours(shape, r.billing) or 0.0) if ran else 0.0
+        if not (r.elapsed_s > 0 or r.started):
+            continue
+        h = max(r.elapsed_s / 3600, resources.min_hours(shape, r.billing) or 0.0)
         rate: float | None
         if unit == "node-hours":
             rate = r.nodes
-        elif unit not in ("SU", "GPU-hours"):
-            return None
         elif per_unit is not None:
             rate = r.billing / per_unit if r.billing is not None else None
         elif unit == "SU":

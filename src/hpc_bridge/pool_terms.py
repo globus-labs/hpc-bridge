@@ -154,13 +154,14 @@ def size_refusal(app: AppCtx, spec: PoolSpec, uec: dict[str, Any], *, words: tup
     has, whole_node with fewer cores than a node — refused by name, as ensure_endpoint_up's is (resources.refusal on
     the pool's runtime config `uec`): never sent as another size (the Anvil field report of 2026-12-09: `cores: 8` on
     `wholenode` was accepted, and the 8 dropped at the wire). `words`: the spec's fields that are a size on this kind of
-    endpoint (`channel`: "ssh" or "mep"). Raises PoolRefusal."""
+    endpoint (`channel`: "ssh" or "mep"). A partition that takes no one-node job is refused with no size named too: a
+    pool's block is one node. Raises PoolRefusal."""
     named = {resources.ARG_KEYS[w] for w in words if getattr(spec, w) is not None}
-    if not named:
-        return
-    parts = facility_meta(app).partitions
-    why = resources.refusal(uec, resources.shape_of(parts, uec.get("partition")), named=named, word=queue_word(app),
-                            partitions=parts, channel=channel)
+    parts, word = facility_meta(app).partitions, queue_word(app)
+    shape = resources.shape_of(parts, uec.get("partition"))
+    why = resources.too_few_nodes(1, shape, word=word, partitions=parts or (), one_node=True)
+    if why is None and named:
+        why = resources.refusal(uec, shape, named=named, word=word, partitions=parts, channel=channel)
     if why is not None:
         raise PoolRefusal(why)
 

@@ -148,7 +148,7 @@ def test_an_ssh_multi_node_whole_node_block_asks_one_chunk_per_host_and_its_term
     fac = _polaris_personal()
     lines = _asks(fac, partition="debug-scaling", nodes_per_block=10)
     assert _says(lines, "-l") == {"-l select=10:ncpus=32", "-l place=scatter:excl", "-l walltime=00:30:00",
-                                  "-l filesystems=home"}, lines
+                                  "-l filesystems=home:eagle"}, lines
     size = fac.block_size({"compute": True, "partition": "debug-scaling", "nodes_per_block": 10})
     assert resources.rate_of(size, SCALING, "pbs")[:2] == (10.0, "node-hours")
     one = _asks(fac, partition="debug")

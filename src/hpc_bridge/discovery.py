@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import re
 import shlex
+from collections.abc import Collection
 from typing import Literal
 
 from . import resources
@@ -176,7 +177,8 @@ qstat -Q 2>/dev/null | awk 'NR>2 && $1!="" {print "QUEUE="$1}' || true
   $1 == "queue" { q = $3 }
   END { flush(); for (k in count) print "PNODE=" count[k] "|" k }' | head -400 || true
 hpcb_capped qstat -Qf 2>/dev/null | awk '/^Queue:/ { q = $2; next }
-  q != "" && $1 ~ /^resources_(default|max)\./ { print "PQUEUE=" q "|" $1 "|" $3 }' | head -300 || true
+  q != "" && ($1 ~ /^resources_(default|max)\./ || $1 == "resources_min.nodect") {
+    print "PQUEUE=" q "|" $1 "|" $3 }' | head -400 || true
 hpcb_capped qstat -Bf 2>/dev/null | awk '$1 ~ /^resources_default\./ { print "PSERVER=" $1 "|" $3 }' | head -50 || true
 fi
 ip -o -4 addr show 2>/dev/null | awk '{print "NIC="$2"|"$4}' || true
@@ -337,8 +339,7 @@ def parse_probe(stdout: str, *, ssh_host: str, through_endpoint: bool = False) -
     sched = f.get("SCHED")
     scheduler_options: str | None = None  # a node constraint the scheduler's test showed a block needs (Slurm)
     if sched == "pbs":
-        scheduler: Literal["slurm", "pbs"] = "pbs"
-        partition = _default_queue(f.get("QUEUE", []))
+        scheduler: Literal["slurm", "pbs"] = "pbs"   # its queue is picked below, once what each queue takes is read
         if not f.get("QUEUE"):
             notes.append("queue: `qstat -Q` returned nothing; confirm the PBS queue to use.")
     elif sched == "slurm":
@@ -394,6 +395,7 @@ def parse_probe(stdout: str, *, ssh_host: str, through_endpoint: bool = False) -
     if scheduler == "pbs":
         partitions = resources.classify_pbs(queues=f.get("QUEUE", []), nodes=f.get("PNODE", []),
                                             queue_attrs=f.get("PQUEUE", []), server_attrs=f.get("PSERVER", []))
+        partition = _default_queue(f.get("QUEUE", []), {p.name for p in partitions if p.min_nodes_per_job})
         rc = f.get("PNODES_RC", "0")
         if rc != "0" and f.get("PNODE"):   # it listed some nodes, then ended early (124: its time cap)
             partitions = [p.model_copy(update={"nodes": None}) for p in partitions]
@@ -581,9 +583,11 @@ def _checked_partition(tries: list[str], pick: str) -> tuple[str, str | None, st
         + replies)
 
 
-def _default_queue(queue_lines: list[str]) -> str:
-    """Pick a sensible default PBS queue: prefer a debug/short one, else the first listed."""
+def _default_queue(queue_lines: list[str], skip: Collection[str] = ()) -> str:
+    """Pick a sensible default PBS queue: prefer a debug/short one, else the first listed. `skip`: the queues that take
+    no one-node job, which are left out while there is another: a block is one node by default."""
     names = [q.strip() for q in queue_lines if q.strip()]
+    names = [n for n in names if n not in skip] or names
     for pref in ("debug", "debug-scaling", "prod", "batch"):
         if pref in names:
             return pref

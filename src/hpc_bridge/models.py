@@ -173,6 +173,9 @@ class PartitionShape(BaseModel):
     nodes: int | None = None
     max_cores_per_job: int | None = None  # the QOS per-job (or per-user) cap: Expanse `shared` is 127
     max_nodes_per_job: int | None = None   # the QOS's, or the partition's MaxNodes
+    # the fewest nodes a job may ask there (a PBS queue's resources_min.nodect: ALCF Polaris's `prod` takes 10 or more),
+    # so a smaller request is refused before the scheduler refuses it (resources.too_few_nodes). None: none known.
+    min_nodes_per_job: int | None = None
     max_gpus_per_job: int | None = None
     # TRESBillingWeights, per unit: "cpu" (per core), "mem_gb" (per GB), "gpu" (per GPU), "node" — what one hour of a
     # block is charged (Slurm sums them by default). None: not known, so no cost estimate.
@@ -227,7 +230,7 @@ class PartitionShape(BaseModel):
         return text[:120] or None
 
     @field_validator("cores", "mem_per_core_mb", "max_mem_per_core_mb", "block_memory_mb", "max_cores_per_node",
-                     "nodes", "max_cores_per_job", "max_nodes_per_job", "max_gpus_per_job",
+                     "nodes", "max_cores_per_job", "max_nodes_per_job", "min_nodes_per_job", "max_gpus_per_job",
                      mode="before")
     @classmethod
     def _count(cls, v: Any) -> int | None:

@@ -168,12 +168,20 @@ def test_a_pbs_node_that_cant_run_a_job_shapes_no_queue():
 def test_a_pbs_probe_reaches_the_proposal():
     text = "\n".join([
         "HPCB_PROBE_BEGIN", "USER=u", "HOME=/home/u", "SCHED=pbs", "QUEUE=debug", "QUEUE=prod",
-        "PNODE=1|32|512gb|4|default_excl|", "PQUEUE=prod|resources_max.nodect|10", "NIC=hsn0|10.1.0.1/16",
+        "PNODE=1|32|512gb|4|default_excl|", "PQUEUE=prod|resources_max.nodect|10", "PQUEUE=prod|resources_min.nodect|4",
+        "PQUEUE=debug|resources_min.nodect|1", "NIC=hsn0|10.1.0.1/16",
         "HPCB_PROBE_END"])
     draft, notes = discovery.parse_probe(text, ssh_host="polaris.example.edu")
     p = {x.name: x for x in draft.partitions}
     assert p["debug"].kind == "per_core" and p["debug"].place == "free:shared"   # default_excl nodes: ask to share
     assert p["prod"].max_nodes_per_job == 10 and p["prod"].cores == 32
+    assert p["prod"].min_nodes_per_job == 4 and p["debug"].min_nodes_per_job is None     # one node: no minimum
+    # the queue proposed takes a one-node block, where one does; with none listed the pick is as ever
+    assert draft.partition == "debug"
+    for queues, pick in ((["prod", "workq"], "workq"), (["prod"], "prod"), ([], "debug")):
+        lines = ["HPCB_PROBE_BEGIN", "USER=u", "HOME=/home/u", "SCHED=pbs", *(f"QUEUE={q}" for q in queues),
+                 "PQUEUE=prod|resources_min.nodect|4", "HPCB_PROBE_END"]
+        assert discovery.parse_probe("\n".join(lines), ssh_host="h")[0].partition == pick
     assert any(n.startswith("partitions:") for n in notes)
 
 
@@ -305,6 +313,24 @@ def test_a_request_over_a_qos_per_job_cap_is_refused_naming_the_cap():
     capped = SHARED.model_copy(update={"max_nodes_per_job": 2, "max_gpus_per_job": 4, "gpus": 4})
     assert "at most 2 nodes per job" in resources.refusal(_uec(**{NODES: 3}), capped, named={NODES})
     assert "at most 4 GPUs per job" in resources.refusal(_uec(**{NODES: 2, GPUS: 4}), capped, named={GPUS})
+
+
+def test_a_queue_that_takes_no_small_job_refuses_one_and_names_the_queues_that_do():
+    """ALCF Polaris's `prod` takes 10 nodes or more: PBS refuses a one-node block there at qsub."""
+    prod = WHOLE_P.model_copy(update={"name": "prod", "min_nodes_per_job": 10})
+    big = WHOLE_P.model_copy(update={"name": "large", "min_nodes_per_job": 100})
+    debug = WHOLE_P.model_copy(update={"name": "debug", "max_nodes_per_job": 2})
+    parts = (debug, prod, big)
+    why = resources.refusal(_uec(), prod, named={"partition"}, word="queue", partitions=parts)
+    assert "queue 'prod' takes no job of fewer than 10 nodes" in why and "this one asks for 1" in why
+    assert "Ask for 10 nodes or more, or another queue (debug)." in why and "large" not in why     # one that takes this size
+    assert "another queue." in resources.refusal(_uec(**{NODES: 9}), prod, named={NODES}, word="queue", partitions=parts)
+    assert resources.refusal(_uec(**{NODES: 10}), prod, named={NODES}, partitions=parts) is None
+    # a facility endpoint's block is one node: more is no way out there
+    mep = resources.refusal(_uec(), prod, named={"partition"}, word="queue", partitions=parts, channel="mep")
+    assert "10 nodes or more" not in mep and "Ask for another queue (debug)." in mep
+    assert PartitionShape(name="q", min_nodes_per_job="10").min_nodes_per_job == 10
+    assert PartitionShape(name="q", min_nodes_per_job=-1).min_nodes_per_job is None         # read leniently
 
 
 # ---- the terms and the cost -----------------------------------------------------------------------------------------
