@@ -58,6 +58,7 @@ The change: an entry whose top-level fields describe the facility endpoint may a
   - On a facility with two routes and no `route`, it answers `choose_route` before anything is done, login gate included. The answer lists both routes with what each can do and what it needs, plus the rule (D3): propose from what the user wants, and ask once.
   - A facility with one route connects as today.
   - A route that isn't there is refused, naming the ones that are.
+  - The personal route's own id names both (2026-12-28): `connect_facility('crux-personal')` is `connect_facility('crux', route='personal')` ([[connect]]).
 - **Within the personal route, the reuse ladder is unchanged:** our online endpoint before any SSH, then the bootstrap ([[Endpoint reuse and MEP integration]] tiers 2–3). Tier 1 (the facility's endpoint) is now a route the user picks, not a rung above the others.
 - **Switching routes is a rebind,** as switching facility is. A campaign stays on the endpoint it started on.
 

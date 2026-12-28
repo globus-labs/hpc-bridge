@@ -442,7 +442,7 @@ def _view(led: Ledger, ask: _Ask, scope: _Scope, unread: str, now: float,
         holders = telemetry.by_holder(led, now, hours=ask.hours, start=start, only=scope.only,
                                       samples=led.newest_samples(start, telemetry.IDLE_N))
     if scope.only is None:
-        there = [hd for hd in holders if hd["fac"] in scope.facilities]
+        there = [hd for hd in holders if hd["fac"] in scope.facilities and not _over_unsampled(hd)]
         holders = [hd for hd in there if (hd["swarm"] or {}).get("id") not in scope.hidden]
         if len(there) > len(holders):
             notes.append("A swarm that another agent coordinates is left out: its nodes are shown to that agent and "
@@ -494,6 +494,13 @@ def _view(led: Ledger, ask: _Ask, scope: _Scope, unread: str, now: float,
         newest_sample_age_s=max(0, round(min(ages))) if ages else None, holders=summaries,
         holders_omitted=len(holders) - len(shown) or None, nodes=nodes,
         flag_meanings={k: words for k, words in MEANINGS.items() if k in flags}, notice=_said(*notes))
+
+
+def _over_unsampled(hd: Mapping[str, Any]) -> bool:
+    """The ledger ended it and no node of it was sampled in the window. Of these `by_holder` has only the jobs ended
+    unconfirmed (governance.end_ran_out), for the page, which adds up what their budgets still hold for them: for good,
+    where the accounting never lists the job. One the ledger says runs is not over, past its walltime or never read."""
+    return bool(hd["outcome"]) and not hd["live"] and not hd["holdings"]
 
 
 def _taken(p: Point) -> float:

@@ -24,7 +24,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from hpc_bridge import config, services, telemetry, telemetry_view
+from hpc_bridge import config, governance, services, telemetry, telemetry_view
 from hpc_bridge.agents import IMPLICIT
 from hpc_bridge.catalog.bundled import BundledCatalog
 from hpc_bridge.ledger import Ledger, LedgerError, Owner
@@ -631,6 +631,59 @@ async def test_the_worst_nodes_come_first_and_the_pages_miss_none(s):
     assert out.holders[0].flag_counts == {"oom_kill": 1, "cpu_idle_billed": 1, "mem_near_limit": 1}   # of all of them
     out = await _ask(s, offset=20)
     assert (out.nodes_shown, out.next_offset) == (0, None) and "offset 20 is past the last of the 20" in out.notice
+
+
+def _lost(s, ref: str = JOB, *, may_rerun: bool = False, **over) -> str:
+    """A job of two hours, last seen running 26 hours ago."""
+    _job(s, ref, started=26 * HOUR, no_requeue=not may_rerun, **over)
+    s.led.update_job(ref, metered_at=T0 - 26 * HOUR, meter_source="sacct", sched_state="RUNNING", charged=0.5,
+                     committed=7.5)
+    return ref
+
+
+def _bounded(s, *refs: str, unlisted: bool = False) -> None:
+    """The meter's rule over these jobs (`unlisted`: a listing that answered does not have them)."""
+    governance.end_ran_out(s.led, [s.led.job(r) for r in refs], T0, unlisted=set(refs) if unlisted else None)
+
+
+@pytest.mark.parametrize(("over", "unlisted"), [({}, False), ({"source": "adopt", "unheld": 1}, True)],
+                         ids=["its-time-ran-out", "adopted-and-listed-no-more"])
+async def test_a_job_ended_unconfirmed_long_ago_is_left_out_of_what_the_facilities_hold(s, over, unlisted):
+    """Crux, 2026-12: jobs of weeks before stood among the holders after a stop had answered `down`. Such a job keeps
+    its hold in its budget until the accounting lists it, which may be never, so the page lists it (its group "ended,
+    not confirmed" adds up those holds); it holds no node."""
+    _bounded(s, _lost(s, **over), unlisted=unlisted)
+    assert s.led.job(JOB)["state"] == "ended"
+    out = await _ask(s)
+    assert (out.phase, out.holders) == ("empty", []), out
+    [h] = telemetry.timeline(s.led, T0)["holders"]
+    assert (h["ref"], h["phase"], h["held"]) == (JOB, "unconfirmed", 8.0)                 # the page's is as it was
+    [h] = (await _ask(s, id=JOB)).holders                                                # asked for: shown
+    assert (h.id, h.phase, h.outcome) == (JOB, "unconfirmed", "ended")
+    _sampled(s, _job(s, "job-000000000001"), [BUSY])
+    assert [h.id for h in (await _ask(s)).holders] == ["job-000000000001"]               # and what runs has it to itself
+
+
+async def test_a_job_that_may_still_run_stays_whoever_last_saw_it(s):
+    """Past its walltime but free to run again, or never read at all: the ledger says it runs, and a stop asks for it."""
+    past, unread = _lost(s, may_rerun=True), _job(s, "job-000000000001")
+    s.led.update_job(unread, metered_at=None)
+    _bounded(s, past)
+    out = await _ask(s)
+    assert {h.id: (h.phase, h.outcome) for h in out.holders} == {past: ("unconfirmed", None), unread: ("unread", None)}
+
+
+async def test_a_job_ended_unconfirmed_is_shown_where_its_nodes_were_sampled(s):
+    """Sampled in the hour asked about: its nodes are what the answer is of. Sampling now: it runs, whatever the
+    ledger took it for."""
+    ended, runs = _lost(s), _lost(s, "job-000000000001")
+    _sampled(s, ended, [BUSY], last=1500)
+    _sampled(s, runs, [BUSY])
+    _bounded(s, ended, runs)
+    out = await _ask(s)
+    assert {h.id: (h.phase, h.nodes_reporting) for h in out.holders} == {ended: ("unconfirmed", None),
+                                                                        runs: ("running", 1)}, out
+    assert {n.holder: n.ended for n in out.nodes} == {ended: True, runs: None}
 
 
 async def test_an_earlier_run_s_node_is_not_shown(s):

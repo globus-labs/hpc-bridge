@@ -140,6 +140,9 @@ installed plugin only when that version changes); git tags mark releases.
   facility's endpoint. The file is read and never run. A link, a FIFO, another user's file or a malformed one is not used, and
   the sample says that `custom` could not be read. A filesystem that hangs costs only these numbers.
 - **`node_telemetry(id="block at …")` takes either name of a facility with two routes**, whichever one the block came up by.
+- **`node_telemetry` no longer lists old jobs that hold no node.** A job that ended without the scheduler's word on how
+  (`unconfirmed`) stayed in the answer for good. It is now there only while its nodes were sampled in the hours asked about,
+  or when you ask for it by its id. The node page still lists it, with what its budget holds for it.
 - **CPU use that cannot be read is said, not left out.** Some Slurm sites (SDSC Expanse) count the CPU time of all jobs on a
   node together, so a job's own cannot be read there. Its samples then had no CPU use, and nothing said why. `cpu` is now in
   `unread`, the node page says that it could not be read, and such a node is never called idle. The shared figure is not shown
@@ -155,7 +158,10 @@ installed plugin only when that version changes); git tags mark releases.
 - **The connection you open with the sign-in command stays open for 8 hours without use**, no longer 1, so a break between two
   runs needs no second one-time code. While it is open, any program run as you on your computer can use it. To close it
   sooner, run the `ssh -O exit …` command that `teardown_endpoint` gives.
-- **Crux's personal route asks for the `eagle` filesystem as well as `home`** in its jobs (`filesystems=home:eagle`). This has
+- **`connect_facility("crux-personal")` works**, as `connect_facility("crux", route="personal")`. Jobs, budgets and notices
+  call a facility's personal route by that name, but a connect by it asked for the cluster's details. The same goes for every
+  facility with two routes.
+- **Crux asks for the `eagle` filesystem as well as `home`** in its jobs (`filesystems=home:eagle`), on both routes. This has
   not been run on Crux yet.
 - **Polaris and Sophia ask for `eagle` too**, on every route, so a job there reads its project's data and ALCF's shared model
   weights. Not run there yet.
@@ -163,10 +169,10 @@ installed plugin only when that version changes); git tags mark releases.
   hpc-bridge has run there yet, so how a node reaches Academy's exchange is still left open.
 - **A queue that takes no small job refuses one before it is submitted.** Polaris's `prod` takes 10 nodes or more, and
   hpc-bridge offered a one-node block there, which PBS refuses. Now a block, a campaign, a job or a swarm below the minimum
-  is refused at once, and the answer names the queues that take it. Each Polaris queue has its most nodes per job in the
-  registry too, so a request over it is refused in the same way. A registry entry states the minimum with a
-  partition's new `min_nodes_per_job`. On a PBS machine of your own it is read from `qstat -Qf`, and such a queue is not
-  proposed as the default while another is there.
+  is refused at once, and the answer names the queues that take it. Aurora's `prod` takes 256 or more. Each Polaris queue
+  has its most nodes per job in the registry too, so a request over it is refused in the same way. A registry entry states
+  the minimum with a partition's new `min_nodes_per_job`. On a PBS machine of your own it is read from `qstat -Qf`, and
+  such a queue is not proposed as the default while another is there.
 
 ### Services your jobs run
 

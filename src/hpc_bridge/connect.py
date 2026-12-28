@@ -42,7 +42,7 @@ from . import (
     stewards,
     warmth,
 )
-from .catalog.entry import CatalogEntry, facility_id_problem, route_limits, shown
+from .catalog.entry import PERSONAL_SUFFIX, CatalogEntry, facility_id_problem, route_limits, shown
 from .catalog.parsers import PARSERS
 from .context import (
     DEFAULT_SHAPE,
@@ -436,6 +436,7 @@ async def _connect_facility(
     step = await _route_step(app, facility, route, details)
     if isinstance(step, ConnectFacilityResult):
         return step
+    facility = step.facility or facility
     carried = ""
     for _ in range(2):
         failed = app.failed_details.get(facility) if details is None else None
@@ -472,12 +473,26 @@ class _Route:
     read failed — which the ladder takes instead of reading the registry again: one read per connect, an outage
     included (its SDK retries take 11–22 s; review round 1). Only a login that lands in a pass of the connect has a
     failed read made again, in that pass (`_connect`): it may have failed on the stored login the gate replaced. A
-    later pass (`_Again`) takes the step as that pass left it."""
+    later pass (`_Again`) takes the step as that pass left it. `facility`: the facility's own name, where the connect
+    was given its personal route's (`_personal_base`); the connect goes on by it."""
 
     route: str | None
     entry: CatalogEntry | None = None
     read: bool = False
     error: Exception | None = None
+    facility: str | None = None
+
+
+def _personal_base(app: AppCtx, facility: str) -> str | None:
+    """`crux` of `crux-personal`, the id that answers and records give a two-route facility's personal route
+    (`CatalogEntry.route`) and that no registry entry has: a connect of that name means that route, where the registry
+    has nothing by the whole name and two routes for this one. None: a name of another form, or one this session has a
+    configuration of the user's own by, dropped ones too."""
+    base = facility.removesuffix(PERSONAL_SUFFIX)
+    if base in ("", facility) or any(facility in own for own in (app.session_facilities, app.failed_details,
+                                                                 app.from_cache)):
+        return None
+    return base
 
 
 def _settle_route(app: AppCtx, facility: str, entry: CatalogEntry, route: str | None) -> str | ConnectFacilityResult:
@@ -522,6 +537,10 @@ def target_key(app: AppCtx, facility: str, ssh_host: str | None, details: Facili
         entry = None
     if entry is None:
         entry = binding.local_catalog_entry(facility)
+    if entry is None and (base := _personal_base(app, facility)) is not None:   # (as `_route_step` takes such a name)
+        whole = binding.local_catalog_entry(base)
+        if whole is not None and len(whole.routes()) > 1:
+            return whole.route("personal").id if route != "facility" else None
     if entry is None:   # the BYO cache rung (`_ladder_entry`), read only
         host = ssh_host or app.from_cache.get(facility) or config.ssh_host()
         try:
@@ -587,7 +606,9 @@ async def _route_step(
     handed to the ladder (`_Route`). A read that fails leaves the route to `_settle_route` after the gate, where the
     outage is said. A configuration given with details= is reached over SSH: its one route is personal. One this
     session already holds for the facility (the ladder's first rung) is settled on as it stands, without a registry
-    read."""
+    read. A personal route's own id (`_personal_base`) names both the facility and the route: a second read, of the
+    facility, once the registry has said that it has nothing by the whole name; in an outage the offline copy alone,
+    never a second wait for the registry."""
     if route is not None and route not in ROUTES:
         return _route_refused(facility, "route is 'facility' (the facility's own multi-user endpoint) or 'personal' "
                                         f"(your own endpoint, which hpc-bridge stands up over SSH), not {shown(route)}")
@@ -600,10 +621,24 @@ async def _route_step(
         # asked or refused on it now; the pick itself is made again on what the ladder resolves (which may not be it)
         held = _settle_route(app, facility, own, route)
         return held if isinstance(held, ConnectFacilityResult) else _Route(route)
+    base = _personal_base(app, facility)
+    entry = whole = error = None
     try:
-        entry = await binding.make_catalog().get(facility)
+        catalog = binding.make_catalog()
+        entry = await catalog.get(facility)
+        if entry is None and base is not None:
+            whole = await catalog.get(base)
     except Exception as exc:  # noqa: BLE001 - an outage is said after the gate, where the facility is resolved
-        return _Route(route, error=exc)
+        error = exc
+        whole = binding.local_catalog_entry(base) if base is not None else None
+    if base is not None and whole is not None and len(whole.routes()) > 1:
+        if route == "facility":
+            return _route_refused(facility, f"{facility!r} is the personal route of {base!r}. For the facility's own "
+                                            f"endpoint, call connect_facility({base!r}, route='facility')")
+        chosen = _settle_route(app, base, whole, "personal")
+        return chosen if isinstance(chosen, ConnectFacilityResult) else _Route(chosen, whole, read=True, facility=base)
+    if error is not None:
+        return _Route(route, error=error)
     if entry is None:
         if route == "facility":
             return _route_refused(facility, f"{facility!r} is not in the registry, so it has no facility endpoint "

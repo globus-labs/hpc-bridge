@@ -422,6 +422,123 @@ async def test_a_route_once_chosen_is_not_asked_again_this_session(monkeypatch):
     assert switch.phase == "needs_account" and [e.id for e in seen] == ["anvil"], switch
 
 
+def _two_route_seeds() -> list[str]:
+    from hpc_bridge.catalog.bundled import BundledCatalog
+
+    return [e.id for e in BundledCatalog().entries() if len(e.routes()) == 2]
+
+
+def test_the_seeds_with_two_routes():
+    assert {"anvil", "crux", "delta", "polaris"} <= set(_two_route_seeds())
+
+
+@pytest.mark.parametrize("fid", _two_route_seeds())
+async def test_the_name_answers_give_a_personal_route_connects_to_it(monkeypatch, fid):
+    """On `crux`'s personal route a job's terms, its envelope and node_telemetry say `"facility": "crux-personal"`, and
+    a connect of that name answered needs_facility_details (Crux, 2026-12). It is the connect of `crux` by that route."""
+    from hpc_bridge.catalog.bundled import BundledCatalog
+
+    entries = BundledCatalog().entries()
+    app = _routes_app()
+    first, _ = await _connect(app, monkeypatch, entries=entries, facility=fid, route="personal")
+    name = facility_key(app)
+    assert first.phase == "needs_account" and name == f"{fid}-personal", first
+    for given in ({}, {"route": "personal"}, {"ssh_host": "login.example.edu"}):    # (the registry's host, as by `fid`)
+        app = _routes_app()
+        res, seen = await _connect(app, monkeypatch, entries=entries, facility=name, **given)
+        assert res == first and [e.id for e in seen] == [name], res
+        assert app.route_chosen == {fid: "personal"} and facility_key(app) == name
+    res, seen = await _connect(_routes_app(), monkeypatch, entries=entries, facility=app.bound_entry.subject)
+    assert res.phase == "needs_account" and [e.subject for e in seen] == [app.bound_entry.subject], res
+    again, seen = await _connect(app, monkeypatch, entries=entries, facility=fid)     # the route is the session's now
+    assert again.phase == "needs_account" and [e.id for e in seen] == [name], again
+
+
+async def test_a_reconnect_by_the_personal_routes_name_renews_what_the_session_has(monkeypatch):
+    app = _routes_app()
+    await _connect(app, monkeypatch, route="personal")
+    held = list(app.facility_manager.contexts)
+    assert connect.renews(app, "anvil-personal", None) is held[-1] and held[-1].key == "anvil-personal"
+    res, _ = await _connect(app, monkeypatch, facility="anvil-personal")
+    assert res.phase == "needs_account" and [id(c) for c in app.facility_manager.contexts] == [id(c) for c in held], res
+
+
+async def test_the_personal_routes_name_with_the_other_route_is_refused(monkeypatch):
+    app = _routes_app()
+    res, seen = await _connect(app, monkeypatch, facility="anvil-personal", route="facility")
+    assert res.phase == "failed" and seen == [] and app.route_chosen == {}, res
+    assert "connect_facility('anvil', route='facility')" in res.notice and "Nothing was started" in res.notice
+
+
+async def test_an_entry_of_its_own_by_such_a_name_is_what_the_name_means(monkeypatch):
+    own = fake_entry(id="anvil-personal", facility_key="lab")
+    res, seen = await _connect(_routes_app(), monkeypatch, entries=[_two(), own], facility="anvil-personal")
+    assert res.phase == "needs_account" and seen == [own], res
+
+
+@pytest.mark.parametrize(("entries", "name"), [
+    (lambda: [fake_entry(id="expanse", facility_key="sdsc")], "expanse-personal"),
+    (lambda: [fake_mep_entry()], "globus1-personal"),
+    (lambda: [_two()], "delta-personal"),
+    (lambda: [_two()], "-personal"),
+    (lambda: [_two()], "personal"),
+], ids=["ssh-only", "facility-only", "not-in-the-registry", "no-name", "the-word"])
+async def test_no_other_facility_answers_to_such_a_name(monkeypatch, entries, name):
+    """One route has no second name, so the name stays free for a cluster of the user's own."""
+    app = _routes_app()
+    res, seen = await _connect(app, monkeypatch, entries=entries(), facility=name)
+    assert res.phase != "needs_account" and seen == [] and app.route_chosen == {}, res
+    if "-personal" in name[1:]:
+        assert (res.phase, res.facility) == ("needs_facility_details", name), res
+
+
+async def test_a_configuration_of_the_users_own_keeps_such_a_name(monkeypatch):
+    """Given now, held by the session, or dropped after its bring-up failed: the name is the user's."""
+    from hpc_bridge.models import FacilityDetails
+
+    details = FacilityDetails(ssh_host="h.example.edu", interface="ib0", env_setup="true", scratch_root="/s/{user}",
+                              partition="main")
+    app, failed, read = _routes_app(), _routes_app(), _routes_app()
+    failed.failed_details["anvil-personal"] = connect.FailedDetails("h.example.edu", "it did not come up")
+    read.from_cache["anvil-personal"] = "h.example.edu"
+    for on, given in ((app, details), (app, None), (failed, None), (read, None)):
+        res, seen = await _connect(on, monkeypatch, facility="anvil-personal", details=given)
+        assert res.phase == "needs_account" and [(e.id, e.ssh_host) for e in seen] == [
+            ("anvil-personal", "h.example.edu")], res
+        assert on.route_chosen == {}
+
+
+async def test_in_an_outage_such_a_name_is_read_from_the_offline_copy(monkeypatch):
+    """One read of the registry, whose retries take 11–22 s; what an earlier connect kept of the facility serves."""
+    cat = _CountingCatalog([_two()], fail=99)
+    seen: list = []
+    monkeypatch.setattr(binding, "make_catalog", lambda: cat)
+    monkeypatch.setattr(binding, "_facility_from_entry", _builder(seen))
+    monkeypatch.setattr(binding, "local_catalog_entry", {"anvil": _two()}.get)
+    res = await connect._connect_facility(_routes_app(), "anvil-personal", run_login=_run_login)
+    assert res.phase == "needs_account" and [e.id for e in seen] == ["anvil-personal"] and cat.reads == 1, res
+    monkeypatch.setattr(binding, "local_catalog_entry", {}.get)                        # nothing kept: the outage is said
+    res = await connect._connect_facility(_routes_app(), "anvil-personal", run_login=_run_login)
+    assert "registry" in res.notice and "503" in res.notice and len(seen) == 1 and cat.reads == 2, res
+
+
+def test_the_re_bind_guard_knows_the_facility_by_such_a_name(monkeypatch):
+    """`target_key`, from local data alone: a name it does not place leaves calls on the facility free to start while
+    the connect re-binds it."""
+    own = fake_entry(id="lab-personal", facility_key="lab")
+    monkeypatch.setattr(binding, "local_catalog_entry", {
+        "anvil": _two(), "expanse": fake_entry(id="expanse", facility_key="sdsc"), "lab": _two(id="lab"),
+        "lab-personal": own}.get)
+    app = _routes_app()
+    app.route_chosen["anvil"] = "facility"                                             # the name says which one, still
+    key = {(n, r): connect.target_key(app, n, None, None, r) for n, r in (
+        ("anvil-personal", None), ("anvil-personal", "personal"), ("anvil-personal", "facility"),
+        ("expanse-personal", None), ("lab-personal", None))}
+    assert key == {("anvil-personal", None): "anvil-personal", ("anvil-personal", "personal"): "anvil-personal",
+                   ("anvil-personal", "facility"): None, ("expanse-personal", None): None,
+                   ("lab-personal", None): "lab-personal"}
+
+
 async def test_each_route_builds_its_own_facility_class(monkeypatch):
     monkeypatch.setenv("HPC_BRIDGE_SSH_USER", "x-u")
     monkeypatch.delenv("HPC_BRIDGE_MACHINE", raising=False)
@@ -817,28 +934,46 @@ async def test_the_polaris_seed_offers_both_routes_its_personal_one_proven_live_
     assert docs[0]["ingest_data"]["gmeta"][0]["content"]["personal"]["ssh_host"] == "polaris.alcf.anl.gov"
 
 
+@pytest.mark.parametrize(("fid", "least", "take_one", "take_eight"), [
+    ("polaris", 10, "debug, debug-scaling, preemptable, capacity", "debug-scaling, preemptable"),
+    ("aurora", 256, "debug, debug-scaling, capacity", "debug-scaling, capacity"),
+])
 @pytest.mark.usefixtures("node_jobs")
-async def test_a_one_node_block_on_polariss_prod_is_refused_not_proposed(tmp_path):
-    """Polaris's `prod` takes 10 nodes or more (qstat -Qf, 2026-12-28: resources_min.nodect = 10). Its facility route's
-    refusal, and the filesystems that route's jobs name: tests/test_facility_cores.py."""
+async def test_a_one_node_block_on_an_alcf_prod_queue_is_refused_not_proposed(tmp_path, fid, least, take_one, take_eight):
+    """Polaris's `prod` takes 10 nodes or more (qstat -Qf, 2026-12-28: resources_min.nodect = 10), and Aurora's 256
+    (qstat -Qf, 2026-12-11). The refusal on Polaris's facility route: tests/test_facility_cores.py."""
     from hpc_bridge.catalog.bundled import BundledCatalog
     from tests.test_resource_requests import _app
 
-    polaris = await BundledCatalog().get("polaris")
-    for route in ("facility", "personal"):
-        shapes = {s.name: s.min_nodes_per_job for s in polaris.route(route).defaults.partitions}
-        assert shapes["prod"] == 10 and not any(v for n, v in shapes.items() if n != "prod"), shapes
-    assert polaris.defaults.extra and polaris.route("personal").defaults.extra is None   # the facility template's key
-    w = on_node(_app(partitions=polaris.defaults.partitions, scheduler="pbs", partition="debug", scheduler_options=None),
+    entry = await BundledCatalog().get(fid)
+    for route in entry.routes():
+        shapes = {s.name: s.min_nodes_per_job for s in entry.route(route).defaults.partitions}
+        assert shapes["prod"] == least and not any(v for n, v in shapes.items() if n != "prod"), shapes
+    w = on_node(_app(partitions=entry.defaults.partitions, scheduler="pbs", partition="debug", scheduler_options=None),
                 tmp_path)
     res = await server._ensure_endpoint_up(w.app, shape="compute", partition="prod")
-    assert "queue 'prod' takes no job of fewer than 10 nodes" in res.notice and submitted(w) == [], res.notice
-    assert "debug, debug-scaling, preemptable, capacity" in res.notice
+    assert f"queue 'prod' takes no job of fewer than {least} nodes" in res.notice and submitted(w) == [], res.notice
+    assert take_one in res.notice
     assert res.block is None or res.block.queue != "prod", res.block
     eight = await server._ensure_endpoint_up(w.app, shape="compute", partition="prod", nodes=8)
-    assert "or another queue (debug-scaling, preemptable)." in eight.notice, eight.notice     # those that take 8
-    ten = await server._ensure_endpoint_up(w.app, shape="compute", partition="prod", nodes=10)
-    assert ten.status == "needs_confirmation" and (ten.block.queue, ten.block.nodes) == ("prod", 10), ten
+    assert f"or another queue ({take_eight})." in eight.notice, eight.notice                  # those that take 8
+    enough = await server._ensure_endpoint_up(w.app, shape="compute", partition="prod", nodes=least)
+    assert enough.status == "needs_confirmation" and (enough.block.queue, enough.block.nodes) == ("prod", least), enough
+
+
+@pytest.mark.parametrize("fid", ["polaris", "crux"])
+async def test_each_route_of_an_alcf_facility_names_both_filesystems_once_in_its_own_place(fid):
+    """The facility route in the template's own key (`defaults.extra`), which replaces its default of `home` alone; the
+    personal route in its `compute`, for hpc-bridge's own submit script, with nothing of the template's."""
+    from hpc_bridge.catalog.bundled import BundledCatalog
+    from hpc_bridge.facility.remote import profile_from_catalog_entry
+
+    entry, line = await BundledCatalog().get(fid), "#PBS -l filesystems=home:eagle"
+    f, p = entry.route("facility"), entry.route("personal")
+    assert f.defaults.extra == {"scheduler_options": line} and f.compute.scheduler_options is None
+    assert p.defaults.extra is None and p.compute.scheduler_options == line
+    assert "extra" not in entry.personal.defaults
+    assert profile_from_catalog_entry(p, user="x-u", account="").scheduler_options == line
 
 
 async def test_the_crux_seed_offers_both_routes_proven_live():
