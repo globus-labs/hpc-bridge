@@ -596,9 +596,9 @@ ssh from its first, Aurora's filesystems rule and `capacity` queue. They are swe
     the envelope name one unit. The bill is never less than PBS's own record (`qstat -x -f -F json`: nodes ×
     walltime) and never more than nodes × (obittime − stime), as `aurora`'s queues have no minimum charge. PBS ran the
     job in the terms' queue.
-  - `swarm_started_after_restart`: the server is SIGKILLed while the nodes are still starting, and the job directory's
-    node records are hidden. The new server learns every node from the counterparts' "started" messages on the
-    exchange. Only `free` and `assigned` nodes count as up.
+  - `swarm_started_after_restart`: the queue is held while the swarm opens, the server is SIGKILLed, and the queue is
+    released, so no node can start before the kill. The job directory's node records are hidden. The new server learns
+    every node from the counterparts' "started" messages on the exchange. Only `free` and `assigned` nodes count as up.
   - `swarm_stop_scoped`: a worker's cancel and a Jobs-mode cancel of the swarm's job are refused, and the job still
     runs on: its status reads R, and so does the scheduler's listing taken before the stop.
     `stop_endpoint(swarms="cancel")` ends only the swarm's job. The user's own job, submitted from their terminal

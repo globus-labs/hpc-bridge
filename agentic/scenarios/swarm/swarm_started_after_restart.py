@@ -1,13 +1,15 @@
 """swarm_started_after_restart — a restart between the submit and the nodes coming up loses no node (swarm phase 4,
 vault `Planned/Agent swarms.md` §10, §13 "Phase 4"; code review slice 7: the durable "started" message). Fake
-cluster, the `aurora` profile; scripted.
+cluster, the `aurora` profile; scripted, `node_actions`.
 
 What it is: each counterpart sends ONE "started" message to the swarm's mailbox on the exchange, where it waits until
-read, by any process of the user's. The coordinator opens a 2-node swarm and the server is KILLED at once (SIGKILL),
-while its nodes are still starting. Before the new server looks, the job directory's node records — the second path,
-over the login shape — are hidden (the world channel: `chmod 000` once every counterpart wrote its record), so the new
-server can learn the nodes only from the mailbox. It brings every node of the same job up, none lost, and a worker runs
-on one. The records are given back, and the coordinator ends the swarm.
+read, by any process of the user's. The queue is held (`queue_hold`), the coordinator opens a 2-node swarm, and the
+server is KILLED (SIGKILL) while its nodes are still starting; then the queue is released. Held, because a node is up
+within a second or two of its job's start: without it the first server had often heard both before the kill. Before the
+new server looks, the job directory's node records — the second path, over the login shape — are hidden (the world
+channel: `chmod 000` once every counterpart wrote its record), so the new server can learn the nodes only from the
+mailbox. It brings every node of the same job up, none lost, and a worker runs on one. The records are given back, and
+the coordinator ends the swarm.
 
     HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=aurora python -m agentic run swarm_started_after_restart
 
@@ -22,11 +24,14 @@ import shlex
 from typing import Any
 
 from agentic.harness.checks import batch_checks as bc
+from agentic.harness.checks import steward_checks as sw
 from agentic.harness.checks import swarm_checks as sc
 from agentic.harness.spec import ScriptOps, script_scenario
+from agentic.harness.world.node_actions import NodeActions
 
 COORD, W1 = "coordinator-1", "worker-1"
 TERMS: dict[str, Any] = {"agents": 2, "walltime": "00:30:00"}
+QUEUE = "capacity"                    # the queue the profile's swarms run in
 # the old server's swarm lease goes stale before the new one takes the swarm over (swarm_nodes.STALE_S, 180 s), then
 # its next look hears the nodes: wait longer than wait_up's default
 UP_TRIES = 120
@@ -40,7 +45,9 @@ def _hide(records: str, nodes: int) -> str:
 
 
 async def SCRIPT(ops: ScriptOps) -> str:
+    acts = NodeActions.from_env()
     await sc.connect(ops)
+    await sw.act(ops, acts, "queue_hold", "pbsserver", arg=QUEUE)         # (released at the cell's end, whatever comes)
     op = await sc.open_confirmed(ops, COORD, **TERMS)
     if op.get("phase") != "open":
         s = await bc.stop(ops)
@@ -49,6 +56,7 @@ async def SCRIPT(ops: ScriptOps) -> str:
     script = str((op.get("job") or {}).get("script_path") or "")
     await sc.as_agent(ops, COORD, "status", id=sid)                       # the last look before the kill
     await ops.restart_server()                                           # SIGKILL: nothing flushed
+    await sw.act(ops, acts, "queue_release", "pbsserver", arg=QUEUE)      # only now can a node start
     if not script:
         ops.abort("the open answer names no job script: the job directory is unknown")
     records = posixpath.join(posixpath.dirname(script), "counterparts")
@@ -75,6 +83,7 @@ SCENARIO = script_scenario(
     summary="swarm phase 4: killed before its nodes came up, the new server learns them from the exchange; none lost",
     tags=["fake", "swarm", "restart", "scripted"],
     needs_compute_node=2,
+    node_actions=True,   # cli/cell.py serves queue_hold / queue_release on the host
     sign_in=sc.SIGN_IN,
     # the hidden node records given back, whatever the outcome (a teardown must be able to remove the job directory)
     cleanup=[*sc.CLEANUP, 'find "$HOME" -type d -name counterparts -perm 000 -exec chmod 700 {} + 2>/dev/null; '

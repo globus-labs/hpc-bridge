@@ -1042,7 +1042,7 @@ async def test_the_node_process_serves_a_requeued_run_under_the_old_pid_as_a_new
         return "never"
 
     monkeypatch.setattr(counterpart, "serve_steward", serve_steward)
-    monkeypatch.setattr(counterpart, "connect", lambda cfg, watch: None)
+    monkeypatch.setattr(counterpart, "connect", lambda cfg, watch: types.SimpleNamespace(beside=lambda: None))
     monkeypatch.setattr(counterpart, "steward_agent", lambda *a: None)
     monkeypatch.setattr(counterpart, "pid_alive", lambda pid, start=None: (pid, start) in alive)
     monkeypatch.setattr(counterpart, "HOST_SCAN_S", 0.02)

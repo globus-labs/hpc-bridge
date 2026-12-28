@@ -1012,9 +1012,9 @@ def test_lay_down_writes_the_credential_0600_with_its_expiry_and_starts_the_inst
 @pytest.mark.parametrize("uv", [True, False], ids=["uv", "no-uv"])
 async def test_a_blocks_one_task_carries_the_files_and_installs_them(tmp_path, monkeypatch, hub, no_login, uv):
     """The lay-down as it is sent, run in a facility home of the test's own with nothing in it: the files it carries
-    are what its install puts in place, and the worker's own Python is recorded for this node's architecture, with a
-    `uv` in the home or none: nothing is fetched or built on a compute node. Then its job's marker. No second task, and
-    the credential in no text it leaves."""
+    are what its install puts in place, and the worker's own Python is recorded for this node's architecture, with no
+    `uv` in the home or one that has no Python: it is asked for one it has, and fetches none on a compute node. Then its
+    job's marker. No second task, and the credential in no text it leaves."""
     app = await _mep(monkeypatch, hub, on=True)
     await _yes(app)
     await _landed(app)
@@ -1042,7 +1042,9 @@ async def test_a_blocks_one_task_carries_the_files_and_installs_them(tmp_path, m
         log = (nh / "install.log").read_text()
         assert laid.exists() and "HPCB_CP_READY" in log, log
     assert (nh / "counterpart.py").read_bytes() == node_install.shipped()
-    assert os.readlink(node_home.recorded(home)) == str(worker) and not (home / "uv.calls").exists()
+    assert os.readlink(node_home.recorded(home)) == str(worker)
+    asked = (home / "uv.calls").read_text().splitlines() if uv else []
+    assert bool(asked) == uv and all(line.startswith("uv python find ") for line in asked), asked   # never `install`
     for left in (p for p in nh.rglob("*") if p.is_file() and p.name != "credential"):
         assert TOKEN.encode() not in left.read_bytes(), left
 

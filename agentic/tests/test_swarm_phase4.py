@@ -645,6 +645,9 @@ def test_started_after_restart_against_a_stand_in_kills_hides_and_brings_the_nod
     mod = _mod("swarm_started_after_restart")
     stand = _Restartable(lose=lose)
     _user(monkeypatch, stand.user_confirm)
+    acts: list[tuple[str, str, str | None, bool]] = []   # each action on the queue, and whether the first server lived
+    monkeypatch.setattr(mod.NodeActions, "run", lambda self, action, host, *, arg=None: (
+        acts.append((action, host, arg, victim.poll() is None)), (0, f"HPCB_QUEUE {arg}"))[1])
     victim = subprocess.Popen(["sleep", "60"])           # the first server's pid: what the restart SIGKILLs
     try:
         server = _Server(stand.server().answers, pid_of=lambda n: victim.pid if n == 1 else 60_000 + n)
@@ -654,6 +657,8 @@ def test_started_after_restart_against_a_stand_in_kills_hides_and_brings_the_nod
         victim.kill()
     assert not res.final.is_error, res.final.result
     assert server.opened == 2 and stand.hidden
+    assert mod.SCENARIO.node_actions and acts == [("queue_hold", "pbsserver", "capacity", True),
+                                                  ("queue_release", "pbsserver", "capacity", False)]   # after the kill
     got = _gated(mod, res.trace)
     if lose:
         assert not got["swarm_started_after_restart"] and "lost" in _details(mod, res.trace)[
