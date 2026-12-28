@@ -406,6 +406,8 @@ async def _dispatch_counted(
     sent_block = rt.block
     driver = sent_block.driver
     sent_at = time.monotonic()   # what its ceiling is counted from, should it outlast the sync-wait
+    wait_s = runner.timeout if sync_wait is None else min(runner.timeout, sync_wait)
+    asked_wait_s = None if sync_wait is None else wait_s   # (what its notices say was waited)
 
     def tracked() -> bool:   # (a node job answers whatever became of the runner)
         return (rt.runner is runner or driver is not None) and runner.endpoint_id == app.state.endpoint_id
@@ -420,7 +422,7 @@ async def _dispatch_counted(
                     task_polls.record_interactive, app, fut.task_id, shape=shape, session_id=session_id,
                     result_key=result_key, handle=None, block_row=driver.row)
                 fut.record()
-            res = await wait_result(fut, runner.timeout if sync_wait is None else min(runner.timeout, sync_wait))
+            res = await wait_result(fut, wait_s)
         except concurrent.futures.CancelledError:
             # NOT this call (the client's cancel is asyncio's, handled below): the SDK cancelled the task before
             # sending it — its runner was closed under the call
@@ -438,7 +440,7 @@ async def _dispatch_counted(
                         return _released_under_outcome(app, None, runner.walltime, own_job=driver is not None)
                     task_id = _register_task(app, shape, session_id, command, fut, runner.walltime, sent_at=sent_at,
                                              runtime=rt, reset=reset, submission=sub, guard=guard, env=env,
-                                             block=sent_block, asked_wait_s=sync_wait)
+                                             block=sent_block, asked_wait_s=asked_wait_s)
                     released = app.shapes.get(shape) is not rt
                     ended = released or not warmth._on_live_block(rt, sent_block)   # (ended while it waited)
                     out = _with_submission_notice(
@@ -447,7 +449,7 @@ async def _dispatch_counted(
                                          block_left_s=None if ended else _block_left_s(rt),
                                          from_start=rt.block.scheduler_start is not None,
                                          kills=getattr(runner, "kills_at_ceiling", True),
-                                         asked_wait_s=sync_wait), sub, shape)
+                                         asked_wait_s=asked_wait_s), sub, shape)
                     gid = getattr(fut, "task_id", None)
                     if isinstance(gid, str) and ledger_session.is_task_uuid(gid):
                         out.globus_task_id = gid

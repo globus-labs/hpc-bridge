@@ -37,8 +37,8 @@ discovers). [Facilities](facilities.md) has the table and the registered machine
 
 Nothing hpc-bridge-specific is configured by hand. [Install](install.md) has each prerequisite in full.
 
-**What it is not, yet:** it moves command output, not files (use Globus Transfer or `scp` for results);
-Slurm and PBS are the supported schedulers.
+**What it is not, yet:** it moves command output and single files of up to 1 MiB, not data (use Globus Transfer or `scp`
+for bigger results); Slurm and PBS are the supported schedulers.
 
 The developer documentation (design, internals, the tool reference) lives in the
 [vault](../hpc-bridge-vault/Home.md).

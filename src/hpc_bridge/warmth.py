@@ -1283,7 +1283,7 @@ def _refused_on_its_node(handle: TaskHandle, out: ShellOutcome) -> bool:
             or (handle.env is not None and envs.refusal(out.exit_code, out.stderr_snippet, handle.env[0]) is not None))
 
 def _wrong_block_outcome(app: AppCtx, shape: str, runtime: ShapeRuntime | None, guard: session_shell.Guard,
-                         refused: session_shell.Refusal, *, reset: bool = False,
+                         refused: session_shell.Refusal, *, reset: bool = False, what: str = "command",
                          at: float | None = None, epoch: int | None = None) -> ShellOutcome:
     """A command the guard refused: it reached another scheduler job than the block it was sent for (`guard.job`), and
     did NOT run. While that block is still the confirmed one, this is the reap `_confirm_worker` makes when a different
@@ -1291,9 +1291,9 @@ def _wrong_block_outcome(app: AppCtx, shape: str, runtime: ShapeRuntime | None, 
     to the latest it could have lived, spend asked again, the replacement not adopted until the user confirms it.
     `runtime`: the shape runtime the command was sent on (None: the current one) — a released one is never marked.
     `epoch`: its runtime's block_epoch when it was sent — a partition/account switch since means the terms the answer
-    names are the next block's, not the replacement's it reached."""
+    names are the next block's, not the replacement's it reached. `what`: what it was, where not a command."""
     rt = app.shapes.get(shape)
-    what = "reset_session" if reset else "command"
+    what = "reset_session" if reset else what
     old = guard.job
     new = f"job {refused.job}" if refused.job is not None else "a job whose id hpc-bridge cannot read"
     if rt is None or (runtime is not None and runtime is not rt):  # released under it: nothing here to mark or ask

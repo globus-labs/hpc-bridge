@@ -1088,7 +1088,8 @@ async def _rebind(app: AppCtx, facility: str, entry: CatalogEntry, fac, *, offer
     app.scratch_root = binding._resolve_scratch_root(fac)
     # HPC_BRIDGE_CHARGE_FACTOR prices one facility's node-hours (cost._factor): a session priced on another one is told
     # what a block billed here does to its figure
-    factor_ends = spend_unit(app) == "billing units" and bool(app.billed_on) and facility_key(app) not in app.billed_on
+    factor_ends = (app.call.tells_spend and spend_unit(app) == "billing units" and bool(app.billed_on)
+                   and facility_key(app) not in app.billed_on)
     app.facility_manager.bind(app.here)
     connected(app)
     # (the spend: said by `prior_note` for a facility the session was bound to)

@@ -178,6 +178,7 @@ from .models import (
     SwarmResult,
     TelemetryView,
     ToolAnswer,
+    TransferResult,
     WaitResult,
 )
 from .shapes import SHAPES
@@ -931,6 +932,33 @@ async def login_shell(command: str, ctx: Context, facility: _OnFacility = None) 
                             state=_doing("command running on the login node"))
 
 
+async def transfer_file(
+    ctx: Context,
+    direction: Annotated[Literal["put", "get"], Field(description=(
+        "\"put\": from this computer to the facility. \"get\": from the facility to this computer."))],
+    local_path: Annotated[str, Field(description="The file on this computer: an absolute path, or one from ~.")],
+    remote_path: Annotated[str, Field(description=(
+        "The file on the facility: an absolute path, or one from your home directory there. No variable is expanded: "
+        "ask run_shell for $SCRATCH first."))],
+    overwrite: Annotated[bool, Field(description="Replace a file that is already at the destination.")] = False,
+    facility: _OnFacility = None,
+) -> TransferResult:
+    """Copy ONE small file (at most 1 MiB) between this computer and the facility, over the endpoint: a script, a
+    config, a small input or result. No SSH, and what is in the file never appears in the answer, so use it rather than
+    printing or pasting a file through run_shell. Any content works, binary too; both ends check its SHA-256, and the
+    file is put in place whole or not at all.
+
+    Name the file itself at both ends: a directory or a symbolic link is refused, the destination's directory must be
+    there, and a file already there stays unless overwrite=True. Bigger files, and directories: scp or rsync over the
+    user's own SSH login, or Globus Transfer (or pack a directory into one small archive first).
+
+    It costs nothing. On an endpoint of the user's own it runs on the free login node, so write to a filesystem the
+    compute nodes share, not to /tmp. A facility's own endpoint has no login node: there it uses the compute block while
+    one is up and idle, and answers refused (`no_warm_block`, `block_busy`) otherwise; it never starts a block."""
+    return await _heartbeat(ctx, _call(ctx, facility).transfer_file(direction, local_path, remote_path, overwrite),
+                            "transfer_file")
+
+
 # run_shell's `wait_s`
 _CommandWait = Annotated[float | None, Field(description=(
     "How long this call waits for the command to end before it answers phase=\"running\" with its task_id, in seconds: "
@@ -1359,12 +1387,12 @@ def _register_tools(server: FastMCP, *, reach: bool) -> None:
     """Every tool, on `server`, in one place. The REPL tools always: they connect one agent to compute. So do the tools
     that MANAGE reach work — status, cancel, and the stop's and teardown's answers about it — so any session can see and
     end what bills, node_telemetry, which shows how its nodes and the session's block are used, and wait_for, which
-    waits for the session's commands as for any of it. The tools that START
-    reach work (batches, jobs and their envelope, campaigns and swarms) only with `reach` (HPC_BRIDGE_REACH=1, read once
-    at start); without it they are not registered, and run_shell takes neither a swarm's `node` nor an envelope's
-    `confirm_spend` (`_refuse_reach_starts`); with it, their guidance (the skill's reach.md) is a resource too. Each
-    tool gets its title and hints (`_shown`), and its docstring as its description through `inspect.cleandoc`: before
-    Python 3.13 a docstring keeps its indentation, which every host would otherwise read on every line."""
+    waits for the session's commands as for any of it. The tools that START reach work (batches, jobs and their
+    envelope, campaigns and swarms) only with `reach` (HPC_BRIDGE_REACH=1, read once at start); without it they are not
+    registered, and run_shell takes neither a swarm's `node` nor an envelope's `confirm_spend` (`_refuse_reach_starts`);
+    with it, their guidance (the skill's reach.md) is a resource too. Each tool gets its title and hints (`_shown`), and
+    its docstring as its description through `inspect.cleandoc`: before Python 3.13 a docstring keeps its indentation,
+    which every host would otherwise read on every line."""
     def tool(fn: Callable[..., Any], name: str | None = None, description: str | None = None) -> None:
         server.add_tool(fn, name=name, description=inspect.cleandoc(description or fn.__doc__ or ""),
                         **_shown(name or fn.__name__))
@@ -1378,6 +1406,7 @@ def _register_tools(server: FastMCP, *, reach: bool) -> None:
     tool(stop_endpoint)
     tool(teardown_endpoint)
     tool(login_shell)
+    tool(transfer_file)
     if reach:
         tool(run_shell_reach, name="run_shell",
              description=inspect.cleandoc(run_shell.__doc__ or "") + "\n\n" + inspect.cleandoc(_RUN_SHELL_REACH_DOC))

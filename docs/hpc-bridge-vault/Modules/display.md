@@ -31,6 +31,7 @@ Ids and UUIDs (`endpoint_id`, `batch_id`, a cancel's `id`, a node's `swarm_id`, 
 | `LoginStatus` (authenticate, complete_login) | the exchange consent's: `summary · phase · consent · login_url`; a login's own (no `consent`): `summary · phase · login_url · login_mode` | — |
 | `PreauthStatus` (complete_preauth) | `summary · phase · preauth_command · notice` | — |
 | `LoginShellResult` (login_shell) | `summary · exit_code · stdout · stderr_snippet` | — |
+| `TransferResult` (transfer_file) | `summary · phase · reason · direction` | `summary · phase · direction · size_bytes` |
 | `BatchStatus` (status, run_batch) | `summary · phase · kind · tasks` | — |
 | `CancelResult` (cancel) | `summary · status · mode · in_flight` | — |
 | `JobStatus` (submit_job) | `summary · phase · reason · job` | `summary · phase · job · terms` |

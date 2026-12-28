@@ -1420,6 +1420,24 @@ class CampaignResult(_OmitsNullReason):
 BatchStatus.model_rebuild(raise_errors=False)   # its `campaign` is defined above it (its `swarm`: at the end)
 
 
+class TransferResult(_OmitsNullReason):
+    """What became of one file that `transfer_file` was asked to move. Never anything of what is in the file."""
+
+    phase: Literal["complete", "refused", "failed", "cold_start"] = Field(description=(
+        "complete: it is there, whole. refused: nothing was moved, `reason` says why. failed: an error; `notice` says "
+        "whether something may have arrived. cold_start: the free login shape is coming up, call again."))
+    reason: str | None = None   # omitted when None (_OmitsNullReason)
+    direction: Literal["put", "get"]
+    size_bytes: int | None = None
+    remote_path: str
+    local_path: str
+    sha256: str | None = None
+    facility: str | None = None
+    shape: str | None = Field(default=None, description="where it ran: login (free) or compute (a facility's own "
+                                                        "endpoint, whose block was up already)")
+    notice: str | None = None
+
+
 class LoginShellResult(ToolAnswer):
     """Result of a read-only login-node command (facility discovery) — a separate channel
     from the compute-block `ShellOutcome`: no block, no allocation, no session spend (unless the

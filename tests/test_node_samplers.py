@@ -673,13 +673,16 @@ async def test_with_telemetry_off_the_shipped_sampler_connects_only_to_say_a_ser
 @pytest.mark.slow
 async def test_a_refused_sampler_goes_on_as_the_same_agent_once_a_newer_credential_is_there(tmp_path):
     """As a steward's and a swarm's node's agent does. It stopped for good, so its node's services stayed as they were
-    last said until its job ended. While it waits for the newer one its job's end still ends it."""
+    last said until its job ended. While it waits for the newer one its job's end still ends it.
+
+    A look at the services file that the refusal cuts counts as a read that hung, and the file is then left alone for
+    DROP_IN_BACKOFF_S: longer than this test waits, so it failed now and then (1 in 60). Shorter here."""
     from hpc_bridge.exchange import AcademyExchange
 
     ex = TapExchange(allowed={"reader", "tok-A"})
     url = await ex.start()
     maker, reader = AcademyExchange(url, "reader"), AcademyExchange(url, "reader")
-    home, job = _home(tmp_path, url, FAST)
+    home, job = _home(tmp_path, url, FAST | {"DROP_IN_BACKOFF_S = 120.0": "DROP_IN_BACKOFF_S = 0.5"})
     proc, stop = None, asyncio.Event()
     (job / "services").mkdir()
     named = job / "services" / f"{os.uname().nodename}.json"

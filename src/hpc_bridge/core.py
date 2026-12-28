@@ -45,6 +45,7 @@ from . import (
     swarm,
     swarm_nodes,
     telemetry_view,
+    transfer,
     waits,
     warmth,
     work_queue,
@@ -90,6 +91,7 @@ from .models import (
     ShellOutcome,
     SwarmResult,
     TelemetryView,
+    TransferResult,
     WaitResult,
 )
 from .notices.block import _block_stays_notice
@@ -631,12 +633,18 @@ class ToolCall:
                             swarms: Ending = None) -> EndpointStatus:
         # with the reach tools off, reach work another session left open is named after the answer (hpc_bridge.reach),
         # then what this session has up on its other facilities (hpc_bridge.elsewhere)
-        st = with_open_work(self.app, await self._stopped(jobs, campaigns, swarms))
-        return elsewhere.name_on(self.app, st)
+        return self._with_the_rest(await self._stopped(jobs, campaigns, swarms))
+
+    def _with_the_rest(self, st: EndpointStatus) -> EndpointStatus:
+        """A stop's or a teardown's answer, with what it did not touch. One refused at its door is left as it is: that
+        is not a worker's to know."""
+        return st if st.status == "refused" else elsewhere.name_on(self.app, with_open_work(self.app, st))
 
     @_says_its_facility
     async def _stopped(self, jobs: Ending, campaigns: Ending, swarms: Ending) -> EndpointStatus:
         app = self._on()
+        if (no := stopping._not_a_workers(app, self.agent, "stop")) is not None:
+            return no
         t0, began = time.monotonic(), time.time()
 
         async def with_footprint(st: EndpointStatus) -> EndpointStatus:
@@ -656,14 +664,21 @@ class ToolCall:
     @calls._fills_spend
     async def teardown_endpoint(self, jobs: Ending = None, campaigns: Ending = None,
                                 swarms: Ending = None) -> EndpointStatus:
-        st = with_open_work(self.app, await self._torn_down(jobs, campaigns, swarms))
-        return elsewhere.name_on(self.app, st)
+        return self._with_the_rest(await self._torn_down(jobs, campaigns, swarms))
 
     @_says_its_facility
     async def _torn_down(self, jobs: Ending, campaigns: Ending, swarms: Ending) -> EndpointStatus:
-        return await stopping._teardown_endpoint(self._on(), jobs, campaigns, swarms, agent=self.agent)
+        app = self._on()
+        if (no := stopping._not_a_workers(app, self.agent, "teardown")) is not None:
+            return no
+        return await stopping._teardown_endpoint(app, jobs, campaigns, swarms, agent=self.agent)
 
-    # -- commands
+    # -- commands and files
+
+    @_says_its_facility
+    async def transfer_file(self, direction: transfer.Direction, local_path: str, remote_path: str,
+                            overwrite: bool = False) -> TransferResult:
+        return await transfer.transfer_file(self._on(), self.agent, direction, local_path, remote_path, overwrite)
 
     @_says_its_facility
     async def login_shell(self, command: str) -> LoginShellResult:

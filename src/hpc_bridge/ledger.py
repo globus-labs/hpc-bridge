@@ -1030,7 +1030,7 @@ _ADDED_COLUMNS = {"batch": [("owner_start", "text"), ("want_at", "real"),
                           ("live_seen_at", "real"), ("limit_s", "real"), ("no_requeue", "integer default 0"),
                           ("revived_at", "real"),
                           # when any reading last listed it, in whatever state (squeue's alone too): what an adopted
-                          # job no longer listed is kept from (governance.adopted_stale_at)
+                          # job no longer listed is kept from (governance.unlisted_stale_at)
                           ("listed_at", "real"),
                           # it holds its nodes alone (whole nodes: PBS place=excl, Slurm --exclusive): every GPU there
                           # is its own (#395; the node telemetry page's GPU billing, telemetry._record)

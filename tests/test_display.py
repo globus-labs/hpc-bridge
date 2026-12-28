@@ -51,6 +51,7 @@ from hpc_bridge.models import (
     TelemetryNode,
     TelemetryView,
     ToolAnswer,
+    TransferResult,
     WaitItem,
     WaitResult,
     _OmitsNullReason,
@@ -148,6 +149,16 @@ SAMPLES: list[tuple[str, BaseModel, Call]] = [
                                                                   requested_at=1.0), job=_job()), Call("open_swarm")),
     ("assign_node", NodeResult(phase="assigned", swarm_id="swm-0123456789ab", handle="hnd-0123456789ab",
                                node=SwarmNode(node=2, state="assigned")), Call("assign_node")),
+    ("transfer_file", TransferResult(phase="complete", direction="put", size_bytes=12345, sha256="0" * 64,
+                                     local_path=f"/Users/alice/{SECRET}", remote_path=f"/home/alice/{SECRET}",
+                                     facility="anvil", shape="login", notice=NASTY),
+     Call("transfer_file", facility="anvil", elapsed_s=2.0)),
+    ("transfer_file refused", TransferResult(phase="refused", reason="too_large", direction="get",
+                                             local_path=f"/Users/alice/{SECRET}", remote_path=f"/home/alice/{SECRET}",
+                                             notice=NASTY), Call("transfer_file", facility="anvil", elapsed_s=0.4)),
+    ("transfer_file cold", TransferResult(phase="cold_start", reason="login_starting", direction="put",
+                                          local_path=f"/Users/alice/{SECRET}", remote_path="x", notice=NASTY),
+     Call("transfer_file", facility="anvil", elapsed_s=30.0)),
     # an id is shown only as hpc-bridge gives one: an unknown one is what the call typed
     ("wait_for", WaitResult(phase="changed", waited_s=12.3, woke=["job-0123456789ab", SECRET], items=[
         WaitItem(id="job-0123456789ab", kind="job", state="failed", done=True, changed=True, note=NASTY),
@@ -210,6 +221,9 @@ def test_every_answer_model_has_its_own_headline():
     (SAMPLES[8][1], SAMPLES[8][2], "anvil · stopped — spend stopped"),
     (SAMPLES[9][1], SAMPLES[9][2], "x · stop: draining — a block may still bill · job 1.pbsserver"),
     (SAMPLES[10][1], SAMPLES[10][2], "anvil · stop asks first about 1 job · nothing changed yet"),
+    (SAMPLES[-10][1], SAMPLES[-10][2], "file sent to anvil · 12,345 bytes"),
+    (SAMPLES[-9][1], SAMPLES[-9][2], "anvil · transfer refused · too large"),
+    (SAMPLES[-8][1], SAMPLES[-8][2], "anvil · login node coming up — nothing sent yet"),
     (SAMPLES[-7][1], SAMPLES[-7][2], "job-0123456789ab failed · unknown id · 1 still waited for"),
     (SAMPLES[-6][1], SAMPLES[-6][2], "nothing new in 1 min · 1 id"),
     (SAMPLES[-5][1], SAMPLES[-5][2], "wait_for refused · bad ids"),
@@ -431,6 +445,7 @@ FIRST_FOUR = {
     "LoginStatus": ("summary", "phase", "consent", "login_url"),
     "PreauthStatus": ("summary", "phase", "preauth_command", "notice"),
     "LoginShellResult": ("summary", "exit_code", "stdout", "stderr_snippet"),
+    "TransferResult": ("summary", "phase", "reason", "direction"),
     "BatchStatus": ("summary", "phase", "kind", "tasks"),
     "CancelResult": ("summary", "status", "mode", "in_flight"),
     "JobStatus": ("summary", "phase", "reason", "job"),
@@ -452,6 +467,7 @@ SHOWN_WITHOUT_REASON = {
     "SwarmResult": ("summary", "phase", "confirm_command", "swarm"),
     "NodeResult": ("summary", "phase", "handle", "node"),
     "TelemetryView": ("summary", "phase", "nodes_shown", "nodes_omitted"),
+    "TransferResult": ("summary", "phase", "direction", "size_bytes"),
     "WaitResult": ("summary", "phase", "timed_out", "waited_s"),
 }
 # A LoginStatus leaves its stewards-consent fields out on a login's own answer (train C), which then shows these four
@@ -502,7 +518,8 @@ _ARGS = {"complete_login": {"code": "x"}, "complete_preauth": {"code": "x"}, "co
          "login_shell": {"command": "hostname"}, "run_shell": {"command": "hostname"},
          "poll_task": {"task_id": "compute-1"}, "cancel": {"id": "batch-0123456789ab"},
          "assign_node": {"swarm_id": "swm-0123456789ab", "worker": "w"},
-         "report_issue": {"doing": "x", "expected": "y", "happened": "z"}, "wait_for": {"ids": ["compute-1"]}}
+         "report_issue": {"doing": "x", "expected": "y", "happened": "z"}, "wait_for": {"ids": ["compute-1"]},
+         "transfer_file": {"direction": "put", "local_path": "/a", "remote_path": "b"}}
 
 
 def _one_answer_per_tool() -> dict[str, BaseModel]:
@@ -519,7 +536,7 @@ def _one_answer_per_tool() -> dict[str, BaseModel]:
         "submit_job": JobStatus(phase="queued", job=_job()),
         "open_campaign": by["open_campaign open"], "open_swarm": by["open_swarm open"],
         "assign_node": by["assign_node"], "report_issue": by["report_issue drafted"],
-        "node_telemetry": by["node_telemetry"], "wait_for": by["wait_for"],
+        "node_telemetry": by["node_telemetry"], "wait_for": by["wait_for"], "transfer_file": by["transfer_file"],
     }
 
 

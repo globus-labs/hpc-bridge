@@ -402,7 +402,7 @@ Modules [[jobs]] and [[meter]], the [[ledger]]'s `envelope`, `job` and `meter_re
 - `agentic/harness/checks/jobs_checks.py` with `test_jobs_scenarios.py`, and nine scenarios.
 
 `export_handoff` is phase 2b. Where §2–§3 left a choice open, or the checkpoint (and the user's decisions, 2026-11-01) settled it:
-- **One new tool, `submit_job`** (16 tools then; today 17 by default, 22 with `HPC_BRIDGE_REACH=1`). The envelope has no tool of its own:
+- **One new tool, `submit_job`** (16 tools then; today 18 by default, 23 with `HPC_BRIDGE_REACH=1`). The envelope has no tool of its own:
   - opened by the confirming `submit_job(…, envelope={…}, confirm_spend=True)`;
   - read by `status("env-…")`;
   - closed by `cancel("env-…")`, its deadline, or a stop.

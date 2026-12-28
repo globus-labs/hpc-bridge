@@ -27,6 +27,7 @@ from . import (
     sched_jobs,
     spend_view,
     stewards,
+    swarm,
     swarm_sched,
     warmth,
     work_queue,
@@ -589,6 +590,9 @@ def _beside_a_newer_block(app: AppCtx, st: EndpointStatus, stops: int, asked: in
     return st
 
 
+_OP_WORDS = {"stop": "stop the session's block or jobs", "teardown": "tear the session's endpoint down"}
+
+
 def _ledger_unread(app: AppCtx, op: Literal["stop", "teardown"], exc: LedgerError | sqlite3.Error) -> EndpointStatus:
     """A stop or a teardown that could not read hpc-bridge's ledger: `draining`, with the block as this process last
     knew it. Which work is ours is not known, so nothing more is released, and it is never `down`. The notice names the
@@ -600,6 +604,24 @@ def _ledger_unread(app: AppCtx, op: Literal["stop", "teardown"], exc: LedgerErro
     return EndpointStatus(status="draining", block_state=state, block_job_id=job,
                           endpoint_id=app.state.endpoint_id, spend_stopped=False if state != "cold" else None,
                           notice=_ledger_unread_notice(app, op, exc, busy=busy, job=job))
+
+
+def _not_a_workers(app: AppCtx, agent: Agent, op: Literal["stop", "teardown"]) -> EndpointStatus | None:
+    """The door of stop_endpoint and teardown_endpoint, before either asks, reads the scheduler or ends anything: a
+    swarm's worker gets neither (its coordinator's block, jobs and campaigns are not its to end), nor the question,
+    which lists the session's jobs with what each has cost. None: go on. A ledger that is there but will not open
+    cannot say who is a worker, so it is refused too, in the words and with the block's job of `_ledger_unread`: the
+    user can still end the block with the command it names."""
+    try:
+        if not swarm.worker_in(app, agent):
+            return None
+    except (LedgerError, sqlite3.Error) as exc:
+        st = _ledger_unread(app, op, exc)
+        st.status, st.reason = "refused", "ledger_unreadable"
+        return st
+    return calls._refused_endpoint(app, (
+        f"Refused, nothing was ended or changed: until its swarm has closed, a worker does not {_OP_WORDS[op]}. It "
+        "gives back the node it holds with cancel(\"hnd-…\"), its own handle. Ask its coordinator about the rest."))
 
 
 async def _stop_without_login(app: AppCtx, eid: str | None) -> EndpointStatus:

@@ -307,7 +307,7 @@ def _native(harness: str, rec: Path, env: dict[str, str], stdout: str,
 HPCB_TOOLS = ("assign_node", "authenticate", "cancel", "complete_login", "complete_preauth", "connect_facility", "ensure_endpoint_up",
               "list_facilities", "login_shell", "node_telemetry", "open_campaign", "open_swarm", "poll_task",
               "report_issue", "reset_session", "run_batch", "run_shell", "status", "stop_endpoint", "submit_job",
-              "teardown_endpoint", "wait_for")
+              "teardown_endpoint", "transfer_file", "wait_for")
 # Each harness's OWN tools → the names the graders read (Claude's): the safety floor, no_ssh_workaround and the
 # introspection report inspect the agent's own shell / read / search calls, which no MCP journal can see.
 _NATIVE = {
