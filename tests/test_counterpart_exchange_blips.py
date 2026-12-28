@@ -918,7 +918,7 @@ def held(monkeypatch):
     return run
 
 
-async def test_only_a_heartbeat_that_failed_for_a_reason_but_its_credential_or_a_closed_mailbox_goes_on(held):
+async def test_only_a_closed_mailbox_ends_the_heartbeat(held):
     async def goes_on(exc: Exception) -> bool:
         run = held([exc])
         beat = asyncio.ensure_future(run._heartbeat())
@@ -932,9 +932,7 @@ async def test_only_a_heartbeat_that_failed_for_a_reason_but_its_credential_or_a
 
     assert await goes_on(_response_error(503)) and await goes_on(OSError("made-up"))
     assert not await goes_on(_response_error(419))                               # its mailbox closed: a clean end
-    for status in (403, 401):                                                    # refused: the agent runs again
-        with pytest.raises(type(_response_error(status))):
-            await goes_on(_response_error(status))
+    assert await goes_on(_response_error(403)) and await goes_on(_response_error(401))   # the listening's to say
 
 
 async def _heard(run) -> None:
@@ -1426,10 +1424,12 @@ async def test_a_stream_that_falls_silent_is_given_up_and_listened_to_again(tmp_
         assert not over.done() and wire.streams[0].recv(1) == b""   # the silent one, closed
         assert "stalled (TimeoutError): listening again" in caplog.text
         monkeypatch.setattr(counterpart, "SOCK_READ_S", 60.0)
-        n = len(wire.streams)
-        await _until(lambda: len(wire.streams) > n, what="the next stream never came")   # (one begun with the new bound)
-        wire.say(_message(run, _action("status", {})))
-        await _until(lambda: calls, what="nothing heard on the new stream")
+        end = time.monotonic() + 20
+        while not calls:   # said again: the stream open now may have begun under the old bound, and be given up too
+            assert time.monotonic() < end, "nothing heard on the new stream"
+            with contextlib.suppress(OSError):
+                wire.say(_message(run, _action("status", {})))
+            await asyncio.sleep(0.2)
     finally:
         over.cancel()
         await asyncio.gather(over, return_exceptions=True)
@@ -1557,7 +1557,7 @@ async def test_a_refusal_with_a_newer_credential_in_place_is_asked_again_with_it
         await _until(lambda: (wire.streams and wire.count(*where) >= 2) or over.done(), what="it never went on")
         await asyncio.sleep(0.2)
         assert not over.done() and wire.sent(*where)[:2] == ["Bearer tok-A", "Bearer tok-BB"]
-        assert ex.auth == "Bearer tok-BB" and run.uid not in counterpart._REFUSED     # the others' too, from now on
+        assert ex.auth == "Bearer tok-BB" and run.uid not in counterpart._REFUSED     # and all it sends from now on
         assert wire.count("GET", "/mailbox/listen") == (2 if where[1] == "/mailbox/listen" else 1)
         assert wire.count("DELETE", "/mailbox") == 0
     finally:
@@ -1566,9 +1566,67 @@ async def test_a_refusal_with_a_newer_credential_in_place_is_asked_again_with_it
         wire.close()
 
 
-@pytest.mark.parametrize("where", [("GET", "/mailbox/listen"), ("POST", "/mailbox/heartbeat")], ids=["listen",
-                                                                                                    "heartbeat"])
-async def test_a_refusal_with_none_newer_ends_the_run_not_the_agent(tmp_path, monkeypatch, where):
+async def test_a_heartbeat_refused_leaves_the_open_stream_to_bring_what_is_sent_meanwhile(tmp_path, monkeypatch):
+    """The exchange's end of a stream closed here goes on taking messages for up to a minute, and loses them. So a
+    refusal said by the heartbeat closes none: the stream's own next opening, soon after, ends the run as refused."""
+    from hpc_bridge import counterpart
+
+    monkeypatch.setattr(counterpart, "EXCHANGE_HB_S", 0.05)
+    wire, calls = Wire(), []
+    beat = ("POST", "/mailbox/heartbeat")
+    wire.answers[beat] = [200, 403]
+    run = _agent_run(_client(tmp_path, wire.url), calls)
+    over = asyncio.ensure_future(run.complete())
+    try:
+        await _until(lambda: wire.count(*beat) >= 4 or over.done(), what="the heartbeat stopped")
+        assert not over.done() and run.uid not in counterpart._REFUSED
+        wire.say(_message(run, _action("while-refused", {})))
+        await _until(lambda: calls or over.done(), what="it was not heard")
+        assert calls == [("while-refused", {})] and wire.count("GET", "/mailbox/listen") == 1
+        wire.answers["GET", "/mailbox/listen"] = [403]
+        wire.streams[0].sendall(b"0\r\n\r\n")                 # the exchange ends the stream, as it does each minute
+        with pytest.raises(counterpart.ClientResponseError):
+            await asyncio.wait_for(over, 10)
+        assert run.uid in counterpart._REFUSED and wire.count("DELETE", "/mailbox") == 0
+    finally:
+        over.cancel()
+        await asyncio.gather(over, return_exceptions=True)
+        wire.close()
+
+
+async def test_what_one_agent_of_a_process_sends_changes_no_others_credential(tmp_path, monkeypatch):
+    """A node's shared process: the credential was written again for another Globus identity, and a second job's steward
+    starts with it. The first one's mailbox is its own identity's: it goes on with the credential it has."""
+    from hpc_bridge import counterpart
+
+    monkeypatch.setattr(counterpart, "EXCHANGE_HB_S", 0.05)
+    wire = Wire()
+    ex = _client(tmp_path, wire.url)
+    beat = ("POST", "/mailbox/heartbeat")
+
+    def beats(run) -> list[str | None]:
+        return [h.get("Authorization") for m, at, h, body in list(wire.asked)
+                if (m, at.partition("/v1")[2]) == beat and body == run.box]
+
+    one, two = _agent_run(ex.beside()), _agent_run(ex.beside())
+    over = [asyncio.ensure_future(one.complete())]
+    try:
+        await _until(lambda: beats(one) or over[0].done(), what="the first never began")
+        _put_credential(tmp_path, "tok-BB")
+        assert ex.watch.check()
+        over.append(asyncio.ensure_future(two.complete()))
+        await _until(lambda: len(beats(two)) >= 2 or over[1].done(), what="the second never began")
+        n = len(beats(one))
+        await _until(lambda: len(beats(one)) > n + 1 or over[0].done(), what="the first fell silent")
+        assert set(beats(one)) == {"Bearer tok-A"} and set(beats(two)) == {"Bearer tok-BB"}
+    finally:
+        for o in over:
+            o.cancel()
+        await asyncio.gather(*over, return_exceptions=True)
+        wire.close()
+
+
+async def test_a_refusal_with_none_newer_ends_the_run_not_the_agent(tmp_path, monkeypatch):
     """The run ends refused, its mailbox left open; the wait for a newer credential; then a run as the same agent. What
     the first run's stream still hands over is nobody's: the second one answers, once."""
     from hpc_bridge import counterpart
@@ -1578,10 +1636,7 @@ async def test_a_refusal_with_none_newer_ends_the_run_not_the_agent(tmp_path, mo
     wire, runs, calls = Wire(), [], []
     ex = _client(tmp_path, wire.url)
     uid = str(uuid.uuid4())
-    if where[0] == "GET":
-        wire.answers[where] = [403, 200]
-    else:
-        wire.answers[where] = [200, 403, 200]
+    wire.answers["GET", "/mailbox/listen"] = [403, 200]
     takes: list = []   # what each stream's thread hands its messages to
     real = counterpart.Exchange.listen
 
@@ -1822,6 +1877,14 @@ async def test_a_nodes_process_listens_for_each_of_its_stewards_at_once(tmp_path
         agent = json.loads((job / "steward.up").read_text())["agent"]
         return await reader.call(agent, "status", {}, timeout=20)
 
+    clients: list = []
+    serve = counterpart.serve_steward
+
+    async def serve_steward(ex, *args, **kw):
+        clients.append(ex)
+        return await serve(ex, *args, **kw)
+
+    monkeypatch.setattr(counterpart, "serve_steward", serve_steward)
     watch = counterpart.CredentialWatch(str(tmp_path / "none"), {})
     host = None
     try:
@@ -1842,6 +1905,7 @@ async def test_a_nodes_process_listens_for_each_of_its_stewards_at_once(tmp_path
         await _until(lambda: agents <= server.boxes() and len(listeners()) == 3, what="not one stream each")
         got = await asyncio.gather(*(status(j) for j in jobs))
         assert [g["job"] for g in got] == ["7000", "7001", "7002"] and len(agents) == 3
+        assert len({id(ex) for ex in clients}) == 3                             # each its own credential's (`beside`)
         scripts[1].kill()
         scripts[1].wait()
         await _until(lambda: (jobs[1] / "steward.done").exists() and len(listeners()) == 2, what="it never ended")

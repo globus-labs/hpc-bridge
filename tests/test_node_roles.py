@@ -395,7 +395,7 @@ def test_the_systems_pythons_are_on_its_own_disk_and_the_launcher_looks_there_fi
 
     monkeypatch.undo()                       # the product's own list, which no other test sees (tests/conftest.py)
     assert node_install.SYSTEM_PYTHONS == "/usr/bin/python3 /usr/bin/python3.[1-9][0-9] /usr/local/bin/python3"
-    assert f'for p in {node_install.SYSTEM_PYTHONS} "$d/$m/python"; do' in node_install.launcher()
+    assert f'in {node_install.SYSTEM_PYTHONS} "$hpcb_d/$hpcb_m/python" ' in node_install.launcher()
 
 
 @needs_bash
@@ -416,6 +416,36 @@ def test_a_launch_takes_the_nodes_own_python_where_it_is_new_enough_else_the_rec
     cp = node_home.root(home)
     p = _sh(f"{cp}/node-python {cp}/counterpart.py --role steward 'two words'", home, stubs)
     assert (p.returncode, p.stdout) == (0, f"ran {want}: -I -S {cp}/counterpart.py --role steward two words\n"), p
+
+
+@needs_bash
+def test_a_job_0_2_0_queued_starts_with_the_environment_0_2_0_built_where_nothing_else_runs(tmp_path):
+    """0.2.0 built one for this architecture; this version was installed from a login node of another, which records
+    none for it. The environment's Python is all this node has, for the week it is kept."""
+    home, stubs = _home(tmp_path)
+    node_home.stage(home)
+    old = node_home.root(home) / node_home.ARCH
+    node_home.python(old / "venv-0123456789ab" / "bin" / "python", does=RAN)
+    (old / "venv").symlink_to("venv-0123456789ab")
+    node_home.uname_stub(stubs, node_home.OTHER)
+    assert _install(home, stubs) == "HPCB_CP_READY"
+    node_home.uname_stub(stubs, node_home.ARCH)
+    assert not node_home.recorded(home).exists()
+    cp = node_home.root(home)
+    p = _sh(f"{cp}/node-python {cp}/counterpart.py --role swarm", home, stubs)
+    assert (p.returncode, p.stdout) == (0, f"ran {old}/venv/bin/python: -I -S {cp}/counterpart.py --role swarm\n"), p
+
+
+@needs_bash
+def test_a_launch_changes_no_variable_the_job_exported(tmp_path):
+    """The node program gives its commands the environment it was started with, and a user may export any short name."""
+    home, stubs = _home(tmp_path)
+    node_home.record(home, does='echo "$d $m $p $h $i $j $f"\nenv | grep -c hpcb_ || :\n')
+    node_home.stage(home)
+    assert _install(home, stubs) == "HPCB_CP_READY"
+    mine = {name: f"my-{name}" for name in "dmphijf"}
+    p = _sh(f"{node_home.root(home)}/node-python x", home, stubs, **mine)
+    assert p.stdout == "my-d my-m my-p my-h my-i my-j my-f\n0\n", p
 
 
 @needs_bash
@@ -560,10 +590,10 @@ def test_a_refusals_record_is_data_and_only_plain_names_of_it_are_said(record):
 @needs_bash
 @pytest.mark.parametrize(("there", "records", "fetched"), [
     ({"recorded", "worker", "uv", "system"}, "recorded", 0),    # one that runs is kept
-    ({"worker", "uv", "system"}, "worker", 0),                  # a facility endpoint's block: the worker's own
-    ({"uv", "system"}, "uv", 0),                                # one uv keeps: the nodes' system may be older
+    ({"worker", "uv", "system"}, "uv", 0),                      # one uv keeps: there for every machine with this home
+    ({"worker", "system"}, "worker", 0),                        # a facility endpoint's block: the worker's own
     ({"system"}, None, 0),                                      # the machine's own will do: nothing to record
-    (set(), "uv", 1)], ids=["recorded", "worker", "uv", "system", "none"])
+    (set(), "uv", 1)], ids=["recorded", "uv", "worker", "system", "none"])
 @pytest.mark.parametrize("broken", [False, True], ids=["", "the-recorded-one-broke"])
 def test_an_install_records_the_first_python_that_runs(tmp_path, monkeypatch, there, records, fetched, broken):
     """SDSC Expanse's system Python is 3.6 on every node, so a Python of uv's in the home is what its nodes run; a
@@ -578,15 +608,28 @@ def test_an_install_records_the_first_python_that_runs(tmp_path, monkeypatch, th
                                "#!/bin/sh\n" + node_home.CAN_RUN if "worker" in there else TOO_OLD)
     before = node_home.record(home) if "recorded" in there or broken else None
     if broken and before is not None:
-        node_home.program(before, TOO_OLD)               # the facility took it away, or uv replaced it
-        if records == "recorded":
-            records = "worker"
+        node_home.program(before, TOO_OLD)               # taken away, or another cluster's worker that shares this home:
+        records = {"recorded": "uv", "worker": None}.get(records or "", records)   # left, where this one needs none
     assert _install(home, stubs, HPCB_PY=str(worker)) == "HPCB_CP_READY"
     link = node_home.recorded(home)
     want = {"recorded": before, "worker": worker, "uv": kept, None: before if broken else None}[records]
     assert (os.readlink(link) if link.is_symlink() else None) == (str(want) if want else None)
     assert _fetched(home) == fetched and not (home / "put.on.path").exists()
     assert not list(link.parent.glob("python.new*"))
+
+
+@needs_bash
+@pytest.mark.parametrize("variable", ["UV_MANAGED_PYTHON", "UV_NO_MANAGED_PYTHON"])
+def test_the_users_own_choice_of_uvs_pythons_does_not_stop_the_install(tmp_path, variable):
+    """uv takes neither beside UV_PYTHON_PREFERENCE (asked of 0.12.9), and is as strict here."""
+    home, stubs = _home(tmp_path)
+    node_home.stage(home)
+    real = node_home.program(stubs / "uv.real", (stubs / "uv").read_text())
+    node_home.program(stubs / "uv", "#!/bin/sh\n" + node_home.UV_VERSION
+                      + '[ -n "$UV_PYTHON_PREFERENCE" ] && env | grep -E "^UV_(NO_)?MANAGED_PYTHON=" >&2 && exit 2\n'
+                      + f'exec {real} "$@"\n')
+    assert _install(home, stubs, **{variable: "1"}) == "HPCB_CP_READY"
+    assert "/share/uv/python/" in os.readlink(node_home.recorded(home)) and _fetched(home) == 1
 
 
 @needs_bash

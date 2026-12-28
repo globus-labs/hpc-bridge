@@ -392,7 +392,8 @@ def _directory(app: AppCtx, job_id: str) -> str | None:
 
 async def look(app: AppCtx, job_id: str) -> Started | Refused | None:
     """What the job's lead left in the job's directory, read over the login shape: that it started, or why it could
-    not. None: neither yet. NoAnswer where the directory could not be read."""
+    not. None: neither yet. NoAnswer where the directory could not be read. After a refusal the next job's
+    install runs again (stewards.make_ready): the user may have put in place what was missing."""
     where = _directory(app, job_id)
     if where is None:
         return None
@@ -416,6 +417,7 @@ async def look(app: AppCtx, job_id: str) -> Started | Refused | None:
             return started
         if (why := node_install.refusal(rec)) is not None:
             refused = Refused(why, str(rec.get("host")))
+            stewards.local(app).ready.discard(app.state.endpoint_id or "")
     return refused
 
 

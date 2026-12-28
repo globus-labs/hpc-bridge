@@ -68,6 +68,7 @@ import argparse
 import asyncio
 import base64
 import contextlib
+import copy
 import errno
 import glob
 import hashlib
@@ -3856,8 +3857,8 @@ async def persist(ask: Callable[[], Awaitable[Any]], retries: int | None = None)
 
 
 class Exchange:
-    """This process's client of the exchange, which all its agents share. The methods that block run in threads
-    (`off_loop`); `call` and `listen` are the event loop's."""
+    """An agent's client of the exchange. The methods that block run in threads (`off_loop`); `call` and `listen` are
+    the event loop's."""
 
     def __init__(self, url: str, watch: CredentialWatch, proxy: str | None = None) -> None:
         self.url, self.watch = urlsplit(url.rstrip("/")), watch
@@ -3865,8 +3866,13 @@ class Exchange:
         self.proxy = proxy_of(self.url, proxy)
         self.auth = watch.headers.get("Authorization")   # what is sent until it is refused, or a run begins (`renew`)
         self._idle: list[tuple[HTTPConnection, float]] = []   # connections kept for the next request, and since when
-        self._context: ssl.SSLContext | None = None
+        self._context: list[ssl.SSLContext] = []   # one, once a connection needed it
         self._lock = threading.Lock()
+
+    def beside(self) -> Exchange:
+        """A client for another agent of this process, with a credential of its own: which one an agent sends, and
+        whether it was refused, changes nothing for the others. They share the connections kept, and the TLS context."""
+        return copy.copy(self)
 
     # -- the credential
 
@@ -3876,7 +3882,7 @@ class Exchange:
 
     def newer(self, sent: str | None) -> bool:
         """The exchange refused `sent`: is there another credential to send (A7)? The file is read again now: a rotation
-        may have landed since the watch's last look; or another agent's request found the newer one first."""
+        may have landed since the watch's last look; or another request of this agent's found the newer one first."""
         self.watch.check()
         now = self.watch.headers.get("Authorization")
         with self._lock:
@@ -3894,9 +3900,10 @@ class Exchange:
         conn: http.client.HTTPConnection
         if self.tls:
             with self._lock:
-                self._context = self._context or tls_context()
+                if not self._context:
+                    self._context.append(tls_context())
             conn = http.client.HTTPSConnection(to.hostname or "", to.port or port, timeout=timeout,
-                                               context=self._context)
+                                               context=self._context[0])
             if self.proxy is not None:
                 conn.set_tunnel(self.url.hostname or "", self.url.port or 443, self._proxy_headers())
         else:
@@ -3943,7 +3950,7 @@ class Exchange:
         now = time.monotonic()
         with self._lock:
             old = [c for c, since in self._idle if now - since >= KEEP_S]
-            self._idle = [(c, since) for c, since in self._idle if now - since < KEEP_S] + [(conn, now)]
+            self._idle[:] = [(c, since) for c, since in self._idle if now - since < KEEP_S] + [(conn, now)]
         for c in old:
             c.close()
 
@@ -4183,19 +4190,19 @@ class AgentRun:
     async def _heartbeat(self) -> None:
         """The exchange told that it is there. hpc-bridge never reads that (a steward's own `heartbeat` event, or a
         node's answer to a renewal, is what it reads), but the exchange's own view stays honest for a human. An outage
-        never ends it."""
+        never ends it, nor does a refused credential end the run here: the stream still open goes on bringing messages,
+        and to close it would lose the next (`_listen`). Its next opening, within LISTEN_S, says it is refused."""
         while True:
             wait = EXCHANGE_HB_S
             try:
                 await self.ex.call("POST", "/mailbox/heartbeat", self.box)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - asked again, whatever it was
                 if self._is_closed(exc):
                     return
-                if refused(exc):
-                    raise
-                log.warning("Academy's heartbeat to the exchange had stopped (%s): started again (hpc-bridge#343)",
-                            why(exc))
-                wait = CRED_POLL_S
+                if not refused(exc):
+                    log.warning("Academy's heartbeat to the exchange had stopped (%s): started again (hpc-bridge#343)",
+                                why(exc))
+                    wait = CRED_POLL_S
             await asyncio.sleep(wait)
 
     def _is_closed(self, exc: Exception) -> bool:
@@ -4936,7 +4943,7 @@ async def _host_main(cfg: dict[str, Any], watch: CredentialWatch, spool: str, ow
     report given SCRIPT_EXITED_S at most, it ends at once — no agent's mailbox closed — and the other jobs' keepers
     start the node's next process, which takes their agents over as the same agents. A SIGTERM to this process is its
     own job's; the other jobs' come through their markers (`Steward.term_marker`)."""
-    ex = connect(cfg, watch)
+    ex = connect(cfg, watch)   # what the agents' own clients share (`Exchange.beside`)
     served: dict[str, tuple[Steward, Slot, asyncio.Task[str]]] = {}
     gone = asyncio.Event()
 
@@ -4976,7 +4983,7 @@ async def _host_main(cfg: dict[str, Any], watch: CredentialWatch, spool: str, ow
             if hosted and usable_credential(watch.path) is None:
                 log.warning("no usable credential yet: %s waits for one", key)
             slot = Slot()
-            task = asyncio.ensure_future(serve_steward(ex, st, steward_agent(st, watch, slot), slot,
+            task = asyncio.ensure_future(serve_steward(ex.beside(), st, steward_agent(st, watch, slot), slot,
                                                        f"hpcb-steward-{st.cancel_id}", watch, need_exp=False))
             served[key] = (st, slot, task)
         for key, (st, _slot, task) in list(served.items()):

@@ -153,30 +153,32 @@ def launcher() -> str:
     program here (`_CAN_RUN`):
     1. the node's own system Python (`SYSTEM_PYTHONS`): on the node's own disk, so a wide job's start reads nothing
        more from the shared home;
-    2. the one recorded in the facility home for this architecture (`<uname -m>/python`: `install_cmd`);
+    2. the one recorded in the facility home for this architecture (`<uname -m>/python`: `install_cmd`) — and last, for
+       the jobs hpc-bridge 0.2.0 queued, the Python of the environment it built for this architecture (`_OLD_VENVS`);
     3. none: it starts nothing, says why and what to do, leaves the same as `refused.<host>.<node>.json` in the job's
        directory (its `--dir` argument; `refusal` reads it) and exits NO_PYTHON_EXIT. `node` is its `--node`: two nodes
        of a job on one host each leave their own; a launch that names none leaves `refused.<host>.json`, its `node`
        null. The record is renamed into place, so never read half written.
     It is bash's: where /bin/sh is dash, the functions a job's setup exported would not reach its commands. The Python
     takes its place (`exec`: the same process, so the node program is still the launcher's direct child), with `-I -S`:
-    what a module or a user's own site directory puts on Python's path never reaches it."""
+    what a module or a user's own site directory puts on Python's path never reaches it. Its own names begin with
+    `hpcb_`: a plain `d` that the user exported would reach their commands changed."""
     return f'''#!/bin/bash
-d=${{0%/*}}; m=$(uname -m)
-for p in {SYSTEM_PYTHONS} "$d/$m/python"; do
-  [ -x "$p" ] && "$p" -I -S -c '{_CAN_RUN}' 2>/dev/null && exec "$p" -I -S "$@"
+hpcb_d=${{0%/*}}; hpcb_m=$(uname -m)
+for hpcb_p in {SYSTEM_PYTHONS} "$hpcb_d/$hpcb_m/python" "$hpcb_d/$hpcb_m/venv/bin/python"; do
+  [ -x "$hpcb_p" ] && "$hpcb_p" -I -S -c '{_CAN_RUN}' 2>/dev/null && exec "$hpcb_p" -I -S "$@"
 done
 h=$(uname -n); j=; i=
 echo "hpc-bridge on $h: no Python 3.10 or later here to run the node program: none of the system's, and none that runs \
-at $d/$m/python. Nothing was started. Use nodes that have one, or put one in the facility home (uv python install \
-{FETCHED}, on a login node that is $m): hpc-bridge's next install records it there." >&2
+at $hpcb_d/$hpcb_m/python. Nothing was started. Use nodes that have one, or put one in the facility home (uv python \
+install {FETCHED}, on a login node that is $hpcb_m): hpc-bridge's next install records it there." >&2
 while [ $# -gt 1 ]; do
   case "$1" in --dir) j=$2;; --node) i=$2;; esac
   shift
 done
 f=refused.$h${{i:+.$i}}
 [ -z "$j" ] || {{ printf '{{"refused": "no_python", "host": "%s", "machine": "%s", "node": %s}}\\n' \\
-  "$h" "$m" "${{i:-null}}" > "$j/.$f.$$" && mv -f "$j/.$f.$$" "$j/$f.json"; }}
+  "$h" "$hpcb_m" "${{i:-null}}" > "$j/.$f.$$" && mv -f "$j/.$f.$$" "$j/$f.json"; }}
 exit {NO_PYTHON_EXIT}
 '''
 
@@ -208,13 +210,14 @@ def _python_functions() -> str:
     """…and those that find a Python for the nodes. `runs`: whether one can run the node program, asked with an empty
     environment, since a launch has none of the install's (a module's library path, say). `record`: a link to it at
     <uname -m>/python, put in place only once it runs through the link. `managed`: one that `uv` keeps in the home,
-    recorded: never the machine's own, which its nodes may not have. `system`: this machine has one of its own.
+    recorded: never the machine's own, which its nodes may not have (uv takes no UV_MANAGED_PYTHON or
+    UV_NO_MANAGED_PYTHON of the user's beside that). `system`: this machine has one of its own.
     `fetch`: one more for `uv` to keep, with no command of it put on the user's PATH."""
     return (f"runs() {{ [ -x \"$1\" ] && env -i \"$1\" -I -S -c '{_CAN_RUN}'; }}; "
             'record() { [ -n "$1" ] && l="$a/python.new.$$" && rm -f "$l" && ln -s "$1" "$l" && '
             '{ runs "$l" && mv -f "$l" "$a/python" || { rm -f "$l"; false; }; }; }; '
-            'managed() { [ -n "$u" ] && record "$(UV_PYTHON_PREFERENCE=only-managed "$u" python find --system '
-            '">=3.10")"; }; '
+            'managed() { [ -n "$u" ] && record "$(env -u UV_MANAGED_PYTHON -u UV_NO_MANAGED_PYTHON '
+            'UV_PYTHON_PREFERENCE=only-managed "$u" python find --system ">=3.10")"; }; '
             f'system() {{ for p in {SYSTEM_PYTHONS}; do runs "$p" && return 0; done; false; }}; '
             f'fetch() {{ [ -n "$u" ] && UV_PYTHON_INSTALL_BIN=0 "$u" python install {FETCHED}; }}; ')
 
@@ -248,11 +251,12 @@ def install_cmd(cfg: dict[str, Any]) -> str:
     - HPCB_CP_FAILED and why. The node program in place stays as it was.
 
     The Python (`<uname -m>/python`, a link) is for the nodes whose own system has none new enough: SDSC Expanse's is
-    3.6. One recorded that still runs is kept. Else the first of these: `$HPCB_PY`, the worker's own interpreter, which
-    counterpart.lay_down names on a facility endpoint's compute node; one the user's `uv` keeps in the home. With
-    neither, this machine's system Python will do, and nothing is recorded; where it has none either, `uv` fetches one
-    — directly, and when that fails and the facility names a `node_proxy`, once more through it, the proxy set for that
-    alone. `uv` counts only if it runs here: one in the home may be another architecture's.
+    3.6. One recorded that still runs is kept. Else the first of these: one the user's `uv` keeps in the home;
+    `$HPCB_PY`, the worker's own interpreter, which counterpart.lay_down names on a facility endpoint's compute node —
+    but a recorded one that does not run here is left where the system's does: it may be another cluster's that shares
+    this home. With neither, this machine's system Python will do, and nothing is recorded; where it has none either,
+    `uv` fetches one — directly, and when that fails and the facility names a `node_proxy`, once more through it, the
+    proxy set for that alone. `uv` counts only if it runs here: one in the home may be another architecture's.
 
     One install at a time per facility home, where the machine has flock (util-linux). The second waits for the first
     — at most an install task's own ceiling, as envs' builds wait — then finds its work done. It may give way (the
@@ -271,7 +275,8 @@ def install_cmd(cfg: dict[str, Any]) -> str:
             '{ is "$d/counterpart.py" $h || is "$f" $h; } || { echo HPCB_CP_NEEDS_FILES; exit 0; }; '
             # a Python for the nodes
             'u=; for x in uv "$HOME/.local/bin/uv"; do "$x" --version >/dev/null 2>&1 && u=$x && break; done; '
-            f'{{ runs "$a/python" || record "${{HPCB_PY:-}}" || managed || system || {{ {fetch} && managed; }}; }} '
+            f'{{ runs "$a/python" || managed || {{ [ -L "$a/python" ] && system; }} || record "${{HPCB_PY:-}}" || '
+            f'system || {{ {fetch} && managed; }}; }} '
             '>"$a/python.log" 2>&1 || fail "no Python 3.10 or later for $m nodes: this machine has none, and '
             '$([ -n "$u" ] && echo "uv got none (see $a/python.log)" || echo "no uv that runs, to get one")"; '
             # the node program, checked where it is; then what starts it

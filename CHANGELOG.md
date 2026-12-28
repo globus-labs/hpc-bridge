@@ -104,10 +104,11 @@ installed plugin only when that version changes); git tags mark releases.
   packages in your home there, and each update of them built another. Now the install copies one file.
 - **It starts with the node's own Python** where that is new enough, read from the node's own disk, so a job on many nodes
   no longer loads an environment from the shared filesystem on each of them. Where the system's Python is older (Expanse's is
-  3.6), the install records another in `~/.hpc-bridge/counterpart/<architecture>/python`: the one a facility endpoint's worker
-  runs on, or one that `uv` has in your home, or one it fetches with `uv` (about 28 MB to download).
+  3.6), the install records another in `~/.hpc-bridge/counterpart/<architecture>/python`: one that `uv` has in your home, or the
+  one a facility endpoint's worker runs on, or one it fetches with `uv` (about 28 MB to download).
 - **A node with neither starts nothing, and says why.** A compute block or a swarm ends at once, and its answer says what to
-  run (`uv python install 3.12` on a login node of that architecture). A `submit_job` job runs as usual, without its steward.
+  run (`uv python install 3.12` on a login node of that architecture), after which you can start the block again. A
+  `submit_job` job runs as usual, without its steward.
 - **A small block on a facility's endpoint has a steward from the first time.** Under 4 GB it used to have none until a larger
   block had built the environment.
 - **A steward no longer reports its job's end twice** when the job ends in the second after the steward came up.
