@@ -470,7 +470,7 @@ def _role(app: AppCtx, agent: Agent) -> tuple[str, str] | None:
     (roles and swarm_sched.callers go by name; a stop on the swarm's own endpoint lists the swarm by endpoint, as
     before) —), ("swarm_worker", the swarm it is a worker of — in
     this process every agent but its coordinator (phase 2), in any process an agent of its conversation or bound to one
-    of its nodes; and one that ever held a node of it stays its worker until it has closed, as `waits._own` and
+    of its nodes; and one that ever held a node of it stays its worker until it has closed, as `worker_in` and
     node_telemetry have it (`_was_given`): what the coordinator and the others left running is no more its to end while
     the swarm's job ends —), or None: the coordinator's own rule lifts as the swarm begins to close. Read from the
     ledger, so a restarted server holds them."""
@@ -503,6 +503,21 @@ def _unnamed_way_on(sid: str) -> str:
     nodes out nor end the swarm, so it is told only who starts spend and how the user ends the swarm."""
     return (f"The swarm's coordinator starts its spend; the user can end the swarm with `hpc-bridge close {sid}` in "
             "their own terminal.")
+
+
+def worker_in(app: AppCtx, agent: Agent) -> frozenset[str]:
+    """The swarms `agent` is a worker of: what it may ask about is theirs and its own (hpc_bridge.waits), and it is told
+    nothing of what the session has cost (`calls._fills_spend`). Empty for any other agent, a swarm's coordinator too.
+    Raises what a ledger that cannot be read raises."""
+    led = ledger_session.ledger_if_any(app)
+    if led is None:
+        return frozenset()
+    role = _role(app, agent)
+    if role is not None and role[0] == "swarm_open":
+        return frozenset()
+    held = {str(s["id"]) for s in led.swarms(states=("open", "closing")) if agent.name != _coordinator(dict(s))
+            and any(agent.name and h.get("agent_id") == agent.name for h in led.swarm_handles(str(s["id"])))}
+    return frozenset(held | ({role[1]} if role is not None and role[0] == "swarm_worker" else set()))
 
 
 def _role_unread(exc: LedgerError | sqlite3.Error, done: str) -> tuple[str, str]:

@@ -307,6 +307,30 @@ async def test_a_node_poll_s_wait_is_cut_at_the_node_s_cap_and_the_answer_says_s
         _reset_all(w)
 
 
+async def test_a_node_command_s_call_waits_as_long_as_it_says_up_to_the_node_s_cap(tmp_path, monkeypatch):
+    from hpc_bridge import swarm_nodes
+
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    try:
+        sid = (await _running(w, g, monkeypatch)).swarm.swarm_id
+        h = (await _assign(w, sid, "w1")).handle
+        monkeypatch.setattr(swarm_nodes, "NODE_WAIT_S", 0.4)                 # (small for the test, both)
+        monkeypatch.setattr(swarm_nodes, "NODE_POLL_MAX_S", 0.6)
+        for n, (args, waited) in enumerate((({}, 0.4), ({"wait_s": 0}, 0.0), ({"wait_s": -1}, 0.0),
+                                            ({"wait_s": float("nan")}, 0.0), ({"wait_s": 0.2}, 0.2), ({"wait_s": 5}, 0.6),
+                                            ({"wait_s": float("inf")}, 0.6))):
+            out = await _on(w, W1, h, "sleep 600", session_id=f"s{n}", **args)
+            assert out.phase == "running" and out.task_id.startswith(f"{h}."), (args, out)
+            assert [c[2]["wait_s"] for c in w.exchange.calls if c[1] == "poll"][-1] == waited, args
+            cut = "was cut to 0.6 s, the most one call for a swarm node's command waits." in out.notice
+            assert cut == (args.get("wait_s", 0) > 1), (args, out.notice)
+        polled = await _as(w.app, W1, "poll_task", task_id=out.task_id, wait=0)
+        assert polled.phase == "running", polled
+    finally:
+        _reset_all(w)
+
+
 # ================================================================================================================
 # 7. The counterparts' billed start-up, said
 # ================================================================================================================

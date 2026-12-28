@@ -1975,6 +1975,107 @@ async def test_a_stop_refuses_while_a_task_runs_and_keeps_its_handle(world):  # 
     assert (res.status, world.sched.job(native)["state"]) == ("down", "CANCELLED"), res
 
 
+# ---- run_shell(wait_s=…): a program that runs on, handed back in seconds -------------------------------------------
+
+@pytest.mark.slow
+async def test_a_program_that_runs_on_is_handed_back_after_the_calls_own_wait_and_tracked_as_any_command(
+        world, tmp_path):  # noqa: F811
+    """A service started on a block held its agent's call for the whole sync-wait, about 120 s, before the agent had a
+    task id to look it up or wait for it by. With `wait_s` the call comes back sooner, and its task is as any other's:
+    its session is busy, a stop refuses and names it, poll_task and wait_for read it."""
+    from hpc_bridge.core import Core
+
+    app, call = world.app, Core(world.app).call()
+    await node_block.up(world, partition="main", walltime="01:00:00")
+    end = tmp_path / "end"
+    began = time.monotonic()
+    out = await call.run_shell(f"echo up; until [ -e {end} ]; do sleep 0.05; done; echo over", wait_s=0.5)
+    assert out.phase == "running" and out.task_id in app.tasks, out
+    assert time.monotonic() - began < 30 and "past the 0.5 s its call waited — it was NOT cut" in out.notice, out.notice
+    assert out.globus_task_id and app.ledger.itask(out.globus_task_id)["handle"] == out.task_id   # (a later server's)
+    polled = await call.poll_task(out.task_id)
+    assert polled.phase == "running" and "past the 0.5 s its call waited" in polled.notice, polled.notice
+    busy = await call.run_shell("true", wait_s=0)
+    assert busy.phase == "failed" and out.task_id in busy.notice, busy
+    st = await call.stop_endpoint()
+    assert st.status == "up" and "can't stop yet" in st.notice and out.task_id in st.notice, st
+    waited = await call.wait_for([out.task_id], 0)
+    assert waited.timed_out and waited.items[0].error is None, waited
+    end.touch()
+    waited = await call.wait_for([out.task_id], 60)
+    assert waited.woke == [out.task_id], waited
+    done = await call.poll_task(out.task_id, 30)
+    assert (done.phase, done.stdout.split()) == ("complete", ["up", "over"]), done
+
+
+async def _waits_of(monkeypatch, **args) -> list[float]:
+    """How long run_shell(**args) waited for a command that does not end: on the login node and on the block."""
+    from hpc_bridge import commands
+    from hpc_bridge.core import Core
+
+    facility = FakeFacility()
+    facility.workers = 1
+    app = AppCtx(facility=facility, profile=Profile())
+    app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: _FakeRunner(
+        eid, _Res(0, "", ""), pending=True, timeout=110.0)
+    _confirm_slurm(app)
+    waits: list[float] = []
+
+    async def wait_result(_fut, timeout):
+        waits.append(timeout)
+        raise TimeoutError
+
+    monkeypatch.setattr(commands, "wait_result", wait_result)
+    for shape in ("login", "compute"):
+        out = await Core(app).call().run_shell("sleep 999", shape=shape, **args)
+        assert out.phase == "running" and out.task_id.startswith(shape), out
+    return waits
+
+
+@pytest.mark.parametrize(("wait_s", "waits"), [
+    (None, 110.0), (5, 5.0), (0, 0.0), (-3, 0.0), (float("nan"), 0.0), (float("-inf"), 0.0), (1e9, 110.0),
+    (float("inf"), 110.0)])
+async def test_a_calls_own_wait_is_from_nothing_to_the_usual_one(monkeypatch, wait_s, waits):
+    """None is the runner's own wait, as it was; nothing an agent sends makes a call wait longer than that."""
+    assert await _waits_of(monkeypatch, wait_s=wait_s) == [waits] * 2
+
+
+async def test_a_call_that_asks_no_wait_waits_as_before(monkeypatch):
+    assert await _waits_of(monkeypatch) == [110.0] * 2
+
+
+@pytest.mark.parametrize("taken", [True, False])
+async def test_a_command_handed_back_at_once_has_the_id_globus_gave_it(monkeypatch, tmp_path, taken):
+    """The SDK sends a command from a thread of its own, and only then knows its task id, by which a later server finds
+    the command: a call that waits for nothing waits for that, within a bound."""
+    import threading
+
+    from hpc_bridge import commands
+    from hpc_bridge.core import Core
+
+    gid = "0f1e2d3c-4b5a-4968-8776-655443322110"
+    facility = FakeFacility()
+    facility.workers = 1
+    app = AppCtx(facility=facility, profile=Profile())
+    runner = _FakeRunner("fake-eid", _Res(0, "", ""), pending=True)
+    submit = runner.submit
+
+    def sent_later(command):
+        fut = submit(command)
+        fut.task_id = None
+        if taken:
+            threading.Timer(0.3, lambda: setattr(fut, "task_id", gid)).start()
+        return fut
+
+    runner.submit = sent_later
+    app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: runner
+    monkeypatch.setattr(commands, "TAKEN_WAIT_S", 30.0 if taken else 0.2)
+    out = await Core(app).call().run_shell("sleep 999", shape="login", wait_s=0)
+    assert out.phase == "running" and out.globus_task_id == (gid if taken else None), out
+    if taken:
+        assert app.ledger.itask(gid)["handle"] == out.task_id
+
+
 async def test_reaped_block_under_a_live_session_reasks_spend_then_recovers():
     # The return-later flow (agentic: block_reaped_resume): the server process lives on with its in-memory state,
     # the pilot block is reaped underneath it (idle-release / walltime / scancel), and the user comes back and runs

@@ -2601,7 +2601,7 @@ def _busy_session(app: AppCtx, shape: str, session_id: str) -> str | None:
 def _register_task(app: AppCtx, shape: str, session_id: str, command: str, fut, ceiling_s: float, *,
                    sent_at: float | None = None, client_cancelled: bool = False, runtime: ShapeRuntime | None = None,
                    reset: bool = False, submission: Submission | None = None, guard: session_shell.Guard | None = None,
-                   env: Any = None, block: Block | None = None) -> str:
+                   env: Any = None, block: Block | None = None, asked_wait_s: float | None = None) -> str:
     """Register a still-running task as a poll handle and return its id. Caller holds app.lock — or calls it in one
     synchronous step with no await around it (a cancelled call, which must not wait for the lock), which nothing can
     interleave with either. `sent_at`: when the command went out (monotonic), which its ceiling is counted from —
@@ -2611,7 +2611,7 @@ def _register_task(app: AppCtx, shape: str, session_id: str, command: str, fut, 
     block only (`_same_block`), so a block a reap or a rejection started during the sync-wait is never vouched for.
     `guard`: its wrong-block guard (the job and nonce), so a refusal found when it is polled is still the
     replacement found. `env`: its env's (nonce, activation) — block environments — so a refusal found when it is
-    polled is still a command that never ran (review S9)."""
+    polled is still a command that never ran (review S9). `asked_wait_s`: the sync-wait its call asked for, if any."""
     app.task_seq += 1
     task_id = f"{shape}-{app.task_seq}"
     sent_on = runtime if runtime is not None else app.shapes.get(shape)
@@ -2632,6 +2632,7 @@ def _register_task(app: AppCtx, shape: str, session_id: str, command: str, fut, 
         epoch=sent_on.block_epoch if sent_on is not None else 0,
         env=env,
         block=block,
+        asked_wait_s=asked_wait_s,
     )
 
     def _stamp(_f: object) -> None:  # runs on the SDK's thread when the task resolves; one float assignment

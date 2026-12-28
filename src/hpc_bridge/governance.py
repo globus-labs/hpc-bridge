@@ -541,8 +541,8 @@ def ran_out_at(j: dict[str, Any], *, unlisted: bool = False) -> float | None:
 
 
 def adopted_stale_at(j: dict[str, Any], deadline: float | None) -> float | None:
-    """When adopted job `j`, which an OK reading whose live listing answered does not list, is taken to have ended though
-    `ran_out_at` knows no bound for it (never read running, no time limit of its own, an array): its envelope's
+    """When adopted job `j`, which an OK reading whose live listing answered does not list, is taken to have ended,
+    though `ran_out_at` knows no bound for it (never read running, no time limit of its own, an array): its envelope's
     `deadline` plus the grace, or ADOPTED_STALE_S after it was adopted or last seen, whichever is first. None: not an
     adopted job, or not live. Never sooner than the grace after it was last seen."""
     if j.get("source") != "adopt" or j.get("state") not in JOB_LIVE or not j.get("native_id"):
@@ -615,8 +615,9 @@ def end_ran_out(led: Ledger, rows: list[dict[str, Any]], now: float, *, unlisted
     (`past_words`, its reason): still live and counted, so a stop asks for it, offers its cancel and is never `down`
     on it — unless it is in `unlisted` (the tick's: the ids an OK reading whose live listing answered does not list),
     which ends it as above, an adopted job too, one with no bound of its own at `adopted_stale_at` (GONE_REASON; the
-    maintainer's decision of 2026-12-17). Either keeps its hold as last read (what it charged plus what it could still bill: its full walltime),
-    never less, until a reading that lists it settles it (`record_reading`: what it ran, or running again)."""
+    maintainer's decision of 2026-12-17). Either keeps its hold as last read (what it charged plus what it could still
+    bill: its full walltime), never less, until a reading that lists it settles it (`record_reading`: what it ran, or
+    running again)."""
     ended: set[str] = set()
     for j in rows:
         gone = unlisted is not None and j["id"] in unlisted

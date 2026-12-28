@@ -246,10 +246,11 @@ class SshTarget:
         """argv that opens a ControlMaster INTERACTIVELY (no BatchMode, so ssh prompts) on the same `%C`
         ControlPath `argv()` uses, so `ControlMaster=auto` joins it. Requires `control_dir`. With `command`, ssh runs it
         over the master already open, if there is one, else opens one and leaves it open behind it (`uname -n`: which
-        login node hpc-bridge's connection reaches). It stays open for 8 h without use (PREAUTH_PERSIST): a working day's
-        gaps between runs then need no second one-time code."""
+        login node hpc-bridge's connection reaches). It stays open for 8 h without use (PREAUTH_PERSIST), so that the
+        gaps in a working day need no second one-time code."""
         opts = ["ssh", *(["-fN", "-o", "ControlMaster=yes"] if command is None else ["-o", "ControlMaster=auto"]),
-                "-o", f"ControlPath={self._control_path()}", "-o", f"ControlPersist={PREAUTH_PERSIST}"]
+                "-o", f"ControlPath={self._control_path()}",
+                "-o", f"ControlPersist={PREAUTH_PERSIST}"]
         if self.host_key_alias:  # a pinned login node: verify against the alias the user trusted (live 2026-09-04:
             opts += ["-o", f"HostKeyAlias={self.host_key_alias}"]  # without it the pin's name is an UNKNOWN host)
         if self.key_path:

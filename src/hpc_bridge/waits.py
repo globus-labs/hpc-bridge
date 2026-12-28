@@ -514,18 +514,9 @@ def _is_holder(led: Ledger, agent: Agent, command: str) -> bool:
 
 
 def _own(app: AppCtx, agent: Agent) -> _Own | None:
-    """What a swarm's worker may ask about; None for any other agent. (As node_telemetry decides who is one.)"""
-    led = ledger_session.ledger_if_any(app)
-    if led is None:
-        return None
-    role = swarm._role(app, agent)
-    if role is not None and role[0] == "swarm_open":
-        return None
-    held = {str(s["id"]) for s in led.swarms(states=("open", "closing")) if agent.name != _coordinator(dict(s))
-            and any(agent.name and h.get("agent_id") == agent.name for h in led.swarm_handles(str(s["id"])))}
-    if role is not None and role[0] == "swarm_worker":
-        held.add(role[1])
-    return _Own(agent, frozenset(held)) if held else None
+    """What a swarm's worker may ask about; None for any other agent."""
+    held = swarm.worker_in(app, agent)
+    return _Own(agent, held) if held else None
 
 
 def outside(app: AppCtx, agent: Agent, ident: str) -> bool:
@@ -833,17 +824,13 @@ async def _until_news(watches: list[_Watch], wait: float) -> tuple[list[_Asked],
 
 async def wait_for(app: AppCtx, agent: Agent, ids: Any, wait_s: Any, *, home: _Home) -> WaitResult:
     """wait_for's answer. Never raises for what an agent sent, nor for a ledger that cannot be read. A swarm's worker is
-    told nothing of the session beyond its own, so not its spend either (`_tells_spend`, for `calls._fills_spend`); nor
-    is anyone where the ledger, which says who is one, was not read."""
+    told nothing of the session beyond its own."""
     asked = _asked(ids)
     try:
         own = _own(app, agent)
         if isinstance(asked, str):
-            out = WaitResult(phase="refused", reason="bad_ids", notice=f"Refused, nothing was waited for: {asked}.")
-        else:
-            out = await _waited_for(app, agent, asked, wait_s, home, own)
-        out._tells_spend = own is None
-        return out
+            return WaitResult(phase="refused", reason="bad_ids", notice=f"Refused, nothing was waited for: {asked}.")
+        return await _waited_for(app, agent, asked, wait_s, home, own)
     except (LedgerError, sqlite3.Error) as exc:
         return WaitResult(phase="refused", reason="ledger_unreadable", notice=(
             f"hpc-bridge's ledger, which keeps what is waited for, could not be read ({type(exc).__name__}: "

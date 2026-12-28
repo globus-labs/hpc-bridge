@@ -1167,9 +1167,44 @@ async def test_no_status_tells_a_swarms_worker_what_the_session_has_cost(tmp_pat
             raise _exc
 
         with monkeypatch.context() as m:
-            m.setattr(waits, "_own", unread)
+            m.setattr(swarm, "worker_in", unread)
             for args in every:
                 assert not await told(W1, **args) and not await told(COORD, **args), args
+
+
+@needs_bash
+async def test_no_call_tells_a_swarms_worker_what_the_session_has_cost(tmp_path, monkeypatch):
+    """`status` and `wait_for` told a worker nothing of the session's spend, while its next `run_shell` gave the figure
+    and why it grows. No tool that carries the figure does now: a command on the login node, on its own node, or refused
+    on the block; a poll; a block or a batch that is not its to start; a stop. Nor does any where the ledger that says
+    who is a worker cannot be read. The coordinator, and any agent beside a swarm, is told as before."""
+    w, sid = await _a_swarm(tmp_path, monkeypatch, agents=2)
+    handle = (await _assign(w, sid, "alice")).handle
+    ran = await _on(w, W1, handle, "true")
+    monkeypatch.setattr("hpc_bridge.calls._behind_notes", lambda _app: ["A BLOCK ELSEWHERE BILLS."])
+    figures = ("session_spend", "session_spend_unit", "session_spend_basis", "session_spend_other")
+
+    async def told(who, tool, **args):
+        out = await _as(w.app, who, tool, **args)
+        spend, note = out.session_spend is not None, "A BLOCK ELSEWHERE BILLS." in (out.notice or "")
+        assert spend == note and (spend or all(getattr(out, f) is None for f in figures)), (who, tool, args, out)
+        return spend
+
+    calls = [("run_shell", {"command": "true", "shape": "login"}), ("run_shell", {"command": "true", "node": handle}),
+             ("run_shell", {"command": "true"}), ("poll_task", {"task_id": ran.task_id or f"{handle}.1"}),
+             ("poll_task", {"task_id": "login-999"}), ("reset_session", {"shape": "login"}), ("reset_session", {}),
+             ("ensure_endpoint_up", {"shape": "login"}), ("ensure_endpoint_up", {}),
+             ("run_batch", {"command": "echo {x}", "rows": [{"x": 1}]}), ("run_batch", {"batch_id": "bat-ffffffffffff"})]
+    for tool, args in calls:
+        assert (await told(W1, tool, **args), await told(COORD, tool, **args)) == (False, True), (tool, args)
+
+    def unread(*_a):
+        raise LedgerError("made to be unreadable")
+
+    with monkeypatch.context() as m:
+        m.setattr(swarm, "worker_in", unread)
+        for tool, args in calls:
+            assert not await told(W1, tool, **args) and not await told(COORD, tool, **args), (tool, args)
 
 
 @pytest.mark.parametrize("tool", ["cancel", "status"])
@@ -1506,7 +1541,7 @@ async def test_a_ledger_that_cannot_be_read_is_said_and_no_spend_with_it(rests, 
     def unreadable(app, agent):
         raise sqlite3.OperationalError("database is locked")
 
-    monkeypatch.setattr(waits, "_own", unreadable)
+    monkeypatch.setattr(swarm, "worker_in", unreadable)
     out = await session.call().wait_for(["compute-1"], 90)
     assert (out.phase, out.reason, out.session_spend) == ("refused", "ledger_unreadable", None), out
     assert "database is locked" in out.notice and "Call again" in out.notice, out
