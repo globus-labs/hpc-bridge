@@ -1884,6 +1884,15 @@ async def test_the_first_call_to_an_agent_back_from_a_refusal_is_not_lost(tmp_pa
         await exchange.stop()
 
 
+async def test_a_run_that_has_ended_listens_no_more(held):
+    """Before Python 3.12, `asyncio.wait_for` can swallow a cancel that comes as what it waits for is done: the word to
+    stop, that way, as the agent's own first message goes. Its run's end then waited for its listening for ever."""
+    run = held([])
+    run.ended = True
+    await asyncio.wait_for(run._listen(), 5)
+    assert run.ex.asked == 0
+
+
 @pytest.mark.parametrize("goes", [True, False])
 async def test_an_agent_back_from_a_refusal_first_sends_itself_a_message_that_asks_nothing(tmp_path, monkeypatch,
                                                                                          caplog, goes):

@@ -89,7 +89,7 @@ installed plugin only when that version changes); git tags mark releases.
 - **The output of a command that calls `exit` itself, or stops under `set -e`, no longer goes missing.** hpc-bridge could read
   it before all of it was written, and the answer then had the exit code and no output (about 3 in 100 of them, more on a busy
   machine). It now waits for the end of the output, and at most 2 s where a program left running still holds it. A program
-  whose own output goes elsewhere (`nohup prog > log 2>&1 &`) adds no wait, and runs on.
+  started with its output elsewhere (`nohup prog > log 2>&1 &`) adds no wait, and runs on.
 - **`run_shell("exec prog")` no longer loses its output on a busy machine**, where about 1 in 20 such commands came back with
   none.
 - **A command that waits for its own background jobs no longer hangs.** With bash 5.1 or newer on the machine, `a & b & wait`

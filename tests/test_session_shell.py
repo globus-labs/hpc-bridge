@@ -1038,7 +1038,7 @@ def test_a_program_left_running_with_its_output_elsewhere_costs_the_command_no_t
     ("head -1 <(yes ME)", "ME\n"),                                          # (its writer ends, of SIGPIPE: below)
     ("exec 3< <(yes ME); head -1 <&3; exec 3<&-", "ME\n"),
     ("echo a > >(cat > OUT); while [ ! -s OUT ]; do sleep 0.02; done; cat OUT", "a\n"),
-    ("exec 3> >(cat > OUT; echo end >> OUT); echo a >&3; exec 3>&-; until grep -q end OUT; do sleep 0.02; done; cat OUT",
+    ("exec 3> >(cat > OUT; echo end >> OUT); echo a >&3; exec 3>&-; until grep -qs end OUT; do sleep 0.02; done; cat OUT",
      "a\nend\n"),
 ], ids=["reads two", "reads one line of many", "on a descriptor", "writes one", "writes on a descriptor"])
 def test_a_commands_own_process_substitutions_work_as_in_any_shell(tmp_path, does, says):

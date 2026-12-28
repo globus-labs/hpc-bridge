@@ -384,12 +384,14 @@ _RESULT_TEE = ("; } > >(__hb_tee=tee; __hb_tail=tail; command -v gnutee >/dev/nu
 # (ShellFunction, a node's program: a file): so the shell ends once the `tee` has passed everything on. Until 2026-12-27
 # it did not wait, and about 3 in 100 of the commands that call `exit` themselves, or end under `set -e`, had no output
 # (the red test_a_command_s_own_trap_stands[exits] on main). A program left running keeps the `tee` too: one that holds
-# the command's stdout. So at most TEE_WAIT_S. (The EXIT trap closes the shell's own stdout first: from 5.2 on, bash
-# still has the pipe there when a function called `exit`.) By `kill -0`, as it is no child of this shell; its trace is
-# nobody's. A command that ends at once may be here before the `tee`'s pid is: first until that is written, or its
-# writer has gone without (a full disk), then until the `tee` has. One that has ended and was never reaped (process 1
-# of some containers reaps nothing) has gone too. The command may have emptied PATH or unset it, `set -u` on: the
-# system's own `sleep`, never one from the directory it is in. IFS may hold digits: `read` would drop the pid's last.
+# the command's stdout, or a shell's loop begun inside a group whose output was sent elsewhere (`{ loop & } > log`: bash
+# keeps a copy of the group's own stdout, which no program it runs inherits). So at most TEE_WAIT_S. (The EXIT trap
+# closes the shell's own stdout first: from 5.2 on, bash still has the pipe there when a function called `exit`.) By
+# `kill -0`, as it is no child of this shell; its trace is nobody's. A command that ends at once may be here before
+# the `tee`'s pid is: first until that is written, or its writer has gone without (a full disk), then until the `tee`
+# has. One that has ended and was never reaped (process 1 of some containers reaps nothing) has gone too. The command
+# may have emptied PATH or unset it, `set -u` on: the system's own `sleep`, never one from the directory it is in. IFS
+# may hold digits: `read` would drop the pid's last.
 TEE_WAIT_S = 2
 _RESULT_READ = ("__hb_nap() {\n"
                 f"  [ \"$__hb_i\" -lt {TEE_WAIT_S * 50} ] || return 1\n"

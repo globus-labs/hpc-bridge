@@ -4221,7 +4221,7 @@ class AgentRun:
         repeats)."""
         if self.ex.hung_up:
             await self._wake_old_end()
-        while True:
+        while not self.ended:   # (before Python 3.12, a `wait_for` that is just done can swallow the word to stop)
             try:
                 wait = await persist(lambda: self.ex.listen(self.box["mailbox"], self._heard))
             except StreamLost as exc:
