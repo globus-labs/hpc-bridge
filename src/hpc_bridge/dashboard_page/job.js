@@ -182,13 +182,12 @@ function swarmTable(h) {
   const tb = el("tbody");
   const now = (nd, m) => {
     const v = nodeNowValue(nd, m);
-    return v === -1 ? "–" : v === NA ? (m === "gpu" ? "?" : "no report") : Math.round(v) + " %";
+    return v === -1 ? "–" : v === NA ? (m === "gpu" ? "?" : gapNow(nd, m)) : Math.round(v) + " %";
   };
   for (const n of h.swarm.nodes) {
     const nd = h.nodes.find((x) => x.idx === n.idx && x.current) || null;
     const f = nd ? nodeFlagNow(nd) : null;
-    const gpu = !nd ? null : nd.g ? now(nd, "gpu")
-      : nd.now.lastP >= 0 && (nd.fl[nd.now.lastP] & B_GUNK) ? "?" : "–";
+    const gpu = !nd ? null : nd.g ? now(nd, "gpu") : unreadNow(nd, B_GUNK) ? "?" : "–";
     const cells = [el("td", {class: "num", text: String(n.idx)}), el("td", {text: n.host || "–"}),
       el("td", {text: n.worker || "–"}), el("td", {text: n.state || "–"})];
     if (nd) {
@@ -249,7 +248,7 @@ function nodeChart(h, metric, win, W, sel) {
     const last = [...hb].reverse().find((b) => b.med != null);
     cv.addEventListener("pointermove", (e) => {
       const k = pickK(e, cv), b = hb[k]; showX(k);
-      showTip(e.clientX, e.clientY, [tV(b.med == null ? "no report" : "median " + Math.round(b.med) + " %"), tS(whenK(k)),
+      showTip(e.clientX, e.clientY, [tV(b.med == null ? gapWords(metric, b.fl) : "median " + Math.round(b.med) + " %"), tS(whenK(k)),
         b.med == null ? null : tS("lowest " + Math.round(b.min) + " % · highest " + Math.round(b.max) + " % of " + plural(b.held, "node"))]);
     });
     cv.addEventListener("pointerleave", () => { showX(null); hideTip(); });
@@ -267,7 +266,7 @@ function nodeChart(h, metric, win, W, sel) {
     row.forEach((c, k) => {
       const x = k * bw, w = bw - g + (g ? 0 : 0.4);
       if (c.v === -1) { seen.add("blank"); return; }
-      if (c.v === NA) { ctx.fillStyle = hatch(ctx); ctx.fillRect(x, 0, w, H); seen.add("silent"); return; }
+      if (c.v === NA) { ctx.fillStyle = hatch(ctx); ctx.fillRect(x, 0, w, H); seen.add(unreadGap(metric, c.fl) ? "unread" : "silent"); return; }
       ctx.fillStyle = rampColor(c.v); ctx.fillRect(x, 0, w, H); seen.add("ramp");
       const u = Math.max(2, Math.round(H * 0.3));
       if (c.fl & (B_WG | B_WC)) { ctx.fillStyle = C.waste; ctx.fillRect(x, H - u, w, u); seen.add("waste"); }
@@ -275,7 +274,7 @@ function nodeChart(h, metric, win, W, sel) {
     });
     row.forEach((c, k) => { if (c.fl & B_OOM) { glyph(ctx, "failure", (k + 0.5) * bw, H / 2, Math.max(3.5, Math.min(6, H / 2))); seen.add("oom"); } });
     const v = nodeNowValue(nd, metric), f = nodeFlagNow(nd);
-    const now = nd.now.ended ? "ended " + clock(nd.t1) : v === NA ? "no report" : v === -1 ? "–" : Math.round(v) + " %";
+    const now = nd.now.ended ? "ended " + clock(nd.t1) : v === NA ? gapNow(nd, metric) : v === -1 ? "–" : Math.round(v) + " %";
     const label = (nd.idx != null ? "node " + nd.idx + " · " : "") + nd.host + (nd.worker ? " · " + nd.worker : "")
       + (nd.current ? "" : " (earlier run)");
     const rowEl = el("div", {class: "crow nrow click" + (sel === nd ? " sel" : ""), tabindex: 0, "data-node": String(nd.i),
@@ -285,9 +284,9 @@ function nodeChart(h, metric, win, W, sel) {
       el("div", {class: "cval" + (small ? " sr-lab" : ""), text: now}));
     cv.addEventListener("pointermove", (e) => {
       const k = pickK(e, cv), c = row[k]; showX(k);
-      showTip(e.clientX, e.clientY, [tV(c.v === NA ? "no report" : c.v === -1 ? "not held then" : Math.round(c.v) + " %"), tS(nd.host + " · " + whenK(k)),
+      showTip(e.clientX, e.clientY, [tV(c.v === NA ? gapWords(metric, c.fl) : c.v === -1 ? "not held then" : Math.round(c.v) + " %"), tS(nd.host + " · " + whenK(k)),
         c.fl & (B_WG | B_WC) ? tF("waste", "idle while billed") : null, c.fl & B_OOM ? tF("failure", "OOM kill") : null,
-        c.fl & B_MEM ? tF("risk", "memory ≥ 90 % of its limit") : null, c.v === NA ? tF("unknown", "no sample: unknown, not idle") : null,
+        c.fl & B_MEM ? tF("risk", "memory ≥ 90 % of its limit") : null, c.v === NA ? tF("unknown", (unreadGap(metric, c.fl) ? "" : "no sample: ") + "unknown, not idle") : null,
         tS("click: this node's own charts")]);
     });
     cv.addEventListener("pointerleave", () => { showX(null); hideTip(); });
@@ -324,7 +323,7 @@ function nodeChart(h, metric, win, W, sel) {
   actx.textAlign = "right"; actx.fillText("now " + clock(T - 1) + (TZ ? " " + TZ : ""), TL, 13);
   box.append(el("div", {class: "crow axis"}, el("div"), el("div", {class: "ctl-cv"}, axis), el("div")));
   box.append(xh);
-  return {chart: box, legend: ["ramp", "band", "waste", "risk", "oom", "silent", "notSampled", "blank"].filter((k) => seen.has(k))};
+  return {chart: box, legend: ["ramp", "band", "waste", "risk", "oom", "silent", "unread", "notSampled", "blank"].filter((k) => seen.has(k))};
 }
 
 /* ---------- a node's own charts (its row clicked) ---------- */
@@ -337,7 +336,8 @@ function nodeDetail(nd, win) {
       : "last sample " + clock(n.lastP) + (n.silent ? " (" + ago(n.heardAgo) + ": unknown since)" : ""))}),
     el("a", {class: "back small", tabindex: 0, text: " close", onclick: () => setState({n: ""}, "drawer")})));
   box.append(el("div", {class: "kv"},
-    el("span", null, el("b", {text: nd.ncpu == null ? "?" : String(nd.ncpu)}), nd.cpuSrc === "job" ? " CPUs (its job's)" : " CPUs (the node's)"),
+    el("span", null, el("b", {text: nd.ncpu == null ? "?" : String(nd.ncpu)}), nd.cpuSrc === "job" ? " CPUs (its job's)" : " CPUs (the node's)",
+      unreadNow(nd, B_CUNK) ? ", their use could not be read" : ""),
     el("span", null, el("b", {text: gb(nd.memTotal) + " GB"}), " memory" + (nd.memSrc !== "job" ? ""
       : nd.memLimit == null ? ", job limit none set" : ", job limit " + gb(nd.memLimit) + " GB")),
     // (Intel's GPUs, read by xpu-smi, come with no memory size: their count alone)

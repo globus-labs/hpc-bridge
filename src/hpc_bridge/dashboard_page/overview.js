@@ -35,14 +35,13 @@ function summaryLine(tot, win) {
       tot.notSampled ? ", " + tot.notSampled.toLocaleString("en-US") + " not sampled" : ""));
     parts.push(sep(), el("span", null, "billed now ", ...perUnit(tot.bill, "/h"),
       tot.rateUnknown ? ` (and ${tot.rateUnknown} more at a rate not known here)` : ""));
-    // what idles while billed now — and, where nodes are not sampled or silent, or their GPUs unread, that their
-    // idleness is unknown: never "nothing idle" beside nodes nothing is known of. Every node reporting, only GPUs
-    // unread (Aurora's, with no xpu-smi): "can't tell (GPUs unread on 4 nodes)"
+    // what idles while billed now — and, where nodes are not sampled or silent, or their GPUs or CPU unread, that their
+    // idleness is unknown: never "nothing idle" beside nodes nothing is known of. Every node reporting, only a part
+    // unread (Aurora's GPUs, with no xpu-smi): "can't tell (GPUs unread on 4 nodes)"
     const idle = Object.keys(tot.waste).length, unknown = idleUnknownWords(tot);
-    const onlyGpus = unknown && !tot.notSampled && !tot.quiet;
+    const onlyUnread = unknown && !tot.notSampled && !tot.quiet;
     parts.push(sep(), idle ? el("span", {class: "fl-waste"}, icon("waste"), " idle while billed now ", ...perUnit(tot.waste, "/h"))
-      : onlyGpus ? el("span", {class: "muted"}, icon("unknown"), " idle while billed now: can't tell (GPUs unread on "
-          + plural(tot.gpuUnread, "node") + ")")
+      : onlyUnread ? el("span", {class: "muted"}, icon("unknown"), " idle while billed now: can't tell (" + unknown + ")")
         : unknown ? el("span", {class: "muted"}, icon("unknown"), " idle unknown: " + unknown)
           : el("span", {class: "muted", text: "nothing idle while billed now"}));
     if (idle && unknown) parts.push(sep(), el("span", {class: "muted"}, icon("unknown"), " idle unknown: " + unknown));
@@ -90,7 +89,7 @@ function jobRow(s, win) {
       !h.live && h.phase === "ended" && h.nodes.length ? el("span", {class: "muted", text: " " + clock(Math.max(...h.nodes.map((nd) => nd.t1)))}) : null),
     cell("num", h.since == null ? "–" : when(h.since), h.sinceWhat === "submitted" ? el("span", {class: "muted small", text: " submitted"}) : null),
     cell("r num", h.live ? rateWords(h) : "–"),
-    cell("r num", pct(now.cpu) || "–", range(now.cpu), now.cpu && h.cpuNode ? el("span", {class: "muted small", text: " node", title: "node-wide: the job's own cgroup could not be read"}) : null),
+    cell("r num", pct(now.cpu) || (now.cpuUnknown ? "?" : "–"), range(now.cpu), now.cpu && h.cpuNode ? el("span", {class: "muted small", text: " node", title: "node-wide: the job's own cgroup could not be read"}) : null),
     cell("r num", ...gpu),
     cell("r num", now.memPeak == null ? "–" : Math.round(now.memPeak) + " %", now.memPeakNode ? el("span", {class: "muted small", text: " node", title: now.memPeakNode}) : null),
     cell("flag", flag || ""),
@@ -117,7 +116,7 @@ function stripCanvas(h, win) {
   cv.addEventListener("pointermove", (e) => {
     const r = cv.getBoundingClientRect(), k = Math.min(win.nb - 1, Math.max(0, Math.floor((e.clientX - r.left) / r.width * win.nb)));
     const b = hb[k], bk = b.bk;
-    showTip(e.clientX, e.clientY, [tV(!b.held ? "not held then" : b.med == null ? "no report" : Math.round(b.med) + " % " + (h.metric === "gpu" ? "GPU" : "CPU")),
+    showTip(e.clientX, e.clientY, [tV(!b.held ? "not held then" : b.med == null ? gapWords(h.metric, b.fl) : Math.round(b.med) + " % " + (h.metric === "gpu" ? "GPU" : "CPU")),
       tS((win.bucket === 1 ? clock(bk.a) : clock(bk.a) + "–" + clock(bk.b - 1)) + " (" + relMin(bk.b - 1) + ")"),
       b.nWaste ? tF("waste", b.nWaste + " of " + b.held + " idle while billed") : null,
       b.risk ? tF("risk", "memory ≥ 90 % of its limit") : null, b.oom ? tF("failure", "OOM kill") : null]);

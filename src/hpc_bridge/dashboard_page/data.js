@@ -23,7 +23,7 @@ if (T > 180) WINDOWS["all"] = {min: T, bucket: Math.ceil(T / 90), label: Math.ro
 const FACILITIES = P.facilities;
 const KINDS = P.kinds;
 // per-minute flag bits on a node
-const B_WG = 1, B_WC = 2, B_MEM = 4, B_OOM = 8, B_OOMA = 16, B_MISS = 32, B_GUNK = 64;
+const B_WG = 1, B_WC = 2, B_MEM = 4, B_OOM = 8, B_OOMA = 16, B_MISS = 32, B_GUNK = 64, B_CUNK = 128;
 
 const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
 function bytes(b64) {
@@ -70,10 +70,11 @@ function fromPayload() {
                   gu: filled(y.gu, T), gx: filled(y.gx, T), pg: filled(y.pg, (y.g || 0) * T), pm: filled(y.pm, (y.g || 0) * T),
                   load: new Float32Array(T).fill(NaN), oom: (y.oom || []).slice(), oomKills: y.kills || 0,
                   fl: new Uint8Array(T), runs: []};
-      const lp = filled(y.lp, T), gk = filled(y.gk, T);
+      const lp = filled(y.lp, T), gk = filled(y.gk, T), ck = filled(y.ck, T);
       for (let t = 0; t < T; t++) {
         if (lp[t] !== NA && nd.ncpu) nd.load[t] = lp[t] / 100 * nd.ncpu;
         if (gk[t] === 1) nd.fl[t] |= B_GUNK;
+        if (ck[t] === 1) nd.fl[t] |= B_CUNK;
       }
       g = Math.max(g, nd.g); t0 = Math.min(t0, nd.t0);
       h.nodes.push(nd); nodes.push(nd);
@@ -90,10 +91,11 @@ function fromPayload() {
 }
 
 /* The flag rules, per node per minute (bits in nd.fl), and its state now (nd.now). A node whose run ended (t1 before
-   now) is not silent: after its end it is not held. */
+   now) is not silent: after its end it is not held. Nor is one that reports without its CPU (B_CUNK): its CPU is
+   unknown then, never idle. */
 function deriveFlags(nd) {
   const h = nd.h, fl = nd.fl;
-  const present = (t) => nd.cpu[t] !== NA;
+  const present = (t) => nd.cpu[t] !== NA || !!(fl[t] & B_CUNK);
   const idleG = (t) => nd.gx[t] !== NA && nd.gx[t] < GPU_IDLE;
   // the job's CPUs idle — and its GPUs quiet: idle too, or none seen, none unknown and none billed
   const quietG = (t) => (nd.g && nd.gx[t] !== NA ? nd.gx[t] < GPU_IDLE : !h.billsGpu && !(fl[t] & B_GUNK));
@@ -260,6 +262,14 @@ function nodeNowValue(nd, metric) {
   return metric === "gpu" && !nd.g ? -1 : NA;
 }
 
+/* Whether a part of a node (B_GUNK its GPUs, B_CUNK its CPU) is unknown at its newest sample. */
+function unreadNow(nd, bit) { return nd.now.lastP >= 0 && !!(nd.fl[nd.now.lastP] & bit); }
+/* A minute with no figure for `metric`, by its bits: a CPU the node could not read, or no report. */
+function unreadGap(metric, fl) { return metric === "cpu" && !!(fl & B_CUNK); }
+function gapWords(metric, fl) { return unreadGap(metric, fl) ? "could not be read" : "no report"; }
+/* …and why a node shows none now. */
+function gapNow(nd, metric) { return gapWords(metric, nd.now.silent ? 0 : nd.fl[nd.now.lastP]); }
+
 /* A node's memory near its limit in a window: its first minute at or above MEM_NEAR there (the B_MEM bit, never where
    its job sets no limit) and its highest share then, or null. */
 function memNearIn(nd, win) {
@@ -302,7 +312,7 @@ function holderSummary(h, win) {
 }
 
 /* A holder's figures now, as the overview's columns show them: the CPU and GPU utilisation of its nodes reporting now
-   (one node: its value; more: their median, and the lowest and highest), whether its GPUs are unknown, and its memory's
+   (one node: its value; more: their median, and the lowest and highest), whether either is unknown, and its memory's
    highest share in the window — of the job's limit, the figure the memory flag judges (`holderSummary`); or a share of
    the node's memory (`memPeakNode` says why: its cgroup unread, or its job sets no limit — then no limit is near). */
 function holderNow(h, win) {
@@ -311,7 +321,7 @@ function holderNow(h, win) {
     const v = on.map((nd) => nodeNowValue(nd, m)).filter((x) => x >= 0 && x !== NA).sort((a, b) => a - b);
     return v.length ? {v: v[Math.floor((v.length - 1) / 2)], lo: v[0], hi: v[v.length - 1], n: v.length} : null;
   };
-  const gpuUnknown = on.some((nd) => nd.now.lastP >= 0 && (nd.fl[nd.now.lastP] & B_GUNK));
+  const gpuUnknown = on.some((nd) => unreadNow(nd, B_GUNK)), cpuUnknown = on.some((nd) => unreadNow(nd, B_CUNK));
   let memPeak = null, memPeakNode = null;
   for (const nd of h.nodes) {
     for (let t = win.start; t < T; t++) {
@@ -323,19 +333,19 @@ function holderNow(h, win) {
       }
     }
   }
-  return {cpu: stat("cpu"), gpu: h.g ? stat("gpu") : null, gpuUnknown, memPeak, memPeakNode, reporting: on.length};
+  return {cpu: stat("cpu"), gpu: h.g ? stat("gpu") : null, gpuUnknown, cpuUnknown, memPeak, memPeakNode, reporting: on.length};
 }
 
 /* Per-bucket roll-up of a holder: median/min/max of reporting nodes, the share of its held nodes in a waste state, at
-   risk, without a sample, and whether an OOM kill fell in the bucket. */
+   risk, without a sample, its nodes' bits together (`fl`), and whether an OOM kill fell in the bucket. */
 function holderBuckets(h, metric, win, nodesSubset) {
   const nodes = nodesSubset || h.nodes;
   return win.buckets.map((bk) => {
-    const vals = []; let held = 0, waste = 0, risk = 0, miss = 0, oom = 0;
+    const vals = []; let held = 0, waste = 0, risk = 0, miss = 0, oom = 0, fl = 0;
     for (const nd of nodes) {
       if (bk.b <= nd.t0 || bk.a > nd.t1) continue;                      // not held then
       const b = nodeBucket(nd, metric, bk);
-      held++;
+      held++; fl |= b.fl;
       if (b.fl & (B_WG | B_WC)) waste++;
       if (b.fl & B_MEM) risk++;
       if (b.fl & B_OOM) oom++;
@@ -344,7 +354,7 @@ function holderBuckets(h, metric, win, nodesSubset) {
     vals.sort((a, b) => a - b);
     const q = (p) => (vals.length ? vals[Math.min(vals.length - 1, Math.floor(p * (vals.length - 1) + 0.5))] : null);
     return {bk, held, min: vals.length ? vals[0] : null, med: q(0.5), max: vals.length ? vals[vals.length - 1] : null,
-            waste: held ? waste / held : 0, risk: held ? risk / held : 0, miss: held ? miss / held : 0, oom, nWaste: waste};
+            waste: held ? waste / held : 0, risk: held ? risk / held : 0, miss: held ? miss / held : 0, oom, nWaste: waste, fl};
   });
 }
 

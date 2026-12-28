@@ -70,7 +70,7 @@ GPUS_MAX = 16            # as the node program's
 NODES_MAX = 100_000      # a swarm node's index, at most (a sample naming another is kept without it)
 
 _HOST = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
-UNKNOWN_PARTS = ("node", "cgroup", "gpu", "custom", "sample")
+UNKNOWN_PARTS = ("node", "cgroup", "cpu", "gpu", "custom", "sample")
 # each number a sample may carry, and the most it may say (past it, or not a finite number of 0 or more: not kept)
 _NUMS = {"period_s": 86400.0, "node_cpu_pct": 100.0, "load1": 1e5, "ncpu": 1e5, "mem_total_mb": 1e9,
          "mem_used_mb": 1e9, "job_cpu_used": 1e5, "job_cpus": 1e5, "job_mem_mb": 1e9, "job_mem_limit_mb": 1e9,
@@ -656,9 +656,10 @@ def sources(pts: Iterable[Point]) -> tuple[str, str]:
     """Whose CPU and whose memory a node's samples speak of, as (cpu, memory): its job's own ("job": the cgroup's, as
     shares of its CPUs and of its memory limit) — or, its cgroup read with no memory limit set (memory.max "max"), its
     job's memory as a share of the node's ("use": never called unread; the review of #397: every minute had been a gap,
-    labelled "could not be read") — or the whole node's ("node"), where its cgroup was never read."""
+    labelled "could not be read") — or the whole node's ("node"), where its cgroup was never read. A cgroup read
+    but for its CPU time (`cpu` unknown) is the job's still: no figure of the node's stands in for it."""
     ps = list(pts)
-    return ("job" if any(p.cpu_pct is not None for p in ps) else "node",
+    return ("job" if any(p.cpu_pct is not None or "cpu" in (p.raw.get("unknown") or []) for p in ps) else "node",
             "job" if any(p.mem_pct is not None for p in ps) else
             "use" if any(_real(p.raw.get("job_mem_mb")) for p in ps) else "node")
 
@@ -699,7 +700,8 @@ def flags_of(h: Holding, now: float) -> list[Flag]:
     - CPU idle while billed (warning): the record is live and its job used under CPU_IDLE_PCT of its CPUs in each of
       its last IDLE_N samples, one stretch — and its GPUs were idle too, or it has none and bills none (a job whose
       few CPUs feed busy GPUs, or whose GPUs the steward cannot see, is not idle — nor one whose partition's entry
-      says its nodes have GPUs where its samples list none: `gpus_expected`, Aurora's Intel GPUs);
+      says its nodes have GPUs where its samples list none: `gpus_expected`, Aurora's Intel GPUs — nor one whose CPU
+      was not read, `cpu` unknown);
       (both idle rules speak of now, so they hold only while its newest sample is recent: read within SILENT_PERIODS
       periods of now — stale samples say nothing of now, and silence is said instead);
     - silence (unknown): live, and no sample for SILENT_PERIODS periods by a read of ours that succeeded; or our reads
@@ -1274,9 +1276,9 @@ def _node_series(h: Holding, start: float, minutes: int) -> dict[str, Any] | Non
     the job's CPU and memory (as shares of its CPUs and its limit — or, its cgroup read with no memory limit set, its
     memory as a share of the node's, `memLimit` None; the node's own where its cgroup was never read, said by
     `cpuSrc` / `memSrc`: `sources`), the node's CPU, memory and load per CPU, each GPU's utilisation and memory, where
-    the GPU part was unknown, the minutes its cgroup counted an OOM kill, and its newest sample as it was sent (`last`:
-    the program's own numbers, `custom`, among it). Every number finite (`_real`, `finite`): the page's JSON can carry
-    no other. None when its whole run lies outside the window."""
+    the CPU or the GPU part was unknown (`ck`, `gk`), the minutes its cgroup counted an OOM kill, and its newest sample
+    as it was sent (`last`: the program's own numbers, `custom`, among it). Every number finite (`_real`, `finite`):
+    the page's JSON can carry no other. None when its whole run lies outside the window."""
     T = minutes
     t0 = _minute(h.began, start, T)
     if _over(h, start):
@@ -1289,7 +1291,7 @@ def _node_series(h: Holding, start: float, minutes: int) -> dict[str, Any] | Non
                                           default=0)
     src = sources(pts)
     g = max((p.gpus for p in pts), default=0)
-    cpu, mem, ncp, nmm, lp, gu, gx, gk = ([NA] * T for _ in range(8))
+    cpu, mem, ncp, nmm, lp, gu, gx, ck, gk = ([NA] * T for _ in range(9))
     pg, pm = [NA] * (g * T), [NA] * (g * T)
     oom: list[int] = []
     prev_kills: float | None = None
@@ -1304,10 +1306,13 @@ def _node_series(h: Holding, start: float, minutes: int) -> dict[str, Any] | Non
         load, ncpu = r.get("load1"), r.get("ncpu")
         if _real(load) and _real(ncpu) and ncpu > 0:
             lp[k] = _u8(100.0 * float(load) / float(ncpu))
+        unknown = r.get("unknown") or []
+        if "cpu" in unknown:
+            ck[k] = 1
         gpus = [x for x in (r.get("gpus") or []) if isinstance(x, dict)]
         # its GPUs unknown: the sample says so, or it lists none where its partition's entry says its nodes have some
         # (a node program that cannot read them: Aurora's Intel GPUs; the server's backstop to the node's own check)
-        if "gpu" in (r.get("unknown") or []) or (h.gpus_expected and not gpus):
+        if "gpu" in unknown or (h.gpus_expected and not gpus):
             gk[k] = 1
         if gpus:
             gu[k], gx[k] = _u8(p.gpu_mean, 100), _u8(p.gpu_max, 100)
@@ -1337,7 +1342,7 @@ def _node_series(h: Holding, start: float, minutes: int) -> dict[str, Any] | Non
             "memLimit": num("job_mem_limit_mb") if src[1] != "node" else mem_total, "gpuTotal": gtot, "g": g,
             "cpuSrc": src[0], "memSrc": "job" if src[1] != "node" else "node",
             "cpu": _b64(cpu), "mem": _b64(mem), "ncp": _b64(ncp), "nmm": _b64(nmm), "lp": _b64(lp), "gu": _b64(gu),
-            "gx": _b64(gx), "gk": _b64(gk), "pg": _b64(pg), "pm": _b64(pm), "oom": oom,
+            "gx": _b64(gx), "ck": _b64(ck), "gk": _b64(gk), "pg": _b64(pg), "pm": _b64(pm), "oom": oom,
             "kills": int(prev_kills or 0), "last": last, "current": h.current, "steward": h.steward}
 
 
