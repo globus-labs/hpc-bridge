@@ -829,9 +829,10 @@ async def test_a_rides_deadline_is_counted_from_the_blocks_answer_and_a_cut_refr
     assert fn is counterpart.write_secret and args[1] == fresh and time.monotonic() - t < 1.0
 
 
-async def test_the_refused_credential_is_the_one_its_run_started_with(tmp_path, monkeypatch):
+async def test_a_credential_that_lands_as_a_refused_run_ends_is_taken_at_once(tmp_path, monkeypatch):
     """Review round 1, #4: `rejected` was read from the live headers after the Runtime shut down — a rotation the watch
-    took in that window was then the one waited past, silent until the next rotation. It is the run's start."""
+    took in that window was then the one waited past, silent until the next rotation. It is the one the exchange
+    refused, as its client noted it."""
     path = tmp_path / "credential"
     fd = os.open(path, os.O_WRONLY | os.O_CREAT, 0o600)
     os.write(fd, b"tok-B\n")
@@ -839,11 +840,13 @@ async def test_the_refused_credential_is_the_one_its_run_started_with(tmp_path, 
     headers: dict[str, str] = {}
     watch = counterpart.CredentialWatch(str(path), headers)
     headers["Authorization"] = "Bearer tok-A"                                 # the run starts with A
+    ex = counterpart.Exchange("https://exchange.test", watch)
     runs: list[str] = []
 
     async def run_once(factory, st, cls, slot, name):
         runs.append(headers["Authorization"])
         if len(runs) == 1:
+            ex.refused = "Bearer tok-A"
             headers["Authorization"] = "Bearer tok-B"                         # the watch took the rotation meanwhile
             return "refused"                                                  # …and the refusal was A's
         st.finished = True
@@ -853,7 +856,7 @@ async def test_the_refused_credential_is_the_one_its_run_started_with(tmp_path, 
     p = _sleeper()
     try:
         st = _shared(tmp_path, p.pid)
-        how = await asyncio.wait_for(counterpart.serve_steward(None, st, None, counterpart.Slot(), "n", watch,
+        how = await asyncio.wait_for(counterpart.serve_steward(ex, st, None, counterpart.Slot(), "n", watch,
                                                                need_exp=False), 5)
     finally:
         p.kill()
