@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from hpc_bridge import session_shell
+from hpc_bridge import runner, session_shell
 from hpc_bridge.session_shell import Session, reset_command, wrap
 from tests.support.uutils import uutils_beside_gnu
 
@@ -709,8 +709,6 @@ def test_a_command_that_had_ended_keeps_its_own_status_and_all_it_changed(tmp_pa
 @bash_only
 @pytest.mark.skipif(shutil.which("timeout") is None, reason="needs coreutils' timeout")
 def test_a_command_cut_at_its_ceiling_leaves_no_zero(tmp_path):
-    from hpc_bridge import runner
-
     r = _Running("true; touch MARK; sleep 30", tmp_path / "root", within=lambda text: runner._under_ceiling(text, 1))
     assert r.ended() == "143" and r.proc.returncode == 124
     assert runner.CEILING_CUT_MARKER in r.err.read_text()
@@ -895,6 +893,93 @@ def test_a_program_left_running_with_the_commands_output_does_not_hold_the_comma
         assert p.stdout.readline() == "hi\n"
     finally:
         os.killpg(p.pid, signal.SIGKILL)
+
+
+def _at_a_worker(tmp_path, monkeypatch, shape, text, limit_s=session_shell.TEE_WAIT_S):
+    """`text` as a worker of that shape runs it: what the runner sends, by Globus Compute's own ShellFunction, which
+    reads the command's stdout as soon as the process it started has gone. ``limit_s``: how long an output is waited
+    for."""
+    pytest.importorskip("globus_compute_sdk")
+    sent = []
+
+    class _Worker:
+        def submit(self, fn, script):
+            if shape == "billed, no timeout":     # (a Mac's worker)
+                script = script.replace("command -v timeout ", "command -v no-timeout-here ")
+            sent.append((fn, script.replace(f"-lt {session_shell.TEE_WAIT_S * 50} ", f"-lt {limit_s * 50} ")))
+
+    monkeypatch.chdir(tmp_path)               # (ShellFunction changes to its directory: put back afterwards)
+    monkeypatch.setenv("GC_TASK_SANDBOX_DIR", str(tmp_path))
+    r = runner.GlobusRunner("eid", executor_factory=_Worker, walltime=60.0)
+    r.kills_at_ceiling = shape != "login"
+    r.submit(text)
+    (fn, script), = sent
+    return fn(script=script)
+
+
+_SHAPES = ["login", "billed", "billed, no timeout"]
+
+
+@bash_only
+@pytest.mark.parametrize("shape", _SHAPES)
+@pytest.mark.parametrize("does, rc, says", [
+    ("exec echo hi", 0, "hi\n"),
+    ("exec sh -c 'echo hi; exit 5'", 5, "hi\n"),
+    ("sleep 0 & sleep 0 & wait; exec echo hi", 0, "hi\n"),
+    ("IFS=0123456789; set -eu; exec echo hi", 0, "hi\n"),
+    ("cd /; PATH=/nowhere; exec /bin/echo hi", 0, "hi\n"),
+    ("trap 'echo tidied >&2' EXIT; echo hi; exit 3", 3, "hi\n"),
+    ("echo hi; exit 4", 4, "hi\n"),
+    ("echo hi", 0, "hi\n"),
+])
+def test_a_command_that_replaces_its_shell_leaves_its_output(tmp_path, monkeypatch, shape, does, rc, says):
+    """After `exec prog` no shell of the command's is left to wait for the `tee`, nor after an `exit` that its own EXIT
+    trap took: until 2026-12-27 such a command could come back with no output (about 1 in 20 on a busy machine)."""
+    _reads_late(tmp_path / "bin", monkeypatch)
+    got = _at_a_worker(tmp_path, monkeypatch, shape, wrap(does, Session("default", str(tmp_path)), result_key="k1"), 60)
+    assert (got.returncode, got.stdout, got.stderr) == (rc, says, "tidied\n" if "tidied" in does else "")
+
+
+@bash_only
+@pytest.mark.parametrize("shape", _SHAPES)
+@pytest.mark.parametrize("why, rc", [("stopped", 143), ("wrong block", 86), ("no key", 0)])
+def test_a_command_with_no_output_on_its_way_is_not_waited_for(tmp_path, monkeypatch, shape, why, rc):
+    """One stopped before it started, one the wrong block refused, and one that keeps no result: no `tee` was
+    started, so there is nothing to wait for (a minute, here)."""
+    guard = None
+    if why == "stopped":
+        (tmp_path / "sessions/default/results/k1").mkdir(parents=True)
+        (tmp_path / "sessions/default/results/k1/stop").touch()
+    if why == "wrong block":
+        guard = session_shell.Guard.new("4242")
+        monkeypatch.setenv("SLURM_JOB_ID", "4243")
+    key = None if why == "no key" else "k1"
+    text = wrap("true", Session("default", str(tmp_path)), guard=guard, result_key=key, stoppable=key is not None)
+    began = time.monotonic()
+    got = _at_a_worker(tmp_path, monkeypatch, shape, text, 60)
+    assert (got.returncode, got.stdout) == (rc, "") and time.monotonic() - began < 30
+
+
+@bash_only
+@pytest.mark.parametrize("shape", _SHAPES)
+def test_a_program_that_an_exec_left_running_does_not_hold_the_task(tmp_path, monkeypatch, shape):
+    """It has the command's stdout, so the `tee` is there as long as it is: waited for a little, never to its end."""
+    pid = tmp_path / "pid"
+    text = wrap(f"sleep 60 & echo $! > {pid}; exec echo hi", Session("default", str(tmp_path)), result_key="k1")
+    began = time.monotonic()
+    try:
+        got = _at_a_worker(tmp_path, monkeypatch, shape, text)
+        assert (got.returncode, got.stdout) == (0, "hi\n") and time.monotonic() - began < 30
+    finally:
+        os.kill(int(pid.read_text()), signal.SIGKILL)
+
+
+@bash_only
+def test_a_login_command_that_was_killed_says_nothing_of_its_own(tmp_path, monkeypatch):
+    """The shell that waits for it would say "Killed", with the whole wrapper's text, on the command's stderr."""
+    text = wrap("echo hi; kill -KILL $$", Session("default", str(tmp_path)), result_key="k1")
+    got = _at_a_worker(tmp_path, monkeypatch, "login", text)
+    assert (got.returncode, got.stdout, got.stderr) == (137, "hi\n", "")
 
 
 @bash_only
