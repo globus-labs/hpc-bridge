@@ -612,6 +612,50 @@ async def test_a_refused_credential_never_ends_the_node_and_a_newer_one_brings_i
 
 
 @pytest.mark.slow
+async def test_a_refused_node_that_is_called_all_the_time_is_found_refused_all_the_same(tmp_path):
+    """The exchange looks at a listen stream's credential when it is opened, and each message gives the stream a minute
+    more: a node called every few seconds went on hearing each call and could answer none, never "refused", for as long
+    as it was called. Now its stream has LISTEN_S more from the first refusal; a newer credential then brings it back."""
+    from hpc_bridge.exchange import AcademyExchange
+
+    ex = TapExchange(allowed={"reader", "tok-A"})
+    url = await ex.start()
+    reader = AcademyExchange(url, "reader")
+    run = Run(tmp_path, url, credential="tok-A", lower={"LISTEN_S = 60.0": "LISTEN_S = 2.0"})
+    calls: list[asyncio.Future] = []
+
+    async def busy(cp: str) -> None:
+        while True:
+            calls.append(asyncio.ensure_future(reader.call(cp, "status", {}, timeout=30)))
+            await asyncio.sleep(0.25)
+
+    caller = None
+    try:
+        cp = await run.up()
+        caller = asyncio.ensure_future(busy(cp))
+        await asyncio.sleep(5)                                    # its credential good, it is heard on one stream
+        opened = [p for _t, p, _h, _r in ex.seen if p == "/mailbox/listen"]
+        assert REFUSED not in run.text() and sum(c.done() and c.exception() is None for c in calls) >= 15
+        ex.allowed = {"reader"}                                   # refused, and none newer; its stream still open
+        await _until(lambda: REFUSED in run.text() or run.proc.poll() is not None, s=8, what="never refused")
+        assert run.proc.poll() is None, f"the lead EXITED (rc {run.proc.returncode}): {run.tail()}"
+        assert len([p for _t, p, _h, r in ex.seen if p == "/mailbox/listen" and not r]) <= len(opened) + 1
+        caller.cancel()
+        run.rotate("tok-B")
+        ex.allowed = {"reader", "tok-B"}
+        await _until(lambda: f"agent {cp} goes on" in run.text(), s=30, what=f"it never went on: {run.tail()}")
+        assert (await reader.call(cp, "status", {}, timeout=20))["node"] == 0
+    finally:
+        for c in [*calls, *([caller] if caller is not None else [])]:
+            c.cancel()
+        await asyncio.gather(*calls, return_exceptions=True)
+        await run.close()
+        if reader._client is not None:
+            await asyncio.gather(asyncio.wait_for(reader._client.close(), 5), return_exceptions=True)
+        await ex.stop()
+
+
+@pytest.mark.slow
 async def test_what_was_sent_to_a_refused_node_waits_in_its_mailbox_for_it(tmp_path):
     """The refused run leaves its mailbox open, so the same agent runs again in it: a call made meanwhile is answered
     once it is back. Here only its listen is refused, so a close would get through."""
@@ -1032,6 +1076,7 @@ class Wire:
         self.answers: dict[tuple[str, str], list[int]] = {}
         self.streams: list[socket.socket] = []
         self.connections = 0
+        self.revoked: set[str] = set()   # a request that sends one of these is refused; an open stream stays open
         self.hangs_up = False   # each connection closed after one answer, without a word
         threading.Thread(target=self._accept, daemon=True).start()
 
@@ -1058,6 +1103,8 @@ class Wire:
                 path = "/v1" + target.partition("/v1")[2]
                 left = self.answers.get((method, path.removeprefix("/v1")), [200])
                 status = left.pop(0) if len(left) > 1 else left[0]
+                if headers.get("Authorization", "").removeprefix("Bearer ") in self.revoked:
+                    status = 403
                 self.asked.append((method, target, headers, body))
                 if status == 200 and path == "/v1/mailbox/listen":
                     conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n")
@@ -1212,17 +1259,40 @@ def _put_credential(tmp_path: Path, tok: str) -> None:
     new.replace(tmp_path / "credential")
 
 
-def _agent_run(ex, calls: list | None = None, *, uid: str | None = None, reopen: bool = True):
-    """A run of an agent whose `call` notes what it was asked in `calls`, and answers it."""
+def _agent_run(ex, calls: list | None = None, *, uid: str | None = None, reopen: bool = True, does=None):
+    """A run of an agent whose `call` notes what it was asked in `calls`, waits for `does`, and answers it."""
     from hpc_bridge import counterpart
 
     class Echo(counterpart.Agent):
         async def call(self, name, args):
             if calls is not None:
                 calls.append((name, args))
+            if does is not None:
+                await does()
             return {"name": name, "args": args}
 
     return counterpart.AgentRun(ex, Echo(), uid or str(uuid.uuid4()), "a", reopen=reopen)
+
+
+def _run_on(ex, runs: list, **more) -> asyncio.Future[str]:
+    """One agent run again after each refusal, as every role's is (`run_through_refusals`): each run of it in `runs`."""
+    from hpc_bridge import counterpart
+
+    uid = str(uuid.uuid4())
+
+    async def run() -> str:
+        runs.append(_agent_run(ex, uid=uid, **more))
+        try:
+            await runs[-1].complete()
+        except counterpart.ClientResponseError as exc:
+            assert counterpart.refused(exc)
+            return "refused"
+        return "over"
+
+    async def newer(rejected: str | None) -> bool:
+        return await counterpart.newer_credential(ex.watch, rejected, lambda: True)
+
+    return asyncio.ensure_future(counterpart.run_through_refusals(ex, run, newer, lambda: uid))
 
 
 def _message(run, body: dict, tag: str = "t1", kind: str = "request", version: str = "1.1") -> str:
@@ -1598,6 +1668,184 @@ async def test_a_heartbeat_refused_leaves_the_open_stream_to_bring_what_is_sent_
         wire.close()
 
 
+async def test_a_refused_agent_whose_stream_stays_open_is_given_a_while_then_its_run_ends(tmp_path, monkeypatch, caplog):
+    """Its stream brings one message after another, so the exchange never ends it. What comes in that while is heard."""
+    from hpc_bridge import counterpart
+
+    monkeypatch.setattr(counterpart, "EXCHANGE_HB_S", 0.05)
+    monkeypatch.setattr(counterpart, "LISTEN_S", 0.6)
+    wire, calls = Wire(), []
+    run = _agent_run(_client(tmp_path, wire.url), calls)
+    over = asyncio.ensure_future(run.complete())
+    try:
+        await _until(lambda: wire.streams or over.done(), what="it never listened")
+        for n in range(20):                                       # its credential good: past LISTEN_S, one stream
+            wire.say(_message(run, _action("good", {}), tag=f"g{n}"))
+            await asyncio.sleep(0.05)
+        assert not over.done() and len(calls) == 20 and run.cut is None
+        wire.revoked.add("tok-A")
+        t0, n = time.monotonic(), 0
+        while not over.done() and time.monotonic() - t0 < 5:
+            wire.say(_message(run, _action("refused", {}), tag=f"r{n}"))
+            n += 1
+            await asyncio.sleep(0.05)
+        with pytest.raises(counterpart.ClientResponseError):
+            await asyncio.wait_for(over, 1)
+        assert 0.5 < time.monotonic() - t0 < 2 and calls.count(("refused", {})) >= n - 1 > 5
+        assert run.uid in counterpart._REFUSED and run.ex.refused == "Bearer tok-A"
+        assert wire.count("GET", "/mailbox/listen") == 1 and wire.count("DELETE", "/mailbox") == 0
+    finally:
+        over.cancel()
+        await asyncio.gather(over, return_exceptions=True)
+        wire.close()
+
+
+@pytest.mark.parametrize("why", ["a newer credential came", "it was not the credential"])
+async def test_a_request_that_gets_through_after_a_refusal_lets_the_run_go_on(tmp_path, monkeypatch, why):
+    """A rotation lands within the while; or a message was for another identity's mailbox, which is a 403 as well."""
+    from hpc_bridge import counterpart
+
+    monkeypatch.setattr(counterpart, "EXCHANGE_HB_S", 0.05)
+    monkeypatch.setattr(counterpart, "LISTEN_S", 0.4)
+    wire = Wire()
+    run = _agent_run(_client(tmp_path, wire.url))
+    over = asyncio.ensure_future(run.complete())
+    try:
+        await _until(lambda: wire.streams or over.done(), what="it never listened")
+        if why == "a newer credential came":
+            wire.revoked.add("tok-A")
+            await _until(lambda: run.cut is not None or over.done(), what="it was never refused")
+            _put_credential(tmp_path, "tok-BB")
+        else:
+            wire.answers["PUT", "/message"] = [403]
+            assert not await counterpart.push_event(run.agent, str(uuid.uuid4()), {"kind": "sample"})
+        await asyncio.sleep(1.0)
+        assert not over.done() and run.cut is None and run.uid not in counterpart._REFUSED
+        assert wire.count("GET", "/mailbox/listen") == 1
+    finally:
+        over.cancel()
+        await asyncio.gather(over, return_exceptions=True)
+        wire.close()
+
+
+@pytest.mark.parametrize("status", [200, 503])
+async def test_a_cancelled_run_ends_at_once_and_leaves_its_mailbox_open(tmp_path, status):
+    """The node's shared process cancels an earlier run of a requeued job: its mailbox may be the next run's. It waits
+    for nothing, not the answer to the call it was at either, whether the exchange takes requests or not."""
+    from hpc_bridge import counterpart
+
+    wire, calls = Wire(), []
+    wire.answers["PUT", "/message"] = wire.answers["DELETE", "/mailbox"] = [status]
+    run = _agent_run(_client(tmp_path, wire.url), calls, does=asyncio.Event().wait)
+    over = asyncio.ensure_future(run.complete())
+    try:
+        await _until(lambda: wire.streams or over.done(), what="it never listened")
+        wire.say(_message(run, _action("long", {})))
+        await _until(lambda: calls or over.done(), what="it was not heard")
+        t0 = time.monotonic()
+        over.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await over
+        assert time.monotonic() - t0 < 0.1 and run.ended
+        await _until(lambda: wire.count("PUT", "/message"), what="its caller was not told")
+        await asyncio.sleep(0.3)
+        assert wire.count("DELETE", "/mailbox") == 0 and wire.count("GET", "/mailbox/listen") == 1
+        assert run.uid not in counterpart._REFUSED
+    finally:
+        wire.close()
+
+
+async def test_an_agent_that_is_done_is_not_held_up_by_an_exchange_that_is_away(tmp_path, monkeypatch, caplog):
+    """Its mailbox's closing is asked twice, and no more: it is over all the same, and says so."""
+    wire = Wire()
+    wire.answers["DELETE", "/mailbox"] = [503]
+    run = _agent_run(_client(tmp_path, wire.url))
+    over = asyncio.ensure_future(run.complete())
+    try:
+        await _until(lambda: wire.streams or over.done(), what="it never listened")
+        run.agent.agent_shutdown()
+        await asyncio.wait_for(over, 5)
+        assert wire.count("DELETE", "/mailbox") == 2 and "was not closed on the exchange" in caplog.text
+    finally:
+        over.cancel()
+        await asyncio.gather(over, return_exceptions=True)
+        wire.close()
+
+
+async def test_the_credential_marked_refused_is_the_one_that_was_and_not_the_runs_first(tmp_path, monkeypatch):
+    """A run begun with one credential took a newer one in place, and that one is refused: the note beside the file is
+    of that one, and the next run waits for a third."""
+    from hpc_bridge import counterpart
+
+    monkeypatch.setattr(counterpart, "EXCHANGE_HB_S", 0.05)
+    monkeypatch.setattr(counterpart, "LISTEN_S", 0.3)
+    monkeypatch.setattr(counterpart, "CRED_POLL_S", 0.02)
+    wire, runs = Wire(), []
+    ex, beside = _client(tmp_path, wire.url), tmp_path / "credential.for"
+    over = _run_on(ex, runs)
+    try:
+        await _until(lambda: wire.streams or over.done(), what="it never listened")
+        _put_credential(tmp_path, "tok-BB")
+        wire.revoked.add("tok-A")
+        await _until(lambda: ex.auth == "Bearer tok-BB" or over.done(), what="the newer one was never sent")
+        await asyncio.sleep(0.5)
+        assert len(runs) == 1 and not beside.exists()
+        wire.revoked.add("tok-BB")
+        await _until(lambda: beside.exists() or over.done(), what="it was never marked refused")
+        assert beside.read_text().strip() == "refused"
+        await asyncio.sleep(0.3)
+        assert len(runs) == 1                                     # not run again with the one just refused
+        _put_credential(tmp_path, "tok-CCC")
+        await _until(lambda: (len(runs) == 2 and runs[1].up) or over.done(), what="it never ran again")
+        assert ex.auth == "Bearer tok-CCC" and runs[0].id == runs[1].id
+    finally:
+        over.cancel()
+        await asyncio.gather(over, return_exceptions=True)
+        wire.close()
+
+
+async def test_a_credential_that_lands_as_a_refused_run_ends_is_not_taken_for_the_refused_one(tmp_path, monkeypatch):
+    """The run's last answer already goes with the newer credential. It is good: it is not marked refused, and the next
+    run begins with it at once."""
+    from hpc_bridge import counterpart
+
+    monkeypatch.setattr(counterpart, "CRED_POLL_S", 0.02)
+    wire, runs, calls = Wire(), [], []
+
+    async def rotated_at_its_end() -> None:
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            _put_credential(tmp_path, "tok-BB")
+            raise
+
+    ex = _client(tmp_path, wire.url)
+    over = _run_on(ex, runs, calls=calls, does=rotated_at_its_end)
+    try:
+        await _until(lambda: wire.streams or over.done(), what="it never listened")
+        wire.say(_message(runs[0], _action("long", {})))
+        await _until(lambda: calls or over.done(), what="it was not heard")
+        wire.revoked.add("tok-A")
+        wire.streams[0].sendall(b"0\r\n\r\n")                    # the exchange ends the stream: the next is refused
+        await _until(lambda: (len(runs) == 2 and runs[1].up) or over.done(), what="it never ran again")
+        assert wire.sent("PUT", "/message") == ["Bearer tok-A", "Bearer tok-BB"]
+        assert ex.refused == "Bearer tok-A" and not (tmp_path / "credential.for").exists()
+    finally:
+        over.cancel()
+        await asyncio.gather(over, return_exceptions=True)
+        wire.close()
+
+
+def test_an_events_data_is_one_message_whatever_comments_stand_between_its_lines():
+    """A comment may be a colon alone: it is no blank line, which is what ends an event."""
+    from hpc_bridge import counterpart
+
+    sent = [b"data: {\"a\":\n:\ndata: 1}\n: ping\n\n:\n\n", b"data: 2\r\n", b"\r\nretry: 5000\n\n", b""]
+    got: list[str] = []
+    assert counterpart.read_events(lambda _n: sent.pop(0), got.append) == 5.0
+    assert got == ['{"a":\n1}', "2"]
+
+
 async def test_what_one_agent_of_a_process_sends_changes_no_others_credential(tmp_path, monkeypatch):
     """A node's shared process: the credential was written again for another Globus identity, and a second job's steward
     starts with it. The first one's mailbox is its own identity's: it goes on with the credential it has."""
@@ -1663,7 +1911,7 @@ async def test_a_refusal_with_none_newer_ends_the_run_not_the_agent(tmp_path, mo
     async def newer(rejected: str | None) -> bool:
         return await counterpart.newer_credential(ex.watch, rejected, lambda: True)
 
-    over = asyncio.ensure_future(counterpart.run_through_refusals(run, newer, ex.watch, lambda: uid))
+    over = asyncio.ensure_future(counterpart.run_through_refusals(ex, run, newer, lambda: uid))
     try:
         beside = tmp_path / "credential.for"
         await _until(lambda: beside.exists() or over.done(), what="it was never refused")

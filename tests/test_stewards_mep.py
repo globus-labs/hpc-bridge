@@ -1049,6 +1049,35 @@ async def test_a_blocks_one_task_carries_the_files_and_installs_them(tmp_path, m
         assert TOKEN.encode() not in left.read_bytes(), left
 
 
+@pytest.mark.skipif(BASH is None, reason="needs bash")
+def test_the_python_a_block_recorded_outlives_the_blocks_own_environment(tmp_path, monkeypatch):
+    """The first block's worker ran in an environment of its own, whose `python` is a link, and which went with it. The
+    next block's nodes start the node program all the same: what was recorded is the Python the link led to."""
+    home, base = tmp_path / "home", node_home.python(tmp_path / "opt" / "python3.12", 'echo "started $*"\n')
+    env = tmp_path / "worker-env" / "bin"
+    env.mkdir(parents=True)
+    (env / "python").symlink_to(base)
+    nh = node_home.root(home)
+    (nh / "jobs" / "4242").mkdir(parents=True)
+    for k in ("PBS_JOBID", "HPCB_PY"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("SLURM_JOB_ID", "4242")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    monkeypatch.setattr("sys.executable", str(env / "python"))
+    counterpart.lay_down(node_install.COUNTERPART_DIR, node_install.shipped_files(), "", None,
+                         node_install.install_cmd({"exchange": "http://127.0.0.1:1"}),
+                         hashlib.sha256(node_install.shipped()).hexdigest(), stewards.LAID)
+    laid, deadline = nh / "jobs" / "4242" / stewards.LAID, time.monotonic() + 30
+    while not laid.exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert laid.exists(), (nh / "install.log").read_text()
+    (env / "python").unlink()                                                 # the block ends, and its environment goes
+    env.rmdir()
+    p = subprocess.run([str(nh / "node-python"), "x.py"], capture_output=True, text=True, timeout=30)
+    assert (p.returncode, p.stdout) == (0, "started -I -S x.py\n"), p
+
+
 def test_a_steward_waits_for_a_usable_credential_and_never_takes_a_stale_one(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     counterpart.write_secret(".hpc-bridge/counterpart/credential", "stale-token-0123456789", time.time() - 10)

@@ -337,8 +337,9 @@ def _refused(w, node: int) -> None:
 async def test_a_node_that_could_not_start_is_refused_in_the_swarms_status_and_billed_with_its_job(tmp_path,
                                                                                                   monkeypatch):
     """One node of a job is of another architecture: its launch refused, the others run. The swarm's status says so of
-    that node, with why, and counts its hours as lost; its handle's command says so too; and it is given to no one."""
-    from hpc_bridge import swarm_nodes
+    that node, with why, and counts its hours as lost; its handle's command says so too; and it is given to no one. A
+    steward's next start on this facility installs again, for the user may have added a Python there."""
+    from hpc_bridge import stewards, swarm_nodes
 
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
@@ -348,7 +349,9 @@ async def test_a_node_that_could_not_start_is_refused_in_the_swarms_status_and_b
     handles = [(await _as(w.app, COORD, "assign_node", swarm_id=sid, worker=f"w{i}")).handle for i in range(4)]
     w.exchange.start(w, skip=(3,))
     _refused(w, 3)
+    stewards.local(w.app).ready.add(w.app.state.endpoint_id)   # a steward's start installed here before
     await swarm_nodes.tick(w.app)
+    assert not stewards.local(w.app).ready
     reads: list[str] = []
     login_run = swarm_nodes._login_run
 

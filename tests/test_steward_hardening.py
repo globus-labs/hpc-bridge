@@ -6,6 +6,7 @@ steward — then tried again. And what the lay-down on a facility's block says i
 from __future__ import annotations
 
 import asyncio
+import os
 import subprocess
 import sys
 import time
@@ -45,8 +46,9 @@ def hub():
 
 def test_a_facility_lay_down_starts_the_install_with_the_workers_own_python_and_names_the_blocks_marker(tmp_path,
                                                                                                         monkeypatch):
-    """The install is told the worker's Python (HPCB_PY), which it records for nodes whose system has none new enough;
-    the block's marker is its job's, and a worker that is in no job gets none."""
+    """The install is told the worker's Python (HPCB_PY), the file itself where the worker's is a link to it, which it
+    records for nodes whose system has none new enough; the block's marker is its job's, and a worker that is in no job
+    gets none."""
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.delenv("PBS_JOBID", raising=False)
     started: list[dict] = []
@@ -55,7 +57,7 @@ def test_a_facility_lay_down_starts_the_install_with_the_workers_own_python_and_
         monkeypatch.setenv("SLURM_JOB_ID", job) if job else monkeypatch.delenv("SLURM_JOB_ID")
         got = counterpart.lay_down(NH, {}, "example", None, "true", "0" * 64, stewards.LAID)
         assert (got["install"], got["laid"], got["credential"]) == ("started", laid, "0600")
-    assert [env["HPCB_PY"] for env in started] == [sys.executable] * 2
+    assert [env["HPCB_PY"] for env in started] == [os.path.realpath(sys.executable)] * 2
 
 
 # ---- a breaker on placement ----------------------------------------------------------------------------------------

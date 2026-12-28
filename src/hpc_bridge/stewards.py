@@ -1042,11 +1042,6 @@ def block_footprint(app: AppCtx, uec: Mapping[str, Any]) -> bool:
     return whole or (mb is not None and mb >= floor_mb(block=True))
 
 
-def _facility_eid(app: AppCtx) -> str | None:
-    eid = app.state.endpoint_id or facility_meta(app).endpoint_id
-    return str(eid) if eid else None
-
-
 # ---- a compute block's steward: placed before the lock, taken under it --------------------------------------------
 
 @dataclass

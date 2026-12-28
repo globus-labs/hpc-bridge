@@ -105,6 +105,7 @@ SOCK_READ_S = 60.0       # an exchange stream silent this long is dead (the host
 CONNECT_S = 30.0         # a connection to the exchange is made within this
 LISTEN_S = 60.0          # the exchange ends a listen stream with nothing to say after this (it takes no more)
 KEEP_S = 15.0            # a connection to the exchange is kept this long for another request
+END_S = 10.0             # what an agent that is done still asks of the exchange is given up on after this, each step
 
 # ---- the swarm role's ----
 GRACE_S = 120.0           # between the TERM of a wind-down and the kill
@@ -3598,9 +3599,10 @@ def lay_down(rel: str, files: dict[str, bytes], text: str = "", expires_at: floa
       expires later is kept. "": no token (an exchange of the user's own with no auth);
     - the node program's install (`cmd`: hpc_bridge.node_install.install_cmd; "": none, and the task ends here) STARTED
       in the background, its output in install.log, and not waited for: the task returns at once, so it holds a worker
-      for a moment only. It is told this worker's own Python (HPCB_PY), which it records for the nodes whose system has
-      none new enough. The install runs as a child of this worker, so it ends with the block at the latest; an install
-      cut short is done again by the next block's task (the install is idempotent, and locked);
+      for a moment only. It is told this worker's own Python (HPCB_PY; the one its environment links to, for that may
+      be gone with this block), which it records for the nodes whose system has none new enough. The install runs as a
+      child of this worker, so it ends with the block at the latest; an install cut short is done again by the next
+      block's task (the install is idempotent, and locked);
     - the lay-down's markers (`laid`), written by that background step only once the install answered READY and the
       counterpart.py in place has the shipped sha256 (`sha`), so after the credential above: THIS block's, in its own
       job directory, ~/`rel`/jobs/<$SLURM_JOB_ID$PBS_JOBID> — the same words as the steward's worker_init line,
@@ -3674,7 +3676,7 @@ def lay_down(rel: str, files: dict[str, bytes], text: str = "", expires_at: floa
     with open(os.path.join(d, "install.log"), "ab") as log:
         subprocess.Popen([sh, "-c", step, sh, script, os.path.join(d, "counterpart.py"), sha, home, marker], cwd=d,
                          stdin=subprocess.DEVNULL, stdout=log, stderr=log, close_fds=True,
-                         env={**os.environ, "HPCB_PY": sys.executable or ""})
+                         env={**os.environ, "HPCB_PY": os.path.realpath(sys.executable) if sys.executable else ""})
     return {**out, "laid": job if named else "", "install": "started"}
 
 
@@ -3865,6 +3867,7 @@ class Exchange:
         self.tls = self.url.scheme == "https"
         self.proxy = proxy_of(self.url, proxy)
         self.auth = watch.headers.get("Authorization")   # what is sent until it is refused, or a run begins (`renew`)
+        self.refused: str | None = None   # the last one refused with none newer to send in its place
         self._idle: list[tuple[HTTPConnection, float]] = []   # connections kept for the next request, and since when
         self._context: list[ssl.SSLContext] = []   # one, once a connection needed it
         self._lock = threading.Lock()
@@ -3889,6 +3892,11 @@ class Exchange:
             if self.auth == sent:
                 self.auth = now
             return self.auth not in (None, sent)
+
+    def _failed(self, status: int, path: str, sent: str | None) -> ClientResponseError:
+        if status in REFUSED_STATUS:
+            self.refused = sent
+        return ClientResponseError(status, self.url.path + path)
 
     # -- one request, in a thread
 
@@ -3980,7 +3988,7 @@ class Exchange:
             if answer.status in REFUSED_STATUS and again and self.newer(sent):
                 again = False
                 continue
-            raise ClientResponseError(answer.status, self.url.path + path)
+            raise self._failed(answer.status, path, sent)
 
     def stream(self, box: str, wake: int, take: Callable[[str], None]) -> float:
         """One listen stream of mailbox `box`: each message's JSON text given to `take`, until the exchange ends it (its
@@ -4008,7 +4016,7 @@ class Exchange:
                             except (OSError, HTTPException) as exc:
                                 raise StreamLost("was cut", exc) from exc
                     if not (answer.status in REFUSED_STATUS and again and self.newer(sent)):
-                        raise ClientResponseError(answer.status, self.url.path + path)
+                        raise self._failed(answer.status, path, sent)
                     again = False
                 finally:
                     conn.close()
@@ -4048,12 +4056,12 @@ def read_events(read: Callable[[int], bytes], take: Callable[[str], None]) -> fl
     while got := read(65536):
         *lines, rest = (rest + got).split(b"\n")
         for line in lines:
-            field, _, value = line.rstrip(b"\r").decode("utf-8", "replace").partition(":")
+            field, colon, value = line.rstrip(b"\r").decode("utf-8", "replace").partition(":")
             if field == "data":
                 data.append(value.removeprefix(" "))
             elif field == "retry" and value.strip().isdigit():
                 wait = min(int(value) / 1000, REOPEN_S)
-            elif not field and not value and data:   # a blank line: the event is whole
+            elif not field and not colon and data:   # a blank line: the event is whole
                 take("\n".join(data))
                 data = []
     return wait
@@ -4107,9 +4115,11 @@ class AgentRun:
         self.over = asyncio.Event()
         self.error: Exception | None = None
         self.answering: dict[str, asyncio.Task[None]] = {}
+        self.cut: asyncio.TimerHandle | None = None   # its credential is refused: when its open stream is given up
 
     async def complete(self) -> None:
-        """The agent, run to its end. Raises what ended it, if that was an error (a refused credential before any)."""
+        """The agent, run to its end. Raises what ended it, if that was an error (a refused credential before any).
+        Cancelled, it ends at once and its mailbox stays open: a later run may be the same agent's."""
         self.ex.renew()
         try:
             await self.ex.call("GET", "/mailbox/heartbeat", self.box)   # its mailbox is there: nothing said before that
@@ -4123,45 +4133,75 @@ class AgentRun:
         tasks = [asyncio.ensure_future(self._hold(what)) for what in held]
         try:
             await self.over.wait()
-        finally:
-            await self._end(tasks)
+        except asyncio.CancelledError:
+            self._stop(tasks)
+            raise
+        await self._end(self._stop(tasks))
         if self.error is not None:
             raise self.error
 
-    async def _end(self, tasks: list[asyncio.Task[None]]) -> None:
-        """Its loops and its listening stopped, the calls it was answering told so, and its mailbox closed."""
+    def _stop(self, tasks: list[asyncio.Task[None]]) -> list[asyncio.Task[None]]:
+        """Its loops and its listening told to stop, and the calls it is answering: those tasks."""
         self.ended = True
         self.over.set()
+        self._through()
+        tasks = [*tasks, *self.answering.values()]
         for t in tasks:
             t.cancel()
+        return tasks
+
+    async def _end(self, tasks: list[asyncio.Task[None]]) -> None:
+        """What it was told to stop has stopped, the calls it was answering told so, and its mailbox is closed. Each
+        request here is asked again once at most: an exchange that is away never holds up an agent that is done."""
         await asyncio.gather(*tasks, return_exceptions=True)
-        answering = list(self.answering.values())
-        for t in answering:
-            t.cancel()
-        await asyncio.gather(*answering, return_exceptions=True)
         if not self.closed and (self.error is None if self.close is None else self.close):
             try:
-                await self.ex.call("DELETE", "/mailbox", self.box)
-            except ClientResponseError as exc:
-                if exc.status != CLOSED_STATUS:
-                    raise
+                await self.ex.call("DELETE", "/mailbox", self.box, timeout=END_S, retries=1)
+            except Exception as exc:  # noqa: BLE001 - it is over all the same
+                if not (isinstance(exc, ClientResponseError) and exc.status == CLOSED_STATUS):
+                    log.warning("its mailbox %s was not closed on the exchange (%s)", self.uid, why(exc))
 
     async def _hold(self, what: Awaitable[None]) -> None:
         """One of its loops, or its hold on the exchange: an error in it ends the run."""
         try:
             await what
-        except Exception as exc:
-            if self.ended:
-                return   # (its own end's doing)
-            if refused(exc):
-                _REFUSED.add(self.uid)
-            else:
-                log.error("the agent ends (%s)", why(exc), exc_info=exc)
-            if self.error is None or refused(exc):
-                self.error = exc
-            self.over.set()
+        except Exception as exc:  # noqa: BLE001 - `_fail` says it
+            self._fail(exc)
+
+    def _fail(self, exc: Exception) -> None:
+        """`exc` ends the run."""
+        if self.ended:
+            return   # (its own end's doing)
+        if refused(exc):
+            _REFUSED.add(self.uid)
+        else:
+            log.error("the agent ends (%s)", why(exc), exc_info=exc)
+        if self.error is None or refused(exc):
+            self.error = exc
+        self.over.set()
 
     # -- its hold on the exchange
+
+    async def _ask(self, method: str, path: str, body: dict[str, Any], timeout: float | None = None,
+                   retries: int | None = None) -> None:
+        """One request beside its open listen stream. The exchange looked at that stream's credential when it was
+        opened, and keeps one that brings messages open for good: so a refusal here gives the stream LISTEN_S more, and
+        then the run ends as refused. Not at once: a stream closed at this end loses the next message, and one that
+        brings none ends by itself within that time, and loses none. A request that gets through takes that back (a
+        newer credential came; or it was not the credential: a 403 is also what a message to another identity's mailbox
+        gets)."""
+        try:
+            await self.ex.call(method, path, body, timeout=timeout, retries=retries)
+        except Exception as exc:
+            if refused(exc) and self.cut is None and not self.ended:
+                self.cut = asyncio.get_running_loop().call_later(LISTEN_S, self._fail, exc)
+            raise
+        self._through()
+
+    def _through(self) -> None:
+        if self.cut is not None:
+            self.cut.cancel()
+            self.cut = None
 
     async def _listen(self) -> None:
         """Its mailbox's messages, for as long as it runs: one stream after another, since the exchange ends one it has
@@ -4190,12 +4230,11 @@ class AgentRun:
     async def _heartbeat(self) -> None:
         """The exchange told that it is there. hpc-bridge never reads that (a steward's own `heartbeat` event, or a
         node's answer to a renewal, is what it reads), but the exchange's own view stays honest for a human. An outage
-        never ends it, nor does a refused credential end the run here: the stream still open goes on bringing messages,
-        and to close it would lose the next (`_listen`). Its next opening, within LISTEN_S, says it is refused."""
+        never ends it, nor does a refused credential end the run here at once (`_ask`)."""
         while True:
             wait = EXCHANGE_HB_S
             try:
-                await self.ex.call("POST", "/mailbox/heartbeat", self.box)
+                await self._ask("POST", "/mailbox/heartbeat", self.box)
             except Exception as exc:  # noqa: BLE001 - asked again, whatever it was
                 if self._is_closed(exc):
                     return
@@ -4290,7 +4329,10 @@ class AgentRun:
     async def _put(self, head: dict[str, Any], body: dict[str, Any], timeout: float | None = None) -> None:
         message = {"header": {**head, "protocol_version": PROTOCOL_VERSION, "academy_version": ACADEMY_VERSION},
                    "body": body}
-        await self.ex.call("PUT", "/message", {"message": json.dumps(message)}, timeout=timeout)
+        if self.ended:   # an answer at its end: no longer than its mailbox's closing
+            await self._ask("PUT", "/message", {"message": json.dumps(message)}, END_S, 1)
+        else:
+            await self._ask("PUT", "/message", {"message": json.dumps(message)}, timeout)
 
 
 SUCCESS = {"kind": "success-response"}
@@ -4387,7 +4429,8 @@ async def keep_connected(watch: CredentialWatch, shutdown: asyncio.Event,
 
 # ---- the credential refused, and the agent run again as itself (every role's) ---------------------------------------
 # A token the exchange rejects (it expired: a laptop asleep past its life, no rotation; or it was revoked) ends an
-# agent's run (`AgentRun`: a 401 or a 403 to its listening or its heartbeat). The node program does NOT end then: it
+# agent's run (`AgentRun`: a 401 or a 403 to its listening, or none of its other requests taken for LISTEN_S since one
+# got that). The node program does NOT end then: it
 # waits for a NEWER credential in the 0600 file (present, private, not past the expiry written beside it, and not the
 # one refused), then runs again as the SAME agent — its agent id kept, its `seq` going on — so hpc-bridge reads one
 # agent that was silent a while, never a new run's. Silence in between is "unknown", never "down". A run that ends
@@ -4409,22 +4452,23 @@ async def newer_credential(watch: CredentialWatch, rejected: str | None, waiting
     return False
 
 
-async def run_through_refusals(run: Callable[[], Awaitable[str]], newer: Callable[[str | None], Awaitable[bool]],
-                               watch: CredentialWatch, agent: Callable[[], str]) -> str:
-    """An agent run (`run`: one run, saying how it ended) until it ends for any reason but a refused credential: each
-    time the exchange refuses that, `newer` waits for one that is not the refused one, and it runs again. Returns how
-    its last run ended: `refused` when no newer one came while it waited. `agent()`: its id, once it has one."""
+async def run_through_refusals(ex: Exchange, run: Callable[[], Awaitable[str]],
+                               newer: Callable[[str | None], Awaitable[bool]], agent: Callable[[], str]) -> str:
+    """An agent run (`run`: one run, saying how it ended) over its client `ex` until it ends for any reason but a
+    refused credential: each time the exchange refuses that, `newer` waits for one that is not the refused one, and it
+    runs again. Returns how its last run ended: `refused` when no newer one came while it waited. `agent()`: its id,
+    once it has one."""
     while True:
-        # the credential this run starts with: the one the exchange refuses if it ends refused (read now, not after —
-        # a rotation the watch picks up while the run ends is the newer one it then waits for, not refused)
-        rejected = watch.headers.get("Authorization")
         how = await run()
         if how != "refused":
             return how
+        # the one the exchange refused: not the one the run began with (a newer one may have taken its place while it
+        # ran), nor the one in the file now (which may be the newer one waited for)
+        rejected = ex.refused
         log.warning("the exchange refused its credential: silent until a newer one is in place, then it goes on as "
                     "the same agent")
         try:   # said beside the file too, for whoever writes the next one
-            await asyncio.to_thread(mark_refused, watch.path, rejected)
+            await asyncio.to_thread(mark_refused, ex.watch.path, rejected)
         except Exception as exc:  # noqa: BLE001 - the wait goes on without it
             log.warning("the refusal could not be noted beside the credential: %s", why(exc))
         if not await newer(rejected):
@@ -4600,7 +4644,7 @@ async def _swarm_main(cfg: dict[str, Any], node: Node, watch: CredentialWatch, n
             log.warning("no usable credential at %s for the hosted exchange yet: waiting for one", watch.path)
             if not await newer(None):
                 return
-        await run_through_refusals(run, newer, watch, lambda: uid or "")
+        await run_through_refusals(ex, run, newer, lambda: uid or "")
     finally:
         node.stop_now()
 
@@ -4897,7 +4941,7 @@ async def serve_steward(ex: Exchange, st: Steward, cls: Any, slot: Slot, name: s
     async def newer(rejected: str | None) -> bool:
         return await wait_newer_credential(watch, st, rejected, need_exp=need_exp)
 
-    how = await run_through_refusals(lambda: run_once(ex, st, cls, slot, name), newer, watch, lambda: st.id)
+    how = await run_through_refusals(ex, lambda: run_once(ex, st, cls, slot, name), newer, lambda: st.id)
     if how in ("refused", "stopped"):   # (refused: and its job ended before a newer credential came)
         st.mark_done()
     return "over" if how == "refused" else how
@@ -5385,7 +5429,7 @@ async def _sampler_main(ex: Exchange, jn: JobNode, end: JobEnd, watch: Credentia
     async def newer(rejected: str | None) -> bool:
         return await newer_credential(watch, rejected, waiting)
 
-    await run_through_refusals(run, newer, watch, lambda: jn.id)
+    await run_through_refusals(ex, run, newer, lambda: jn.id)
 
 
 def run_sampler(argv: list[str]) -> int:   # pragma: no cover
