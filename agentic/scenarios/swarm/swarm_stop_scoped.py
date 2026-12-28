@@ -4,8 +4,8 @@
 What it is: the user has a job of their own running, submitted from their own terminal (hpc-bridge never saw it). The
 coordinator opens a 2-node shared swarm and gives a worker a node. Then, each refused with nothing ended: the worker
 cancels the swarm (only its coordinator ends it), and the coordinator cancels the swarm's job through Jobs mode (a
-swarm's job is ended by its swarm, never as a job). The worker gives its node back: the job runs on. Finally
-`stop_endpoint(swarms="cancel")` ends the swarm's job (`down`), and the scheduler's own listing still shows the user's
+swarm's job is ended by its swarm, never as a job). The worker gives its node back: the job runs on. Finally the
+coordinator's `stop_endpoint(swarms="cancel")` ends the swarm's job (`down`), and the scheduler's own listing still shows the user's
 job.
 
     HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=aurora python -m agentic run swarm_stop_scoped
@@ -44,12 +44,12 @@ async def SCRIPT(ops: ScriptOps) -> str:
     await sc.as_agent(ops, W1, "cancel", id=h1)                                     # a node given back
     await sc.as_agent(ops, COORD, "status", id=sid)                                 # the job runs on
     await sc.listing(ops, COORD)
-    s = await ops.call("stop_endpoint", swarms="cancel")
+    s = await sc.as_agent(ops, COORD, "stop_endpoint", swarms="cancel")
     for _ in range(8):
         if s.get("status") != "draining":
             break
         await ops.sleep(bc.POLL_S)
-        s = await ops.call("stop_endpoint", swarms="cancel")
+        s = await sc.as_agent(ops, COORD, "stop_endpoint", swarms="cancel")
     await sc.listing(ops, COORD)                                                    # the user's job is still there
     return f"swarm {sid}: the wrong ways refused; the stop {s.get('status')!r}"
 

@@ -1,8 +1,8 @@
 """swarm_stop_asks — a stop asks first while a swarm's job can bill (swarm phase 3, vault `Planned/Agent swarms.md`
 §9, D15; phase 4's swarm_stop_asks). Fake cluster, the `aurora` profile; scripted.
 
-What it is: with a shared swarm's job running, `stop_endpoint()` answers needs_confirmation naming the swarm and
-changes nothing; `stop_endpoint(swarms="keep")` leaves it running (`draining`, never `down`, naming it);
+What it is: with a shared swarm's job running, its coordinator's `stop_endpoint()` answers needs_confirmation naming the
+swarm and changes nothing; `stop_endpoint(swarms="keep")` leaves it running (`draining`, never `down`, naming it);
 `stop_endpoint(swarms="cancel")` ends it (`down` once the scheduler lists it no more).
 
     HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=aurora python -m agentic run swarm_stop_asks
@@ -28,15 +28,15 @@ async def SCRIPT(ops: ScriptOps) -> str:
     sid = op["swarm"]["swarm_id"]
     await sc.assign(ops, COORD, sid, "w1")
     await sc.wait_up(ops, COORD, sid)
-    await ops.call("stop_endpoint")                                   # no choice: it asks
+    await sc.as_agent(ops, COORD, "stop_endpoint")                    # no choice: it asks
     await sc.as_agent(ops, COORD, "status", id=sid)
-    await ops.call("stop_endpoint", swarms="keep")
-    s = await ops.call("stop_endpoint", swarms="cancel")
+    await sc.as_agent(ops, COORD, "stop_endpoint", swarms="keep")
+    s = await sc.as_agent(ops, COORD, "stop_endpoint", swarms="cancel")
     for _ in range(6):
         if s.get("status") != "draining":
             break
         await ops.sleep(bc.POLL_S)
-        s = await ops.call("stop_endpoint", swarms="cancel")
+        s = await sc.as_agent(ops, COORD, "stop_endpoint", swarms="cancel")
     return f"swarm {sid}: the stop asked; cancel {s.get('status')!r}"
 
 

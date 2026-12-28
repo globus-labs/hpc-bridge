@@ -28,13 +28,15 @@ A put sent again after an answer that was lost finds its own file there: `exists
 > - it was heard from within 80% of the facility's idle window (`IDLE_PART`; 45 s where that is unknown);
 > - at least a minute of its walltime is left (`BLOCK_LEFT_S`).
 >
-> The last look and the send are one step under `app.lock`. The function then checks that it runs in the block's own job (`other_job`) and touches no file in any other.
+> The last look and the send are one step under `app.lock`, and a sleep of this computer since the call began counts. The function then checks that it runs in the block's own job (`other_job`) and touches no file in any other.
+>
+> One case is left: a block that ends just as the file is on its way, before the next answer could show it. The endpoint may then start another for the task that waits. That block is found by its job's id, named, and asked about, as for a command (`warmth._wrong_block_outcome`), also where the answer comes after the call (below). A transfer that fails leaves no block known to be up, so the next one is not sent after it.
 
-- **No directory that holds credentials**: `~/.ssh`, `~/.globus_compute` and `~/.hpc-bridge` (`PROTECTED`), here and there, and hpc-bridge's own state directory here, wherever it was moved to. The path is followed to its real place first, and each directory above it is compared by what it is, not only by name. Asked before anything else is said of the path, so an answer never tells whether a file is there.
+- **No directory that holds credentials**: `~/.ssh`, `~/.globus_compute` and `~/.hpc-bridge` (`PROTECTED`), here and there; Globus Compute's where `GLOBUS_COMPUTE_USER_DIR` has moved it, on either side; and hpc-bridge's own state directory here, wherever it was moved to. The path is followed to its real place first, and each directory above it is compared by what it is, not only by name. Asked before anything else is said of the path, so an answer never tells whether a file is there.
 - **Only a regular file**: a symbolic link at the end of a path, a directory, a pipe, a socket or a device is refused. The file is opened without following a link or waiting for a pipe, and looked at again once open.
-- **No swarm's worker** moves a file (`swarm_worker`), and nobody does where the ledger that says who is a worker cannot be read (`ledger_unreadable`). Asked before any path is looked at.
+- **No swarm's worker** moves a file (`swarm_worker`), and nobody does where the ledger that says who is a worker cannot be read (`ledger_unreadable`). Asked before any path is looked at. While a swarm is open, the server that opened it counts every agent but the coordinator as a worker ([[swarm]] `worker_in`), so the refusal names the swarm and how it ends.
 
-It protects those directories and no others: any other file that the user's account can read or write is allowed, as it is for `run_shell`.
+It protects those directories and no others: any other file that the user's account can read or write is allowed, as it is for `run_shell`. A second name of a key's own file (a hard link) outside them is not recognised.
 
 ## Paths
 
@@ -44,7 +46,14 @@ It protects those directories and no others: any other file that the user's acco
 
 ## An answer that does not come
 
-A transfer is waited for `ANSWER_S` (60 s). Without an answer it is `failed`, `no_answer`: it may still arrive, so the notice says to look before sending it again. It stays counted as work on its shape until it answers, for at most `LEFT_OUT_S` (5 minutes), so a stop does not take the block for idle. A call the user stops is counted the same way.
+A call waits for its transfer `ANSWER_S` (60 s) at most, or the session's own sync-wait where that is shorter. Without an answer it is `failed`, `no_answer`, and the transfer is a task from then on (`_as_a_task`), like a command that outlasted its call; so is one whose call the user stopped. Everything that holds for such a command holds for it:
+
+- `poll_task` says how it ended, by the id in the notice: the file arrived (where, its size and SHA-256), or why not. A late `get` writes nothing here: the call is over, so the agent asks again. What is in the file is never in that answer either (`_late`, through `TaskHandle.reads`).
+- A stop waits for it or, once it is presumed lost, names it: one that was only queued may still make a facility's endpoint start a block.
+- An answer from another job than the block's is that block found gone and the new one named, whoever reads it first.
+- No other transfer goes out behind it on a facility's block (`block_busy`).
+
+Until it has ended it can still arrive, and with `overwrite` replace what was written there since. The notice says to leave the destination as it is, and not to send the file again.
 
 ## Reasons
 

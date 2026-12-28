@@ -474,6 +474,12 @@ class TaskHandle:
     # result its env refused ran nothing: it is said as run_shell says it, however late it is polled (review S9).
     env: Any = None
     asked_wait_s: float | None = None   # the sync-wait its call asked for (run_shell's `wait_s`), for its notices
+    # A file transfer (transfer._as_a_task): makes a command's result of its answer, whoever reads it. None: a command.
+    reads: Callable[[Any], Any] | None = field(default=None, repr=False, compare=False)
+
+    @property
+    def what(self) -> str:
+        return "command" if self.reads is None else "transfer"
 
 
 @dataclass

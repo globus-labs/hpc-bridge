@@ -613,15 +613,16 @@ def _not_a_workers(app: AppCtx, agent: Agent, op: Literal["stop", "teardown"]) -
     cannot say who is a worker, so it is refused too, in the words and with the block's job of `_ledger_unread`: the
     user can still end the block with the command it names."""
     try:
-        if not swarm.worker_in(app, agent):
+        if not (swarms := swarm.worker_in(app, agent)):
             return None
     except (LedgerError, sqlite3.Error) as exc:
         st = _ledger_unread(app, op, exc)
         st.status, st.reason = "refused", "ledger_unreadable"
         return st
     return calls._refused_endpoint(app, (
-        f"Refused, nothing was ended or changed: until its swarm has closed, a worker does not {_OP_WORDS[op]}. It "
-        "gives back the node it holds with cancel(\"hnd-…\"), its own handle. Ask its coordinator about the rest."))
+        f"Refused, nothing was ended or changed: {swarm.as_its_worker(swarms)} does not {_OP_WORDS[op]}; it gives back "
+        f"the node it holds with cancel(\"hnd-…\"), its own handle. Ask the coordinator about the rest. "
+        f"{swarm.how_they_end(swarms)}"))
 
 
 async def _stop_without_login(app: AppCtx, eid: str | None) -> EndpointStatus:

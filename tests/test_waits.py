@@ -1214,7 +1214,9 @@ async def test_no_call_tells_a_swarms_worker_what_the_session_has_cost(tmp_path,
 async def test_a_swarms_worker_stops_and_tears_down_nothing(op, tmp_path, monkeypatch):
     """Not even asked: the question lists the session's running jobs with what each has cost, and its yes would end the
     coordinator's block and jobs. So too where the ledger that says who is a worker cannot be read; then the answer still
-    says how the user ends the block. The coordinator is asked, as before; a former worker once its swarm has closed."""
+    says how the user ends the block. The coordinator is asked, as before; a former worker once its swarm has closed. In
+    this server every other agent counts as a worker, a main conversation that was cleared since too: so the refusal says
+    how the swarm ends without its coordinator."""
     w, sid = await _a_swarm(tmp_path, monkeypatch, agents=2)
     await _on(w, W1, (await _assign(w, sid, "alice")).handle, "true")
     _env, [job] = _jobs(Core(w.app), w.app.here.key)
@@ -1228,11 +1230,13 @@ async def test_a_swarms_worker_stops_and_tears_down_nothing(op, tmp_path, monkey
 
     monkeypatch.setattr(stopping, f"_{op}_endpoint", acts)
     sent = len(w.login.commands)
-    for args in ({}, dict.fromkeys(("jobs", "campaigns", "swarms"), "cancel")):
-        st = await _as(w.app, W1, tool, **args)
+    cleared = Agent("main:the-new-conversation", root="the-new-conversation")
+    for who, args in ((W1, {}), (W1, dict.fromkeys(("jobs", "campaigns", "swarms"), "cancel")), (cleared, {})):
+        st = await _as(w.app, who, tool, **args)
         assert (st.status, st.reason, st.session_spend, st.elsewhere) == ("refused", "swarm_worker", None, []), st
         assert not st.jobs and not st.swarms and job not in str(st) and "7.77" not in str(st), st
-        assert "nothing was ended" in st.notice and "coordinator" in st.notice, st.notice
+        assert "nothing was ended" in st.notice and "Ask the coordinator" in st.notice, st.notice
+        assert f"`hpc-bridge close {sid}`" in st.notice, st.notice
 
     def unread(*_a):
         raise LedgerError("made to be unreadable")

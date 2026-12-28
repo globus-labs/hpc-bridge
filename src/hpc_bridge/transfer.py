@@ -14,6 +14,9 @@ Where it runs, so that it never starts a billed block:
   (`_block_problem`). A task sent to a block that has gone makes the endpoint start another, so what is not sure is
   refused; and the function runs in that block's own job and in no other (`other_job`).
 
+A transfer with no answer while its call waits is a task from then on, as a command is (`_as_a_task`): poll_task says
+how it ended, and a stop waits for it or names it.
+
 What it refuses: a swarm's worker; a path in a directory that holds credentials (PROTECTED), by whatever name or
 symbolic link it is reached; a link, a directory or anything else that is not a regular file; and a file already there,
 without `overwrite`.
@@ -21,17 +24,20 @@ without `overwrite`.
 from __future__ import annotations
 
 import asyncio
+import functools
 import hashlib
 import os
 import secrets
 import sqlite3
 import sys
 import time
+from dataclasses import dataclass
+from types import SimpleNamespace
 from typing import Any, Literal, cast
 
 from . import calls, commands, sched_channel, session_shell, state, stewards, swarm, warmth
 from .agents import Agent
-from .config import CANARY_TTL_S
+from .config import CANARY_TTL_S, SYNC_WAIT_S
 from .context import DEFAULT_SHAPE, AppCtx, Block, ShapeRuntime, _no_facility_bound, facility_caps, facility_key
 from .ledger import LedgerError
 from .models import ShellOutcome, TransferResult
@@ -44,8 +50,7 @@ Direction = Literal["put", "get"]
 MAX_BYTES = 1_048_576   # of the file itself, before it is compressed: 1 MiB
 PROTECTED = (".ssh", ".globus_compute", ".hpc-bridge")   # in the home directory: keys, tokens, hpc-bridge's own state
 REGISTER_S = 30.0       # the function's registration with Globus Compute, at most
-ANSWER_S = 60.0         # the file's trip, at most: a second or two when nothing is in its way
-LEFT_OUT_S = 300.0      # a trip with no answer still counts as work on its shape for this long (`_counted_until`)
+ANSWER_S = 60.0         # a call waits this long at most for the file's trip, a second or two when nothing is in its way
 BLOCK_LEFT_S = 60.0     # a facility's block with less of its walltime left takes no transfer
 IDLE_PART = 0.8         # …nor one that has been idle for more than this part of the facility's idle window
 
@@ -68,7 +73,8 @@ class _NotDone(Exception):
 
 def protected_dir(path: str, names: list, more: list) -> str:
     """The protected directory that the real path `path` is, or is in, or "". `names`: those in the home directory;
-    `more`: others, by path. Compared by what they are, not only by name: a filesystem may not tell .ssh from .SSH."""
+    `more`: others, by path; and Globus Compute's, where its variable has moved it. Compared by what they are, not only
+    by name: a filesystem may not tell .ssh from .SSH."""
     import os
 
     homes = [os.path.expanduser("~")]
@@ -81,7 +87,8 @@ def protected_dir(path: str, names: list, more: list) -> str:
     above = [path]
     while os.path.dirname(above[-1]) != above[-1]:
         above.append(os.path.dirname(above[-1]))
-    for d in [os.path.join(h, n) for h in homes for n in names] + list(more):
+    moved = os.environ.get("GLOBUS_COMPUTE_USER_DIR")
+    for d in [os.path.join(h, n) for h in homes for n in names] + list(more) + ([moved] if moved else []):
         real = os.path.realpath(d).casefold()
         for at in above:
             if at.casefold() == real:
@@ -190,17 +197,18 @@ def write_file(path: str, body: bytes, sha256: str, mode: int, overwrite: bool, 
     part = os.path.join(os.path.dirname(real), f".hpcb-{os.urandom(8).hex()}.part")
     try:
         try:
-            fd = os.open(part, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
-                         | getattr(os, "O_BINARY", 0), mode & 0o777)
-            with os.fdopen(fd, "wb") as fh:
+            fd = os.open(part, os.O_CREAT | os.O_EXCL | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+                         | getattr(os, "O_BINARY", 0), mode & 0o777 | (0o600 if os.name == "nt" else 0))
+            with os.fdopen(fd, "r+b") as fh:
                 fh.write(body)
                 fh.flush()
                 os.fsync(fd)
-            os.chmod(part, 0o600 | (stat.S_IMODE(os.stat(part).st_mode) if was is None else stat.S_IMODE(was.st_mode)))
-            with open(part, "rb") as fh:
+                fh.seek(0)
                 if hashlib.sha256(fh.read(len(body) + 1)).hexdigest() != sha256:
                     return {"why": "checksum_mismatch", "failed": True,
                             "words": f"what was written for {path!r} did not read back the same, so it was removed."}
+            if was is not None:
+                os.chmod(part, stat.S_IMODE(was.st_mode))
             if overwrite:
                 os.replace(part, real)
             else:   # never over a file made meanwhile
@@ -317,7 +325,7 @@ async def transfer_file(app: AppCtx, agent: Agent, direction: Direction, local_p
 
 def _no_worker(app: AppCtx, agent: Agent) -> None:
     try:
-        if not swarm.worker_in(app, agent):
+        if not (swarms := swarm.worker_in(app, agent)):
             return
     except (LedgerError, sqlite3.Error) as exc:
         raise _NotDone("refused", "ledger_unreadable", (
@@ -325,8 +333,9 @@ def _no_worker(app: AppCtx, agent: Agent) -> None:
             "who is a swarm's worker, and a worker moves no files. Call again; if it still cannot be read, tell the "
             "user.")) from exc
     raise _NotDone("refused", "swarm_worker", (
-        "Refused, nothing was read or sent: until its swarm has closed, a worker moves no files to or from the user's "
-        "computer. Ask its coordinator, or work on the facility's own files with run_shell on your node."))
+        f"Refused, nothing was read or sent: {swarm.as_its_worker(swarms)} moves no files to or from the user's "
+        f"computer. Ask the coordinator, or work on the facility's own files with run_shell on your node. "
+        f"{swarm.how_they_end(swarms)}"))
 
 
 def _held_off(exc: Exception, _app: AppCtx, _agent: Agent, out: TransferResult, _overwrite: bool) -> TransferResult:
@@ -395,33 +404,48 @@ def _took(got: dict[str, Any], where: str) -> dict[str, Any]:
 
 # ---- one function task, where it bills nothing more ------------------------------------------------------------------
 
+@dataclass(frozen=True)
+class _Sent:
+    """A transfer's task that is out: counted as work on `rt` and `block` until its answer. `guard`: on a facility's
+    endpoint, the block's job it must run in."""
+
+    shape: str
+    session: str
+    rt: ShapeRuntime
+    block: Block
+    fut: Any
+    at: float
+    guard: session_shell.Guard | None = None
+
+
 async def _there(app: AppCtx, agent: Agent, out: TransferResult, fn: Any, *args: Any) -> dict[str, Any]:
     """`fn(job, *args)` run on the facility, and what it did. One file at a time: the SDK sends the tasks that are
     waiting as one submission, which Globus Compute refuses past 10 MB with every task in it, and a facility's block
     takes a transfer only while nothing else is on it."""
     out.shape = "login" if facility_caps(app).has_login_channel else DEFAULT_SHAPE
-    guard = None
     async with app.transferring:
-        if out.shape == "login":
-            rt, block, fut = await _on_the_login_node(app, agent, fn, args)
-        else:
-            rt, block, fut, guard = await _on_the_block(app, agent, fn, args)
-        got = await _answer(app, rt, block, fut)
-    if guard is not None and isinstance(job := got.get("other_job"), str):
+        send = _on_the_login_node if out.shape == "login" else _on_the_block
+        sent = await send(app, agent, fn, args)
+        got = await _answer(app, out, sent)
+    if sent.guard is not None and isinstance(job := got.get("other_job"), str):
         refusal = session_shell.Refusal(job if session_shell._JOB_ID.fullmatch(job) else None)
         async with app.lock:
-            words = warmth._wrong_block_outcome(app, out.shape, rt, guard, refusal, what="transfer").notice
+            words = warmth._wrong_block_outcome(app, sent.shape, sent.rt, sent.guard, refusal, what="transfer").notice
         raise _NotDone("refused", "no_warm_block", str(words))
     async with app.lock:   # it answered: the shape is up
-        if warmth._same_block(app.shapes.get(out.shape), block):
-            warmth._note_dispatch(rt, ShellOutcome(phase="complete", block_state="warm"))
+        if warmth._on_live_block(app.shapes.get(sent.shape), sent.block):
+            warmth._note_dispatch(sent.rt, ShellOutcome(phase="complete", block_state="warm"))
     return _took(got, THERE)
 
 
-async def _on_the_login_node(app: AppCtx, agent: Agent, fn: Any, args: tuple[Any, ...],
-                             ) -> tuple[ShapeRuntime, Block, Any]:
+def _own_session() -> str:
+    """A name for one transfer among the shell sessions: its own, so it holds up no command's."""
+    return f"{calls._RESERVED_SESSION_PREFIX}-transfer-{secrets.token_hex(4)}"
+
+
+async def _on_the_login_node(app: AppCtx, agent: Agent, fn: Any, args: tuple[Any, ...]) -> _Sent:
     """Sent to the free login shape, brought up first where it is not (as run_shell brings it up)."""
-    session = f"{calls._RESERVED_SESSION_PREFIX}-transfer-{secrets.token_hex(4)}"   # its own: it holds up no other
+    session = _own_session()
     try:
         ready = await commands._ready_session(app, "login", session, agent, agent_call=True)
     except Exception as exc:
@@ -438,7 +462,7 @@ async def _on_the_login_node(app: AppCtx, agent: Agent, fn: Any, args: tuple[Any
     app.sessions_waiting.discard(session)
     try:
         await _registered(runner, fn)
-        return rt, block, cast(Any, runner).submit_function(fn, "", *args)
+        return _Sent("login", session, rt, block, cast(Any, runner).submit_function(fn, "", *args), time.monotonic())
     except BaseException:   # a cancelled call too: nothing went out
         commands._hand_back(rt, block)
         raise
@@ -453,8 +477,7 @@ async def _registered(runner: Any, fn: Any) -> None:
             f"Nothing was sent: Globus Compute did not take the transfer ({type(exc).__name__}). Call again.")) from exc
 
 
-async def _on_the_block(app: AppCtx, agent: Agent, fn: Any, args: tuple[Any, ...],
-                        ) -> tuple[ShapeRuntime, Block, Any, session_shell.Guard]:
+async def _on_the_block(app: AppCtx, agent: Agent, fn: Any, args: tuple[Any, ...]) -> _Sent:
     """Sent to the facility's compute block. It is looked at and the task is sent in one step under app.lock, where the
     task is also counted as work on the block, so that a stop waits for it."""
     if (no := _block_problem(app, agent)) is not None:   # before the web call
@@ -462,6 +485,7 @@ async def _on_the_block(app: AppCtx, agent: Agent, fn: Any, args: tuple[Any, ...
     runner = app.shapes[DEFAULT_SHAPE].runner
     await _registered(runner, fn)
     async with app.lock:
+        warmth.note_wake(app)   # a sleep in this very call too
         if (no := _block_problem(app, agent)) is not None:
             raise no
         rt = app.shapes[DEFAULT_SHAPE]
@@ -471,7 +495,7 @@ async def _on_the_block(app: AppCtx, agent: Agent, fn: Any, args: tuple[Any, ...
         fut = cast(Any, runner).submit_function(fn, guard.job, *args)   # registered: no web call
         rt.inflight += 1
         rt.block.waiting += 1
-        return rt, rt.block, fut, guard
+        return _Sent(DEFAULT_SHAPE, _own_session(), rt, rt.block, fut, time.monotonic(), guard)
 
 
 def _no_block(why: str) -> _NotDone:
@@ -487,16 +511,18 @@ def _block_problem(app: AppCtx, agent: Agent) -> _NotDone | None:
     and nothing of ours is on it (behind a command, the task could still be queued when the block ends). It only
     looks."""
     rt = app.shapes.get(DEFAULT_SHAPE)
-    if rt is None or rt.runner is None or not rt.spend_confirmed or rt.block.warm_confirmed_at is None:
+    if rt is None or rt.runner is None or not rt.spend_confirmed:
         return _no_block("no compute block is known to be up")
-    if rt.runner_stale or rt.runner.endpoint_id != app.state.endpoint_id or warmth._guard_job(rt) is None:
-        return _no_block("the compute block is not known by its job, or its settings have changed")
     if calls._agent_not_covered(app, DEFAULT_SHAPE, agent) is not None:
         return _no_block("the compute block that is up was approved in another conversation")
     if not stewards._idle(app, DEFAULT_SHAPE, rt):
         return _NotDone("refused", "block_busy", (
-            "Refused, nothing was sent: the compute block is running something of this session's, and the file would "
-            "wait behind it. Transfer it once that has ended (poll_task, or status of a batch)."))
+            "Refused, nothing was sent: something of this session's is running on the compute block or waits for it, "
+            "and the file would wait behind it. Transfer it once that has ended (poll_task, or status of a batch)."))
+    if rt.block.warm_confirmed_at is None:
+        return _no_block("no compute block is known to be up")
+    if rt.runner_stale or rt.runner.endpoint_id != app.state.endpoint_id or warmth._guard_job(rt) is None:
+        return _no_block("the compute block is not known by its job, or its settings have changed")
     idle, last = warmth._idle_window(app), warmth._last_activity(app, DEFAULT_SHAPE, rt, late=False)
     left = _block_left_s(rt)
     quiet_for = idle * IDLE_PART if idle else CANARY_TTL_S
@@ -507,45 +533,70 @@ def _block_problem(app: AppCtx, agent: Agent) -> _NotDone | None:
     return None
 
 
-async def _answer(app: AppCtx, rt: ShapeRuntime, block: Block, fut: Any) -> dict[str, Any]:
-    """The answer of a task that is out, waited for at most ANSWER_S; its count handed back. One with no answer by then,
-    or whose call was cancelled, stays counted for a while (`_counted_until`)."""
-    left_out = False
+async def _answer(app: AppCtx, out: TransferResult, sent: _Sent) -> dict[str, Any]:
+    """The answer of a task that is out, waited for as long as a command's would be, and ANSWER_S at most; its count is
+    handed back. One with no answer by then, or whose call was cancelled, is a task from then on, as such a command is
+    (`_as_a_task`)."""
+    wait_s = min(ANSWER_S, SYNC_WAIT_S)
     try:
-        got = await wait_result(fut, ANSWER_S)
-    except asyncio.CancelledError:
-        left_out = _leave_out(app, rt, block, fut)
+        got = await wait_result(sent.fut, wait_s)
+    except asyncio.CancelledError:   # (also where it has just answered: from another job, say)
+        _as_a_task(app, out, sent, client_cancelled=True)
         raise
     except Exception as exc:
-        if not fut.done():
-            left_out = _leave_out(app, rt, block, fut)
-            why = f"no answer came within {ANSWER_S:.0f} s"
-        else:
-            if stream_broke(fut) and callable(renew := getattr(rt.runner, "renew", None)):
-                renew("the result stream failed on this machine's side", fut)
-            why = f"{type(exc).__name__}: {str(exc)[:300]}"
+        # (in one step with the count handed back: no other call finds the block both idle and warm)
+        if warmth._on_live_block(app.shapes.get(sent.shape), sent.block):
+            warmth._note_dispatch(sent.rt, ShellOutcome(phase="failed", block_state="warm"))
+        if not sent.fut.done():
+            raise _NotDone("failed", "no_answer", _still_out(_as_a_task(app, out, sent), sent, wait_s)) from exc
+        if stream_broke(sent.fut) and callable(renew := getattr(sent.rt.runner, "renew", None)):
+            renew("the result stream failed on this machine's side", sent.fut)
         raise _NotDone("failed", "no_answer", (
-            f"The transfer was sent, but what became of it is not known ({why}). It may still arrive: look at the "
-            "destination before you send it again.")) from exc
+            f"The transfer was sent, and it ended with an error ({type(exc).__name__}: {str(exc)[:300]}). Whether the "
+            "file arrived is not known: look at the destination before you send it again."
+            + (" The block it went through may be gone: ensure_endpoint_up says whether it is."
+               if sent.guard is not None else ""))) from exc
     finally:
-        if not left_out:
-            commands._hand_back(rt, block)
+        commands._hand_back(sent.rt, sent.block)
     if not isinstance(got, dict):
         raise _NotDone("failed", "error", "The facility's answer was not one of transfer_file's.")
     return got
 
 
-def _leave_out(app: AppCtx, rt: ShapeRuntime, block: Block, fut: Any) -> bool:
-    return app.reconciler.start_or_none("transfer", _counted_until(rt, block, fut),
-                                        context=sched_channel.detached_context()) is not None
+def _as_a_task(app: AppCtx, out: TransferResult, sent: _Sent, *, client_cancelled: bool = False) -> str:
+    """The transfer as a task (`AppCtx.tasks`), like a command that outlasted its call: poll_task says how it ended, a
+    stop waits for it or names it, and one that another job answered is the confirmed block gone, whenever it is read.
+    Its id. Synchronous: a cancelled call cannot wait for app.lock."""
+    return warmth._register_task(
+        app, sent.shape, sent.session, f"transfer_file {out.direction} {out.remote_path}", sent.fut, ANSWER_S,
+        sent_at=sent.at, client_cancelled=client_cancelled, runtime=sent.rt, guard=sent.guard, block=sent.block,
+        reads=functools.partial(_late, out.direction, sent.guard))
 
 
-async def _counted_until(rt: ShapeRuntime, block: Block, fut: Any) -> None:
-    """A transfer that its call no longer waits for: work on its shape until it answers, for at most LEFT_OUT_S."""
-    try:
-        await wait_result(fut, LEFT_OUT_S)
-    except Exception:  # noqa: BLE001 - nobody reads it: it answered, or it is given up
-        pass
-    finally:
-        commands._hand_back(rt, block)
+def _still_out(task_id: str, sent: _Sent, waited: float) -> str:
+    return (f"No answer came within {waited:.0f} s, so what became of the file is not known yet. It is task {task_id} "
+            f"now: poll_task(\"{task_id}\") says how it ended. Until it has, leave the destination as it is and do not "
+            "send the file again: it can still arrive."
+            + (" Work that waits at a facility's own endpoint after its block has gone makes the endpoint start "
+               "another block, which bills: poll_task says so where that happened, and a stop names the task."
+               if sent.guard is not None else ""))
 
+
+def _late(direction: Direction, guard: session_shell.Guard | None, got: Any) -> SimpleNamespace:
+    """The answer of a transfer whose call had ended, as a command's result: what became of the file, and nothing that
+    is in it. In another job than the block's, the refusal a command's wrong-block guard makes there."""
+    def says(code: int, words: str) -> SimpleNamespace:
+        return SimpleNamespace(returncode=code, stdout="" if code else words, stderr=words if code else "")
+
+    if not isinstance(got, dict):
+        return says(1, "The facility's answer was not one of transfer_file's.")
+    if guard is not None and "other_job" in got:
+        return says(session_shell.WRONG_BLOCK_EXIT,
+                    f"{session_shell.WRONG_BLOCK_MARKER} {guard.nonce} {got['other_job']}")
+    if "why" in got:
+        return says(1, f"{THERE}, {got.get('words')}")
+    if direction == "get":
+        return says(1, "The file was read on the facility after the call that asked for it had ended, so nothing was "
+                       "written on this computer. Call transfer_file again.")
+    return says(0, f"The file arrived after its call had ended: it is {got.get('path')} on the facility, "
+                   f"{got.get('size'):,} bytes, SHA-256 {got.get('sha256')}.")

@@ -73,7 +73,9 @@ installed plugin only when that version changes); git tags mark releases.
 - **A worker of a swarm can no longer stop or tear down anything.** `stop_endpoint` and `teardown_endpoint` refuse it before
   they ask or end anything. Before, their question listed the session's running jobs with what each had cost, and a yes could
   end the coordinator's block and jobs. Where hpc-bridge's ledger cannot be read, both now answer `refused` for everyone (it
-  was `draining`), still with the command that ends the block by hand.
+  was `draining`), still with the command that ends the block by hand. While a swarm is open, every agent of that session but
+  the one that opened it counts as a worker, a conversation you cleared with `/clear` too. The refusal names the swarm, and
+  `hpc-bridge close <swarm>` in your own terminal ends it.
 - **An agent that held a node of a swarm stays its worker until the swarm has closed**, not only until it begins to close: the
   swarm's job can take minutes to end. Until then the agent starts no spend, and ends, reads and waits for nothing but its own.
 
@@ -106,6 +108,8 @@ installed plugin only when that version changes); git tags mark releases.
   answer points to `scp`, `rsync` and Globus Transfer.
 - **It never starts a billed block.** On an endpoint of your own it runs on the free login node. A facility's own endpoint has
   none, so there the file goes through your compute block while that is up and idle, and is refused otherwise.
+- **A file that has not arrived after a minute becomes a task.** `poll_task` says how it ended, and a stop waits for it or
+  names it, as for a command.
 - **It leaves your credentials alone.** Nothing in `~/.ssh`, `~/.globus_compute` or `~/.hpc-bridge` is read or written, on
   either side, also where a link leads there. Links, directories and pipes are refused, and so is a worker of a swarm.
 

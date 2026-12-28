@@ -954,7 +954,8 @@ async def transfer_file(
 
     It costs nothing. On an endpoint of the user's own it runs on the free login node, so write to a filesystem the
     compute nodes share, not to /tmp. A facility's own endpoint has no login node: there it uses the compute block while
-    one is up and idle, and answers refused (`no_warm_block`, `block_busy`) otherwise; it never starts a block."""
+    one is up and idle, and answers refused (`no_warm_block`, `block_busy`) otherwise; it never starts a block. With no
+    answer within a minute it becomes a task, which the notice names: poll_task says how it ended."""
     return await _heartbeat(ctx, _call(ctx, facility).transfer_file(direction, local_path, remote_path, overwrite),
                             "transfer_file")
 

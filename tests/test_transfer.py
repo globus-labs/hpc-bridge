@@ -28,10 +28,11 @@ import time
 import tracemalloc
 from pathlib import Path
 from types import SimpleNamespace
+from typing import ClassVar
 
 import pytest
 
-from hpc_bridge import server, swarm, transfer
+from hpc_bridge import server, stopping, swarm, transfer, warmth
 from hpc_bridge.agents import IMPLICIT, Agent
 from hpc_bridge.ledger import LedgerError
 from hpc_bridge.models import TransferResult
@@ -54,7 +55,9 @@ sys.stdout.buffer.write(pickle.dumps(task[name](*args)))
 class _Site(_FakeRunner):
     """A runner whose function tasks run on a "facility": a Python process with the home directory `home`, in the
     scheduler job `runs_in` (None: a login node). `sent`: each task's function and arguments, `on_the_way` and
-    `on_the_way_back` change them; `holds`: tasks stay out, unanswered."""
+    `on_the_way_back` change them; `holds`: tasks stay out, unanswered; `env`: more of its environment."""
+
+    env: ClassVar[dict[str, str]] = {}
 
     def __init__(self, eid, home: Path, job: str | None = None, *, up: bool = True) -> None:
         answer = CanaryResult(ok=True, worker_host="n1", worker_python="3.11.7", worker_dill="0.3.9", worker_job=job)
@@ -76,7 +79,7 @@ class _Site(_FakeRunner):
         return _DoneFuture(self.on_the_way_back(self.run_there(fn, *self.on_the_way(args))))
 
     def run_there(self, fn, *args):
-        env = {"HOME": str(self.home), "PATH": os.environ["PATH"]} | ({"SLURM_JOB_ID": self.runs_in} if self.runs_in else {})
+        env = {"HOME": str(self.home), "PATH": os.environ["PATH"], **self.env} | ({"SLURM_JOB_ID": self.runs_in} if self.runs_in else {})
         p = subprocess.run([sys.executable, "-I", "-c", RUNS], input=pickle.dumps((function_source(fn), fn.__name__, args)),
                            capture_output=True, env=env, cwd=self.home, timeout=60)
         assert p.returncode == 0, p.stderr.decode()
@@ -158,9 +161,10 @@ async def test_a_script_can_still_be_run_and_a_replaced_file_keeps_its_mode(w):
     script.chmod(0o755)
     assert (await _move(w, "put", script, there)).phase == "complete"
     assert stat.S_IMODE(there.stat().st_mode) & 0o700 == 0o700
-    there.chmod(0o600)
-    assert (await _move(w, "put", script, there, overwrite=True)).phase == "complete"
-    assert stat.S_IMODE(there.stat().st_mode) == 0o600
+    for mode in (0o600, 0o444):
+        there.chmod(mode)
+        assert (await _move(w, "put", script, there, overwrite=True)).phase == "complete"
+        assert stat.S_IMODE(there.stat().st_mode) == mode
 
 
 async def test_a_remote_path_is_from_the_home_directory_and_no_variable_is_expanded(w):
@@ -362,6 +366,19 @@ async def test_hpc_bridges_own_state_is_protected_where_it_was_moved_to(w, tmp_p
     assert (out.phase, out.reason) == ("refused", "protected_path") and not (w.there / "new").exists(), out
 
 
+async def test_globus_computes_directory_is_protected_where_its_variable_has_moved_it(w, monkeypatch):
+    for home in (w.here, w.there):
+        (home / "moved").mkdir()
+        (home / "moved" / "storage.db").write_text("SECRET")
+        (home / "mine").write_text("mine")
+    monkeypatch.setenv("GLOBUS_COMPUTE_USER_DIR", str(w.here / "moved"))
+    monkeypatch.setattr(_Site, "env", {"GLOBUS_COMPUTE_USER_DIR": str(w.there / "moved")})
+    for direction, here, there in (("put", "moved/storage.db", "new"), ("get", "new", "moved/storage.db"),
+                                   ("get", "moved/new", "mine"), ("put", "mine", "moved/new")):
+        out = await _move(w, direction, w.here / here, w.there / there)
+        assert (out.phase, out.reason) == ("refused", "protected_path"), (direction, here, there, out)
+
+
 async def test_a_path_that_names_no_file_is_refused(w):
     (w.here / "f").write_text("f")
     (w.there / "f").write_text("f")
@@ -491,24 +508,106 @@ async def test_in_another_job_than_the_blocks_nothing_is_written(mep):
     assert len(mep.site.sent) == 2 and mep.app.shapes["compute"].inflight == 0
 
 
-async def test_a_transfer_with_no_answer_still_counts_as_work_and_says_so(w, monkeypatch):
-    """It may still arrive: the answer says to look first, and until it has, or for LEFT_OUT_S, a stop finds it there."""
-    monkeypatch.setattr(transfer, "ANSWER_S", 0.05)
-    (w.here / "f").write_text("f")
+async def _left_out(w, monkeypatch, direction="put") -> str:
+    """A transfer whose answer does not come while its call waits: the id of the task it is from then on."""
+    (w.here / "f").write_text("the-file's-own-words")
     assert (await _move(w, "put", w.here / "f", w.there / "first")).phase == "complete"
-    rt = w.app.shapes["login" if w.kind == "personal" else "compute"]
+    monkeypatch.setattr(transfer, "ANSWER_S", 0.05)
     w.site.holds = True
-    out = await _move(w, "put", w.here / "f", w.there / "f")
-    assert (out.phase, out.reason, rt.inflight, rt.block.waiting) == ("failed", "no_answer", 1, 1), out
-    assert "look at the destination" in out.notice, out
+    out = await _move(w, direction, w.here / "f", w.there / "f", overwrite=True)
+    (task,) = w.app.tasks
+    assert (out.phase, out.reason, out.sha256) == ("failed", "no_answer", None), out
+    assert f'poll_task("{task}")' in out.notice and "do not send the file again" in out.notice, out
+    return task
+
+
+async def test_a_transfer_with_no_answer_is_a_task_until_it_has_one(w, monkeypatch):
+    """It may still arrive: poll_task says how it ended, a stop finds it there, and nothing else goes out behind it on a
+    facility's block."""
+    task = await _left_out(w, monkeypatch)
+    rt = w.app.shapes["login" if w.kind == "personal" else "compute"]
+    assert (rt.inflight, rt.block.waiting, rt.block.warm_confirmed_at) == (0, 0, None)
+    assert (await server._poll_task(w.app, task)).phase == "running"
     if w.kind == "facility":
         st = await server._stop_endpoint(w.app)
-        assert (st.status, st.spend_stopped) == ("up", False) and "can't stop yet" in st.notice, st
-    w.site.out[0].finish({"path": "x"})
-    await asyncio.wait_for(_until(lambda: rt.inflight == 0), 10)
-    monkeypatch.setattr(transfer, "LEFT_OUT_S", 0.05)   # one that never answers is given up
-    assert (await _move(w, "put", w.here / "f", w.there / "f")).reason == "no_answer"
-    await asyncio.wait_for(_until(lambda: (rt.inflight, rt.block.waiting) == (0, 0)), 10)
+        assert (st.status, st.spend_stopped) == ("up", False) and task in st.notice and "poll_task" in st.notice, st
+        assert "a run_shell" not in st.notice, st   # (no call is waiting any more)
+        assert (await _move(w, "put", w.here / "f", w.there / "f")).reason == "block_busy" and len(w.site.out) == 1
+    w.site.out[0].finish({"path": "/there/f", "sha256": "ab" * 32, "size": 20})
+    said = await server._poll_task(w.app, task)
+    assert (said.phase, said.exit_code) == ("complete", 0) and "/there/f" in said.stdout and "ab" * 32 in said.stdout, said
+    assert not w.app.tasks and rt.block.warm_confirmed_at is not None   # and it is proof of life, as a command's is
+
+
+@pytest.mark.parametrize(("direction", "answer", "says"), [
+    ("put", {"why": "exists", "words": "there is a file 'f' already."}, "there is a file 'f' already"),
+    ("get", {"path": "/there/f", "text": "the-file's-own-words", "mode": 0o600}, "Call transfer_file again"),
+    ("get", "no dict", "not one of transfer_file's"),
+])
+async def test_a_late_answer_says_what_became_of_the_file_and_nothing_in_it(w, monkeypatch, direction, answer, says):
+    task = await _left_out(w, monkeypatch, direction)
+    w.site.out[0].finish(answer)
+    said = await server._poll_task(w.app, task)
+    assert (said.phase, said.exit_code, said.stdout) == ("complete", 1, "") and says in said.stderr_snippet, said
+    assert "own-words" not in said.model_dump_json(), said
+
+
+@pytest.mark.parametrize("by", ["a poll", "a stop"])
+async def test_a_block_that_a_late_transfer_started_is_named(mep, monkeypatch, by):
+    """The block went, and the endpoint started another for the transfer, after its call had ended: job 42 bills."""
+    task = await _left_out(mep, monkeypatch)
+    mep.site.out[0].finish({"other_job": "42"})
+    if by == "a poll":
+        said = await server._poll_task(mep.app, task)
+        assert (said.phase, said.exit_code) == ("needs_confirmation", None), said
+        assert "Your transfer did NOT run" in said.notice and "job 42" in said.notice, said
+        assert not mep.app.shapes["compute"].spend_confirmed
+    st = await server._stop_endpoint(mep.app)
+    assert (st.status, st.block_job_id) == ("draining", "42") and "42" in st.notice, st
+
+
+async def test_a_transfer_presumed_lost_is_named_by_the_stop_that_leaves_it(mep, monkeypatch):
+    """It may only be queued, and then the endpoint starts a block for it: the stop is not the end of that."""
+    task = await _left_out(mep, monkeypatch)
+    mep.app.tasks[task].submitted_at -= 3600
+    seen = []
+    real = stopping._facility_drained
+    monkeypatch.setattr(stopping, "_facility_drained", lambda *a: seen.append(real(*a)) or seen[-1])
+    monkeypatch.setattr(stopping.stewards, "lay_down_done", lambda *_a: True)
+    mep.app.stewards = True
+    st = await server._stop_endpoint(mep.app)
+    assert st.status == "draining" and task in st.notice and "presumed lost" in st.notice and seen == [False], (st, seen)
+
+
+async def test_after_a_transfer_that_failed_with_its_block_no_other_is_sent(mep):
+    """A task sent to a block that has gone starts another, billed one: a failure leaves no block known to be up, as a
+    command's does."""
+    (mep.here / "f").write_text("f")
+    mep.site.holds = True
+    call = asyncio.create_task(_move(mep, "put", mep.here / "f", mep.there / "f"))
+    await asyncio.wait_for(_until(lambda: mep.site.out), 10)
+    mep.site.out[0].fail(RuntimeError("loss of manager"))
+    out = await call
+    assert (out.phase, out.reason) == ("failed", "no_answer") and "loss of manager" in out.notice, out
+    assert "look at the destination" in out.notice and not mep.app.tasks, out
+    out = await _move(mep, "put", mep.here / "f", mep.there / "f")
+    assert (out.phase, out.reason, len(mep.site.sent)) == ("refused", "no_warm_block", 1), out
+
+
+async def test_a_sleep_while_the_call_was_on_its_way_sends_nothing_to_a_facility(mep, monkeypatch):
+    """This computer slept while the function was being registered: the block may have gone meanwhile."""
+    (mep.here / "f").write_text("f")
+    slept = 0.0
+    monkeypatch.setattr(warmth, "sleep_counter", lambda: slept)
+    mep.app.sleep_mark = 0.0
+
+    def register(_fn):
+        nonlocal slept
+        slept = 3600.0
+
+    monkeypatch.setattr(mep.site, "prepare_function", register)
+    out = await _move(mep, "put", mep.here / "f", mep.there / "f")
+    assert (out.phase, out.reason, mep.site.sent) == ("refused", "no_warm_block", []), out
 
 
 async def _until(true) -> None:
@@ -516,7 +615,7 @@ async def _until(true) -> None:
         await asyncio.sleep(0.01)
 
 
-async def test_a_cancelled_call_leaves_the_transfer_counted_until_it_answers(w):
+async def test_a_cancelled_call_leaves_the_transfer_as_a_task(w):
     (w.here / "f").write_text("f")
     assert (await _move(w, "put", w.here / "f", w.there / "first")).phase == "complete"
     rt = w.app.shapes["login" if w.kind == "personal" else "compute"]
@@ -526,9 +625,12 @@ async def test_a_cancelled_call_leaves_the_transfer_counted_until_it_answers(w):
     call.cancel()
     with pytest.raises(asyncio.CancelledError):
         await call
-    assert rt.inflight == 1 and not w.app.transferring.locked()
-    w.site.out[0].finish({"path": "x"})
-    await asyncio.wait_for(_until(lambda: (rt.inflight, rt.block.waiting) == (0, 0)), 10)
+    (task,) = w.app.tasks
+    assert (rt.inflight, rt.block.waiting) == (0, 0) and not w.app.transferring.locked() and not w.app.sessions_waiting
+    if w.kind == "facility":
+        assert task in (await server._stop_endpoint(w.app)).notice
+    w.site.out[0].finish({"path": "x", "sha256": "ab", "size": 1})
+    assert (await server._poll_task(w.app, task)).exit_code == 0
 
 
 async def test_an_error_on_the_way_is_an_answer(w):
@@ -574,6 +676,7 @@ async def test_a_swarms_worker_moves_no_file(w, direction, monkeypatch):
             out = await _move(w, direction, w.here / "f", w.there / "g", overwrite=True)
         assert (out.phase, out.reason, out.facility, out.shape) == ("refused", reason, None, None), out
         assert "nothing was read or sent" in out.notice, out
+        assert reason != "swarm_worker" or "`hpc-bridge close swm-1`" in out.notice, out   # the way on without a coordinator
     assert (len(w.site.sent) if w.built else 0) == sent
     assert ((w.here / "f").read_text(), (w.there / "g").read_text()) == ("f", "g")
 
