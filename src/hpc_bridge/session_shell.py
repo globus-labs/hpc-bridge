@@ -367,7 +367,15 @@ _ENV_GONE = r"""  for __hb_n in $__hb_PN; do
 # writes its pid to `results/<key>/tee` and ends. From 5.1 on, bash's plain `wait` waits for process substitutions too,
 # and the `tee` ends only when the command does: until 2026-12-27 `a & b & wait` hung there until its time was up.
 # (`<&0`: a background command's stdin is /dev/null otherwise.)
-_RESULT_OPEN = "{ __hb_tp=$!; "
+# bash 5 (not 4.4, nor macOS's 3.2) keeps its own end of the pipe open beside the command's stdout, as fd 63 (`> >(…)`
+# is `> /dev/fd/63`), and every program the command starts inherits it. So a program left running held the `tee` though
+# its output was elsewhere (`nohup prog > log 2>&1 &`), and until 2026-12-28 such a command took TEE_WAIT_S longer. That
+# end is pointed at /dev/null as the command begins. Not closed: bash counts its number as taken until the command is
+# over, and would keep open, in the command's own shell, a `>(…)` or `<(…)` of the command's that got it. It is the
+# highest number that was free: 62 inside another such command. (`-ef`: the same pipe as stdout's.)
+_RESULT_OPEN = ("{ __hb_tp=$!; for ((__hb_n=63; __hb_n > 3; __hb_n--)); do "
+                "[ \"/proc/self/fd/$__hb_n\" -ef /proc/self/fd/1 ] || continue; "
+                "builtin eval \"exec $__hb_n>/dev/null\"; break; done; ")
 _RESULT_TEE = ("; } > >(__hb_tee=tee; __hb_tail=tail; command -v gnutee >/dev/null 2>&1 && __hb_tee=gnutee; "
                "command -v gnutail >/dev/null 2>&1 && __hb_tail=gnutail; "
                '"$__hb_tee" >("$__hb_tail" -c 4096 > @@SD@@/results/@@KEY@@/tail 2>/dev/null) <&0 & '
@@ -376,13 +384,14 @@ _RESULT_TEE = ("; } > >(__hb_tee=tee; __hb_tail=tail; command -v gnutee >/dev/nu
 # (ShellFunction, a node's program: a file): so the shell ends once the `tee` has passed everything on. Until 2026-12-27
 # it did not wait, and about 3 in 100 of the commands that call `exit` themselves, or end under `set -e`, had no output
 # (the red test_a_command_s_own_trap_stands[exits] on main). A program left running keeps the `tee` too: one that holds
-# the command's stdout, and on Linux any (it inherits the shell's own end of the pipe, whatever its stdout is). So at
-# most TEE_WAIT_S. (The EXIT trap closes the shell's own stdout first: from 5.2 on, bash still
-# has the pipe there when a function called `exit`.) By `kill -0`, as it is no child of this shell; its trace is
-# nobody's. A command that ends at once may be here before the `tee`'s pid is: first until that is written, or its
-# writer has gone without (a full disk), then until the `tee` has. One that has ended and was never reaped (process 1
-# of some containers reaps nothing) has gone too. The command may have emptied PATH or unset it, `set -u` on: the
-# system's own `sleep`, never one from the directory it is in. IFS may hold digits: `read` would drop the pid's last.
+# the command's stdout, or a shell's loop begun inside a group whose output was sent elsewhere (`{ loop & } > log`: bash
+# keeps a copy of the group's own stdout, which no program it runs inherits). So at most TEE_WAIT_S. (The EXIT trap
+# closes the shell's own stdout first: from 5.2 on, bash still has the pipe there when a function called `exit`.) By
+# `kill -0`, as it is no child of this shell; its trace is nobody's. A command that ends at once may be here before
+# the `tee`'s pid is: first until that is written, or its writer has gone without (a full disk), then until the `tee`
+# has. One that has ended and was never reaped (process 1 of some containers reaps nothing) has gone too. The command
+# may have emptied PATH or unset it, `set -u` on: the system's own `sleep`, never one from the directory it is in. IFS
+# may hold digits: `read` would drop the pid's last.
 TEE_WAIT_S = 2
 _RESULT_READ = ("__hb_nap() {\n"
                 f"  [ \"$__hb_i\" -lt {TEE_WAIT_S * 50} ] || return 1\n"
