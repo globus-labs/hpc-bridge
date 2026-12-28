@@ -104,8 +104,9 @@ installed plugin only when that version changes); git tags mark releases.
 - **A small file goes to a facility, or comes back, without SSH: a new tool, `transfer_file`.** It copies one file of at most
   1 MiB between your computer and the facility, over the endpoint. Any file works, a binary one too. What is in the file never
   appears in the answer, which gives its size, its SHA-256 and where it is. Both ends check the SHA-256, and the file is put in
-  place whole or not at all. A file that is already there stays, unless the call says `overwrite=True`. For a bigger file the
-  answer points to `scp`, `rsync` and Globus Transfer.
+  place whole or not at all. A file that is already there stays, unless the call says `overwrite=True`. A new file on the
+  facility is usually readable by you alone: `chmod` it for a project's group. For a bigger file the answer points to `scp`,
+  `rsync` and Globus Transfer.
 - **It never starts a billed block.** On an endpoint of your own it runs on the free login node. A facility's own endpoint has
   none, so there the file goes through your compute block while that is up and idle, and is refused otherwise.
 - **A file that has not arrived after a minute becomes a task.** `poll_task` says how it ended, and a stop waits for it or

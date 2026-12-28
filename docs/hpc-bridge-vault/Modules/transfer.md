@@ -14,7 +14,7 @@ It is for a script, a config, a small input or result: at most `MAX_BYTES` (1 Mi
 
 ## A file is put in place whole, or not at all
 
-`write_file` writes a new file beside the target, reads it back, checks it, and puts it in place in one step. Without `overwrite` that step is a hard link, which fails where a file was made meanwhile; a filesystem with no hard links gets a look and a rename. A file it replaces keeps its mode; a new one gets the source's, less the umask, so a script can still be run.
+`write_file` writes a new file beside the target, reads it back, checks it, and puts it in place in one step. Without `overwrite` that step is a hard link, which fails where a file was made meanwhile; a filesystem with no hard links gets a look and a rename. A file it replaces keeps its mode; a new one gets the source's, less the umask, so a script can still be run. The umask there is the endpoint worker's, 077 on an endpoint hpc-bridge runs: a file that is sent is its owner's alone, and one for a project's group needs a `chmod`.
 
 A put sent again after an answer that was lost finds its own file there: `exists`, and the notice says it has the very same content.
 
