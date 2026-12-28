@@ -2679,13 +2679,14 @@ class DropIns:
     which end once nothing waits, and one read of a path at a time. A read is waited for DROP_IN_S at most. One that
     takes longer holds its own thread and nothing else: its path is refused while it lasts and for DROP_IN_BACKOFF_S
     after, and every other path is still read while a thread is free. When every thread is held so, each ask is refused
-    at once: no job's file is read until one comes back, and everything else a sample says goes as before."""
+    at once: no job's file is read until one comes back, and everything else a sample says goes as before. An asker
+    that is cancelled (its agent's run is over) says nothing of the read under way: only the read's own time does."""
 
     def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
         self.clock = clock
         self._lock = threading.Lock()
         self._waiting: deque[tuple[str, Callable[[], Any], Callable[[Any], None]]] = deque()
-        self._reading: dict[str, bool] = {}   # each path being read → its asker has given up on it
+        self._reading: dict[str, float] = {}  # each path being read → from when on that takes too long
         self._until: dict[str, float] = {}    # each path whose read took too long → when it may be read again
         self._threads = 0
 
@@ -2695,7 +2696,7 @@ class DropIns:
             now = self.clock()
             self._until = {p: t for p, t in self._until.items() if t > now}
             if (path in self._until or path in self._reading or any(path == w[0] for w in self._waiting)
-                    or sum(self._reading.values()) >= DROP_IN_THREADS):
+                    or sum(late <= now for late in self._reading.values()) >= DROP_IN_THREADS):
                 return False
             self._waiting.append((path, read, deliver))
             if self._threads < DROP_IN_THREADS:
@@ -2715,21 +2716,23 @@ class DropIns:
                     self._threads -= 1
                     return
                 path, read, deliver = self._waiting.popleft()
-                self._reading[path] = False
+                self._reading[path] = self.clock() + DROP_IN_S
             try:
                 got = read()
             except BaseException:  # noqa: BLE001 - a job's file never ends its node's program
                 got = None
             with self._lock:
-                if self._reading.pop(path):
-                    self._until[path] = self.clock() + DROP_IN_BACKOFF_S
+                now = self.clock()
+                if self._reading.pop(path) <= now:
+                    self._until[path] = now + DROP_IN_BACKOFF_S
             deliver(got)
 
-    def _give_up(self, path: str) -> None:
-        """Nobody waits for `path`'s read any more: still queued, it is not made; being made, it is a stuck one."""
+    def _give_up(self, path: str, late: bool) -> None:
+        """Nobody waits for `path`'s read any more. Still queued, it is not made. Being made, it takes too long if its
+        asker has waited its whole bound (`late`)."""
         with self._lock:
-            if path in self._reading:
-                self._reading[path] = True
+            if late and path in self._reading:
+                self._reading[path] = self.clock()
             self._waiting = deque(w for w in self._waiting if w[0] != path)
 
     async def get(self, path: str, read: Callable[[], Any]) -> Any:
@@ -2746,10 +2749,11 @@ class DropIns:
         try:
             return await asyncio.wait_for(fut, DROP_IN_S)
         except asyncio.TimeoutError:  # noqa: UP041 - the node's Python may be 3.10
+            self._give_up(path, late=True)
             return None
-        finally:
-            if fut.cancelled():   # (past its bound, or its asker is shutting down)
-                self._give_up(path)
+        except asyncio.CancelledError:
+            self._give_up(path, late=False)
+            raise
 
 
 _DROP_INS = DropIns()
@@ -4716,10 +4720,10 @@ def steward_agent(st: Steward, watch: CredentialWatch, slot: Slot) -> type[Agent
             that does not go is sent again for `resend_s`. Each push is bounded (#344).
 
             `twice` (`started`, `exit`, `ending`): once sent, the very same event (one `seq`) goes again TWICE_GAP_S
-            later, best effort. A read of the mailbox cut mid-stream (a server's budget, a proxy, the cut #274 guards)
-            can leave the exchange's end of that stream taking the next message, which is then lost: at most one per
-            cut. Heartbeats need no copy; these events do, and hpc-bridge drops a `seq` it has already read. The copy
-            is bounded by what is left of the event's resend window (at least 1 s): the worst case to its end is
+            later, best effort. A read of the mailbox cut mid-stream (a server's budget, a proxy) can leave the
+            exchange's end of that stream taking the next message, which is then lost: at most one per cut.
+            Heartbeats need no copy; these events do, and hpc-bridge drops a `seq` it has already read. The copy is
+            bounded by what is left of the event's resend window (at least 1 s): the worst case to its end is
             `resend_s` + 3 s (13 s for an exit, inside job.sh's 15 s wait; 18 s for an ending)."""
             async with self._sending:
                 ev = make()
