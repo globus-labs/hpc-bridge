@@ -1230,7 +1230,7 @@ async def test_a_swarms_worker_stops_and_tears_down_nothing(op, tmp_path, monkey
 
     monkeypatch.setattr(stopping, f"_{op}_endpoint", acts)
     sent = len(w.login.commands)
-    cleared = Agent("main:the-new-conversation", root="the-new-conversation")
+    cleared = Agent(root="the-new-conversation", main=True)
     for who, args in ((W1, {}), (W1, dict.fromkeys(("jobs", "campaigns", "swarms"), "cancel")), (cleared, {})):
         st = await _as(w.app, who, tool, **args)
         assert (st.status, st.reason, st.session_spend, st.elsewhere) == ("refused", "swarm_worker", None, []), st

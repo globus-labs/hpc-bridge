@@ -38,7 +38,16 @@ from typing import Any, Literal, cast
 from . import calls, commands, sched_channel, session_shell, state, stewards, swarm, warmth
 from .agents import Agent
 from .config import CANARY_TTL_S, SYNC_WAIT_S
-from .context import DEFAULT_SHAPE, AppCtx, Block, ShapeRuntime, _no_facility_bound, facility_caps, facility_key
+from .context import (
+    DEFAULT_SHAPE,
+    AppCtx,
+    Block,
+    ShapeRuntime,
+    TaskHandle,
+    _no_facility_bound,
+    facility_caps,
+    facility_key,
+)
 from .ledger import LedgerError
 from .models import ShellOutcome, TransferResult
 from .notices.block import _block_left_s
@@ -55,6 +64,8 @@ BLOCK_LEFT_S = 60.0     # a facility's block with less of its walltime left take
 IDLE_PART = 0.8         # …nor one that has been idle for more than this part of the facility's idle window
 
 HERE, THERE = "On this computer", "On the facility"
+ANOTHER_FILE = ("The facility's answer does not name the file that was sent, so it is not known to be there: look "
+                "before you send it again.")
 ELSEWHERE = ("transfer_file moves files of at most 1 MiB (1,048,576 bytes). For a bigger one the user can run scp or "
              "rsync over their own SSH login, or use Globus Transfer; a download can run on the facility itself.")
 
@@ -73,8 +84,9 @@ class _NotDone(Exception):
 
 def protected_dir(path: str, names: list, more: list) -> str:
     """The protected directory that the real path `path` is, or is in, or "". `names`: those in the home directory;
-    `more`: others, by path; and Globus Compute's, where its variable has moved it. Compared by what they are, not only
-    by name: a filesystem may not tell .ssh from .SSH."""
+    `more`: others, by path; and Globus Compute's and hpc-bridge's, where their variables have moved them. One named
+    with "~" is meant as written too: what reads the variable may not expand it. Compared by what they are, not only by
+    name: a filesystem may not tell .ssh from .SSH."""
     import os
 
     homes = [os.path.expanduser("~")]
@@ -87,8 +99,9 @@ def protected_dir(path: str, names: list, more: list) -> str:
     above = [path]
     while os.path.dirname(above[-1]) != above[-1]:
         above.append(os.path.dirname(above[-1]))
-    moved = os.environ.get("GLOBUS_COMPUTE_USER_DIR")
-    for d in [os.path.join(h, n) for h in homes for n in names] + list(more) + ([moved] if moved else []):
+    moved = [os.environ.get(v) for v in ("GLOBUS_COMPUTE_USER_DIR", "HPC_BRIDGE_STATE_DIR")]
+    named = [d for m in [*more, *moved] if m for d in (os.path.expanduser(m), m)]
+    for d in [os.path.join(h, n) for h in homes for n in names] + named:
         real = os.path.realpath(d).casefold()
         for at in above:
             if at.casefold() == real:
@@ -133,6 +146,21 @@ def find_file(path: str, names: list, more: list) -> dict:
     return {"path": real, "stat": there}
 
 
+def open_file(path: str) -> int:
+    """The regular file `path` that `find_file` found, open to be read: its descriptor, or -1 where it is no regular
+    file any more. It is looked at again once open, since it may have been replaced: a link is not followed (an
+    OSError), and a pipe holds nobody up."""
+    import os
+    import stat
+
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+                 | getattr(os, "O_BINARY", 0))
+    if stat.S_ISREG(os.fstat(fd).st_mode):
+        return fd
+    os.close(fd)
+    return -1
+
+
 def read_file(path: str, limit: int, names: list, more: list) -> dict:
     """The regular file `path`, whole, where it has at most `limit` bytes: `body`, `sha256`, `mode`."""
     import hashlib
@@ -145,13 +173,10 @@ def read_file(path: str, limit: int, names: list, more: list) -> dict:
             return at
         if at["stat"] is None:
             return {"why": "not_found", "words": f"there is no file {path!r}."}
-        # (looked at again once open: it may have been replaced since)
-        fd = os.open(at["path"], os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-                     | getattr(os, "O_BINARY", 0))
+        if (fd := open_file(at["path"])) < 0:
+            return {"why": "not_a_file", "words": f"{path!r} is not a regular file."}
         with os.fdopen(fd, "rb") as fh:
             now = os.fstat(fd)
-            if not stat.S_ISREG(now.st_mode):
-                return {"why": "not_a_file", "words": f"{path!r} is not a regular file."}
             body = fh.read(limit + 1) if now.st_size <= limit else b""
         if now.st_size > limit or len(body) > limit:
             return {"why": "too_large", "words": f"{path!r} has {max(now.st_size, len(body)):,} bytes."}
@@ -166,6 +191,7 @@ def may_write(path: str, sha256: str, size: int, overwrite: bool, names: list, m
     """Whether a file can be written at `path`: `find_file`'s answer, or why not. A file that is there already and not
     to be overwritten: whether it is the same one (`sha256`, `size`; -1: not known yet)."""
     import hashlib
+    import os
 
     try:
         at = find_file(path, names, more)
@@ -173,7 +199,9 @@ def may_write(path: str, sha256: str, size: int, overwrite: bool, names: list, m
             return at
         words = f"there is a file {path!r} already, and it was left as it is"
         if at["stat"].st_size == size:
-            with open(at["path"], "rb") as fh:
+            if (fd := open_file(at["path"])) < 0:
+                return {"why": "not_a_file", "words": f"{path!r} is not a regular file."}
+            with os.fdopen(fd, "rb") as fh:
                 if hashlib.sha256(fh.read(size + 1)).hexdigest() == sha256:
                     return {"why": "exists",
                             "words": f"{words}: it has the very same content, so there is nothing to do."}
@@ -294,8 +322,8 @@ def get_there(job: str, path: str, limit: int, names: list) -> dict:
     return got if "why" in got else {"text": pack(got.pop("body")), **got}
 
 
-put_there.sent_with = (other_job, protected_dir, find_file, may_write, write_file, unpack)   # type: ignore[attr-defined]
-get_there.sent_with = (other_job, protected_dir, find_file, read_file, pack)   # type: ignore[attr-defined]
+put_there.sent_with = (other_job, protected_dir, find_file, open_file, may_write, write_file, unpack)   # type: ignore[attr-defined]
+get_there.sent_with = (other_job, protected_dir, find_file, open_file, read_file, pack)   # type: ignore[attr-defined]
 
 
 # ---- the transfer ----------------------------------------------------------------------------------------------------
@@ -311,7 +339,7 @@ async def transfer_file(app: AppCtx, agent: Agent, direction: Direction, local_p
             raise _NotDone("refused", "no_facility", _no_facility_notice(app))
         out.facility = facility_key(app)
         warmth.note_wake(app)   # a sleep since the last call: a block confirmed before it is not known to be up
-        return await _counted(app, agent, out, overwrite)
+        return calls._said_landed(app, await _counted(app, agent, out, overwrite))
     except _NotDone as no:
         out.phase, out.reason, out.notice = no.phase, no.reason, no.words
     except Exception as exc:  # noqa: BLE001 - every failure is an answer
@@ -320,7 +348,7 @@ async def transfer_file(app: AppCtx, agent: Agent, direction: Direction, local_p
         out.notice = (f"The transfer failed ({type(exc).__name__}: {str(exc)[:300]}). Whether the file arrived is not "
                       "known: look before you send it again.")
     out.size_bytes = out.sha256 = None   # of a file that was moved, only
-    return out
+    return calls._said_landed(app, out)
 
 
 def _no_worker(app: AppCtx, agent: Agent) -> None:
@@ -356,13 +384,12 @@ async def _counted(app: AppCtx, agent: Agent, out: TransferResult, overwrite: bo
     if out.direction == "put":
         mine = _took(await asyncio.to_thread(read_file, out.local_path, MAX_BYTES, names, more), HERE)
         body, sha = cast(bytes, mine["body"]), str(mine["sha256"])
+        out.size_bytes, out.sha256 = len(body), sha   # what an answer that comes late is checked against (`_late`)
         got = await _there(app, agent, out, put_there, out.remote_path, await asyncio.to_thread(pack, body), sha,
                            mine["mode"], overwrite, MAX_BYTES, names)
         if (got.get("sha256"), got.get("size")) != (sha, len(body)):
-            raise _NotDone("failed", "checksum_mismatch", (
-                "The facility's answer does not name the file that was sent, so it is not known to be there: look "
-                "before you send it again."))
-        out.local_path, out.remote_path = str(mine["path"]), str(got["path"])
+            raise _NotDone("failed", "checksum_mismatch", ANOTHER_FILE)
+        out.local_path, out.remote_path = str(mine["path"]), str(got.get("path") or out.remote_path)
     else:   # a local path that cannot be written is known before anything is sent
         _took(await asyncio.to_thread(may_write, out.local_path, "", -1, overwrite, names, more), HERE)
         kept = await _there(app, agent, out, get_there, out.remote_path, MAX_BYTES, names)
@@ -377,7 +404,7 @@ async def _counted(app: AppCtx, agent: Agent, out: TransferResult, overwrite: bo
                 "What arrived is not the facility's file (its SHA-256 is another), so nothing was written."))
         got = _took(await asyncio.to_thread(write_file, out.local_path, body, sha,
                                             mode if type(mode) is int else 0o600, overwrite, names, more), HERE)
-        out.local_path, out.remote_path = str(got["path"]), str(kept["path"])
+        out.local_path, out.remote_path = str(got["path"]), str(kept.get("path") or out.remote_path)
     out.size_bytes, out.sha256 = len(body), sha
     out.notice = "It replaced the file that was there." if got.get("replaced") else None
     return out
@@ -486,6 +513,8 @@ async def _on_the_block(app: AppCtx, agent: Agent, fn: Any, args: tuple[Any, ...
     await _registered(runner, fn)
     async with app.lock:
         warmth.note_wake(app)   # a sleep in this very call too
+        if (seen := app.shapes.get(DEFAULT_SHAPE)) is not None:   # a command that found the block gone, not polled yet
+            warmth._settle_refusals(app, DEFAULT_SHAPE, seen)
         if (no := _block_problem(app, agent)) is not None:
             raise no
         rt = app.shapes[DEFAULT_SHAPE]
@@ -505,11 +534,21 @@ def _no_block(why: str) -> _NotDone:
         "it (ensure_endpoint_up asks them), run what needs it there, and transfer while it is up."))
 
 
+def _ended_with_its_block(rt: ShapeRuntime, h: TaskHandle) -> bool:
+    """A task on this block that ended with an error since the block last answered, and that nobody has polled: its poll
+    would say that the block may be gone."""
+    if not (h.shape == DEFAULT_SHAPE and h.future.done() and warmth._same_block(rt, h.block)):
+        return False
+    end, seen = warmth._finished_outcome(h), rt.block.warm_confirmed_at
+    return end.phase == "failed" and not end._worker_answered and (
+        seen is None or h.done_at is None or h.done_at > seen)
+
+
 def _block_problem(app: AppCtx, agent: Agent) -> _NotDone | None:
     """Why no file can go through the facility's compute block now, or None: it is approved, its job is known, it
-    answered lately enough that the facility cannot have released it for being idle, its walltime is not about to end,
-    and nothing of ours is on it (behind a command, the task could still be queued when the block ends). It only
-    looks."""
+    answered lately enough that the facility cannot have released it for being idle, no check of it is still out and no
+    command has failed on it since, its walltime is not about to end, and nothing of ours is on it (behind a command,
+    the task could still be queued when the block ends). It only looks."""
     rt = app.shapes.get(DEFAULT_SHAPE)
     if rt is None or rt.runner is None or not rt.spend_confirmed:
         return _no_block("no compute block is known to be up")
@@ -521,6 +560,11 @@ def _block_problem(app: AppCtx, agent: Agent) -> _NotDone | None:
             "and the file would wait behind it. Transfer it once that has ended (poll_task, or status of a batch)."))
     if rt.block.warm_confirmed_at is None:
         return _no_block("no compute block is known to be up")
+    if warmth._check_queued(rt):
+        return _no_block("a check of the compute block has had no answer yet, so the block may be gone")
+    if any(_ended_with_its_block(rt, h) for h in app.tasks.values()):
+        return _no_block("a command there ended with an error that nobody has read yet (poll_task), so the block may "
+                         "be gone")
     if rt.runner_stale or rt.runner.endpoint_id != app.state.endpoint_id or warmth._guard_job(rt) is None:
         return _no_block("the compute block is not known by its job, or its settings have changed")
     idle, last = warmth._idle_window(app), warmth._last_activity(app, DEFAULT_SHAPE, rt, late=False)
@@ -570,7 +614,7 @@ def _as_a_task(app: AppCtx, out: TransferResult, sent: _Sent, *, client_cancelle
     return warmth._register_task(
         app, sent.shape, sent.session, f"transfer_file {out.direction} {out.remote_path}", sent.fut, ANSWER_S,
         sent_at=sent.at, client_cancelled=client_cancelled, runtime=sent.rt, guard=sent.guard, block=sent.block,
-        reads=functools.partial(_late, out.direction, sent.guard))
+        reads=functools.partial(_late, out.direction, sent.guard, (out.sha256, out.size_bytes), out.remote_path))
 
 
 def _still_out(task_id: str, sent: _Sent, waited: float) -> str:
@@ -582,9 +626,11 @@ def _still_out(task_id: str, sent: _Sent, waited: float) -> str:
                if sent.guard is not None else ""))
 
 
-def _late(direction: Direction, guard: session_shell.Guard | None, got: Any) -> SimpleNamespace:
+def _late(direction: Direction, guard: session_shell.Guard | None, file: tuple[str | None, int | None], there: str,
+          got: Any) -> SimpleNamespace:
     """The answer of a transfer whose call had ended, as a command's result: what became of the file, and nothing that
-    is in it. In another job than the block's, the refusal a command's wrong-block guard makes there."""
+    is in it. In another job than the block's, the refusal a command's wrong-block guard makes there. `file`: the
+    SHA-256 and size of the one that was sent to `there`."""
     def says(code: int, words: str) -> SimpleNamespace:
         return SimpleNamespace(returncode=code, stdout="" if code else words, stderr=words if code else "")
 
@@ -598,5 +644,7 @@ def _late(direction: Direction, guard: session_shell.Guard | None, got: Any) -> 
     if direction == "get":
         return says(1, "The file was read on the facility after the call that asked for it had ended, so nothing was "
                        "written on this computer. Call transfer_file again.")
-    return says(0, f"The file arrived after its call had ended: it is {got.get('path')} on the facility, "
-                   f"{got.get('size'):,} bytes, SHA-256 {got.get('sha256')}.")
+    if (got.get("sha256"), got.get("size")) != file:
+        return says(1, ANOTHER_FILE)
+    return says(0, f"The file arrived after its call had ended: it is {got.get('path') or there} on the facility, "
+                   f"{file[1]:,} bytes, SHA-256 {file[0]}.")

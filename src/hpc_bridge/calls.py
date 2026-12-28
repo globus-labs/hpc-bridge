@@ -40,6 +40,7 @@ from .models import (
     EndpointStatus,
     JobStatus,
     ShellOutcome,
+    TransferResult,
     WaitResult,
 )
 from .notices.block import _block_left_s
@@ -66,7 +67,7 @@ STEWARD_CLOSE_S = 5.0   # what a connect, a stop or a teardown spends closing en
 _P = ParamSpec("_P")
 _R = TypeVar("_R")
 # an answer with a notice
-_Noticed = TypeVar("_Noticed", EndpointStatus, ShellOutcome, BatchStatus, JobStatus, CampaignResult)
+_Noticed = TypeVar("_Noticed", EndpointStatus, ShellOutcome, BatchStatus, JobStatus, CampaignResult, TransferResult)
 
 
 def _app_of(args: tuple[Any, ...], kwargs: dict[str, Any]) -> AppCtx | None:

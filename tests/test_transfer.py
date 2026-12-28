@@ -24,6 +24,7 @@ import random
 import stat
 import subprocess
 import sys
+import threading
 import time
 import tracemalloc
 from pathlib import Path
@@ -366,17 +367,64 @@ async def test_hpc_bridges_own_state_is_protected_where_it_was_moved_to(w, tmp_p
     assert (out.phase, out.reason) == ("refused", "protected_path") and not (w.there / "new").exists(), out
 
 
-async def test_globus_computes_directory_is_protected_where_its_variable_has_moved_it(w, monkeypatch):
+@pytest.mark.parametrize("form", ["absolute", "~"])
+@pytest.mark.parametrize("variable", ["GLOBUS_COMPUTE_USER_DIR", "HPC_BRIDGE_STATE_DIR"])
+async def test_a_directory_that_its_variable_has_moved_is_protected_on_both_sides(w, tmp_path, monkeypatch, variable,
+                                                                                  form):
     for home in (w.here, w.there):
         (home / "moved").mkdir()
         (home / "moved" / "storage.db").write_text("SECRET")
         (home / "mine").write_text("mine")
-    monkeypatch.setenv("GLOBUS_COMPUTE_USER_DIR", str(w.here / "moved"))
-    monkeypatch.setattr(_Site, "env", {"GLOBUS_COMPUTE_USER_DIR": str(w.there / "moved")})
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv(variable, str(w.here / "moved") if form == "absolute" else "~/moved")
+    monkeypatch.setattr(_Site, "env", {variable: str(w.there / "moved") if form == "absolute" else "~/moved"})
     for direction, here, there in (("put", "moved/storage.db", "new"), ("get", "new", "moved/storage.db"),
                                    ("get", "moved/new", "mine"), ("put", "mine", "moved/new")):
         out = await _move(w, direction, w.here / here, w.there / there)
         assert (out.phase, out.reason) == ("refused", "protected_path"), (direction, here, there, out)
+        assert "SECRET" not in out.model_dump_json(), out
+
+
+def test_a_directory_named_with_a_tilde_is_protected_as_written_too(tmp_path, monkeypatch):
+    """What reads the variable may not expand it: then the directory is "~", where that program runs."""
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    for at in (tmp_path / "home" / "moved", tmp_path / "~" / "moved"):
+        at.mkdir(parents=True)
+    monkeypatch.chdir(tmp_path)
+    for variable, more in (("GLOBUS_COMPUTE_USER_DIR", []), ("HPC_BRIDGE_STATE_DIR", []), (None, ["~/moved"])):
+        with monkeypatch.context() as m:
+            if variable:
+                m.setenv(variable, "~/moved")
+            for at in (tmp_path / "home", tmp_path / "~"):
+                assert transfer.find_file(str(at / "moved" / "key"), [], more).get("why") == "protected_path", (variable, at)
+                assert transfer.find_file(str(at / "key"), [], more) == {"path": os.path.realpath(at / "key"), "stat": None}
+
+
+@pytest.mark.parametrize("becomes", ["a link", "a pipe"])
+@pytest.mark.parametrize("does", ["read_file", "may_write"])
+def test_a_file_replaced_after_it_was_looked_at_is_not_followed(tmp_path, monkeypatch, does, becomes):
+    """By a link, whose target is then not read nor compared; or by a pipe, which would hold the call up."""
+    target, secret, look = tmp_path / "f", tmp_path / "secret", transfer.find_file
+    for p in (target, secret):
+        p.write_text("SECRET")
+
+    def then_replaced(*a):
+        at = look(*a)
+        target.unlink()
+        target.symlink_to(secret) if becomes == "a link" else os.mkfifo(target)
+        return at
+
+    monkeypatch.setattr(transfer, "find_file", then_replaced)
+    late = threading.Timer(10, lambda: os.close(os.open(target, os.O_WRONLY)))   # ends a call that a pipe holds up
+    if becomes == "a pipe":
+        late.start()
+    try:
+        out = (transfer.read_file(str(target), 100, [], []) if does == "read_file" else
+               transfer.may_write(str(target), hashlib.sha256(b"SECRET").hexdigest(), 6, False, [], []))
+    finally:
+        late.cancel()
+    assert out["why"] == ("io_error" if becomes == "a link" else "not_a_file"), out
+    assert "body" not in out and "same content" not in out["words"], out
 
 
 async def test_a_path_that_names_no_file_is_refused(w):
@@ -459,8 +507,12 @@ def _no_shape(app, rt):
     app.shapes.clear()
 
 
+def _check_out(app, rt):   # a check with no answer: where the block has gone, the endpoint starts another for it
+    rt.runner.canary_pending = True
+
+
 @pytest.mark.parametrize("change", [_never_yes, _never_seen, _idle_long, _at_its_end, _job_unknown, _other_settings,
-                                    _no_shape])
+                                    _no_shape, _check_out])
 async def test_with_no_warm_block_a_facility_endpoint_is_sent_nothing(mep, change):
     """A task sent to a facility endpoint whose block has gone makes it start another, billed one."""
     (mep.here / "f").write_text("f")
@@ -491,6 +543,40 @@ async def test_a_block_at_work_takes_no_file(mep):
     out = await _move(mep, "put", mep.here / "f", mep.there / "f")
     assert (out.phase, out.reason) == ("refused", "block_busy") and "poll_task" in out.notice, out
     assert mep.site.sent == []
+
+
+@pytest.mark.parametrize("direction", ["put", "get"])
+async def test_a_refusal_that_nobody_has_polled_yet_is_the_block_gone(mep, direction):
+    """A command that found another job there says that the approved block has gone. Its end, unread, is no proof that
+    the block is up: a transfer sent on it would start one more."""
+    (mep.here / "f").write_text("f")
+    (mep.there / "g").write_text("g")
+    mep.site.pending = True
+    run = await server._run_shell(mep.app, "sleep 60", shape="compute")
+    left, rt = mep.app.tasks[run.task_id], mep.app.shapes["compute"]
+    left.future.finish(_Res(86, "", f"HPCB_WRONG_BLOCK {left.guard.nonce} 42\n"))
+    here, there = ("f", "new") if direction == "put" else ("new", "g")
+    out = await _move(mep, direction, mep.here / here, mep.there / there)
+    assert (out.phase, out.reason, mep.site.sent) == ("refused", "no_warm_block", []), out
+    assert not rt.spend_confirmed and not (mep.here / "new").exists() and not (mep.there / "new").exists()
+    st = await server._ensure_endpoint_up(mep.app, shape="compute", confirm_spend=True)   # asked after it is told
+    assert st.status == "needs_confirmation" and "42" in st.notice, st
+    said = await server._poll_task(mep.app, run.task_id)   # and the command's own end is still there to be read
+    assert said.phase == "needs_confirmation" and "did NOT run" in said.notice, said
+
+
+async def test_a_command_that_ended_with_its_block_and_was_not_polled_yet_lets_no_transfer_out(mep):
+    """Its poll would say that the block may be gone, and until then its end is no proof that the block is up. A later
+    answer of the block is."""
+    (mep.here / "f").write_text("f")
+    mep.site.pending = True
+    run = await server._run_shell(mep.app, "sleep 60", shape="compute")
+    mep.app.tasks[run.task_id].future.fail(RuntimeError("loss of manager"))
+    out = await _move(mep, "put", mep.here / "f", mep.there / "f")
+    assert (out.phase, out.reason, mep.site.sent) == ("refused", "no_warm_block", []) and "poll_task" in out.notice, out
+    mep.site.pending = False
+    assert (await server._run_shell(mep.app, "true", shape="compute")).phase == "complete" and run.task_id in mep.app.tasks
+    assert (await _move(mep, "put", mep.here / "f", mep.there / "f")).phase == "complete"
 
 
 async def test_in_another_job_than_the_blocks_nothing_is_written(mep):
@@ -533,9 +619,10 @@ async def test_a_transfer_with_no_answer_is_a_task_until_it_has_one(w, monkeypat
         assert (st.status, st.spend_stopped) == ("up", False) and task in st.notice and "poll_task" in st.notice, st
         assert "a run_shell" not in st.notice, st   # (no call is waiting any more)
         assert (await _move(w, "put", w.here / "f", w.there / "f")).reason == "block_busy" and len(w.site.out) == 1
-    w.site.out[0].finish({"path": "/there/f", "sha256": "ab" * 32, "size": 20})
+    sha = hashlib.sha256((w.here / "f").read_bytes()).hexdigest()
+    w.site.out[0].finish({"path": "/there/f", "sha256": sha, "size": 20})
     said = await server._poll_task(w.app, task)
-    assert (said.phase, said.exit_code) == ("complete", 0) and "/there/f" in said.stdout and "ab" * 32 in said.stdout, said
+    assert (said.phase, said.exit_code) == ("complete", 0) and "/there/f" in said.stdout and sha in said.stdout, said
     assert not w.app.tasks and rt.block.warm_confirmed_at is not None   # and it is proof of life, as a command's is
 
 
@@ -543,6 +630,8 @@ async def test_a_transfer_with_no_answer_is_a_task_until_it_has_one(w, monkeypat
     ("put", {"why": "exists", "words": "there is a file 'f' already."}, "there is a file 'f' already"),
     ("get", {"path": "/there/f", "text": "the-file's-own-words", "mode": 0o600}, "Call transfer_file again"),
     ("get", "no dict", "not one of transfer_file's"),
+    ("put", {"path": "/there/f", "sha256": "ab" * 32, "size": 20}, "does not name the file that was sent"),
+    ("put", {"path": "/there/f"}, "does not name the file that was sent"),
 ])
 async def test_a_late_answer_says_what_became_of_the_file_and_nothing_in_it(w, monkeypatch, direction, answer, says):
     task = await _left_out(w, monkeypatch, direction)
@@ -629,7 +718,7 @@ async def test_a_cancelled_call_leaves_the_transfer_as_a_task(w):
     assert (rt.inflight, rt.block.waiting) == (0, 0) and not w.app.transferring.locked() and not w.app.sessions_waiting
     if w.kind == "facility":
         assert task in (await server._stop_endpoint(w.app)).notice
-    w.site.out[0].finish({"path": "x", "sha256": "ab", "size": 1})
+    w.site.out[0].finish({"sha256": hashlib.sha256(b"f").hexdigest(), "size": 1})   # (it names no path)
     assert (await server._poll_task(w.app, task)).exit_code == 0
 
 
@@ -650,6 +739,16 @@ async def test_an_error_on_the_way_is_an_answer(w):
     w.site.on_the_way_back = lambda got: "no dict"
     out = await _move(w, "put", w.here / "f", w.there / "other")
     assert (out.phase, out.reason, out.sha256) == ("failed", "error", None), out
+
+
+async def test_a_login_that_landed_in_the_call_is_said_by_its_answer(w):
+    """Who it landed as is seen at once, whatever became of the file."""
+    (w.here / "f").write_text("f")
+    for there, phase in (("new", "complete"), ("no/new", "refused")):
+        w.app.call.login_landed = "Globus login landed as someone@example.org. "
+        out = await _move(w, "put", w.here / "f", w.there / there)
+        assert out.phase == phase and out.notice.startswith("Globus login landed as someone@example.org. "), out
+        assert w.app.call.login_landed == ""
 
 
 # ---- who may ---------------------------------------------------------------------------------------------------------

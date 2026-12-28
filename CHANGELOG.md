@@ -112,7 +112,8 @@ installed plugin only when that version changes); git tags mark releases.
 - **A file that has not arrived after a minute becomes a task.** `poll_task` says how it ended, and a stop waits for it or
   names it, as for a command.
 - **It leaves your credentials alone.** Nothing in `~/.ssh`, `~/.globus_compute` or `~/.hpc-bridge` is read or written, on
-  either side, also where a link leads there. Links, directories and pipes are refused, and so is a worker of a swarm.
+  either side, also where a link leads there, or where `GLOBUS_COMPUTE_USER_DIR` or `HPC_BRIDGE_STATE_DIR` has moved the last
+  two. Links, directories and pipes are refused, and so is a worker of a swarm.
 
 ### How your nodes are used
 
