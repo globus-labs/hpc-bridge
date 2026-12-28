@@ -30,6 +30,12 @@ installed plugin only when that version changes); git tags mark releases.
 - **A refused stop and `poll_task` agree on the time left.** A command that outlasted its call's wait was counted from the
   end of that wait, so the stop said up to two minutes too much. It is now counted from when it was sent, and never past
   the end of its block.
+- **An adopted job that the scheduler no longer knows stops holding up your stops.** A job you adopted that hpc-bridge had
+  never seen running, or that has no time limit, was counted as able to bill for good, even when the scheduler listed it
+  no more. A stop then kept the session's own block up, and billing, until you said to keep that job. Such a job now ends as
+  "ended (unconfirmed)" once the scheduler has answered without it 24 hours after it was last seen, or past its budget's
+  deadline if that comes first. The most it could have cost stays held in the budget, and it comes back if the scheduler
+  lists it again. The dashboard says why it ended.
 - **A login node that comes up after `connect_facility` has answered** now says that the allocations are not read yet, and to
   call `connect_facility` again for them.
 
@@ -60,12 +66,20 @@ installed plugin only when that version changes); git tags mark releases.
   records, how many there are or what they cost. `cancel` gives back a node of its own (`cancel("hnd-…")`) and refuses every
   other id; before, a worker could cancel any job, batch, campaign or budget whose id it had. This holds for every agent but
   the coordinator while the swarm is open, so one that began a job before the swarm asks the coordinator to cancel it, or
-  waits until the swarm has ended. No status of a worker's says what the session has cost.
+  waits until the swarm has ended.
+- **No answer tells a worker what the session has cost**, or why that grows: not a `status`, a `wait_for`, a `run_shell`, an
+  `ensure_endpoint_up`, a `run_batch`, a `poll_task` or a stop. Where hpc-bridge's ledger, which says who is a worker, cannot
+  be read, `session_spend` is left out for everyone.
 - **An agent that held a node of a swarm stays its worker until the swarm has closed**, not only until it begins to close: the
   swarm's job can take minutes to end. Until then the agent starts no spend, and ends, reads and waits for nothing but its own.
 
 ### Running commands
 
+- **`run_shell` takes `wait_s`**, how long the call waits before it hands a running command back: 0 to about 120 seconds, and
+  about 120 when it is not given, as before. A server started with `run_shell("python server.py", wait_s=5)` comes back with
+  its `task_id` in seconds on a block that is up. `status(detail="services")` then says where it listens, and `poll_task`,
+  `wait_for` and `stop_endpoint` treat it as they treat every running command. On a swarm's node the default is 20 seconds
+  and the most is 60.
 - **The output of a command that calls `exit` itself, or stops under `set -e`, no longer goes missing.** hpc-bridge could read
   it before all of it was written, and the answer then had the exit code and no output (about 3 in 100 of them, more on a busy
   machine). It now waits for the end of the output, and at most 2 s where a program left running still holds it.
@@ -96,6 +110,14 @@ installed plugin only when that version changes); git tags mark releases.
 - **`node_telemetry(id="block at …")` takes either name of a facility with two routes**, whichever one the block came up by.
 - **A job cancelled soon after it started is said to have held its nodes**, even while its bill is still zero.
 - **A session no longer carries one job's `HPCB_METRICS_*`, `HPCB_SERVICES_*` or `HPCB_FABRIC_HOST` into the next.**
+
+### Signing in to a facility
+
+- **The connection you open with the sign-in command stays open for 8 hours without use**, no longer 1, so a break between two
+  runs needs no second one-time code. While it is open, any program run as you on your computer can use it. To close it
+  sooner, run the `ssh -O exit …` command that `teardown_endpoint` gives.
+- **Crux's personal route asks for the `eagle` filesystem as well as `home`** in its jobs (`filesystems=home:eagle`). This has
+  not been run on Crux yet.
 
 ### Services your jobs run
 

@@ -473,7 +473,7 @@ class TaskHandle:
     # Its env's activation and that dispatch's nonce (block environments: (nonce, envs.Activation)); None: no env. A
     # result its env refused ran nothing: it is said as run_shell says it, however late it is polled (review S9).
     env: Any = None
-    asked_wait_s: float | None = None   # the shorter sync-wait its call asked for (run_shell's `wait_s`), for its notices
+    asked_wait_s: float | None = None   # the sync-wait its call asked for (run_shell's `wait_s`), for its notices
 
 
 @dataclass
