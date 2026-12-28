@@ -247,7 +247,7 @@ This avoids multi-node launchers (the resource-requests decision gives interacti
 
 **Settings:**
 - **`min_blocks`:** 0. Above 0 only on SSH, under an envelope.
-- **`max_idletime`:** 120 s on SSH; the facility's default on a MEP. That is 240 s on Polaris, and the engine's 120 s on Delta and Anvil, whose templates leave `job_status_kwargs` unset; their UEPs exit after 300 s idle (S7). Never shorter than the queue's minimum charge, which would otherwise be paid again on each new block.
+- **`max_idletime`:** 120 s on SSH; the facility's default on a MEP. That is 240 s on Polaris, and the engine's 120 s on Delta and Anvil, whose templates leave `job_status_kwargs` unset; their UEPs exit after 300 s idle (S7). Never shorter than the queue's minimum charge, which would otherwise be paid again on each new block. (Since 2026-12-28 a block of hpc-bridge's own keeps the 120 s and has the minimum as a limit of its own, from its start: `Modules/pool_terms.md`.)
 - **`drain_period`:** walltime − `task_walltime_s` − a margin.
 - **Parsl's default block-error handler stays.** It trips only when every block has failed, which ends a broken configuration fast instead of looping (ALCF's "runaway job submission").
 

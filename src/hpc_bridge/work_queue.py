@@ -3411,7 +3411,8 @@ def campaign_info(app: AppCtx, camp: dict[str, Any]) -> CampaignInfo:
         window=window_of(camp), workers_per_block=camp.get("workers_seen"), chunk=_chunk_now(led, camp),
         batch_ids=bids, blocks_seen=json.loads(camp.get("blocks_seen") or "[]"), counts=counts,
         deadline=iso_utc(float(camp["deadline"])), drain_period_s=int(float(camp.get("drain_period_s") or 0)),
-        max_idletime_s=float(camp.get("max_idletime_s") or 0.0), envelope_id=camp.get("envelope_id"))
+        max_idletime_s=float(camp.get("max_idletime_s") or 0.0), min_life_s=pool_terms.min_life_of(camp) or None,
+        envelope_id=camp.get("envelope_id"))
 
 
 def _envelope_of(app: AppCtx, camp: dict[str, Any]) -> EnvelopeInfo | None:
@@ -3788,7 +3789,8 @@ async def cancel_campaign(app: AppCtx, cid: str, mode: str = "drain") -> CancelR
                 "cannot be resumed")
     else:
         word = (f"drained: it admits nothing more; {holding} row(s) out finish on their own, and its blocks "
-                f"idle-release after {float(camp.get('max_idletime_s') or 0):g} s"
+                f"idle-release after {(idle := float(camp.get('max_idletime_s') or 0)):g} s"
+                f"{pool_terms.held_words(idle, pool_terms.min_life_of(camp), 'their')}"
                 f" (resume with open_campaign(campaign_id='{cid}', confirm_spend=True))")
     if down:
         tail = " Nothing of its pool is out or listed now."

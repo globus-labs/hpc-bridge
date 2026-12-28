@@ -8,7 +8,8 @@ own, and the campaign lives on when the endpoint it was opened on is torn down.
 How it works:
 
 - **From none to `max_blocks` and back.** `ready` submits a block, one at a time, while the rows that wait need more
-  slots than the blocks up and on their way have. A block ends itself once it has run nothing for its idle time.
+  slots than the blocks up and on their way have. A block ends itself once it has run nothing for its idle time, but
+  not before it is as old as its queue's minimum charge: that time is paid already, and rows may still come.
 - **A chunk goes to a block that has the time for it.** `room` counts the free slots of the blocks that are up, and
   leaves out one with less walltime than a chunk may take, or one that said it is ending. On the node the chunk takes
   one of the block's slots, and that slot's share of its CPUs and GPUs (chunk_slots.sh).
@@ -811,8 +812,9 @@ class CounterpartPoolBackend(PoolBackend):
     # ---- blocks nothing needs ----------------------------------------------------------------------------------------
 
     def _spare(self, led: Ledger, rec: Record, live: Sequence[Record]) -> list[Record]:
-        """The queued blocks nothing needs: no row waits or is out for as long as a running block would stay idle, or
-        at once when the campaign sends no more rows, or the block could run none before the deadline."""
+        """The queued blocks nothing needs: no row waits or is out for the pool's idle time, or at once when the
+        campaign sends no more rows, or the block could run none before the deadline. The queue's minimum charge holds
+        none of them back, as it does a running block: one that never starts is charged nothing."""
         cid, now = str(rec["id"]), pool_terms._now()
         queued = [r for r in live if r["state"] in ("queued", "held") and not r.get("lead_agent")
                   and r.get("native_id") and not r.get("run_started_at")]
@@ -963,8 +965,8 @@ class CounterpartPoolBackend(PoolBackend):
             return
         got = await node_job.submit(app, node_job.NodeJob(
             job_id=job_id, holder=cid, spec=spec, mailbox=ready.mailbox, deadline_at=float(rec["deadline"]),
-            idle_s=float(rec["max_idletime_s"] or 0.0), whole_node=spec.whole_node,
-            setup=facility_ssh(app).block_setup))
+            idle_s=float(rec["max_idletime_s"] or 0.0), min_life_s=pool_terms.min_life_of(rec),
+            whole_node=spec.whole_node, setup=facility_ssh(app).block_setup))
         if got.fate in ("submitted", "unknown"):   # one of unknown fate may be there: a reading finds it by its name
             self.boxes[job_id], self.full = ready.mailbox, None
             if got.fate == "unknown":
@@ -1021,7 +1023,8 @@ class CounterpartPoolBackend(PoolBackend):
                  "max_idletime": plan.idle_s, "max_blocks": spec.max_blocks}
         return replace(plan, shown=shown, own="its blocks' own jobs, by their ids",
                        life=f"a block takes no chunk it has too little walltime left for; it is released after "
-                            f"{plan.idle_s:g} s idle, and one still queued when nothing waits is cancelled")
+                            f"{plan.idle_s:g} s idle{pool_terms.held_words(plan.idle_s, plan.min_life_s)}, and one "
+                            f"still queued when nothing waits is cancelled")
 
     async def prepare(self, app: AppCtx, plan: PoolPlan, campaign_id: str, taken: frozenset[int]) -> OpenPool:
         """What each block needs is on the facility before the user's yes is used: a yes for a pool that cannot start a

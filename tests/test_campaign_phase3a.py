@@ -284,11 +284,11 @@ async def test_the_yes_opens_the_campaign_with_no_block_and_reserves_its_worst_c
     assert st.envelope is not None and st.envelope.envelope_id == c.envelope_id
 
 
-async def test_a_queue_minimum_charge_raises_the_pools_idle_release_and_is_counted(tmp_path):
+async def test_a_queue_minimum_charge_is_the_least_a_block_lives_and_is_counted(tmp_path):
     w = _world(tmp_path)
     out = await _open(w.app, {**POOL, "partition": "preempt", "walltime": "02:00:00"})
     assert out.phase == "needs_confirmation", out
-    assert out.terms.max_idletime_s == pytest.approx(7200.0) and out.terms.min_charge_h == pytest.approx(2.0)
+    assert (out.terms.max_idletime_s, out.terms.min_life_s, out.terms.min_charge_h) == pytest.approx((120, 7200, 2))
     # review round 1: each slot's blocks drain at 6705 s (walltime 7200 − 375 − 120) and restart, each billed the 2 h
     # minimum: 13 of them start in a day (the last straddles the deadline), not 24 h + one block. The bound (the
     # 2026-12 merge's one formula): the day × 2 h ÷ 6705 s, plus the straddling block's 2 h and the 3 min a facility
@@ -314,7 +314,7 @@ async def test_the_terms_never_understate_a_pool(tmp_path, partition, walltime):
     assert t.worst_case >= POOL["max_blocks"] * nodes * rate * (horizon_h + wall_h), t
     if shape.min_charge_h:
         assert t.worst_case >= POOL["max_blocks"] * nodes * rate * (horizon_h + shape.min_charge_h), t
-        assert t.max_idletime_s >= shape.min_charge_h * 3600            # never re-paid on each new block
+        assert t.min_life_s >= shape.min_charge_h * 3600                # never re-paid on each new block
 
 
 async def test_a_second_campaign_inside_this_sessions_envelope_is_admitted_or_asked_by_what_is_left(world):

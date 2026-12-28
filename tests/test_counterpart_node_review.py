@@ -509,6 +509,48 @@ def test_a_node_is_idle_from_its_last_commands_end_and_never_while_one_runs(tmp_
     assert not _later(n, clock, 2) and n.status()["winding"] == "idle"
 
 
+@pytest.mark.parametrize(("ran_s", "up_s"), [(0, 3600), (1000, 3600), (3400, 4000), (5000, 5600)],
+                         ids=["no-command", "over-early", "over-late", "over-after-it"])
+def test_a_node_with_a_least_life_is_given_back_once_it_is_idle_and_that_life_is_over(tmp_path, ran_s, up_s):
+    """`idle_s` runs from the last command's end, `min_life_s` from the job's start: a block that has used what its queue
+    charges in any case goes when it has been idle, and one that has not stays for what is paid already."""
+    n, clock = _idle_node(tmp_path, min_life_s=3600.0)
+    began = clock.t
+    if ran_s:
+        go = tmp_path / "go"
+        t = n.act("run", {"session": "s1", "command": f"while [ ! -e {go} ]; do sleep 0.05; done"})["ticket"]
+        assert _later(n, clock, ran_s, step=100)
+        go.touch()
+        _done(n, t)
+        n.tick()
+    assert _later(n, clock, began + up_s - clock.t - 1) and n.status()["winding"] is None
+    assert not _later(n, clock, 2) and n.status()["winding"] == "idle"
+
+
+@pytest.mark.parametrize(("t0", "up_s"), [(-300.0, 3300), (None, 3600), (50.0, 3600)],
+                         ids=["the-jobs-start", "not-told", "a-clock-ahead"])
+def test_the_least_life_runs_from_the_jobs_start(tmp_path, t0, up_s):
+    """The scheduler bills from there, and a setup may take minutes before the node program is up."""
+    clock = Clock()
+    n, _ = _idle_node(tmp_path, clock=clock, min_life_s=3600.0, t0=None if t0 is None else clock.t + t0)
+    assert _later(n, clock, up_s - 1)
+    assert not _later(n, clock, 2)
+
+
+def test_a_node_kept_for_its_least_life_looks_at_its_processes_no_more_often(tmp_path):
+    """Idle long since, and not to go yet: a look at every process of the machine each second would serve nothing."""
+    n, clock = _idle_node(tmp_path, min_life_s=3600.0)
+    looks, marked = [], n._marked
+
+    def look(*a) -> cp.Scan:
+        looks.append(clock.t)
+        return marked(*a)
+
+    n._marked = look                            # type: ignore[method-assign]
+    assert _later(n, clock, 1200)
+    assert len(looks) <= 1200 / cp.IDLE_SCAN_S
+
+
 def test_what_a_command_detached_keeps_the_node_until_it_ends(tmp_path):
     n, clock = _idle_node(tmp_path)
     _run(n, "echo started it")

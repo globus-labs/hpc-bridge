@@ -88,11 +88,12 @@ def check_idle(idle_s: float, nodes: int, lead_only: bool) -> None:
 # node program there may be an earlier build's by the time the job starts (the file is the home's, and another
 # hpc-bridge may have installed its own meanwhile), and that one refuses a flag it does not know: the job would end
 T0_MARK = '"scratch": a.scratch, "t0": a.t0'
+MIN_LIFE_MARK = '"min_life_s": a.min_life_s'   # …and before it says how long the job lives at least (`--min-life-s`)
 
 
 def body(app: AppCtx, *, sched: str, holder: str, job_id: str, mailbox: str, deadline_at: float, dead_man_s: int,
          whole_node: bool, idle_s: float, lead_only: bool, results_in_scratch: bool, comment: str,
-         setup: str = "") -> list[str]:
+         setup: str = "", min_life_s: float = 0.0) -> list[str]:
     """The lines of a job's script below its scheduler directives: when it began, the setup, if any (`_setup_lines`),
     the job's hosts in order, its scheduler variables for the commands on every node, one node program per other host
     (the launch line), and the lead's in the foreground. `holder` is whose the job is (the program's `--swarm`)."""
@@ -124,7 +125,8 @@ def body(app: AppCtx, *, sched: str, holder: str, job_id: str, mailbox: str, dea
            f"--native $__hpcb_job --scheduler {sched}")
     # said only where the job is not as every swarm's (whole nodes, a shell on each, held until its end), so a
     # swarm's job.sh is the one an earlier node program reads too
-    cmd += f" --idle-s {idle_s:g}" if idle_s else ""
+    kept = bool(idle_s) and min_life_s > idle_s   # (a job idle for `idle_s` has lived that long)
+    cmd += f" --idle-s {max(idle_s, min_life_s):g}" if idle_s else ""
     cmd += "" if whole_node else " --no-whole-node"
     cmd += " --lead-only" if lead_only else ""
     cmd += " --scratch '$__hpcb_scratch'" if results_in_scratch else ""
@@ -148,6 +150,13 @@ def body(app: AppCtx, *, sched: str, holder: str, job_id: str, mailbox: str, dea
         f"""if grep -qF '{T0_MARK}' "$__hpcb_cp/counterpart.py" 2>/dev/null; then""",
         '  __hpcb_cmd="$__hpcb_cmd --t0=$__hpcb_t0"',
         "fi",
+        *([
+            "# its idle time, and apart from it how long the job lives at least (its queue's minimum charge): an",
+            "# earlier build's program has no --min-life-s, and stays idle for the longer of the two, as said above",
+            f"""if grep -qF '{MIN_LIFE_MARK}' "$__hpcb_cp/counterpart.py" 2>/dev/null; then""",
+            f'  __hpcb_cmd="$__hpcb_cmd --idle-s {idle_s:g} --min-life-s {min_life_s:g}"',   # the last --idle-s counts
+            "fi",
+        ] if kept else []),
         "# a word single-quoted for another shell (the ssh line's remote part goes through sh -c)",
         r"""__hpcb_q() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }""",
         "# one counterpart per other node (how a process reaches another node: ONE line, chosen per facility)",
@@ -187,11 +196,11 @@ class NodeJob:
     size, queue, account and walltime; its `command` and session are not used. `mailbox`: where its nodes say they
     started. `deadline_at`: when it ends at the latest, whatever its walltime. `idle_s`: the lead ends the job once
     nothing has run for this long (0: never); in a job of several nodes only with `lead_only`, which gives the lead's
-    node the job's one shell. `whole_node`: whether it has its nodes to itself, for a partition that gives whole nodes
-    unasked (None: as its directives ask). `results_in_scratch`: a command's `result` file may be anywhere in the
-    scratch root, not only in the job's directory. `setup`: shell text the job runs first, for its commands
-    (`_setup_lines`; the facility's `block_setup`). A node of a job of several that is reached over ssh does not have
-    what it exported.
+    node the job's one shell. `min_life_s`: but not before the job is this old, from its start. `whole_node`: whether
+    it has its nodes to itself, for a partition that gives whole nodes unasked (None: as its directives ask).
+    `results_in_scratch`: a command's `result` file may be anywhere in the scratch root, not only in the job's
+    directory. `setup`: shell text the job runs first, for its commands (`_setup_lines`; the facility's `block_setup`).
+    A node of a job of several that is reached over ssh does not have what it exported.
 
     ValueError where one of them could not go into a script."""
     job_id: str
@@ -200,6 +209,7 @@ class NodeJob:
     mailbox: str
     deadline_at: float
     idle_s: float = 0.0
+    min_life_s: float = 0.0
     lead_only: bool = False
     whole_node: bool | None = None
     results_in_scratch: bool = False
@@ -226,9 +236,9 @@ def script(app: AppCtx, job: NodeJob) -> str:
     return "\n".join([*head, *body(
         app, sched=sched_jobs.scheduler_of(app), holder=job.holder, job_id=job.job_id, mailbox=job.mailbox,
         deadline_at=job.deadline_at, dead_man_s=math.ceil(job.spec.walltime_s),
-        whole_node=is_whole(head, job.whole_node), idle_s=job.idle_s, lead_only=job.lead_only,
-        results_in_scratch=job.results_in_scratch, comment=f"hpc-bridge {job.job_id} (for {job.holder})",
-        setup=job.setup)]) + "\n"
+        whole_node=is_whole(head, job.whole_node), idle_s=job.idle_s, min_life_s=job.min_life_s,
+        lead_only=job.lead_only, results_in_scratch=job.results_in_scratch,
+        comment=f"hpc-bridge {job.job_id} (for {job.holder})", setup=job.setup)]) + "\n"
 
 
 async def submit(app: AppCtx, job: NodeJob) -> sched_jobs.JobSubmit:
