@@ -876,6 +876,94 @@ async def test_a_shared_filesystem_that_hangs_costs_the_services_only(tmp_path, 
     assert said.lists() == [["model"]] * len(jobs)                 # back: each says its own
 
 
+async def test_a_look_let_go_while_its_file_is_read_does_not_ban_the_file(tmp_path, ports, monkeypatch):
+    """An agent whose credential is refused lets its look go (`Advertiser.stop`) and runs again in the same process. The
+    read under way was no slow one, but the file was then left alone for DROP_IN_BACKOFF_S: two minutes in which the
+    node said nothing of its services."""
+    hold, looks = threading.Event(), []
+    real = cp.see_services
+    monkeypatch.setattr(cp, "see_services", lambda at, was: looks.append(at) or (hold.wait() and real(at, was)))
+    monkeypatch.setattr(cp, "DROP_IN_S", 60.0)
+    ins, said = cp.DropIns(), Said()
+    ad = cp.Advertiser(FakeNode(_file(tmp_path, ONE)), ins)
+    try:
+        ad.turn(said)
+        await _until(lambda: len(looks) == 1)
+        task = ad._task
+        ad.stop()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    finally:
+        hold.set()
+    _no_drop_in_threads()                                          # the read ends, well inside its bound
+    await _look(ad, said)
+    assert said.lists() == [["model"]] and len(looks) == 2
+
+
+async def test_a_read_let_go_while_it_waits_for_a_thread_is_never_made(monkeypatch):
+    """Every thread is in a read: the next one waits its turn, and is taken back with nothing left of it."""
+    ins, hold, made = cp.DropIns(), threading.Event(), []
+    monkeypatch.setattr(cp, "DROP_IN_S", 60.0)
+    held = [asyncio.ensure_future(ins.get(f"/held/{i}", lambda: hold.wait() and "read")) for i in range(cp.DROP_IN_THREADS)]
+    try:
+        await _until(lambda: len(ins._reading) == cp.DROP_IN_THREADS)
+        asked = asyncio.ensure_future(ins.get("/next", lambda: made.append(1)))
+        await _until(lambda: len(ins._waiting) == 1)
+        asked.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asked
+        assert not ins._waiting
+    finally:
+        hold.set()
+    assert await asyncio.gather(*held) == ["read"] * cp.DROP_IN_THREADS
+    _no_drop_in_threads()
+    assert not made and await ins.get("/next", lambda: "read") == "read"
+
+
+async def test_an_asker_let_go_once_it_was_answered_takes_no_other_s_read_back(monkeypatch):
+    """Its own read is over by then: one of the same file that waits for a thread is the next asker's."""
+    ins, taken = cp.DropIns(), []
+    monkeypatch.setattr(ins, "_ask", lambda path, read, deliver: deliver("read") or True)
+    monkeypatch.setattr(ins, "_give_up", lambda path, late: taken.append(path))
+    asked = asyncio.ensure_future(ins.get("/m", lambda: None))
+    await asyncio.sleep(0)                                         # it asks…
+    await asyncio.sleep(0)                                         # …and the answer is there, before it has gone on
+    asked.cancel()
+    await asyncio.gather(asked, return_exceptions=True)
+    assert not taken
+
+
+@pytest.mark.parametrize("let_go", [False, True], ids=["waited for", "let go"])
+async def test_a_read_that_takes_too_long_is_left_alone_for_a_while(monkeypatch, let_go):
+    """Whether its asker waited it out or was let go meanwhile, it is its read that was slow: it is not tried again for
+    DROP_IN_BACKOFF_S. While they last such reads hold their threads, and with every thread held each ask is refused at
+    once."""
+    now = [1000.0]
+    ins, hold = cp.DropIns(clock=lambda: now[0]), threading.Event()
+    monkeypatch.setattr(cp, "DROP_IN_S", 60.0 if let_go else 1.0)
+    asked = [asyncio.ensure_future(ins.get(f"/slow/{i}", lambda: hold.wait() and "late")) for i in range(cp.DROP_IN_THREADS)]
+    try:
+        await _until(lambda: len(ins._reading) == cp.DROP_IN_THREADS or all(a.done() for a in asked))
+        if let_go:
+            for a in asked:
+                a.cancel()
+            assert all(isinstance(e, asyncio.CancelledError) for e in await asyncio.gather(*asked, return_exceptions=True))
+            now[0] += cp.DROP_IN_S                                 # …and they run past their bound all the same
+        else:
+            assert await asyncio.gather(*asked) == [None] * cp.DROP_IN_THREADS
+        monkeypatch.setattr(cp, "DROP_IN_S", 60.0)
+        assert await asyncio.wait_for(ins.get("/other", lambda: "read"), 20.0) is None
+        assert sum(t.name == "hpcb-drop-in" for t in threading.enumerate()) == cp.DROP_IN_THREADS
+    finally:
+        hold.set()
+    _no_drop_in_threads()
+    assert await ins.get("/other", lambda: "read") == "read"
+    now[0] += cp.DROP_IN_BACKOFF_S - 1
+    assert await ins.get("/slow/0", lambda: "read") is None
+    now[0] += 2
+    assert await ins.get("/slow/0", lambda: "read") == "read"
+
+
 def test_the_services_have_threads_of_their_own():
     assert cp._SERVICE_INS is not cp._DROP_INS
     assert cp.Advertiser(FakeNode(None))._ins is cp._SERVICE_INS

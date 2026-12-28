@@ -23,6 +23,7 @@ import os
 import random
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -160,6 +161,24 @@ def test_a_command_just_over_one_argument_runs_whole(linux, kills):
     assert res.stdout == f"len={len(pad)}\nit's whole\n"
     assert not _too_long(res.cmd)                                   # what bash was handed: the short line
     assert list(linux.iterdir()) == []                              # the file went as the command started
+
+
+@pytest.mark.parametrize("kills", [False, True], ids=["free-shape", "billed-shape-ceiling"])
+def test_a_command_over_one_argument_that_replaces_its_shell_leaves_its_output(linux, tmp_path, monkeypatch, kills):
+    """`exec prog` leaves no shell of its own to wait for the output (`session_shell.output_wait`): the shell that
+    sources its file does. The `tee` starts late here."""
+    late = tmp_path / "bin"
+    late.mkdir()
+    for name in ("tee", "gnutee"):
+        (late / name).write_text(f'#!/bin/bash\nsleep 0.4\nexec {shutil.which("gnutee") or shutil.which("tee")} "$@"\n')
+        (late / name).chmod(0o755)
+    monkeypatch.setenv("PATH", f"{late}{os.pathsep}{os.environ['PATH']}")
+    wrapped = session_shell.wrap(f": {_noise(LIMIT)}\nexec sh -c 'echo whole; exit 5'\n",
+                                 session_shell.Session("s1", str(tmp_path / "scratch")), result_key="0123456789abcdef")
+    w = _Worker()
+    res = _runner(w, kills=kills).submit(wrapped).result(timeout=60)
+    assert (res.returncode, res.stdout) == (5, "whole\n") and len(w.function_tasks) == 1
+    assert list(linux.iterdir()) == []
 
 
 def test_a_script_of_exactly_the_limit_goes_as_a_file_one_byte_less_as_before(linux):

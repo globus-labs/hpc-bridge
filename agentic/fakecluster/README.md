@@ -32,7 +32,8 @@ Wired into the harness as `--target fake` (see *Running the agentic harness agai
 ## Prerequisites
 
 - Docker Desktop (Apple silicon is the tested host; images are **arm64-native** — Ubuntu 24.04 ships
-  `slurm-wlm` 23.11 + `munge` for arm64, so there's no x86 emulation). ~2 GB of images.
+  `slurm-wlm` 23.11 + `munge` for arm64, so there's no x86 emulation). ~2 GB of images. The profiles with two networks
+  (`site` and those built on it) need Docker Engine 28.1 and Compose 2.36: they name each network's interface.
 - Nothing else. The test SSH key is generated for you **outside the repo** (`~/.ssh/hpcb-fake`).
 
 ## Quickstart (all commands from the repo root)

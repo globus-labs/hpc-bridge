@@ -12,7 +12,7 @@ from typing import Any, NamedTuple
 from . import shapes
 from .config import CANARY_TIMEOUT_MAX_S
 from .login import LoginNeededError, login_expired
-from .session_shell import JOB_ID_EXPR, REMAINING_SH, stop_label
+from .session_shell import JOB_ID_EXPR, REMAINING_SH, output_wait, stop_label
 from .sizing import MEASURE_SH, BlockMeasure, parse_measure
 
 
@@ -385,19 +385,31 @@ KILL_GRACE_S = 5
 CEILING_CUT_MARKER = "HPCB_CEILING_CUT"
 
 
-def _under_ceiling(command: str, ceiling_s: float) -> str:
+# `$__hb_cmd` in a shell of its own, waited for: what is left to do once a command has ended is done by a shell that no
+# `exec` of the command's replaces. If a signal ends it, bash's word on that ("Killed", and the whole line) is nobody's.
+_IN_A_SHELL = '{ /bin/bash -c "$__hb_cmd" 2>&3 3>&-; } 3>&2 2>/dev/null; __hb_rc=$?\n'
+
+
+def _then(command: str, after: str) -> str:
+    """`command`, then `after` (`output_wait`'s lines; "": nothing to do), with the command's exit status."""
+    return f"__hb_cmd={shlex.quote(command)}; {_IN_A_SHELL}{after}exit \"$__hb_rc\"" if after else command
+
+
+def _under_ceiling(command: str, ceiling_s: float, after: str = "") -> str:
     """`command` under coreutils `timeout` (a billed shape's task): at `ceiling_s` its process group is sent TERM, and
     KILL `KILL_GRACE_S` later if it is still there; it exits 124, or 137 when it ignored the TERM. The SDK's own
     walltime only stops WAITING — ShellFunction returns 124 and leaves the command running (review 2026-12, #8). The
     worker knows when it cut the command (124 or 137, at the ceiling: a command's own 124 comes sooner), so it says so
     on stderr (`CEILING_CUT_MARKER`). On a worker without `timeout` (macOS) it runs unbounded, as before. The command
-    is passed whole as one argument, so its text is unchanged."""
+    is passed whole as one argument, so its text is unchanged. ``after``: as `_then`'s, run past that check, so it
+    never makes a command's own 124 look like a cut."""
     cap = max(1, math.ceil(ceiling_s))
     return (f"__hb_cmd={shlex.quote(command)}; if command -v timeout >/dev/null 2>&1; then __hb_t0=$(date +%s); "
             f"timeout -k {KILL_GRACE_S} {cap} /bin/bash -c \"$__hb_cmd\"; __hb_rc=$?; "
             f"if [ \"$__hb_rc\" -eq 124 ] || [ \"$__hb_rc\" -eq 137 ]; then "
             f"[ $(( $(date +%s) - __hb_t0 )) -ge {cap - 1} ] && echo \"{CEILING_CUT_MARKER} {cap}\" >&2; fi; "
-            "exit \"$__hb_rc\"; else exec /bin/bash -c \"$__hb_cmd\"; fi")
+            + (f"else {_IN_A_SHELL}fi\n{after}exit \"$__hb_rc\"" if after else
+               "exit \"$__hb_rc\"; else exec /bin/bash -c \"$__hb_cmd\"; fi"))
 
 
 # Linux takes at most 128 KiB in ONE argument of an exec (MAX_ARG_STRLEN: 32 pages of 4 KiB, its closing NUL included),
@@ -1047,7 +1059,8 @@ class GlobusRunner:
         Executor's result subscription resolves the future whenever it finishes, so a later poll can
         retrieve it. This is what lets a long task outlive the client sync-wait as a poll handle."""
         wait = self.walltime + KILL_GRACE_S + 2 if self.kills_at_ceiling else self.walltime
-        script = _under_ceiling(command, self.walltime) if self.kills_at_ceiling else command
+        after = output_wait(command)
+        script = _under_ceiling(command, self.walltime, after) if self.kills_at_ceiling else _then(command, after)
         if len(script.encode("utf-8", "surrogatepass")) < ARG_MAX_BYTES:
             return self._tag(self.executor().submit(self._shell(wait), script=script))
         # too long for one argument (#354): the command goes as the task's argument, written to a file on the worker
@@ -1055,8 +1068,7 @@ class GlobusRunner:
         # kills at it. A stoppable command's line still names its results dir (`stop_label`, a comment), which a stop
         # proves its wrapper by.
         run = f". {FILE_MARK}" + (f"  # {label}" if (label := stop_label(command)) is not None else "")
-        if self.kills_at_ceiling:
-            run = _under_ceiling(run, self.walltime)
+        run = _under_ceiling(run, self.walltime, after) if self.kills_at_ceiling else _then(run, after)
         return self.submit_function(run_file, command, run, float(max(1, math.ceil(wait))), SNIPPET_LINES)
 
     def _shell(self, walltime: float) -> Any:

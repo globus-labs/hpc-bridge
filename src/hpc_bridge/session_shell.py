@@ -375,8 +375,9 @@ _RESULT_TEE = ("; } > >(__hb_tee=tee; __hb_tail=tail; command -v gnutee >/dev/nu
 # The `tee` runs beside the shell, and whoever waits for the shell reads its stdout as soon as it has gone
 # (ShellFunction, a node's program: a file): so the shell ends once the `tee` has passed everything on. Until 2026-12-27
 # it did not wait, and about 3 in 100 of the commands that call `exit` themselves, or end under `set -e`, had no output
-# (the red test_a_command_s_own_trap_stands[exits] on main). A program left running that holds the command's stdout
-# keeps the `tee` too: at most TEE_WAIT_S. (The EXIT trap closes the shell's own stdout first: from 5.2 on, bash still
+# (the red test_a_command_s_own_trap_stands[exits] on main). A program left running keeps the `tee` too: one that holds
+# the command's stdout, and on Linux any (it inherits the shell's own end of the pipe, whatever its stdout is). So at
+# most TEE_WAIT_S. (The EXIT trap closes the shell's own stdout first: from 5.2 on, bash still
 # has the pipe there when a function called `exit`.) By `kill -0`, as it is no child of this shell; its trace is
 # nobody's. A command that ends at once may be here before the `tee`'s pid is: first until that is written, or its
 # writer has gone without (a full disk), then until the `tee` has. One that has ended and was never reaped (process 1
@@ -409,7 +410,8 @@ _RESULT_READ = ("__hb_nap() {\n"
 # ended; one that ignores the signal is waited for, up to the KILL, which leaves no status. A trap the command sets
 # for itself (`trap - TERM` too) replaces ours, and then the status is what it makes of it. No one is known to send INT:
 # it has none. (`|| :`: under the command's `set -e` a write that fails would end the shell with its own 1.)
-# (One with an EXIT trap of its own that calls `exit` as well: nothing waits for its `tee` then.)
+# (One with an EXIT trap of its own that calls `exit` as well leaves no status; what started it waits for its `tee`:
+# `output_wait`.)
 # From there on they are `:`, not ignored: what an EXIT trap starts would ignore them too, `timeout`'s TERM included.
 _ENDED_BY = {"TERM": 143, "HUP": 129, "PIPE": 141}
 _ENDS = " ".join(_ENDED_BY)
@@ -427,6 +429,22 @@ _RESULT_DONE = (f"trap '' {_ENDS}\n"
                 "printf '%s\\n' \"$__hb_rc\" >| @@SD@@/results/@@KEY@@/rc 2>/dev/null\n")
 _RESULT_EXIT = f"trap : {_ENDS}\n{{ __hb_read; }} 2>/dev/null || :\n"
 _RESULT_KEY = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_RESULT_RC_LINE = re.compile(r"^__hb_rcf=.+/results/[A-Za-z0-9_-]{1,64}/rc$", re.M)
+
+
+def output_wait(command: str) -> str:
+    """What the shell that started `command` (a `wrap`ped one) runs once it has ended, before it ends itself: a wait for
+    the command's `tee`, at most TEE_WAIT_S, where the wrapper could not wait. That is a command that replaced its shell
+    (`exec prog`) or whose own EXIT trap took the wrapper's: it left no `rc`. Until 2026-12-27 nobody waited then, and
+    on a busy machine about 1 in 20 of them had no output. Nothing to wait for: a command that keeps no result (""), one
+    refused before it made its results dir, one with an `rc` (its wrapper waited, or a signal or a stop ended it)."""
+    m = _RESULT_RC_LINE.search(command)
+    # (`__hb_tp`: this shell stands for the one that writes the `tee`'s pid, which it cannot name)
+    return "" if m is None else (
+        f"{m.group()}\nif [ -d \"${{__hb_rcf%/rc}}\" ] && [ ! -e \"$__hb_rcf\" ]; then\n{_RESULT_READ}"
+        "__hb_tp=$$; { __hb_read; } 2>/dev/null; fi\n")
+
+
 # Past its ceiling, how long a killed command may still take to end: the KILL that follows an ignored TERM
 # (runner.KILL_GRACE_S) and a little more.
 KILL_MARGIN_S = 10
