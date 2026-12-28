@@ -202,7 +202,11 @@ def _said(t: Trace, what: str) -> dict:
 
 
 def _output(t: Trace) -> str:
-    return "".join(rc.stdout(c.result or {}) for _i, c in t.named("poll_task"))
+    """What the polls gave: a task's own pieces as they came, and one task's after another's on a line of its own."""
+    tasks: dict[Any, str] = {}
+    for _i, c in t.named("poll_task"):
+        tasks[c.input.get("task_id")] = tasks.get(c.input.get("task_id"), "") + rc.stdout(c.result or {})
+    return "\n".join(tasks.values())
 
 
 def _told(t: Trace, what: str) -> dict:

@@ -2161,8 +2161,7 @@ def _worst(app: AppCtx, r: _Request, rate: float, unit: str, *, horizon_s: float
     """(a request's worst case — every task, at `rate` `unit` an hour, for its walltime and the charge allowance past
     it, never below the queue's minimum charge (review B4; resources.billed_hours); one with no walltime (UNLIMITED, a
     PBS job without one) for `horizon_s` and the allowance —, that minimum)."""
-    shape = resources.shape_of(facility_meta(app).partitions, r.partition)
-    min_h = resources.min_hours(shape, rate if unit == UNIT else None)
+    min_h = resources.least_hours(facility_meta(app).partitions, r.partition, rate if unit == UNIT else None)
     wall = r.walltime_s if r.walltime_s > 0 else horizon_s
     return r.tasks * rate * resources.billed_hours(wall, min_h), min_h
 

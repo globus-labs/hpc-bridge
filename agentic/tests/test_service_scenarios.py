@@ -284,5 +284,9 @@ async def test_a_transfer_that_answers_late_is_followed_as_hpc_bridge_says(tmp_p
     assert not any(ops.answers.values()), ops.answers                                      # each answer was waited for
     found = f"{expanse_live.sl.MARK} found " + json.dumps({"sha256": ran, "sent": "aa"})
     calls = [ToolCall.of(f"mcp__hpc-bridge__{tool}", args, res) for tool, args, res in ops.calls]
-    got = expanse_live.files_moved_whole(Trace(calls, [found], [len(calls)], t0=T0))
+    record = f'{expanse_live.sl.MARK} record {{"node": "c1"}}\n'                       # the service program's own first line
+    calls.append(ToolCall.of("mcp__hpc-bridge__poll_task", {"task_id": "compute-1"}, {"phase": "running", "stdout": record}))
+    trace = Trace(calls, [found], [len(calls)], t0=T0)
+    got = expanse_live.files_moved_whole(trace)
     assert got.ok is whole, got
+    assert expanse_live.sl._told(trace, "record") == {"node": "c1"}                        # read whatever was polled before it

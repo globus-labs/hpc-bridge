@@ -363,7 +363,7 @@ async def test_a_block_at_expanses_minimum_fits_a_cap_of_one_su(cores, walltime)
     b = (await _terms(app, account="abc123", partition="debug", walltime=walltime, cores=cores)).block
     assert b.max_charge == 1.0, b
     price = _price(app, b, "SU")
-    assert price.worst == pytest.approx(1.0)
+    assert price.worst == pytest.approx(1.0) and price.from_node_hours(1.0) == pytest.approx(cores)
     b.max_node_hours = 1.0                                         # node-hours that say more are still believed
     assert _price(app, b, "SU").worst == pytest.approx(cores)
     # and its bill: a job over within a second is charged it too, one that never ran is not

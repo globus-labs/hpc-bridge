@@ -379,13 +379,14 @@ def price_of(terms: Any, unit: str, per_unit: float | None = None, gpu_weight: f
     charge = terms.max_charge if terms.max_charge is not None and (
         converted or terms.charge_unit in SU_UNITS) else None
     candidates: list[float] = []
+    hours = _exact_hours(terms, float(nh)) if unit == "SU" else float(nh)
     if unit == "node-hours":
         candidates = [float(nh)]
     elif unit == "SU":
         if charge is not None:
             candidates.append(float(charge))
         if terms.cores_per_node and (terms.memory_gb is None or terms.memory_default or terms.memory_share_known):
-            candidates.append(float(terms.cores_per_node) * _exact_hours(terms, float(nh)))
+            candidates.append(float(terms.cores_per_node) * hours)
     elif unit == "GPU-hours":
         if not terms.gpus_per_node:   # no GPU held (or not known): a GPU-hours cap cannot price it (never 0)
             return None
@@ -397,7 +398,7 @@ def price_of(terms: Any, unit: str, per_unit: float | None = None, gpu_weight: f
                 candidates.append(float(charge) / gpu_weight)
     if not candidates:
         return None
-    return Price(unit, max(candidates), float(nh), int(nodes), per_unit, gpu_weight, shape)
+    return Price(unit, max(candidates), hours, int(nodes), per_unit, gpu_weight, shape)
 
 
 def refusal(terms: Any, cfg: RunsConfig, price: Price | None, *, spent: float, gpu_ok: bool) -> str | None:

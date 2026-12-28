@@ -149,6 +149,9 @@ async def test_a_job_an_array_and_an_adopted_job_are_held_and_charged_at_the_lea
     native = floored.sched.add_job(name="mine", state="PENDING", timelimit_min=10, billing=1, partition="floor")
     mine = await _submit(floored.app, adopt=native, confirm_spend=True)
     assert mine.phase == "queued" and mine.job.worst_case == pytest.approx(2.0), mine
+    either = floored.sched.add_job(name="mine", state="PENDING", timelimit_min=10, billing=1, partition="other,floor")
+    mine = await _submit(floored.app, adopt=either, confirm_spend=True)
+    assert mine.phase == "queued" and mine.job.worst_case == pytest.approx(2.0), mine
 
 
 async def test_a_job_the_user_started_is_counted_at_the_least_too(floored):
@@ -159,6 +162,10 @@ async def test_a_job_the_user_started_is_counted_at_the_least_too(floored):
     theirs = floored.sched.add_job(name="theirs", state="PENDING", timelimit_min=10, billing=1, partition="floor")
     q = await _submit(floored.app, **ask)
     assert [(u.native_id, u.charged, u.committed) for u in q.envelope.unledgered] == [(theirs, 0.0, 2.0)], q.envelope
+    floored.sched.set(theirs, partition="other,floor")                            # it may start on either: the dearer
+    q = await _submit(floored.app, **ask)
+    assert [u.committed for u in q.envelope.unledgered] == [2.0], q.envelope
+    floored.sched.set(theirs, partition="floor")
     assert q.envelope.cap == pytest.approx(2.0 + 2.0), q.envelope                 # its 2 and this job's 2
     out = await _submit(floored.app, confirm_spend=True, **ask)
     for state, elapsed, charged, committed in (("RUNNING", 60, 2.0, 0.0), ("COMPLETED", 60, 2.0, 0.0)):

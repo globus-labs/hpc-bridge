@@ -776,6 +776,13 @@ def min_hours(shape: PartitionShape | None, billing: float | None) -> float | No
     return max(found, default=None)
 
 
+def least_hours(partitions: Iterable[PartitionShape] | None, names: Any, billing: float | None) -> float | None:
+    """`min_hours` on the partition a scheduler's row names; of a job that waits for any of several ("debug,shared"),
+    the longest."""
+    each = (min_hours(shape_of(partitions, n.strip()), billing) for n in str(names or "").split(","))
+    return max((h for h in each if h is not None), default=None)
+
+
 def span(seconds: float) -> str:
     """A duration as the terms say it: `1 h`, `1 h 30 min`, `20 min`, `45 s`."""
     s = max(0, round(float(seconds)))
