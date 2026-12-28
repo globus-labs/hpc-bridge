@@ -1266,19 +1266,25 @@ async def _discover(app: AppCtx, row: dict[str, Any], now: float) -> None:
     if not _missing(led, sid) or not (said := await _job_records(app, row, "counterparts/node*.json", REFUSED)):
         return
     await _adopt(app, row, said, now)
-    _mark_refused(led, sid, said)
+    _mark_refused(app, sid, said)
 
 
 REFUSED = "refused.*.json"   # what `node-python` leaves in the job's directory of a node it could start nothing on
 
 
-def _mark_refused(led: Ledger, sid: str, said: list[Any]) -> None:
+def _mark_refused(app: AppCtx, sid: str, said: list[Any]) -> None:
     """The nodes whose launch left a record of why it started nothing (node_install.refusal): `refused` from now on,
-    with why, and the host it names (an issue report takes a host out only where it knows it: `swarm_node.host`)."""
+    with why, and the host it names (an issue report takes a host out only where it knows it: `swarm_node.host`). A
+    steward's next start there installs again, as after a compute block's refusal (`node_job.look`); a swarm's always
+    does."""
+    from . import stewards
+
+    led = _led(app)
     missing = _missing(led, sid)
     for r in said:
         if (why := node_install.refusal(r)) and isinstance(r.get("node"), int) and r["node"] in missing:
             led.update_swarm_node(sid, r["node"], state="refused", refused=why, host=r["host"])
+            stewards.local(app).ready.discard(app.state.endpoint_id or "")
 
 
 async def _job_records(app: AppCtx, row: dict[str, Any], *names: str) -> list[Any] | None:
@@ -1308,7 +1314,7 @@ async def _refusal(app: AppCtx, row: dict[str, Any]) -> str | None:
     if row["state"] != "open" or 0 not in {n["idx"] for n in led.swarm_nodes(sid) if not n.get("counterpart")}:
         return None
     try:
-        _mark_refused(led, sid, await _job_records(app, row, REFUSED) or [])
+        _mark_refused(app, sid, await _job_records(app, row, REFUSED) or [])
     except Exception:  # noqa: BLE001 - not read: the swarm is closed all the same
         pass
     nodes = led.swarm_nodes(sid)

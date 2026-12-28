@@ -468,7 +468,7 @@ def _pool_world(monkeypatch, tmp_path, hub: FakeExchange):
     what that one put on the facility home)."""
     w = facility_world(tmp_path)
     _on(w.app, hub)
-    stewards.local(w.app).landed[w.app.state.endpoint_id] = (time.time() + 96 * 3600, "ready")
+    stewards.local(w.app).landed[w.app.state.endpoint_id] = time.time() + 96 * 3600
     monkeypatch.setattr(stewards, "block_footprint", lambda a, uec: True)
     return w
 

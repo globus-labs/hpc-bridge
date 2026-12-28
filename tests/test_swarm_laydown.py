@@ -8,7 +8,7 @@ submitted, wasting the user's fresh `hpc-bridge confirm` sign-in. The same insta
 What it pins (each written failing first: (a)-(c) against e6be57f, (d) as revised against ddd6693):
 (a) an install that never ran is sent once more at once (it is idempotent), and the swarm opens;
 (b) two that never ran fail the submit, in the outcome's own words (its notice), never "no answer";
-(c) a real install failure (HPCB_CP_FAILED: the venv build) is not retried, and fails with its reason;
+(c) a real install failure (HPCB_CP_FAILED: no Python for the nodes) is not retried, and fails with its reason;
     (since B8, 2026-12-20, (b) and (c) leave the swarm open, `not_submitted` — nothing reached the scheduler — for the
     next collect to send the install again: tests/test_swarm_presubmit_20261220.py)
 (d) an install still running past the sync-wait leaves the swarm open and its submit claimable (retryable: a collect
@@ -139,14 +139,14 @@ async def test_two_installs_that_never_ran_fail_the_submit_in_the_outcomes_own_w
 
 # ---- (c): a real install failure ---------------------------------------------------------------------------------------
 
-async def test_a_failed_venv_build_is_not_retried_and_fails_with_its_reason(tmp_path, monkeypatch):
+async def test_an_install_that_can_get_no_python_is_not_retried_and_fails_with_its_reason(tmp_path, monkeypatch):
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)                                                    # no node_proxy to fall back on…
-    (w.home / ".pypi_needs_proxy").write_text("")                              # …and no direct route to PyPI
+    (w.home / ".github_needs_proxy").write_text("")                            # …and no direct route for uv
     sid = await _confirmed(w, g)
     out = await _as(w.app, COORD, "open_swarm", swarm_id=sid)
     assert out.phase == "refused" and out.reason == "not_submitted", out      # (B8: the swarm stays open)
-    assert "the counterpart venv" in (out.notice or ""), out.notice            # HPCB_CP_FAILED's own reason
+    assert "no Python 3.10 or later for" in (out.notice or ""), out.notice     # HPCB_CP_FAILED's own reason
     assert _installs(w) == 1                                                   # never sent again within the call
     assert w.sched.calls("qsub") == [] and _ledger().swarm(sid)["state"] == "open"
 
@@ -292,52 +292,54 @@ async def test_files_uploaded_to_another_home_than_the_installs_are_never_sent_r
     assert _ledger().swarm(sid)["state"] == "open" and w.sched.calls("qsub") == []
 
 
-# ---- nodes of an architecture the facility home has no venv for ------------------------------------------------------
+# ---- nodes with no Python for the node program ------------------------------------------------------------------------
 
-async def test_a_swarm_whose_nodes_have_no_venv_closes_with_both_architectures_named(tmp_path, monkeypatch):
-    """The login node that built the home's venv was another architecture than the job's nodes: the job starts no node
-    program and ends at once, and the swarm's close says which architectures, from the nodes' own record of it."""
+async def test_a_swarm_whose_nodes_have_no_python_closes_saying_what_to_do(tmp_path, monkeypatch):
+    """The login node that recorded the home's Python was another architecture than the job's nodes, whose own system
+    has none new enough: the job starts no node program and ends at once, and the swarm's close says so and what to do,
+    from the nodes' own record of it."""
     from hpc_bridge import node_install, swarm_nodes
 
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
     sid = (await _open(w, g)).swarm.swarm_id
     d = counterpart_dir(w)
-    (d / node_home.ARCH).rename(d / node_home.OTHER)                           # what that login node would have built
+    (d / node_home.ARCH).rename(d / node_home.OTHER)                           # what that login node recorded
     job = swarm_job(w)
     script, nodefile = Path(job["script_path"]), tmp_path / "nodefile"
     nodefile.write_text("".join(f"{h}\n" for h in HOSTS))
     p = subprocess.run([BASH, str(script)], cwd=str(script.parent), capture_output=True, text=True, timeout=30,
                        env={**w.login.env(), "PBS_JOBID": f"{job['id']}.pbsserver", "PBS_NODEFILE": str(nodefile)})
-    assert p.returncode == node_install.NO_VENV_EXIT, (p.returncode, p.stderr[-400:])   # the job ends: nothing bills on
-    assert not (w.home / "counterparts.started").exists()                      # no other venv's python was tried
+    assert p.returncode == node_install.NO_PYTHON_EXIT, (p.returncode, p.stderr[-400:])   # the job ends: nothing bills on
+    assert not (w.home / "counterparts.started").exists()                      # the other's Python was not tried
     till = time.monotonic() + 20                                               # (node 0 ends the job; the others are nohup'd)
     while len(left := list(script.parent.glob(swarm_nodes.REFUSED))) < len(HOSTS) and time.monotonic() < till:
         time.sleep(0.05)
     said = [json.loads(f.read_text()) for f in left]
     assert sorted(r["node"] for r in said) == list(range(len(HOSTS)))          # (here all of them run on one host)
-    assert all((r["refused"], r["machine"], r["built"]) == ("no_venv", node_home.ARCH, node_home.OTHER)
-                        for r in said), said
+    assert all((r["refused"], r["machine"]) == ("no_python", node_home.ARCH) for r in said), said
     w.sched.set(str(job["id"]), state="FAILED", start_time=w.clock.t, end_time=w.clock.t + 2)
     w.clock.advance(60)
     await swarm_nodes.tick(w.app)
     row = _ledger().swarm(sid)
     assert row["state"] == "closed", row
-    assert f"is {node_home.ARCH}" in row["close_reason"] and f"one for: {node_home.OTHER}" in row["close_reason"], row
+    assert "no Python 3.10 or later" in row["close_reason"] and "uv python install" in row["close_reason"], row
+    assert f"/{node_home.ARCH}/python" in row["close_reason"], row
 
 
 def _refused(w, node: int) -> None:
-    """The record `node-python` leaves in the job's directory where the home has no venv for the node (what it writes:
+    """The record `node-python` leaves in the job's directory where it finds no Python on the node (what it writes:
     tests/test_node_roles.py)."""
-    said = {"refused": "no_venv", "host": HOSTS[node], "machine": node_home.ARCH, "built": node_home.OTHER, "node": node}
+    said = {"refused": "no_python", "host": HOSTS[node], "machine": node_home.ARCH, "node": node}
     (Path(swarm_job(w)["script_path"]).parent / f"refused.{HOSTS[node]}.{node}.json").write_text(json.dumps(said) + "\n")
 
 
 async def test_a_node_that_could_not_start_is_refused_in_the_swarms_status_and_billed_with_its_job(tmp_path,
                                                                                                   monkeypatch):
     """One node of a job is of another architecture: its launch refused, the others run. The swarm's status says so of
-    that node, with why, and counts its hours as lost; its handle's command says so too; and it is given to no one."""
-    from hpc_bridge import swarm_nodes
+    that node, with why, and counts its hours as lost; its handle's command says so too; and it is given to no one. A
+    steward's next start on this facility installs again, for the user may have added a Python there."""
+    from hpc_bridge import stewards, swarm_nodes
 
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
@@ -347,7 +349,9 @@ async def test_a_node_that_could_not_start_is_refused_in_the_swarms_status_and_b
     handles = [(await _as(w.app, COORD, "assign_node", swarm_id=sid, worker=f"w{i}")).handle for i in range(4)]
     w.exchange.start(w, skip=(3,))
     _refused(w, 3)
+    stewards.local(w.app).ready.add(w.app.state.endpoint_id)   # a steward's start installed here before
     await swarm_nodes.tick(w.app)
+    assert not stewards.local(w.app).ready
     reads: list[str] = []
     login_run = swarm_nodes._login_run
 
@@ -362,7 +366,7 @@ async def test_a_node_that_could_not_start_is_refused_in_the_swarms_status_and_b
     out = await _as(w.app, COORD, "status", id=sid)
     by = {n.node: n for n in out.swarm.nodes}
     assert [by[i].state for i in range(4)] == ["assigned"] * 3 + ["refused"], by
-    assert by[3].reason and HOSTS[3] in by[3].reason and node_home.OTHER in by[3].reason, by[3]
+    assert by[3].reason and HOSTS[3] in by[3].reason and "no Python" in by[3].reason, by[3]
     assert by[3].host == HOSTS[3]                      # the reason names it: an issue report knows hosts from here
     assert [by[i].reason for i in range(3)] == [None] * 3
     assert by[3].lost_node_hours == pytest.approx(60 / 3600, abs=0.002) and by[3].starting_node_hours < 0.002, by[3]
@@ -415,7 +419,7 @@ async def test_a_swarm_whose_lead_node_could_not_start_closes_with_why_though_it
     await swarm_nodes.tick(w.app)
     row = _ledger().swarm(sid)
     assert row["state"] == "closed" and HOSTS[0] in row["close_reason"], row
-    assert "lead node" in row["close_reason"] and f"one for: {node_home.OTHER}" in row["close_reason"], row
+    assert "lead node" in row["close_reason"] and "no Python 3.10 or later" in row["close_reason"], row
     assert _ledger().swarm_nodes(sid)[0]["host"] == HOSTS[0]   # the close names it: an issue report knows it from here
 
 

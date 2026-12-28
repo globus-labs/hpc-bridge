@@ -884,7 +884,6 @@ def test_the_services_have_threads_of_their_own():
 async def test_an_agent_s_hold_on_the_exchange_never_waits_for_its_services(tmp_path, ports, monkeypatch):
     """`keep_connected` looks at the renewed secret every CRED_POLL_S whatever becomes of a look at the services."""
     monkeypatch.setattr(cp, "CRED_POLL_S", 0.01)
-    monkeypatch.setattr(cp, "keep_heartbeat", lambda client: None)
     monkeypatch.setattr(cp, "DROP_IN_S", 60.0)
     hold, checks, shutdown = threading.Event(), [], asyncio.Event()
     monkeypatch.setattr(cp, "see_services", lambda at, was: hold.wait() and None)
@@ -894,11 +893,8 @@ async def test_an_agent_s_hold_on_the_exchange_never_waits_for_its_services(tmp_
             checks.append(1)
             return False
 
-    class Agent:
-        agent_exchange_client = None
-
     ad = cp.Advertiser(FakeNode(_file(tmp_path, ONE)), cp.DropIns())
-    loop = asyncio.ensure_future(cp.keep_connected(Agent(), Watch(), shutdown, lambda: ad.turn(Said())))
+    loop = asyncio.ensure_future(cp.keep_connected(Watch(), shutdown, lambda: ad.turn(Said())))
     try:
         await _until(lambda: ad._task is not None and len(checks) > 5)
         first = ad._task

@@ -23,8 +23,9 @@ covers the swarm by itself; the facility home's one credential file is still rew
 rotation it shares with the stewards (stewards.rotate). An exchange of the user's own with no scope set needs no token.
 Whether the hosted exchange accepts a token issued to hpc-bridge's client (the Compute SDK's) is a live check; its
 server code checks only the token's audience. The pilot checks it live; tests/test_exchange_cut.py runs it against
-Academy's own exchange server on 127.0.0.1 (a listen stream cut mid-body: `counterpart.guard_listen`, academy#421's
-stopgap).
+Academy's own exchange server on 127.0.0.1 (a listen stream cut mid-body: `guard_listen`, academy#421's stopgap).
+academy-py is this end's alone: the node program speaks the same HTTP API with the standard library
+(`counterpart.Exchange`).
 
 Academy's own Globus login NEVER runs in this process (the telemetry default's review, B1). academy-py 1.0.0's
 HttpExchangeFactory forces `auth_method="globus"` for the hosted exchange: a factory built with no Authorization
@@ -40,6 +41,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import contextvars
+import logging
 import os
 import time
 import uuid
@@ -50,6 +52,7 @@ from . import ledger_session
 from .context import AppCtx
 
 DEFAULT_URL = "https://exchange.academy-agents.org/v1"
+log = logging.getLogger("hpc_bridge.exchange")
 
 
 class NoExchangeToken(RuntimeError):
@@ -69,7 +72,7 @@ def guard_login() -> None:
     the hosted exchange); its login is a command-line flow — a URL on stdout, a prompt on stdin — which in the MCP
     server would write into its JSON-RPC channel and block its event loop. hpc-bridge's exchange token comes from its
     own login (hpc_bridge.login.exchange_token, which never prompts) or a swarm's confirmation, never from Academy's.
-    Patched once per process; the node program has its own answer (counterpart.connect)."""
+    Patched once per process."""
     import academy.exchange.cloud.client as client
     import academy.exchange.cloud.login as academy_login
 
@@ -87,6 +90,65 @@ def guard_login() -> None:
     refused.hpcb_original = original   # type: ignore[attr-defined]  # (a test restores Academy's own, to prove a path)
     client.get_auth_headers = refused
     academy_login.get_auth_headers = refused
+
+
+def client_timeout() -> Any:
+    """This client's timeout: Academy's own default (no total, 30 s to connect) plus a bound on each read
+    (counterpart.SOCK_READ_S, the nodes' own). Without it a half-open stream — a laptop's sleep, a proxy or NAT dropping
+    its state silently — sends nothing more and raises nothing, and Academy's listen waits forever; the hosted exchange
+    pings every 15 s, so a live stream never trips it, and Academy's other calls answer promptly. Passed to
+    HttpExchangeFactory (public since academy#403; kept when its session is rebuilt after re-authentication). Read at
+    call time: a test lowers it."""
+    import aiohttp
+
+    from . import counterpart
+
+    return aiohttp.ClientTimeout(total=None, sock_connect=30, sock_read=counterpart.SOCK_READ_S)
+
+
+def guard_listen() -> None:
+    """A STOPGAP for academy-agents/academy#421: drop it once Academy reconnects a cut or stalled stream itself.
+
+    Two ways the hosted exchange's listen stream (SSE) dies under a live client, and Academy 1.0.0's
+    `HttpExchangeTransport.listen` lets either escape (its #449 retries only OPENING the request), so the client's
+    listener dies:
+    - a CUT mid-body (a reset or an early close): `aiohttp.ClientPayloadError`, which aiohttp raises for every cut while
+      a body is read;
+    - a STALL (a half-open stream: open, silent, no error): `aiohttp.SocketTimeoutError` once a read waits past
+      `client_timeout()`'s bound (with none, Academy's own default, it waited forever).
+    Guarded, either logs one line and Academy's own listen starts again after the stream's reconnect delay
+    (`_retry_time_ms`, the wait its listen already makes when a stream ends cleanly). Only those two aiohttp types (not
+    TimeoutError at large, nor ServerTimeoutError, which a connect timeout is too): what goes wrong while OPENING the
+    stream (a connection lost before the response, a connect timeout) is Academy's own to retry. Anything else still
+    propagates.
+
+    It keeps the listener alive; it cannot bring back what the cut took. When a proxy cuts the stream, the exchange's
+    end of the old one can go on taking messages until its listen timeout (60 s), and those are lost: a call then
+    times out (and is sent again), a renewal repeats on the next tick. Patched once per process."""
+    import aiohttp
+    from academy.exchange.cloud.client import HttpExchangeTransport
+
+    from .counterpart import why
+
+    listen = HttpExchangeTransport.listen
+    if getattr(listen, "hpcb_guarded", False):
+        return
+
+    async def guarded(self: Any, timeout: float | None = None) -> Any:
+        while True:
+            try:
+                async with contextlib.aclosing(listen(self, timeout)) as stream:
+                    async for message in stream:
+                        yield message
+                return
+            except (aiohttp.ClientPayloadError, aiohttp.SocketTimeoutError) as exc:
+                how = "stalled" if isinstance(exc, aiohttp.SocketTimeoutError) else "was cut"
+                log.warning("hpc-bridge: the exchange's listen stream of %s %s (%s); listening again (academy#421)",
+                            self.mailbox_id, how, why(exc))
+                await asyncio.sleep(self._retry_time_ms / 1000)
+
+    guarded.hpcb_guarded = True   # type: ignore[attr-defined]
+    HttpExchangeTransport.listen = guarded   # type: ignore[method-assign]
 
 
 def needs_token(url: str) -> bool:
@@ -256,8 +318,6 @@ class AcademyExchange:   # pragma: no cover - the live client: exercised by the 
         refuses any login all the same)."""
         from academy.exchange.cloud.client import HttpExchangeFactory
 
-        from .counterpart import client_timeout
-
         guard_login()
         if not self._token and needs_token(self.url):
             raise NoExchangeToken("no exchange token is held here: nothing was sent to the exchange")
@@ -266,8 +326,6 @@ class AcademyExchange:   # pragma: no cover - the live client: exercised by the 
         return factory
 
     async def _user(self) -> Any:
-        from .counterpart import guard_listen
-
         guard_listen()   # a cut or stalled listen stream must not silence this client's listener (#421)
         async with self._building:   # a renew round's gathered calls share ONE new client, never one each
             if self._client is None or self._client_token != self._token:   # a new token: a client that sends it

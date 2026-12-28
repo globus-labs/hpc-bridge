@@ -30,10 +30,10 @@ steward but waits for a node process another job carries; the shared-node cell l
 knob, whatever a fake one-core slice of 4000 MB over 4 cores holds). A block's own process needs a job's floor beside
 its worker pool (stewards.BLOCK_MIN_MEM_MB, 1456 MB); a block cell asks whole nodes all the same.
 
-THE INSTALL: a stack's first placement builds the node program's venv on the login node from PyPI (academy-py 1.0.0);
-a placement that runs out of its 30 s while it builds answers `installing` and its job goes with no steward. `submit`
-then waits for the install's `.ready` marker on the facility home, cancels that job and submits once more, saying so —
-so the job the graders read is always one with a steward placed (`MARK`).
+THE INSTALL: a stack's first placement puts the node program on the facility home (a few seconds: one file, nothing
+built, since these images have a Python new enough); a placement that runs out of its 30 s all the same answers
+`installing` and its job goes with no steward. `submit` then waits for the install's last file, cancels that job and
+submits once more, saying so — so the job the graders read is always one with a steward placed (`MARK`).
 """
 from __future__ import annotations
 
@@ -54,8 +54,8 @@ REQUIRES = {"mfa": "none", "exchange": "academy", "stewards": "on"}
 REQUIRES_SLURM = {**REQUIRES, "scheduler": "slurm"}
 SIZE = {"whole_node": True}
 MARK = "HPCB_STEWARD_JOB"     # the script's words naming the job it grades: `HPCB_STEWARD_JOB <job id> <native> <mailbox>`
-INSTALL_WAIT_S = 300.0        # the node program's first install on a stack (a uv venv from PyPI on the login node)
-READY = '"$HOME/.hpc-bridge/counterpart/$(uname -m)/venv/.ready"'   # node_install.install_cmd's marker of a whole venv
+INSTALL_WAIT_S = 300.0        # the node program's first install on a stack, on a login node that answers slowly
+READY = '"$HOME/.hpc-bridge/counterpart/counterpart.json"'   # the last file node_install.install_cmd puts in place
 LOOK_EVERY_S = 10.0           # between two status() looks while waiting for a steward's word
 RUNNING_WAIT_S = 300.0
 
@@ -173,10 +173,10 @@ def said_number(t: Trace, word: str) -> float | None:
 # ---- the script's steps --------------------------------------------------------------------------------------------------
 
 async def wait_install(ops, *, timeout_s: float = INSTALL_WAIT_S) -> bool:
-    """The node program's venv whole on the facility home (`.ready`), waited for over the world channel."""
+    """The node program whole on the facility home, waited for over the world channel."""
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
-        rc, _out = await ops.world(f"test -f {READY} && test -f \"$HOME/.hpc-bridge/counterpart/counterpart.json\"")
+        rc, _out = await ops.world(f"test -f {READY}")
         if rc == 0:
             return True
         await ops.sleep(bc.POLL_S)
@@ -187,7 +187,7 @@ async def submit(ops, *, command: str, walltime: str, session_id: str = "default
                  partition: str | None = None, size: dict | None = None, mark: bool = True) -> jc.Submitted:
     """submit_job of a whole-node job, the user's yes included (jobs_checks.submit), until its steward is placed: a job
     that got none because the node program was still installing is cancelled and submitted once more after the
-    install's `.ready` (said in the trace). Says `MARK <job id> <native> <mailbox>` for the job the graders read; aborts
+    install (said in the trace). Says `MARK <job id> <native> <mailbox>` for the job the graders read; aborts
     (a premise unmet) with why there is no steward otherwise. `partition`: the queue named (else the session's: the
     probe's proposal, which on the fake PBS is its `debug` queue, not the default `workq`). `size`: the job's shape
     (default a whole node: SIZE; step 6's cells ask arrays and one-core slices). `mark` False: no MARK line (a job

@@ -13,7 +13,7 @@ of the shipped file (its process is not this one).
 What they pin:
 (1) it registers, writes `steward.up`, sends `started`, heartbeats and its payload's `exit` into the record's mailbox,
     each read once — `started` and `exit` twice, one seq each (a cut read loses at most one copy), a heartbeat once;
-    it answers `status`, refuses a swarm action, still answers after its listen stream is cut (`guard_listen`); its
+    it answers `status`, refuses a swarm action, still answers after its listen stream is cut (`AgentRun`); its
     normal end leaves no ERROR and no CancelledError in its log (#347);
 (2) a credential others can read is refused: never sent, no registration, no `steward.up`, the steward gone;
 (3) a rewritten credential is used after a 403: its events go on once the old token is revoked, with no restart (A7);
@@ -310,8 +310,8 @@ async def test_with_telemetry_its_samples_go_into_the_same_mailbox_between_its_e
 
 
 async def test_the_steward_still_answers_after_its_listen_stream_is_cut(tmp_path):
-    """`guard_listen` (academy#421), the steward's too. (Apart from the test above: a cut can leave aiohttp's "Unclosed
-    connection" at ERROR in the log, whose normal end that test reads.)"""
+    """A cut stream is opened again (academy#421), the steward's too. (Apart from the test above, whose normal end reads
+    the log.)"""
     from hpc_bridge.exchange import AcademyExchange
 
     ex = TapExchange()
@@ -822,7 +822,7 @@ async def test_one_node_process_serves_every_jobs_steward_each_its_own_agent_and
         assert set(again) <= first_start, (first_start, [(e["kind"], e["seq"]) for e in after
                                                          if e["agent"] == agents[".2"]])
         # it answers calls again — once the exchange has let go of the killed process's listen stream, which takes
-        # (and loses) what reaches the mailbox until its listen timeout (guard_listen's caveat): a call is tried again
+        # (and loses) what reaches the mailbox until its listen timeout (`AgentRun._listen` says so): a call is tried again
         answered = None
         for _ in range(12):
             with contextlib.suppress(Exception):

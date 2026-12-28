@@ -136,10 +136,10 @@ and is how hpc-bridge submits and watches your jobs; no compute block runs throu
   `HPC_BRIDGE_REMOTE_VENV` (the same endpoint version and Python as your client), hpc-bridge uses it instead of
   building one: a login node without internet access works that way.
 - **A program for your compute nodes.** Before the first compute block or campaign, hpc-bridge puts a small program
-  and its Python environment (built with `uv`, from PyPI) under `~/.hpc-bridge/counterpart/` in your home there, one
-  environment for each CPU architecture, built on the login node. `venv_dir` does not move it. Each block's job starts
-  it, and it takes your commands over the Academy exchange. The exchange token it uses is a file only you can read
-  (mode 600) in the same directory.
+  (one Python file) under `~/.hpc-bridge/counterpart/` in your home there. `venv_dir` does not move it. Each block's job
+  starts it, and it takes your commands over the Academy exchange. The exchange token it uses is a file only you can
+  read (mode 600) in the same directory. It installs no packages. It needs Python 3.10 or later: where the system's is
+  older, hpc-bridge has `uv` put one in your home (about 100 MB), under `~/.local/share/uv/python/`.
 - **The endpoint.** It writes the endpoint's configuration under `~/.globus_compute/hpc-bridge-<host>/`, copies a
   trimmed Globus token store there (mode 600) so the endpoint can register, and starts the endpoint. The process you
   will see in `ps` is `globus-compute-endpoint`; it stays running on the login node between sessions so the next

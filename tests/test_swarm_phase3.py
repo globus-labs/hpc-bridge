@@ -64,7 +64,7 @@ The surface these tests are written against (the stage-A checkpoint and the user
   names no agent (no `_meta`: it could never use a node), and when HPC_BRIDGE_ENVELOPE_MAX cannot hold its cap. (The
   unbuilt separate mode, `job_per_agent`, was refused here until the code review's slice 7 removed it.) Collecting the user's confirmation of a swarm lays down
   the counterpart over the login shape (`~/.hpc-bridge/counterpart/`: counterpart.py — the shipped file —,
-  counterpart.json {exchange, proxy}, a venv with academy-py, the exchange token in `credential`, 0600 in
+  counterpart.json {exchange, proxy}, a Python recorded for the nodes, the exchange token in `credential`, 0600 in
   a 0700 dir, written by a function task, never in a shell's text), opens the swarm's envelope (cap = the terms' cap, checked against the ceiling again; jobs listed before
   the open are the user's, never counted), claims the submit (job_id 'submitting', in one BEGIN IMMEDIATE), reserves
   the job's whole worst case (a `job` row, source "swarm": nodes × max(walltime, the queue's minimum) × rate), writes
@@ -415,21 +415,18 @@ def _alive(pid: int) -> bool:
     return True
 
 
-def test_the_counterpart_is_a_standalone_file_the_stdlib_only_at_import():
+def test_the_counterpart_is_a_standalone_file_that_imports_nothing_but_the_standard_library():
+    """The ratchet: whatever a node's Python 3.10 has is all that the file may import, at its top or in a function, and
+    by no other way (an import by name)."""
     path = SRC / "counterpart.py"
     tree = ast.parse(path.read_text())
-    top: set[str] = set()
-    for node in tree.body:
-        if isinstance(node, ast.Import):
-            top |= {a.name.split(".")[0] for a in node.names}
-        elif isinstance(node, ast.ImportFrom) and node.level == 0:
-            top.add((node.module or "").split(".")[0])
-    assert top <= set(sys.stdlib_module_names) | {"__future__"}, top - set(sys.stdlib_module_names)
-    every = {(n.module or "").split(".")[0] for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)}
+    froms = [n for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)]
+    assert all(n.level == 0 for n in froms)
+    every = {(n.module or "").split(".")[0] for n in froms}
     every |= {a.name.split(".")[0] for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
-    assert "hpc_bridge" not in every and "academy" in every        # academy: only inside main(), on the node
-    calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and getattr(n.func, "id", "") == "RuntimeConfig"]
-    assert calls and all(any(k.arg == "allowed_deserializers" for k in c.keywords) for c in calls)   # JSON only (A1)
+    assert every <= set(sys.stdlib_module_names) | {"__future__"}, every - set(sys.stdlib_module_names)
+    assert not every & {"importlib", "runpy", "pkgutil", "tomllib"}      # (tomllib: 3.11's)
+    assert not [n for n in ast.walk(tree) if isinstance(n, ast.Name) and n.id == "__import__"]
     # The one scheduler command in the file is the cancel of the caller's own job, built in cancel_command and nowhere
     # else: every string in the code naming qdel or scancel (docstrings aside: words, never run) lies in that one
     # function. Two callers: the steward role's end() (Stewards.md §2), and the backstop of a node that stopped for
@@ -835,8 +832,7 @@ async def test_the_job_ends_when_its_lead_counterpart_exits(tmp_path, monkeypatc
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
     await _open(w, g)
-    node_home.program(node_home.venv(w.home) / "bin" / "python",               # the lead fails to start
-                      "#!/bin/sh\ncase \" $* \" in *' --lead '*) exit 7;; esac\nexit 0\n")
+    node_home.record(w.home, does="case \" $* \" in *' --lead '*) exit 7;; esac\nexit 0\n")   # the lead fails to start
     job = swarm_job(w)
     nodefile = tmp_path / "nf"
     nodefile.write_text("".join(f"{h}\n" for h in HOSTS))
@@ -916,9 +912,9 @@ async def test_the_counterpart_is_laid_down_once_from_the_shipped_file(tmp_path,
     assert cfg == {"exchange": w.exchange.url, **({"telemetry_s": node_install.TELEMETRY_S}
                                                   if telemetry.on(w.app) else {})}
     uv = (w.home / "uv.calls").read_text()
-    assert "uv venv" in uv and re.search(r"pip install .*academy-py==\d", uv), uv
-    await _open(w, g, agents=2)                                                # a second swarm: nothing rebuilt
-    assert (w.home / "uv.calls").read_text().count("uv venv") == 1
+    assert uv.count("uv python install") == 1 and "pip" not in uv and "venv" not in uv, uv   # a Python, and no package
+    await _open(w, g, agents=2)                                                # a second swarm: nothing fetched again
+    assert (w.home / "uv.calls").read_text() == uv
 
 
 # ================================================================================================================

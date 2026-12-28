@@ -50,7 +50,7 @@ CALL_TIMEOUT_S = 10.0             # every call to a counterpart is bounded: a de
 LOGIN_WAIT_S = 120.0              # a login-shape command on another facility's endpoint (the loop's reads there)
 GONE_WAIT_S = 60.0                # a teardown that cancels a swarm reads its job this long for it to be gone…
 GONE_POLL_S = 2.0                 # …this often
-# How long each node's counterpart takes, from the job's start, before it takes commands — billed: its venv's Python
+# How long each node's counterpart takes, from the job's start, before it takes commands — billed: its Python
 # and the exchange's registration (95–120 s a node on Aurora, S0–S2 of the scale scenarios, 2026-12-18). Said in the
 # swarm's terms (`SwarmTerms.start_up`) and in assign_node's and cold_start's notices.
 START_UP_MIN = (1, 2)
@@ -227,15 +227,15 @@ async def install(app: AppCtx, exchange_url: str, session: str) -> tuple[str, st
     the command sent again. All the steps of a call share one sync-wait: each waits only for what the ones before it
     left (a second at least, so that what is sent is there for the next call to go on with).
 
-    A call reads the install an earlier call left in that session (`_session_task`, at once) instead of sending a
-    second copy beside it — within this process (a restart loses the task; the install's lock then keeps two from
-    racing). One past its task's ceiling (counted from its submit) may only be queued
-    behind other login work, and is still being set up, as `_poll_task` says of any task; past the ceiling and the grace
-    for a lost task (`warmth._overdue`, the same rule) it has failed. The install is idempotent, so one that did not
-    run (`failed` with no marker: never sent, or lost on its way) is sent once more at once. An HPCB_CP_FAILED is a real
-    failure (the venv build): never retried. A task presumed lost is let go of (its handle dropped from `app.tasks`):
-    the next call sends the install afresh — its flock keeps it from racing a lost one that still runs — and the
-    session it held is free for the qsub (review round 1 of #413, C1: kept, it failed every later call the same way)."""
+    A call reads the install an earlier call left in that session (`_session_task`, at once) instead of sending a second
+    copy beside it — within this process (a restart loses the task; the install's lock then keeps two from racing). One
+    past its task's ceiling (counted from its submit) may only be queued behind other login work, and is still being set
+    up, as `_poll_task` says of any task; past the ceiling and the grace for a lost task (`warmth._overdue`, the same
+    rule) it has failed. The install is idempotent, so one that did not run (`failed` with no marker: never sent, or
+    lost on its way) is sent once more at once. An HPCB_CP_FAILED is a real failure (no Python for the node program):
+    never retried. A task presumed lost is let go of (its handle dropped from `app.tasks`): the next call sends the
+    install afresh — its flock keeps it from racing a lost one that still runs — and the session it held is free for the
+    qsub (review round 1 of #413, C1: kept, it failed every later call the same way)."""
     from . import commands, config, warmth
 
     ends = time.monotonic() + config.SYNC_WAIT_S

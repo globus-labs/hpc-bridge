@@ -638,7 +638,7 @@ class MachineProfile:
     available_accelerators: int | list[str] | None = None  # GPU count or device IDs
     amqp_port: int = 443    # facilities firewall the default AMQPS 5671; 443 is allowed
     scheduler_options: str | None = None
-    # the compute nodes' proxy (swarm phase 3, A8): a swarm's counterparts and their venv build only (swarm_sched)
+    # the compute nodes' proxy (swarm phase 3, A8): the node program's and its install's only (node_install)
     node_proxy: str | None = None
     # whether the compute nodes reach the exchange (catalog `Compute.node_exchange`): direct | proxy | none; None
     # unknown (try). `none`: no steward is placed (hpc_bridge.stewards)

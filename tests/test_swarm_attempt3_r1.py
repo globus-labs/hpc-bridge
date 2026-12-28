@@ -12,7 +12,7 @@ What it pins (each written failing first, against bec3b05):
    swarm's install runs in that swarm's own login session, so one wedged install blocks no other swarm.
 5. The scheduler's times are read under TZ=UTC0 (the repo's idiom for sacct and scontrol), never in a zone guessed
    from an offset read at another moment (a DST change) or from the laptop.
-8. Two installs (two swarms, or a restart's resend) never race on the venv: the install holds the facility home's
+8. Two installs (two swarms, or a restart's resend) never race: the install holds the facility home's
    lock (`flock`, where the login node has it).
 7. Before it stops renewing a swarm it cannot hear, hpc-bridge rebuilds its exchange client once.
 9. A job that ended names its cause only when it is known (its exit status, its walltime reached); a bill that is
@@ -189,7 +189,7 @@ async def test_one_swarms_unanswered_install_never_blocks_the_next_swarms(tmp_pa
     assert _installs(w) == 2 and len(w.sched.calls("qsub")) == 1
 
 
-# ---- 8. two installs never race on the venv -------------------------------------------------------------------------
+# ---- 8. two installs never race --------------------------------------------------------------------------------------
 
 async def test_the_install_takes_the_facility_homes_install_lock(tmp_path, monkeypatch):
     from tests.test_swarm_phase3 import _open

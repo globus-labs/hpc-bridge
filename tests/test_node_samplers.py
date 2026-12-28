@@ -108,13 +108,13 @@ def test_a_job_s_monitors_go_out_as_its_own_facility_does_whichever_wrote_the_ho
     on.app.facility.profile.node_proxy = own
     on.app.facility.profile.interface = "hsn0.561" if own else None  # what its workers bind to, as its entry says
     nh = on.home / node_install.COUNTERPART_DIR
-    node_home.program(nh / node_home.ARCH / "venv" / "bin" / "python", "#!/bin/sh\nexit 0\n")
+    nh.mkdir(parents=True)
     (nh / "counterpart.py").write_bytes(node_install.shipped())
     (nh / "counterpart.json").write_text(json.dumps(installed, sort_keys=True))
     ways = on.home / "ways"
     ways.touch()
     node_home.program(nh / node_install.NODE_PYTHON,                 # notes how each role was told to go out, and ends
-                      '#!/bin/sh\ncase "$*" in *--fabric-host) exit 0;; esac\n'
+                      '#!/bin/sh\ncase "$*" in *--fabric-host|"-c pass") exit 0;; esac\n'
                       'echo "$3=${HPCB_COUNTERPART_PROXY-unset} by ${HPCB_COUNTERPART_IFACE-unset}" '
                       f'>> "{ways}"\n'
                       f'exit {sched_jobs.ATTACH_STOP}\n')
@@ -165,7 +165,7 @@ def _launch(tmp: Path, sched: str, path: list[Path], *, task: str = "", nodefile
             arch: str = node_home.ARCH) -> str:
     """The sampler lines run under bash as job.sh runs them (the steward's variables set — `__hpcb_sw` only where
     `installed` —; counterpart.json naming a period unless `telemetry` is False; counterpart.py the shipped file, or
-    an older one with no sampler role where `role` is False; a venv for machines of `arch`), with only `path` on PATH
+    an older one with no sampler role where `role` is False; `node-python`, a Python recorded for `arch`), with only `path` on PATH
     beside the system's; returns what the launcher was called with (or samplers.log, where none was). `before`: shell
     run first."""
     d = tmp / "job"
@@ -176,7 +176,8 @@ def _launch(tmp: Path, sched: str, path: list[Path], *, task: str = "", nodefile
     (tmp / "nh" / "counterpart.json").write_text(json.dumps({"exchange": "https://exchange.example.invalid",
                                                              **({"telemetry_s": 60} if telemetry else {})},
                                                             sort_keys=True))
-    node_home.program(tmp / "nh" / arch / "venv" / "bin" / "python", "#!/bin/sh\nexit 0\n")
+    node_home.program(tmp / "nh" / node_install.NODE_PYTHON, node_install.launcher())
+    node_home.python(tmp / "nh" / arch / "python")
     (tmp / "nodefile").write_text(nodefile)
     lines = sched_jobs.sampler_lines(JOB, BOX, 3600, sched=sched, nodes=3, proxy=PROXY)
     script = "\n".join([f'__hpcb_sw={"1" if installed else ""}; __hpcb_nh="{tmp}/nh"; __hpcb_dir="{d}"; '
@@ -258,12 +259,11 @@ def test_slurm_older_than_22_05_starts_no_sampler_and_says_why(tmp_path, version
 @pytest.mark.parametrize(("case", "why"), [
     ("older_program", "the node program installed here is an older one, with no sampler role"),
     ("not_installed", "the node program is not installed here"),
-    ("other_machine", f"the facility home has no node program venv that runs on {node_home.ARCH}")])
+    ("other_machine", f"no Python 3.10 or later on {os.uname().nodename} runs the node program")])
 def test_job_sh_starts_no_sampler_where_none_can_run_and_says_why(tmp_path, sched, case, why):
     """No launcher, no step, no process where the facility home's counterpart.py is an older one without the sampler
     role — whose refusal would land in the user's .e under pbsdsh (review round 2, N1) —, where the node program is
-    not installed, or where the home's venvs are all another architecture's (every node's launch would refuse, into
-    that same .e); and samplers.log says which, as the page's words for the nodes not sampled promise (round 2)."""
+    not installed, or where the node has no Python for it (every node's launch would refuse, into that same .e); and samplers.log says which, as the page's words for the nodes not sampled promise (round 2)."""
     _fake(tmp_path / "bin", "srun", tmp_path / "called")
     _fake(tmp_path / "bin", "pbsdsh", tmp_path / "called")
     said = _launch(tmp_path, sched, [tmp_path / "bin"], role=case != "older_program", installed=case != "not_installed",
@@ -485,9 +485,9 @@ LEAD = str(uuid.uuid4())
 
 def _start(tmp_path: Path, home: Path, job: Path, box: str, *, lead_host: str = "c1-made-up",
            env: dict | None = None) -> subprocess.Popen[bytes]:
-    """The sampler, started as the launcher starts it on another node of the job (the shipped file, its venv's
-    Python: here this one)."""
-    argv = [sys.executable, "-I", str(home / ".hpc-bridge" / "counterpart" / "counterpart.py"), "--role", "sampler",
+    """The sampler, started as the launcher starts it on another node of the job (the shipped file, by this test's own
+    Python)."""
+    argv = [sys.executable, "-I", "-S", str(home / ".hpc-bridge" / "counterpart" / "counterpart.py"), "--role", "sampler",
             "--mailbox", box, "--record", JOB, "--dir", str(job), "--lead", lead_host, "--walltime-s", "600",
             "--t0", f"{time.time():.3f}", "--whole-node"]
     return subprocess.Popen(argv, env={"HOME": str(home), "PATH": os.environ.get("PATH", "/usr/bin:/bin"),

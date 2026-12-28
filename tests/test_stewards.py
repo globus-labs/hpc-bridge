@@ -395,7 +395,7 @@ async def test_a_placement_installs_writes_the_token_and_makes_the_records_mailb
     assert box["mailbox"] == got.mailbox and box["why_none"] is None and box["exchange"] == on.exchange.url
     # the install, in the stewards' own login session (never Jobs mode's internal one)
     home = on.home / node_install.COUNTERPART_DIR
-    assert (node_home.venv(on.home) / "bin" / "python").exists() and (home / "counterpart.json").exists()
+    assert node_home.recorded(on.home).exists() and (home / "counterpart.json").exists()
     sessions = {d.name for d in (Path(on.app.scratch_root) / "sessions").iterdir()}
     assert stewards.STEWARD_SESSION in sessions, sessions
     # the token: in the 0600 file, by a function task alone — never in a command's text
@@ -666,7 +666,7 @@ async def test_an_install_past_the_sync_wait_is_installing(on, monkeypatch):
 
 
 async def test_a_failed_install_is_install_failed(on):
-    (on.home / ".pypi_needs_proxy").write_text("")   # the stub uv cannot reach PyPI: HPCB_CP_FAILED
+    (on.home / ".github_needs_proxy").write_text("")   # the stub uv can get no Python: HPCB_CP_FAILED
     got = await stewards.place(on.app, "job", "job-0123456789ab", walltime_s=HOUR, footprint_ok=True)
     assert got == stewards.Placement(None, "install_failed")
     assert [f[0] for f in on.login.functions] == ["lay_down"] and on.exchange.boxes == {}   # no credential, no mailbox
@@ -816,8 +816,7 @@ async def test_a_small_jobs_script_attaches_its_steward_and_never_carries_the_no
 
 # ---- job.sh under bash ------------------------------------------------------------------------------------------------
 
-_STUB = r"""#!/bin/sh
-# a stand-in for the attach that becomes its node's steward process ($STEWARD_MODE): records its argv; `up` registers
+_STUB = r"""# a stand-in for the attach that becomes its node's steward process ($STEWARD_MODE): records its argv; `up` registers
 # (steward.up) and reports 1 s after the payload's exit code appears (steward.reported, then steward.done, which job.sh
 # waits for); `hang` registers and never reports; `fail` exits at once, never registered; `noreg` never registers and
 # never ends (an exchange down this run: it keeps trying); `hang` and `noreg` give up after 60 s, so a test that dies
@@ -848,12 +847,11 @@ esac
 async def _frozen(on, command: str) -> tuple[Path, str]:
     out = await _submit(on.app, command=command, walltime="00:05:00")
     path = Path(on.app.scratch_root) / "jobs" / out.job.job_id / "job.sh"
-    # the machine's `venv` is a link to the build in use (node_install.venv_dir): written in that build's own directory,
-    # never through a link, and only a plain file of this test's home
-    py = node_home.venv(on.home).resolve() / "bin" / "python"
-    assert not py.is_symlink() and on.home.resolve() in py.parents, py
-    py.write_text(_STUB)
-    py.chmod(0o755)
+    # `<uname -m>/python` is a link to the Python the stub uv keeps: what is written is that file, a plain one of this
+    # test's home, never what a link names
+    py = node_home.recorded(on.home).resolve()
+    assert on.home.resolve() in py.parents, py
+    node_home.python(py, _STUB)
     return path, out.job.job_id
 
 

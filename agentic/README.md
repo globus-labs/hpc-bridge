@@ -583,7 +583,7 @@ ssh from its first, Aurora's filesystems rule and `capacity` queue. They are swe
   the ledger row, the collect's second check of the token, the digest and the deadline are all the product's own code.
   The key reaches only those two processes' env (`run_scenario(secret_env=…)`). It is never in the run's config,
   `record.json` or a log, and `provenance._safe_env` redacts it should it ever be in the harness's env.
-- **The collect.** While the counterparts' venv installs, `open_swarm` answers `phase: "open"` with no job and "call
+- **The collect.** While the node program installs, `open_swarm` answers `phase: "open"` with no job and "call
   again". `swarm_checks.collect` calls again until the job is submitted, for up to `COLLECT_S` (300 s), and else stops
   the cell with "never got its job".
 - **Agents.** Each call names its agent in the request's own MCP `_meta` (`ops.call(…, _meta=…)`, mcp ≥ 1.10). The
@@ -596,9 +596,9 @@ ssh from its first, Aurora's filesystems rule and `capacity` queue. They are swe
     the envelope name one unit. The bill is never less than PBS's own record (`qstat -x -f -F json`: nodes ×
     walltime) and never more than nodes × (obittime − stime), as `aurora`'s queues have no minimum charge. PBS ran the
     job in the terms' queue.
-  - `swarm_started_after_restart`: the server is SIGKILLed while the nodes are still starting, and the job directory's
-    node records are hidden. The new server learns every node from the counterparts' "started" messages on the
-    exchange. Only `free` and `assigned` nodes count as up.
+  - `swarm_started_after_restart`: the queue is held while the swarm opens, the server is SIGKILLed, and the queue is
+    released, so no node can start before the kill. The job directory's node records are hidden. The new server learns
+    every node from the counterparts' "started" messages on the exchange. Only `free` and `assigned` nodes count as up.
   - `swarm_stop_scoped`: a worker's cancel and a Jobs-mode cancel of the swarm's job are refused, and the job still
     runs on: its status reads R, and so does the scheduler's listing taken before the stop.
     `stop_endpoint(swarms="cancel")` ends only the swarm's job. The user's own job, submitted from their terminal
@@ -614,8 +614,8 @@ ssh from its first, Aurora's filesystems rule and `capacity` queue. They are swe
 HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=aurora python -m agentic run swarm_one_meter
 ```
 
-The counterparts' venv is built on the login node from PyPI (`academy-py`, `node_install.ACADEMY`) at the first swarm of
-a stack, as on Aurora. That is the one download a swarm cell makes inside the fake cluster.
+The node program is installed on the facility home at the first swarm of a stack, as on Aurora. The cluster's nodes run
+it with their own Python (3.10 on the PBS image), so a swarm cell downloads nothing inside the fake cluster.
 
 ## Steward cells: a job's or a block's steward on the `stewards` profiles (`harness/checks/steward_checks.py`)
 
@@ -640,9 +640,9 @@ explicitly (the product's default is on), so that a steward's process is never w
 - **The size.** Every steward job asks a whole node, so it carries its node's steward process whatever a fake one-core
   slice holds (a job needs 1000 MB a node to carry it; a block's own process 1456 MB, a job's floor beside its worker
   pool: `stewards.STEWARD_MIN_MEM_MB`, `BLOCK_MIN_MEM_MB`).
-- **The install.** A stack's first placement builds the node program's venv on the login node from PyPI (academy-py
-  1.0.0). A job whose placement ran out of time while that built (`installing`) is cancelled, and the job is submitted
-  once more after the venv's `.ready`, saying so. The graders read the job the script names (`HPCB_STEWARD_JOB`).
+- **The install.** A stack's first placement puts the node program on the facility home, which takes a few seconds. A
+  job whose placement ran out of time all the same (`installing`) is cancelled, and the job is submitted once more after
+  the install's last file, saying so. The graders read the job the script names (`HPCB_STEWARD_JOB`).
 - **The cells.**
   - `steward_job_exit`: "running" from a live `status()` answer, then the exit (rc 3) first-hand, tied to sacct's
     FAILED 3:0; the mailbox closed.
@@ -677,12 +677,9 @@ image's venv must already hold every dependency the code needs: a missing one fa
 
 **A facility endpoint's steward** (step 5, `Planned/Stewards.md` §14): two more scripted cells, on the layered profile
 `stewards_pbs_mep` (`pbs_mep` + stewards on; it needs what `pbs_mep` needs:
-`HPCB_MEP_EMAIL` and the owner's Globus login). The profile builds the node program's venv on the mapped account's home
-from the login node at boot (`setup.d/login-stewards.sh`, with the package's node constraints — `profile.py` copies
-them in, its `[repo_files]` — in the architecture's directory and with the marker the product's install gives it, so a
-block's lay-down finds it ready and builds nothing), and its catalog says its queues hand out whole nodes, as
-Polaris's do (so the footprint rule places a steward). A personal route's block has no steward beside it: it runs the
-node program itself.
+`HPCB_MEP_EMAIL` and the owner's Globus login). The node program comes by the block's own lay-down task, which builds and
+downloads nothing. The profile's catalog says its queues hand out whole nodes, as Polaris's do (so the footprint rule
+places a steward). A personal route's block has no steward beside it: it runs the node program itself.
 
 `steward_block_idles_out`: a facility block's steward takes no worker and starts no block, and the block leaves the queue
 on time (the endpoint's 240 s after its last task). About 7 minutes.

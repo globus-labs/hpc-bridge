@@ -247,12 +247,12 @@ _NOT_PRIVATE: dict[str, str] = {
         "batch.endpoint_id batch.task_group_id block.endpoint_id block_measure.endpoint_id block_workers.endpoint_id "
         "campaign.endpoint_id campaign.uep_id envelope.endpoint_id itask.task_id itask.endpoint_id job.endpoint_id "
         "job.mailbox job.lead_agent "
-        "retired.endpoint_id slot_token.endpoint_id steward_home.endpoint swarm.endpoint_id swarm.root_id "
+        "retired.endpoint_id slot_token.endpoint_id swarm.endpoint_id swarm.root_id "
         "swarm.coordinator swarm.mailbox swarm_handle.agent_id steward.agent steward_box.mailbox node_sample.agent "
         "node_service.agent task.task_id tgroup.group_id swarm_node.counterpart"),
     "hashes, digests and nonces": (
         "batch.uec_hash batch.script_hash block.uec_hash block_measure.uec_hash block_workers.uec_hash "
-        "campaign.uec_hash job.script_hash retired.uec_hash slot_token.uec_hash steward_home.sha swarm.digest "
+        "campaign.uec_hash job.script_hash retired.uec_hash slot_token.uec_hash swarm.digest "
         "swarm_confirm.digest swarm_confirm.nonce task.sent_uec"),
     "credentials the agent is never shown (token-shaped: the secret rules)": (
         "swarm_confirm.id_token swarm_confirm.exchange_token"),

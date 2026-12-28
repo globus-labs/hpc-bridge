@@ -283,13 +283,13 @@ async def test_a_blocks_tasks_say_whose_the_token_is_and_a_later_one_kept_there_
     monkeypatch.setattr(app.lay, "submit_function", keeps)
     await _yes(app)
     await _landed(app)
-    assert stewards.local(app).landed[eid] == (first, "ready") and stewards.local(app).written[eid][1] == first
+    assert stewards.local(app).landed[eid] == first and stewards.local(app).written[eid][1] == first
     stewards.local(app).written[eid] = (time.time(), time.time() + 3600)   # due
     assert await stewards._rotate_facility(app, "compute", app.shapes["compute"], eid, "41",
                                            time.monotonic() + 5) == "rotated"
     assert [(fn, args[-1]) for fn, args in app.lay.functions] == [
         (counterpart.lay_down, "id-a an-exchange"), (counterpart.write_secret, "id-a an-exchange")]
-    assert stewards.local(app).landed[eid] == (second, "ready") and stewards.local(app).written[eid][1] == second
+    assert stewards.local(app).landed[eid] == second and stewards.local(app).written[eid][1] == second
 
 
 async def test_a_facility_rotation_never_goes_later_than_its_ride_nor_onto_a_busy_block(monkeypatch, hub, no_login):
@@ -642,11 +642,13 @@ async def test_a_steward_waiting_for_a_credential_still_tells_its_job_s_samplers
         p.wait()
 
 
-def test_refused_is_academys_403_or_401_and_nothing_else():
-    from academy.exception import BadEntityIdError, ForbiddenError, UnauthorizedError
+def test_refused_is_the_exchanges_403_or_401_and_nothing_else():
+    def answered(status: int) -> counterpart.ClientResponseError:
+        return counterpart.ClientResponseError(status, "/mailbox/listen")
 
-    assert counterpart.refused(ForbiddenError("no")) and counterpart.refused(UnauthorizedError("no"))
-    assert not counterpart.refused(BadEntityIdError("x")) and not counterpart.refused(TimeoutError())
+    assert counterpart.refused(answered(403)) and counterpart.refused(answered(401))
+    assert not any(counterpart.refused(answered(s)) for s in (400, 404, 407, 419, 502))
+    assert not counterpart.refused(counterpart.ProxyError(403)) and not counterpart.refused(TimeoutError())
     assert not counterpart.refused(None)
 
 
@@ -718,10 +720,10 @@ def test_a_keeper_backs_off_while_its_attaches_leave_no_node_process_it_can_see(
 
 
 @pytest.mark.slow
-@pytest.mark.parametrize("stop", [counterpart.ATTACH_STOP, node_install.NO_VENV_EXIT], ids=["attach", "node-python"])
+@pytest.mark.parametrize("stop", [counterpart.ATTACH_STOP, node_install.NO_PYTHON_EXIT], ids=["attach", "node-python"])
 def test_a_launch_that_says_none_can_run_here_ends_the_keepers_looks(tmp_path, monkeypatch, stop):
-    """The attach itself (ATTACH_STOP), or `node-python` on a node the facility home has no venv for (NO_VENV_EXIT:
-    another architecture's node; no later look would find one but an install's, hours away)."""
+    """The attach itself (ATTACH_STOP), or `node-python` on a node with no Python for the node program (NO_PYTHON_EXIT:
+    no later look would find one but an install's, hours away)."""
     assert counterpart.ATTACH_STOP == sched_jobs.ATTACH_STOP
     assert len(_keeper(tmp_path, monkeypatch, stub=f"exit {stop}", hostname=None, live_host=False)) == 1
 
@@ -786,7 +788,7 @@ async def test_a_facility_block_outliving_the_token_is_laid_down_by_the_rotation
     assert placed.mailbox is not None
     rt = app.shapes["compute"]
     got = await stewards._lay_down(app, "compute", rt, app.state.endpoint_id, str(rt.block.job), 50 * HOUR)
-    assert got in ("ready", "started"), got
+    assert got == "started", got
     (fn, args) = app.lay.functions[-1]
     assert fn is counterpart.lay_down and args[6] == stewards.LAID          # the marker its steward waits for
 
@@ -827,9 +829,10 @@ async def test_a_rides_deadline_is_counted_from_the_blocks_answer_and_a_cut_refr
     assert fn is counterpart.write_secret and args[1] == fresh and time.monotonic() - t < 1.0
 
 
-async def test_the_refused_credential_is_the_one_its_run_started_with(tmp_path, monkeypatch):
+async def test_a_credential_that_lands_as_a_refused_run_ends_is_taken_at_once(tmp_path, monkeypatch):
     """Review round 1, #4: `rejected` was read from the live headers after the Runtime shut down — a rotation the watch
-    took in that window was then the one waited past, silent until the next rotation. It is the run's start."""
+    took in that window was then the one waited past, silent until the next rotation. It is the one the exchange
+    refused, as its client noted it."""
     path = tmp_path / "credential"
     fd = os.open(path, os.O_WRONLY | os.O_CREAT, 0o600)
     os.write(fd, b"tok-B\n")
@@ -837,11 +840,13 @@ async def test_the_refused_credential_is_the_one_its_run_started_with(tmp_path, 
     headers: dict[str, str] = {}
     watch = counterpart.CredentialWatch(str(path), headers)
     headers["Authorization"] = "Bearer tok-A"                                 # the run starts with A
+    ex = counterpart.Exchange("https://exchange.test", watch)
     runs: list[str] = []
 
     async def run_once(factory, st, cls, slot, name):
         runs.append(headers["Authorization"])
         if len(runs) == 1:
+            ex.refused = "Bearer tok-A"
             headers["Authorization"] = "Bearer tok-B"                         # the watch took the rotation meanwhile
             return "refused"                                                  # …and the refusal was A's
         st.finished = True
@@ -851,7 +856,7 @@ async def test_the_refused_credential_is_the_one_its_run_started_with(tmp_path, 
     p = _sleeper()
     try:
         st = _shared(tmp_path, p.pid)
-        how = await asyncio.wait_for(counterpart.serve_steward(None, st, None, counterpart.Slot(), "n", watch,
+        how = await asyncio.wait_for(counterpart.serve_steward(ex, st, None, counterpart.Slot(), "n", watch,
                                                                need_exp=False), 5)
     finally:
         p.kill()
@@ -1033,14 +1038,14 @@ async def test_the_node_process_serves_a_requeued_run_under_the_old_pid_as_a_new
     def exit_(code: int) -> None:
         raise Exited(code)
 
-    async def serve_steward(_factory, st, _agent, _slot, _name, _watch, *, need_exp):
+    async def serve_steward(_ex, st, _agent, _slot, _name, _watch, *, need_exp):
         served.append((st.cancel_id, st.batch, st.batch_start))
         tasks.append(asyncio.current_task())
         await asyncio.Event().wait()
         return "never"
 
     monkeypatch.setattr(counterpart, "serve_steward", serve_steward)
-    monkeypatch.setattr(counterpart, "steward_factory", lambda cfg, headers: None)
+    monkeypatch.setattr(counterpart, "connect", lambda cfg, watch: types.SimpleNamespace(beside=lambda: None))
     monkeypatch.setattr(counterpart, "steward_agent", lambda *a: None)
     monkeypatch.setattr(counterpart, "pid_alive", lambda pid, start=None: (pid, start) in alive)
     monkeypatch.setattr(counterpart, "HOST_SCAN_S", 0.02)
@@ -1067,8 +1072,7 @@ async def test_the_node_process_serves_a_requeued_run_under_the_old_pid_as_a_new
     own = request(SLURM_TASK, 101, "s-own")
     other = request({"SLURM_JOB_ID": "7000"}, 202, "s-earlier")
     watch = types.SimpleNamespace(check=lambda: None, path=str(tmp_path / "credential"))
-    host = asyncio.ensure_future(counterpart._host_main({}, {}, watch, spool, str(own["key"]), "c1", [],
-                                                        hosted=False))
+    host = asyncio.ensure_future(counterpart._host_main({}, watch, spool, str(own["key"]), "c1", [], hosted=False))
     try:
         await until(lambda: len(served) == 2)
         alive.discard((202, "s-earlier"))                                     # the earlier run ended; requeued,

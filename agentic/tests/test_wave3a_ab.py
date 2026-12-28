@@ -118,11 +118,10 @@ def test_a_home_without_the_node_program_is_refused_before_the_model_is_asked(ho
     cold = _sh(home, ab.HAS_NODE_PROGRAM)
     assert cold.returncode == 1 and "run telemetry_custom_metrics on this stack first" in cold.stdout
     program = home / ".hpc-bridge" / "counterpart"
-    venv = program / os.uname().machine / "venv"
-    venv.mkdir(parents=True)
-    (program / "counterpart.json").write_text("{}")
+    program.mkdir(parents=True)
+    (program / "counterpart.py").write_text("")                    # an install cut short before its last file
     assert _sh(home, ab.HAS_NODE_PROGRAM).returncode == 1
-    (venv / ".ready").touch()
+    (program / "counterpart.json").write_text("{}")
     assert _sh(home, ab.HAS_NODE_PROGRAM).returncode == 0
 
 

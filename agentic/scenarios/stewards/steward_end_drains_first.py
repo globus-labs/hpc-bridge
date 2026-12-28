@@ -11,9 +11,8 @@ block's lay-down marker (review round 2), and that lay-down writes this run's co
 on the same stack registers its steward on its own exchange (round 1's version marker let it start at once on the
 earlier run's, gone: a DNS error, no steward).
 
-THE SCRIPT (the node program's venv is laid on the mapped account's facility home from the LOGIN node at the stack's
-boot — the profile's setup.d/login-stewards.sh: academy-py from PyPI there, never on a compute node — so a block's
-lay-down task finds it ready): connect the facility endpoint (zero SSH);
+THE SCRIPT (the node program comes by the block's own lay-down task: one file, nothing built): connect the facility
+endpoint (zero SSH);
 1. NOT DRAINED, WITH A CURRENT STEWARD HEARD: ensure_endpoint_up(compute, account, confirm_spend=True) until up; its
    steward registered on the node for that job (`steward.up`, read by a command on the block); then a command of ours
    freezes the block's worker pool for FREEZE_S (SIGSTOP, then SIGCONT — never the steward, a process of its own), and a
