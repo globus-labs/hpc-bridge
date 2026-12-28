@@ -440,6 +440,14 @@ async def test_a_reconnect_keeps_the_earlier_bindings_hours_in_every_later_answe
     assert up.session_spend_unit == unit
 
 
+async def test_a_reconnect_by_one_who_is_not_to_know_the_spend_says_what_was_closed_and_no_figure(monkeypatch):
+    app, _runner = await _warm(monkeypatch, "100")
+    _age(app.shapes["compute"], 300)
+    app.call.tells_spend = False                                 # a swarm's worker's call (Core.connect_facility)
+    notice = (await _reconnect(app)).notice or ""
+    assert "the previous session on this endpoint was closed, but" in notice and "spend so far" not in notice, notice
+
+
 async def test_an_ssh_re_bind_banks_the_block_it_leaves_to_its_release_bound():
     """Review round 1 (M2): an SSH re-bind cancels nothing, so the block it leaves idles on until its idle window is out
     — it was banked to the re-bind's instant, and every later answer carried that figure as the session's."""

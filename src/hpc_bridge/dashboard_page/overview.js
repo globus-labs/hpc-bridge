@@ -133,7 +133,7 @@ function goneWords(h) {
   if (h.phase === "unread") {
     return h.since == null ? "never read" : "not read since it was " + (h.adopted ? "adopted" : "submitted") + " " + agoSec(h.since);
   }
-  return (h.lastRead == null ? "never read running"
+  return (h.lastRead == null ? (h.adopted ? "not read running since it was adopted" : "never read running")
     : (h.seenBy === "adoption" ? "seen running when it was adopted " : "last read running ") + when(h.lastRead) + " (" + agoSec(h.lastRead) + ")")
     + (h.unlisted ? " · the scheduler lists it no more"
       : " · its " + (h.walltime ? span(h.walltime) + " " : "") + "walltime has run out since"

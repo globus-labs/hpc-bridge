@@ -449,6 +449,8 @@ def record_reading(led: Ledger, j: dict[str, Any], r: meter.Reading, now: float,
         known = r.ran_s is not None and r.counted_s is not None
         upd["run_started_at"] = now - float(r.ran_s or 0.0) if known else None
         upd["run_counted_s"] = r.counted_s if known else None
+    if r.source != "missing":
+        upd["listed_at"] = now   # queued ones too, which squeue alone may list (no `metered_at` then)
     if r.source != "missing" and word in ("RUNNING", "COMPLETING"):
         upd["live_seen_at"] = now   # seen running, by whichever reading: the bound counts from the latest (r1, P1b)
     if revived:   # the bound was wrong for this job: never again until the accounting reads it (r1, P1)
@@ -485,7 +487,7 @@ def record_reading(led: Ledger, j: dict[str, Any], r: meter.Reading, now: float,
 # job history nothing else would ever say so. Its hold stays as last read (its worst case), and a later reading that
 # lists it live revives it (`record_reading`).
 # An adopted job with no such bound — nothing ever read it running, or it has no time limit of its own — ends the same
-# way once that listing lacks it past its envelope's deadline, or ADOPTED_STALE_S after it was last seen
+# way once that listing lacks it past its envelope's deadline, or ADOPTED_STALE_S after it was last listed
 # (`adopted_stale_at`). One on Crux, UNKNOWN for 16 days, had kept a stop from releasing the session's own block.
 RAN_OUT = "walltime"   # its `meter_source` once ended so
 RAN_OUT_GRACE_S = earlier.WALLTIME_GRACE_S
@@ -543,11 +545,12 @@ def ran_out_at(j: dict[str, Any], *, unlisted: bool = False) -> float | None:
 def adopted_stale_at(j: dict[str, Any], deadline: float | None) -> float | None:
     """When adopted job `j`, which an OK reading whose live listing answered does not list, is taken to have ended,
     though `ran_out_at` knows no bound for it (never read running, no time limit of its own, an array): its envelope's
-    `deadline` plus the grace, or ADOPTED_STALE_S after it was adopted or last seen, whichever is first. None: not an
-    adopted job, or not live. Never sooner than the grace after it was last seen."""
+    `deadline` plus the grace, or ADOPTED_STALE_S after it was adopted or any reading last listed it (`listed_at`: a
+    queued one too), whichever is first. None: not an adopted job, or not live. Never sooner than the grace after it
+    was last listed."""
     if j.get("source") != "adopt" or j.get("state") not in JOB_LIVE or not j.get("native_id"):
         return None
-    last = max(float(j.get(k) or 0.0) for k in ("created_at", "metered_at", "live_seen_at"))
+    last = max(float(j.get(k) or 0.0) for k in ("created_at", "metered_at", "live_seen_at", "listed_at"))
     stale = last + ADOPTED_STALE_S
     return stale if deadline is None else min(stale, max(float(deadline), last) + RAN_OUT_GRACE_S)
 

@@ -132,8 +132,8 @@ def _days_ago(app, env: str, days: float) -> None:
     led.update_envelope(env, created_at=e["created_at"] - d, deadline=e["deadline"] - d,
                         metered_at=e["metered_at"] - d if e.get("metered_at") else None)
     for j in led.jobs(envelope_id=env):
-        led.update_job(j["id"], **{k: j[k] - d for k in ("created_at", "metered_at", "live_seen_at", "deadline")
-                                   if j.get(k)})
+        led.update_job(j["id"], **{k: j[k] - d for k in ("created_at", "metered_at", "live_seen_at", "listed_at",
+                                                         "deadline") if j.get(k)})
 
 
 def _hold(app, env: str) -> float:
@@ -750,6 +750,27 @@ async def test_an_old_adopted_job_is_kept_while_the_listing_fails_or_still_lists
     pbs.sched.knob(**wrong)
     await sched_jobs.status(pbs.app, job)
     assert led.job(job)["state"] in JOB_LIVE, led.job(job)
+
+
+async def test_an_old_adopted_job_squeue_alone_lists_is_kept_from_when_it_was_last_listed(slurm):
+    """A job queued behind a dependency may be in squeue's listing and not in sacct's, which alone moves `metered_at`.
+    One listing that lacked it, seconds after one that had it, ended it two days after its adoption, and a stop then
+    said `down` beside a job that could still start. Its day counts from its last listing, after a revival too."""
+    nid = slurm.sched.add_job(name="mine", state="PENDING", reason="Dependency", timelimit_min=600)
+    _env, job = await _adopted_never_seen(slurm, days=2, limit=True, state="queued")
+    led = governance._ledger(slurm.app)
+    led.update_job(job, native_id=nid)
+    slurm.sched.knob(hide_sacct=[nid])
+    for _ in range(2):   # (the second time as a job that came back)
+        assert (await sched_jobs.status(slurm.app, job)).phase == "queued" and led.job(job)["metered_at"] is None
+        slurm.sched.knob(hide_sacct=[nid], hide_squeue=[nid])
+        await sched_jobs.status(slurm.app, job)
+        assert led.job(job)["state"] in JOB_LIVE, led.job(job)
+        assert [j["id"] for j in await sched_jobs.billing_jobs(slurm.app)] == [job]
+        led.update_job(job, listed_at=time.time() - 25 * H)
+        await sched_jobs.status(slurm.app, job)
+        assert led.job(job)["state"] == "ended", led.job(job)
+        slurm.sched.knob(hide_sacct=[nid], hide_squeue=[])
 
 
 async def test_an_old_adopted_job_ended_so_is_live_again_once_the_scheduler_lists_it(pbs):

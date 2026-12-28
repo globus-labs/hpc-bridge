@@ -90,8 +90,9 @@ async def test_run_shell_goes_through_the_heartbeat(monkeypatch):
         seen.append(label)
         return await work
 
-    async def fake_run_shell(app, command, session_id, shape, *, agent_call=False, confirm_spend=False, agent=None):
-        assert agent_call  # the tool's own call: a client cancel keeps its command tracked
+    async def fake_run_shell(app, command, session_id, shape, *, agent_call=False, confirm_spend=False, agent=None,
+                             sync_wait=None):
+        assert agent_call and sync_wait is None  # the tool's own call: a client cancel keeps its command tracked
         return server.ShellOutcome(phase="complete", block_state="warm", exit_code=0, stdout=command)
 
     class _Req:

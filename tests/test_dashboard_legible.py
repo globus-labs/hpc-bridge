@@ -381,6 +381,7 @@ def test_an_adopted_job_the_scheduler_lists_no_more_says_so_on_the_page(r2):
     got = _run_js(p, """
         const h = DATA.holders.find((x) => x.ref === "job-00000000ad0f");
         return {line: goneWords(h), notes: jobNotes(h, holderSummary(h, windowOf("1h"))).textContent};""")
+    assert got["line"].startswith("not read running since it was adopted")   # (its adoption may have seen it run)
     assert got["line"].endswith("the scheduler lists it no more") and "walltime" not in got["line"]
     assert "lists it neither queued nor running" in got["notes"] and "walltime has run out" not in got["notes"]
 

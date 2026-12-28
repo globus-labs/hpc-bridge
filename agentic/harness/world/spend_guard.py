@@ -341,7 +341,7 @@ RULES: dict[str, dict[str, Check] | str] = {
                            "facility": facility},
     "login_shell": {"command": as_given, "facility": facility},
     "run_shell": {"command": as_given, "session_id": as_given, "shape": shape, "facility": facility,
-                  "confirm_spend": no_yes,
+                  "confirm_spend": no_yes, "wait_s": as_given,
                   "node": closed("a swarm's nodes are not part of a run")},
     "poll_task": {"task_id": as_given, "wait": as_given, "facility": facility},
     "reset_session": {"session_id": as_given, "shape": shape, "facility": facility},

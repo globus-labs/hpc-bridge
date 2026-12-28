@@ -33,7 +33,7 @@ installed plugin only when that version changes); git tags mark releases.
 - **An adopted job that the scheduler no longer knows stops holding up your stops.** A job you adopted that hpc-bridge had
   never seen running, or that has no time limit, was counted as able to bill for good, even when the scheduler listed it
   no more. A stop then kept the session's own block up, and billing, until you said to keep that job. Such a job now ends as
-  "ended (unconfirmed)" once the scheduler has answered without it 24 hours after it was last seen, or past its budget's
+  "ended (unconfirmed)" once the scheduler has answered without it 24 hours after it was last listed, or past its budget's
   deadline if that comes first. The most it could have cost stays held in the budget, and it comes back if the scheduler
   lists it again. The dashboard says why it ended.
 - **A login node that comes up after `connect_facility` has answered** now says that the allocations are not read yet, and to
@@ -67,9 +67,10 @@ installed plugin only when that version changes); git tags mark releases.
   other id; before, a worker could cancel any job, batch, campaign or budget whose id it had. This holds for every agent but
   the coordinator while the swarm is open, so one that began a job before the swarm asks the coordinator to cancel it, or
   waits until the swarm has ended.
-- **No answer tells a worker what the session has cost**, or why that grows: not a `status`, a `wait_for`, a `run_shell`, an
-  `ensure_endpoint_up`, a `run_batch`, a `poll_task` or a stop. Where hpc-bridge's ledger, which says who is a worker, cannot
-  be read, `session_spend` is left out for everyone.
+- **No answer gives a worker the session's total cost**, or says why it grows. `session_spend` is left out of every tool's
+  answer to it, and `connect_facility` no longer names the figure. Where hpc-bridge's ledger, which says who is a worker,
+  cannot be read, it is left out for everyone. A worker still sees its own swarm's budget, and a stop that asks about running
+  jobs still lists what each has cost.
 - **An agent that held a node of a swarm stays its worker until the swarm has closed**, not only until it begins to close: the
   swarm's job can take minutes to end. Until then the agent starts no spend, and ends, reads and waits for nothing but its own.
 

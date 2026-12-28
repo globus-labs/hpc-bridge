@@ -598,6 +598,7 @@ class ToolCall:
     async def connect_facility(self, facility: str, ssh_host: str | None = None,
                                details: FacilityDetails | None = None,
                                route: str | None = None) -> ConnectFacilityResult:
+        self.app.call.tells_spend = calls._may_know_the_spend(self.app, self.agent)
         res = await _connect_facility(self.app, facility, ssh_host=ssh_host, details=details, route=route)
         if self.app.call.bound is not None:   # what is said around the answer is of the facility it bound
             self.app = self.app.on(self.app.call.bound)

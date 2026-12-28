@@ -1207,6 +1207,25 @@ async def test_no_call_tells_a_swarms_worker_what_the_session_has_cost(tmp_path,
             assert not await told(W1, tool, **args) and not await told(COORD, tool, **args), (tool, args)
 
 
+@needs_bash
+@pytest.mark.parametrize("who, told", [(COORD, True), (W1, False)])
+async def test_a_connect_tells_a_swarms_worker_no_session_spend(tmp_path, monkeypatch, who, told):
+    """Its answer has no `session_spend`, but its notice said the figure in words."""
+    from hpc_bridge import binding, spend_view
+    from tests.fakes import FakeCatalog, FakeFacility, fake_entry
+
+    w, sid = await _a_swarm(tmp_path, monkeypatch, agents=2)
+    await _on(w, W1, (await _assign(w, sid, "alice")).handle, "true")
+    monkeypatch.setattr(spend_view.Bill, "words", lambda _self: "≈ 7.77 node-hours")
+    monkeypatch.setattr(spend_view, "session_bill", lambda _app: spend_view.Bill("node-hours", {"node-hours": 7.77}, {}))
+    other = FakeFacility()
+    other.workers = 1
+    monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, *, account, **_: other)
+    monkeypatch.setattr(binding, "make_catalog", lambda: FakeCatalog([fake_entry(id="b", facility_key="x")]))
+    out = await _as(w.app, who, "connect_facility", facility="b")
+    assert ("7.77" in (out.notice or ""), "spend so far" in (out.notice or "")) == (told, told), out
+
+
 @pytest.mark.parametrize("tool", ["cancel", "status"])
 async def test_a_swarms_worker_is_not_told_which_facility_an_id_of_anothers_is_on(tool, monkeypatch):
     session, _bound = _facilities("alpha", "beta")

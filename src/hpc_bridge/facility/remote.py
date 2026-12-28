@@ -2353,7 +2353,7 @@ class SlurmFacility:
         # The shared SSH connection (ControlMaster) is never closed here: hpc-bridge borrows it. The user's own
         # terminal, another session or a sweep may ride the same socket (an ALCF alias's ControlPath is hpc-bridge's
         # cm dir on purpose), and closing it ended the user's MFA sign-in (Crux, 2026-12-10). Its own ControlPersist
-        # ends it: 60 s idle for one hpc-bridge's ssh opened, an hour for one the sign-in command opened
+        # ends it: 60 s idle for one hpc-bridge's ssh opened, 8 h for one the sign-in command opened
         # (`preauth_argv`), the user's own config's for theirs. `ssh_kept`: the command that closes it now — the
         # user's to run, said so in the notice ("" with multiplexing off: there is no shared connection).
         target = getattr(self.cli, "target", None)
