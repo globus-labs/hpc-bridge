@@ -543,6 +543,11 @@ async def test_a_counterpart_started_by_the_ssh_launch_line_starts_commands_with
 REFUSED = "the exchange refused its credential"
 
 
+def _listens(ex: TapExchange, tok: str) -> int:
+    """How many listen streams the exchange opened for `tok`."""
+    return sum(p == "/mailbox/listen" and h == _hash(tok) and not refused for _t, p, h, refused in ex.seen)
+
+
 async def _started(run: Run, call, command: str) -> tuple[str, int]:
     """`command` started on the node (its pid in a file it writes): its ticket and its pid."""
     pidfile = run.tmp_path / "cmd.pid"
@@ -643,7 +648,8 @@ async def test_a_refused_node_that_is_called_all_the_time_is_found_refused_all_t
         caller.cancel()
         run.rotate("tok-B")
         ex.allowed = {"reader", "tok-B"}
-        await _until(lambda: f"agent {cp} goes on" in run.text(), s=30, what=f"it never went on: {run.tail()}")
+        await _until(lambda: _listens(ex, "tok-B"), s=30, what=f"it never listened again: {run.tail()}")
+        assert f"agent {cp} goes on" in run.text()
         assert (await reader.call(cp, "status", {}, timeout=20))["node"] == 0
     finally:
         for c in [*calls, *([caller] if caller is not None else [])]:
@@ -929,6 +935,8 @@ def _response_error(status: int):
 class StandIn:
     """An `Exchange` that asks nobody: `call` and `listen` raise each of `fails` in turn; then a call is answered, and a
     listen hands over one message (a ping) and stays open."""
+
+    hung_up = False
 
     def __init__(self, fails: list[Exception]) -> None:
         self.fails, self.asked, self.heard = fails, 0, asyncio.Event()
@@ -1275,11 +1283,11 @@ def _agent_run(ex, calls: list | None = None, *, uid: str | None = None, reopen:
     return counterpart.AgentRun(ex, Echo(), uid or str(uuid.uuid4()), "a", reopen=reopen)
 
 
-def _run_on(ex, runs: list, **more) -> asyncio.Future[str]:
+def _run_on(ex, runs: list, *, uid: str = "", **more) -> asyncio.Future[str]:
     """One agent run again after each refusal, as every role's is (`run_through_refusals`): each run of it in `runs`."""
     from hpc_bridge import counterpart
 
-    uid = str(uuid.uuid4())
+    uid = uid or str(uuid.uuid4())
 
     async def run() -> str:
         runs.append(_agent_run(ex, uid=uid, **more))
@@ -1831,6 +1839,88 @@ async def test_a_credential_that_lands_as_a_refused_run_ends_is_not_taken_for_th
         await _until(lambda: (len(runs) == 2 and runs[1].up) or over.done(), what="it never ran again")
         assert wire.sent("PUT", "/message") == ["Bearer tok-A", "Bearer tok-BB"]
         assert ex.refused == "Bearer tok-A" and not (tmp_path / "credential.for").exists()
+    finally:
+        over.cancel()
+        await asyncio.gather(over, return_exceptions=True)
+        wire.close()
+
+
+@pytest.mark.slow
+async def test_the_first_call_to_an_agent_back_from_a_refusal_is_not_lost(tmp_path, monkeypatch):
+    """Over Academy's own exchange, whose end of a stream closed at the agent's goes on until it has taken one message
+    more. That was the first call after the refusal, unless another happened to come before it (CI, 2026-12-27)."""
+    from hpc_bridge import counterpart
+    from hpc_bridge.exchange import AcademyExchange
+
+    for name, s in (("EXCHANGE_HB_S", 0.1), ("LISTEN_S", 4.0), ("CRED_POLL_S", 0.02)):
+        monkeypatch.setattr(counterpart, name, s)
+    exchange = TapExchange(allowed={"reader", "tok-A"})
+    url = await exchange.start()
+    reader, ex = AcademyExchange(url, "reader"), _client(tmp_path, url)
+    runs, calls = [], []
+
+    uid = await counterpart.register(ex, counterpart.Agent, "a")
+    over, unanswered = _run_on(ex, runs, uid=uid, calls=calls), None
+    try:
+        await _until(lambda: _listens(exchange, "tok-A") or over.done(), what="it never listened")
+        exchange.allowed = {"reader"}
+        await _until(lambda: runs[0].cut is not None or over.done(), what="it was never refused")
+        await asyncio.sleep(3)      # late in what its stream has left: the exchange's end of it now waits 4 s more
+        unanswered = asyncio.ensure_future(reader.call(uid, "while refused", {}, timeout=30))
+        await _until(lambda: runs[0].ended or over.done(), what="its run never ended")
+        assert [name for name, _args in calls] == ["while refused"]
+        await asyncio.sleep(0.2)
+        assert exchange.streams(uid) == 1                                     # …though nobody is at the other
+        exchange.allowed = {"reader", "tok-BB"}
+        _put_credential(tmp_path, "tok-BB")
+        await _until(lambda: _listens(exchange, "tok-BB") or over.done(), what="it never listened again")
+        assert await reader.call(uid, "first", {}, timeout=8) == {"name": "first", "args": {}}
+    finally:
+        for t in (over, *([unanswered] if unanswered is not None else [])):
+            t.cancel()
+            await asyncio.gather(t, return_exceptions=True)
+        if reader._client is not None:
+            await asyncio.gather(asyncio.wait_for(reader._client.close(), 5), return_exceptions=True)
+        await exchange.stop()
+
+
+async def test_a_run_that_has_ended_listens_no_more(held):
+    """Before Python 3.12, `asyncio.wait_for` can swallow a cancel that comes as what it waits for is done: the word to
+    stop, that way, as the agent's own first message goes. Its run's end then waited for its listening for ever."""
+    run = held([])
+    run.ended = True
+    await asyncio.wait_for(run._listen(), 5)
+    assert run.ex.asked == 0
+
+
+@pytest.mark.parametrize("goes", [True, False])
+async def test_an_agent_back_from_a_refusal_first_sends_itself_a_message_that_asks_nothing(tmp_path, monkeypatch,
+                                                                                         caplog, goes):
+    """For the exchange's end of the stream its refused run closed. An agent's first run sends none; one that does not
+    go is not waited for long; and one that comes back to the agent itself is dropped without a word."""
+    from hpc_bridge import counterpart
+
+    for name, s in (("EXCHANGE_HB_S", 0.05), ("LISTEN_S", 0.3), ("CRED_POLL_S", 0.02), ("CALL_S", 0.3)):
+        monkeypatch.setattr(counterpart, name, s)
+    wire, runs, calls = Wire(), [], []
+    over = _run_on(_client(tmp_path, wire.url), runs, calls=calls)
+    try:
+        await _until(lambda: wire.streams or over.done(), what="it never listened")
+        await asyncio.sleep(0.1)
+        assert wire.count("PUT", "/message") == 0
+        wire.revoked.add("tok-A")
+        await _until(lambda: runs[0].ended or over.done(), what="its run never ended")
+        wire.answers["PUT", "/message"] = [200 if goes else 503]
+        _put_credential(tmp_path, "tok-BB")
+        await _until(lambda: len(wire.streams) == 2 or over.done(), what="it never listened again")
+        assert [(m, t.removeprefix("/v1")) for m, t, _h, _b in wire.asked if t.endswith(("/message", "/listen"))] == [
+            ("GET", "/mailbox/listen"), ("PUT", "/message"), ("GET", "/mailbox/listen")]
+        (own,) = wire.answered()
+        assert own["header"]["src"] == own["header"]["dest"] == runs[1].id and own["header"]["kind"] == "response"
+        caplog.clear()
+        wire.say(json.dumps({"header": own.pop("header"), "body": own}), _message(runs[1], _action("next", {})))
+        await _until(lambda: calls or over.done(), what="it was not heard")
+        assert calls == [("next", {})] and not caplog.text
     finally:
         over.cancel()
         await asyncio.gather(over, return_exceptions=True)
