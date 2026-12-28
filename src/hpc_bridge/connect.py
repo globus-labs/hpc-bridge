@@ -681,8 +681,11 @@ async def _connect(
     if step.error is not None and login_note != carried:
         # a login landed in THIS pass (the gate added its note to what an earlier pass carried): the read before it may
         # have failed on the stored login it replaced, so it is made again. The step goes on with the pass
-        # (`_Again.step`), so a later pass never takes the stale failure.
-        again = await _route_step(app, facility, step.route, details, ssh_host)
+        # (`_Again.step`), so a later pass never takes the stale failure; in a rare race (a login, then another
+        # pass) that pass may read the registry once more. By a personal route's own id the ladder has nothing to
+        # find: the route step, which knows such a name, makes that read
+        again = (_Route(step.route) if _personal_base(app, facility) is None
+                 else await _route_step(app, facility, step.route, details, ssh_host))
         if isinstance(again, ConnectFacilityResult):
             return again
         step, facility = again, again.facility or facility
