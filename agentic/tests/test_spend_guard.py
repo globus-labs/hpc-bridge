@@ -555,6 +555,14 @@ def test_a_short_block_is_booked_at_the_least_its_facility_charges(tmp_path, cap
     assert client.total() == pytest.approx(booked)
 
 
+def test_a_block_at_a_minimum_charge_fits_a_cap_of_that_charge():
+    """Three cores reach 1 SU in a third of an hour, which the terms round up to 0.34: 3 x 0.34 was refused under a cap of 1."""
+    terms = {"nodes": 1, "walltime": "00:10:00", "cores_per_node": 3, "max_node_hours": 0.34, "min_charge_h": 1 / 3,
+             "max_charge": 1.0, "charge_unit": "SU"}
+    assert spend_guard.worst_case(terms, "SU") == pytest.approx(1.0)
+    assert spend_guard.worst_case({**terms, "max_node_hours": 1.0}, "SU") == pytest.approx(3.0)   # node-hours that say more hold
+
+
 def test_billing_units_are_read_as_su(tmp_path):
     client = Client(tmp_path, _limits(unit="SU", cap=5.0))
     client.ok("submit_job", _job_question(envelope={"unit": "billing units", "cap": 3.0}), **JOB)

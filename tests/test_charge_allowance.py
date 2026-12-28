@@ -151,6 +151,42 @@ async def test_a_job_an_array_and_an_adopted_job_are_held_and_charged_at_the_lea
     assert mine.phase == "queued" and mine.job.worst_case == pytest.approx(2.0), mine
 
 
+async def test_a_job_the_user_started_is_counted_at_the_least_too(floored):
+    """hpc-bridge's budgets count the user's own jobs on the account: each at what the site will charge for it."""
+    from hpc_bridge import governance, server
+
+    ask = {"command": "sleep 60", "partition": "floor", "walltime": "00:10:00", "cores": 1}
+    theirs = floored.sched.add_job(name="theirs", state="PENDING", timelimit_min=10, billing=1, partition="floor")
+    q = await _submit(floored.app, **ask)
+    assert [(u.native_id, u.charged, u.committed) for u in q.envelope.unledgered] == [(theirs, 0.0, 2.0)], q.envelope
+    assert q.envelope.cap == pytest.approx(2.0 + 2.0), q.envelope                 # its 2 and this job's 2
+    out = await _submit(floored.app, confirm_spend=True, **ask)
+    for state, elapsed, charged, committed in (("RUNNING", 60, 2.0, 0.0), ("COMPLETED", 60, 2.0, 0.0)):
+        floored.sched.set(theirs, state=state, elapsed=elapsed)
+        await governance.tick(floored.app)
+        (u,) = (await server._status(floored.app, out.envelope.envelope_id)).envelope.unledgered
+        assert (u.state, u.charged, u.committed) == (state, charged, committed), u
+
+
+def test_each_row_of_a_job_the_user_started_is_counted_at_the_least():
+    from hpc_bridge import meter
+    from tests.test_envelope_sweep_20261208_r1 import _slurm
+
+    def one(sacct, squeue, least=2.0):
+        got = meter.unledgered(meter.parse_slurm(_slurm(sacct, squeue)), set(), set(), horizon_s=3600.0,
+                               min_h=lambda partition, rate, unit: least if partition == "floor" else None)
+        return [(u["charged"], u["committed"]) for u in got]
+
+    tres = "billing=1,cpu=1,node=1"
+    row = "|theirs|{}|{}|10|" + f"{tres}|{tres}|floor|hpcb|0:0|None|Unknown"
+    assert one(["9" + row.format("CANCELLED", 0)], []) == [(0.0, 0.0)]            # it never ran: nothing
+    assert one(["9" + row.format("COMPLETED", 0)], []) == [(2.0, 0.0)]            # over within a second
+    assert one(["9_0" + row.format("COMPLETED", 60)], ["9_[1-3]|PENDING|0:00|10:00|1|floor|None|theirs"]) == [(2.0, 6.0)]
+    assert one([], ["9|PENDING|0:00|10:00|1|floor|None|theirs"]) == [(0.0, 2.0)]  # in squeue alone
+    assert one(["9" + row.format("RUNNING", 60).replace("floor", "main")], []) == [
+        (pytest.approx(60 / 3600, abs=1e-6), pytest.approx(720 / 3600, abs=1e-6))]   # another partition: as it was
+
+
 async def test_a_budget_in_node_hours_holds_a_short_block_for_as_long_as_it_is_charged(floored, monkeypatch):
     from hpc_bridge import governance, sched_channel
 

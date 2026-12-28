@@ -355,6 +355,22 @@ async def test_expanse_states_its_charge_with_its_memory_and_never_under_one_su(
     assert b.max_node_hours == pytest.approx(math.ceil(max(hours, EXPANSE_SU / billing_h) * 100 - 1e-9) / 100), b
 
 
+@pytest.mark.parametrize(("cores", "walltime"), [(3, "00:10:00"), (7, "00:04:00"), (12, "00:01:00")])
+async def test_a_block_at_expanses_minimum_fits_a_cap_of_one_su(cores, walltime):
+    """The live runner multiplied the cores by the terms' node-hours, which are rounded up to the cent: 3 cores for 10
+    minutes read 1.02 SU where the terms say 1.00, so a cap of 1 SU refused them."""
+    app = _ssh_app("expanse", "abc123")
+    b = (await _terms(app, account="abc123", partition="debug", walltime=walltime, cores=cores)).block
+    assert b.max_charge == 1.0, b
+    price = _price(app, b, "SU")
+    assert price.worst == pytest.approx(1.0)
+    b.max_node_hours = 1.0                                         # node-hours that say more are still believed
+    assert _price(app, b, "SU").worst == pytest.approx(cores)
+    # and its bill: a job over within a second is charged it too, one that never ran is not
+    for state, bill in (("COMPLETED", 1.0), ("CANCELLED", 0.0)):
+        assert _bill(f"7|{state}|0|1|billing={cores * 3600},cpu={cores},mem=2G,node=1\nHPCB_SACCT_RC=0\n", price) == bill
+
+
 async def test_expanses_debug_memory_is_priced_not_unknown():
     """A block on `debug` that names its memory had no price (its size was not described), and a run's spend guard refuses
     what it cannot price."""

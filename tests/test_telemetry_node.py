@@ -412,6 +412,7 @@ def test_another_job_s_gpus_on_a_node_whose_bus_holds_none_are_not_unknown(tmp_p
 GPU_BUSES = {"nvidia-3d": {**CPU_BUS, "0000:65:00.0": ("0x10de", "0x030200")},
              "amd-accelerator": {**CPU_BUS, "0000:65:00.0": ("0x1002", "0x120000")},
              "intel-display": {**CPU_BUS, "0000:00:02.0": ("0x8086", "0x030000")},   # integrated, maybe: doubt
+             "nvswitch-alone": {**CPU_BUS, "0000:65:00.0": ("0x10de", "0x068000")},   # its GPUs have left the bus
              "empty": {},
              "one-unreadable": {**CPU_BUS, "0000:65:00.0": ("", "")},
              "no-class": {"0000:03:00.0": ("0x102b", "what")}}

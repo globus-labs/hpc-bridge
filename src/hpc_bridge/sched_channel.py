@@ -78,6 +78,14 @@ def _held_rate_of(app: AppCtx) -> Any:
     return lambda r: held_rate(app, r.partition, r.nodes, r.cpus)
 
 
+def _min_hours_of(app: AppCtx) -> Any:
+    """`resources.min_hours` for a scheduler row, by its partition, rate and unit: what the facility charges a job that
+    hpc-bridge did not start, at the least."""
+    parts = facility_meta(app).partitions
+    return lambda partition, rate, unit: resources.min_hours(resources.shape_of(parts, partition),
+                                                             rate if unit == UNIT else None)
+
+
 class JobRefusal(ValueError):
     """submit_job's arguments cannot make a job (the reason is the text)."""
 

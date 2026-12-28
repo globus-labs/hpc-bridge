@@ -266,7 +266,7 @@ function nodeNowValue(nd, metric) {
 function unreadNow(nd, bit) { return nd.now.lastP >= 0 && !!(nd.fl[nd.now.lastP] & bit); }
 /* A minute with no figure for `metric`, by its bits: a CPU the node could not read, or no report. */
 function unreadGap(metric, fl) { return metric === "cpu" && !!(fl & B_CUNK); }
-function gapWords(metric, fl) { return unreadGap(metric, fl) ? "could not be read" : "no report"; }
+function gapWords(metric, fl) { return unreadGap(metric, fl) ? "not read" : "no report"; }
 /* …and why a node shows none now. */
 function gapNow(nd, metric) { return gapWords(metric, nd.now.silent ? 0 : nd.fl[nd.now.lastP]); }
 

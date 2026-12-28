@@ -345,6 +345,18 @@ class Price:
         return node_hours * self.worst / self.node_hours
 
 
+def _exact_hours(terms: Any, nh: float) -> float:
+    """The terms' node-hours, or, for a block at its queue's minimum charge, the hours they were rounded up from: 3
+    cores at Expanse's 1 SU are 0.3333 h, which the terms say as 0.34, and 3 × 0.34 is over a cap of 1 SU."""
+    from hpc_bridge import resources
+
+    least, secs = getattr(terms, "min_charge_h", None), _secs(getattr(terms, "walltime", None))
+    if not least or secs is None:
+        return nh
+    exact = float(terms.nodes) * resources.billed_hours(secs, least)
+    return exact if 0 <= nh - exact <= 0.01 else nh
+
+
 def price_of(terms: Any, unit: str, per_unit: float | None = None, gpu_weight: float | None = None,
              shape: Any = None) -> Price | None:
     """The block's worst case in `unit` from hpc-bridge's terms, or None when they cannot say it (never a guess):
@@ -373,7 +385,7 @@ def price_of(terms: Any, unit: str, per_unit: float | None = None, gpu_weight: f
         if charge is not None:
             candidates.append(float(charge))
         if terms.cores_per_node and (terms.memory_gb is None or terms.memory_default or terms.memory_share_known):
-            candidates.append(float(terms.cores_per_node) * nh)
+            candidates.append(float(terms.cores_per_node) * _exact_hours(terms, float(nh)))
     elif unit == "GPU-hours":
         if not terms.gpus_per_node:   # no GPU held (or not known): a GPU-hours cap cannot price it (never 0)
             return None
@@ -603,6 +615,7 @@ class Run:
     billing: float | None    # Slurm's billing TRES: its charge an hour
     cpus: float | None
     gpus: float | None
+    started: bool = False    # it ran, if for under a second (`elapsed_s` 0): a minimum charge is due
 
 
 @dataclass(frozen=True)
@@ -653,7 +666,7 @@ def parse_accounting(scheduler: str | None, job: str, stdout: str) -> Acct:
             return Acct(False, False)
         rows = view.rows.get(base) or []
         return Acct(True, bool(rows) and base not in view.live,
-                    tuple(Run(r.elapsed_s, r.nodes, None, r.cpus, None) for r in rows))
+                    tuple(Run(r.elapsed_s, r.nodes, None, r.cpus, None, meter.started(r)) for r in rows))
     m = re.search(r"HPCB_SACCT_RC=(\d+)", stdout)
     if m is None or m.group(1) != "0":
         return Acct(False, False)
@@ -663,10 +676,11 @@ def parse_accounting(scheduler: str | None, job: str, stdout: str) -> Acct:
         cols = line.split("|")
         if len(cols) < 5 or not cols[0][:1].isdigit() or meter.base_id(cols[0]) != base:
             continue
-        tres = cols[4]
-        runs.append(Run(_num(cols[2] or "0") or 0.0, _num(cols[3]) or meter.tres(tres, "node"),
-                        meter.tres(tres, "billing"), meter.tres(tres, "cpu"), meter.tres(tres, "gres/gpu")))
-        states.append((cols[1].split() or ["UNKNOWN"])[0])
+        tres, state, elapsed = cols[4], (cols[1].split() or ["UNKNOWN"])[0], _num(cols[2] or "0") or 0.0
+        runs.append(Run(elapsed, _num(cols[3]) or meter.tres(tres, "node"), meter.tres(tres, "billing"),
+                        meter.tres(tres, "cpu"), meter.tres(tres, "gres/gpu"),
+                        meter.started(meter.Row(base, None, "", state, elapsed, None, None))))
+        states.append(state)
     return Acct(True, bool(runs) and not any(s in _STILL for s in states), tuple(runs))
 
 
@@ -720,7 +734,8 @@ def charge(acct: Acct, unit: str, per_unit: float | None = None, gpu_weight: flo
         return None
     total = 0.0
     for r in acct.runs:
-        h = max(r.elapsed_s / 3600, resources.min_hours(shape, r.billing) or 0.0) if r.elapsed_s > 0 else 0.0
+        ran = r.elapsed_s > 0 or r.started
+        h = max(r.elapsed_s / 3600, resources.min_hours(shape, r.billing) or 0.0) if ran else 0.0
         rate: float | None
         if unit == "node-hours":
             rate = r.nodes

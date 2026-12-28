@@ -501,6 +501,9 @@ def worst_case(block: Mapping[str, Any], unit: str) -> float | None:
         if charge_unit not in ("SU", "billing units"):
             return None   # billed in another of the allocation's units: cores x hours would not bound it
         figures.append(charge)
+    if least := _count(block.get("min_charge_h")):   # at a minimum charge: the hours, before the terms rounded them up
+        exact = count * max((length + CHARGE_ALLOWANCE_S) / 3600, least)
+        hours = exact if hours - exact <= 0.01 else hours
     memory_settled = block.get("memory_gb") is None or block.get("memory_default") or block.get("memory_share_known")
     if (cores := _count(block.get("cores_per_node"))) and memory_settled:
         figures.append(cores * hours)

@@ -182,7 +182,8 @@ GPUS_LISTED = 64           # nvidia-smi's rows read, at most (the job's own pick
 READ_MAX = 65536           # a /proc or cgroup file is read this far, at most
 # a GPU with no nvidia-smi to read it (Aurora's Intel GPUs: gap 1 of the Aurora scale scenarios): its DRM device's PCI
 # vendor under /sys/class/drm — Intel, AMD, NVIDIA. A node that has one reads its GPUs `unknown`, never "none"
-GPU_VENDORS = {0x8086: "intel", 0x1002: "amd", 0x10DE: "nvidia"}
+NVIDIA = 0x10DE
+GPU_VENDORS = {0x8086: "intel", 0x1002: "amd", NVIDIA: "nvidia"}
 DRM_ENTRIES_MAX = 64       # /sys/class/drm entries looked at, at most
 # an nvidia-smi that fails may be a shared image's, on a node with no GPU: the PCI bus tells (`no_gpu`)
 PCI_DEVICES_MAX = 1024     # a bus of more devices than this is not read: it tells nothing
@@ -2294,7 +2295,8 @@ class NodeSampler:
 
     def no_gpu(self) -> bool:
         """Whether this node's PCI bus shows that it has no GPU: every device's vendor and class read, and none a GPU
-        maker's (GPU_VENDORS) display controller (0x03) or processing accelerator (0x12). Asked only where nvidia-smi
+        maker's (GPU_VENDORS) display controller (0x03) or processing accelerator (0x12), nor anything of NVIDIA's (its
+        NVSwitch: the GPUs beside it may have left the bus). Asked only where nvidia-smi
         is there and does not answer: a site's one image puts it on its CPU nodes too. Any doubt is False: a bus
         unreadable, empty or past PCI_DEVICES_MAX, one device unread. Never the DRM devices' word (`gpu_makers`): a
         headless NVIDIA node may have none. Read once."""
@@ -2307,7 +2309,7 @@ class NodeSampler:
             none = 0 < len(names) <= PCI_DEVICES_MAX
             for name in names if none else ():
                 vendor, cls = (_hex(os.path.join(base, name, f)) for f in ("vendor", "class"))
-                if vendor is None or cls is None or (vendor in GPU_VENDORS and cls >> 16 in (0x03, 0x12)):
+                if vendor in (None, NVIDIA) or cls is None or (vendor in GPU_VENDORS and cls >> 16 in (0x03, 0x12)):
                     none = False
                     break
             self._no_gpu = none
