@@ -5,6 +5,8 @@ import shutil
 import signal
 import subprocess
 import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -891,24 +893,30 @@ def test_a_command_refused_before_it_ran_waits_for_no_output(tmp_path):
     assert (r.returncode, r.stdout) == (143, "")
 
 
+def _running(pid):
+    """Whether process `pid` is there, and no zombie."""
+    said = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+    return bool(said) and not said.startswith("Z")
+
+
 @bash_only
-@pytest.mark.parametrize("does", ["sleep 60 & echo hi", "sleep 60 & echo hi; exit 0"])
+@pytest.mark.parametrize("does", ["sleep 60 & echo $! > PID; echo hi", "sleep 60 & echo $! > PID; echo hi; exit 0"])
 def test_a_program_left_running_with_the_commands_output_does_not_hold_the_command(tmp_path, does):
-    """The `tee` ends only when that program does: it is waited for a little, never to its end."""
+    """The `tee` ends only when that program does: it is waited for TEE_WAIT_S, never to its end, and it runs on."""
+    pid = tmp_path / "pid"
+    text = wrap(does.replace("PID", str(pid)), Session("default", str(tmp_path)), result_key="k1")
     began = time.monotonic()
-    p = subprocess.Popen(["bash", "-c", wrap(does, Session("default", str(tmp_path)), result_key="k1")],
-                         stdout=subprocess.PIPE, text=True, start_new_session=True)
+    p = subprocess.Popen(["bash", "-c", text], stdout=subprocess.PIPE, text=True, start_new_session=True)
     try:
-        assert p.wait(timeout=40) == 0 and time.monotonic() - began < 30
-        assert p.stdout.readline() == "hi\n"
+        assert p.wait(timeout=40) == 0 and session_shell.TEE_WAIT_S <= time.monotonic() - began < 30
+        assert p.stdout.readline() == "hi\n" and _running(int(pid.read_text()))
     finally:
         os.killpg(p.pid, signal.SIGKILL)
 
 
-def _at_a_worker(tmp_path, monkeypatch, shape, text, limit_s=session_shell.TEE_WAIT_S):
-    """`text` as a worker of that shape runs it: what the runner sends, by Globus Compute's own ShellFunction, which
-    reads the command's stdout as soon as the process it started has gone. ``limit_s``: how long an output is waited
-    for."""
+def _sent(shape, text, limit_s=session_shell.TEE_WAIT_S):
+    """What the runner sends a worker of that shape to run `text`: Globus Compute's ShellFunction, and the script.
+    ``limit_s``: how long an output is waited for."""
     pytest.importorskip("globus_compute_sdk")
     sent = []
 
@@ -918,12 +926,18 @@ def _at_a_worker(tmp_path, monkeypatch, shape, text, limit_s=session_shell.TEE_W
                 script = script.replace("command -v timeout ", "command -v no-timeout-here ")
             sent.append((fn, script.replace(f"-lt {session_shell.TEE_WAIT_S * 50} ", f"-lt {limit_s * 50} ")))
 
-    monkeypatch.chdir(tmp_path)               # (ShellFunction changes to its directory: put back afterwards)
-    monkeypatch.setenv("GC_TASK_SANDBOX_DIR", str(tmp_path))
     r = runner.GlobusRunner("eid", executor_factory=_Worker, walltime=60.0)
     r.kills_at_ceiling = shape != "login"
     r.submit(text)
-    (fn, script), = sent
+    return sent[0]
+
+
+def _at_a_worker(tmp_path, monkeypatch, shape, text, limit_s=session_shell.TEE_WAIT_S):
+    """`text` as a worker of that shape runs it (`_sent`), by ShellFunction itself: it reads the command's stdout as
+    soon as the process it started has gone."""
+    fn, script = _sent(shape, text, limit_s)
+    monkeypatch.chdir(tmp_path)               # (ShellFunction changes to its directory: put back afterwards)
+    monkeypatch.setenv("GC_TASK_SANDBOX_DIR", str(tmp_path))
     return fn(script=script)
 
 
@@ -979,9 +993,97 @@ def test_a_program_that_an_exec_left_running_does_not_hold_the_task(tmp_path, mo
     began = time.monotonic()
     try:
         got = _at_a_worker(tmp_path, monkeypatch, shape, text)
-        assert (got.returncode, got.stdout) == (0, "hi\n") and time.monotonic() - began < 30
+        assert (got.returncode, got.stdout) == (0, "hi\n")
+        assert session_shell.TEE_WAIT_S <= time.monotonic() - began < 30 and _running(int(pid.read_text()))
     finally:
         os.kill(int(pid.read_text()), signal.SIGKILL)
+
+
+@bash_only
+@pytest.mark.parametrize("shape", _SHAPES)
+@pytest.mark.parametrize("does, rc", [
+    ("nohup sleep 60 >/dev/null 2>&1 & echo $! > PID; echo hi", 0),
+    ("nohup sleep 60 > log 2>&1 & echo $! > PID; echo hi; exit 3", 3),
+    ("nohup sleep 60 > log 2>&1 & echo $! > PID; exec echo hi", 0),
+    ("{ (sleep 60 & echo $! > PID) & } >/dev/null 2>&1; while [ ! -s PID ]; do sleep 0.02; done; echo hi", 0),
+    ("IFS=0123456789; set -euf; nohup sleep 60 >/dev/null 2>&1 & echo \"$!\" > PID; echo hi", 0),
+    ("trap 'echo tidied >&2' EXIT; nohup sleep 60 >/dev/null 2>&1 & echo $! > PID; echo hi; exit 4", 4),
+    ("bash -c WRAPPED", 0),
+], ids=["ends", "exits", "execs", "a grandchild", "IFS every digit, set -euf", "a trap of its own", "in another command"])
+def test_a_program_left_running_with_its_output_elsewhere_costs_the_command_no_time(tmp_path, monkeypatch, shape, does,
+                                                                                    rc):
+    """Its stdout is not the command's. Under bash 5 it held the `tee` all the same until 2026-12-28: every program
+    inherited fd 63, the end of the pipe that bash itself keeps for `> >(tee)`, so each such command took TEE_WAIT_S
+    longer. That wait's limit is a minute here: it is not waited for at all, whatever else the machine does. It runs on."""
+    pid = tmp_path / "pid"
+    inner = wrap(f"nohup sleep 60 >/dev/null 2>&1 & echo $! > {pid}; echo hi", Session("inner", str(tmp_path)),
+                 result_key="k2").replace(f"-lt {session_shell.TEE_WAIT_S * 50} ", "-lt 3000 ")
+    text = wrap(does.replace("PID", str(pid)).replace("WRAPPED", shlex.quote(inner)), Session("default", str(tmp_path)),
+                result_key="k1")
+    began = time.monotonic()
+    try:
+        got = _at_a_worker(tmp_path, monkeypatch, shape, text, 60)
+        assert (got.returncode, got.stdout) == (rc, "hi\n") and time.monotonic() - began < 30
+        assert _running(int(pid.read_text()))
+        if os.path.isdir("/proc/self/fd"):
+            fds = Path(f"/proc/{int(pid.read_text())}/fd")
+            assert not [f"{fd.name} -> {os.readlink(fd)}" for fd in fds.iterdir() if "pipe:" in os.readlink(fd)]
+    finally:
+        os.kill(int(pid.read_text()), signal.SIGKILL)
+
+
+@bash_only
+@pytest.mark.parametrize("does, says", [
+    ("cat <(echo a) <(echo b)", "a\nb\n"),
+    ("head -1 <(yes ME)", "ME\n"),                                          # (its writer ends, of SIGPIPE: below)
+    ("exec 3< <(yes ME); head -1 <&3; exec 3<&-", "ME\n"),
+    ("echo a > >(cat > OUT); while [ ! -s OUT ]; do sleep 0.02; done; cat OUT", "a\n"),
+    ("exec 3> >(cat > OUT; echo end >> OUT); echo a >&3; exec 3>&-; until grep -q end OUT; do sleep 0.02; done; cat OUT",
+     "a\nend\n"),
+], ids=["reads two", "reads one line of many", "on a descriptor", "writes one", "writes on a descriptor"])
+def test_a_commands_own_process_substitutions_work_as_in_any_shell(tmp_path, does, says):
+    """bash counts the number of the pipe's end it keeps for the wrapper's `tee` as taken until the command is over. A
+    substitution of the command's that got the same number would never be closed in its shell."""
+    me = f"hpcb-made-up-{uuid.uuid4().hex}"
+    does = does.replace("ME", me).replace("OUT", str(tmp_path / "out"))
+    says = says.replace("ME", me)
+    does += f"; for fd in /proc/$$/fd/6[0-3]; do readlink $fd; done > {tmp_path / 'fds'}; true"
+    r = subprocess.run(["bash", "-c", wrap(does, Session("default", str(tmp_path)), result_key="k1")],
+                       capture_output=True, text=True, timeout=30)
+    assert (r.returncode, r.stdout, r.stderr) == (0, says, "")
+    assert "pipe:" not in (tmp_path / "fds").read_text()                     # none left open in the command's shell
+    _Running.until(lambda: me not in subprocess.run(["ps", "-ax", "-o", "args="], capture_output=True, text=True).stdout)
+
+
+@bash_only
+@pytest.mark.slow
+def test_no_command_loses_its_output_on_a_busy_machine(tmp_path):
+    """What ends at once, what replaces its shell, and what says a lot, a program left running beside each: 90 of them, 12
+    at a time beside 8 busy loops. Each one's stdout is read as soon as the process that ran it has gone."""
+    many = "".join(f"{n}\n" for n in range(1, 20001))
+    leaves = "sleep 20 >/dev/null 2>&1 & "
+    cases = [(leaves + does, rc, says) for does, rc, says in [
+        ("echo hi", 0, "hi\n"), ("exec echo hi", 0, "hi\n"), ("exec sh -c 'echo hi; exit 5'", 5, "hi\n"),
+        ("seq 1 20000", 0, many), ("exec seq 1 20000", 0, many)]]
+
+    def one(n):
+        does, rc, says = cases[n % len(cases)]
+        d = tmp_path / str(n)
+        d.mkdir()
+        script = _sent(_SHAPES[n % 3], wrap(does, Session("default", str(d)), result_key="k1"), 60)[1]
+        with open(d / "stdout", "w") as out:
+            r = subprocess.run(["bash", "-c", script], stdout=out, stderr=subprocess.DEVNULL, cwd=d, timeout=100)
+            said = (d / "stdout").read_text()
+        return None if (r.returncode, said) == (rc, says) else (does, r.returncode, said[-80:])
+
+    busy = [subprocess.Popen(["bash", "-c", "while :; do :; done"]) for _ in range(8)]
+    try:
+        with ThreadPoolExecutor(12) as pool:
+            assert [bad for bad in pool.map(one, range(90)) if bad is not None] == []
+    finally:
+        for p in busy:
+            p.kill()
+            p.wait()
 
 
 @bash_only
