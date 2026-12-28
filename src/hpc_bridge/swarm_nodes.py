@@ -358,8 +358,10 @@ def _unread_words(exc: CommandUnread) -> str:
 
 
 async def node_shell(app: AppCtx, agent: Agent, handle: str, command: str, session_id: str, shape: str,
-                     confirm_spend: bool) -> ShellOutcome:
-    """run_shell(node=…): the command on the node, through its counterpart (never a Compute task)."""
+                     confirm_spend: bool, wait_s: float | None = None) -> ShellOutcome:
+    """run_shell(node=…): the command on the node, through its counterpart (never a Compute task). `wait_s`: how long to
+    wait for it before its task is handed back (None: NODE_WAIT_S), at most NODE_POLL_MAX_S: a longer wait is cut, and a
+    `running` answer says so, as a poll's does."""
     from .context import DEFAULT_SHAPE
     from .counterpart import SESSION
 
@@ -397,6 +399,8 @@ async def node_shell(app: AppCtx, agent: Agent, handle: str, command: str, sessi
         led.add_request(request, handle=handle, session=session, command=command, now=_now())
     ex = exchange_of(app)
     cp = str(node["counterpart"])
+    asked = NODE_WAIT_S if wait_s is None else _bounded(wait_s)
+    waited = asked if wait_s is None else min(asked, NODE_POLL_MAX_S)
     bound = CALL_TIMEOUT_S
     ticket = None
     try:
@@ -414,12 +418,14 @@ async def node_shell(app: AppCtx, agent: Agent, handle: str, command: str, sessi
         ticket = str(got["ticket"])
         led.update_request(request, ticket=ticket)
         led.update_swarm_node(row["id"], int(node["idx"]), last_seen=_now())
-        bound = NODE_WAIT_S + CALL_TIMEOUT_S
-        polled = await ex.call(cp, "poll", {"ticket": got["ticket"], "wait_s": NODE_WAIT_S}, timeout=bound)
+        bound = waited + CALL_TIMEOUT_S
+        polled = await ex.call(cp, "poll", {"ticket": got["ticket"], "wait_s": waited}, timeout=bound)
     except Exception as exc:  # noqa: BLE001 - no answer, whatever the reason
         return _no_answer(led, row, node, handle, bound, exc, ticket=ticket)
     accrue(led, row["id"], _now())
     out = _outcome(polled, handle)
+    if out.phase == "running" and asked > waited:
+        out.notice = _cut_words(asked, waited, "one call for a swarm node's command") + f" {out.notice}"
     if pending is not None:
         out.notice = ("This is the same request as an earlier one whose outcome you have not had yet: it runs once, "
                       "and this answer is that run's (once you have its outcome, the same command again runs again)."
@@ -428,6 +434,16 @@ async def node_shell(app: AppCtx, agent: Agent, handle: str, command: str, sessi
         led.update_request(request, returned=1)
     _note_running(led, row, node, polled, out)
     return out
+
+
+def _bounded(wait: float | None) -> float:
+    """A wait an agent asked for, as every poll bounds it: at most 600 s, NaN 0 (`max(0, min(nan, …))` is 0) — never a
+    NaN or infinite timeout for the exchange call (review round 1 of 2816d9c)."""
+    return max(0.0, min(float(wait or 0), 600.0))
+
+
+def _cut_words(asked: float, waited: float, what: str) -> str:
+    return f"Your wait of {asked:g} s was cut to {waited:g} s, the most {what} waits."
 
 
 def _note_running(led: Ledger, row: dict[str, Any], node: dict[str, Any], got: dict[str, Any],
@@ -467,9 +483,7 @@ async def poll(app: AppCtx, agent: Agent, task_id: str, wait: float) -> ShellOut
     if not node.get("counterpart"):
         return _cold(row, _led(app))
     led = _led(app)
-    # bounded as poll_task's own wait is: at most 600 s, NaN 0 (`max(0, min(nan, …))` is 0) — never a NaN or infinite
-    # timeout for the exchange call (review round 1 of 2816d9c)
-    asked = max(0.0, min(float(wait or 0), 600.0))
+    asked = _bounded(wait)
     waited = min(asked, NODE_POLL_MAX_S)
     bound = waited + CALL_TIMEOUT_S
     try:
@@ -482,8 +496,7 @@ async def poll(app: AppCtx, agent: Agent, task_id: str, wait: float) -> ShellOut
     accrue(led, row["id"], _now())
     out = _outcome(got, handle)
     if out.phase == "running" and asked > waited:
-        out.notice = (f"Your wait of {asked:g} s was cut to {waited:g} s, the most one poll of a swarm node's command "
-                      f"waits. {out.notice}")
+        out.notice = _cut_words(asked, waited, "one poll of a swarm node's command") + f" {out.notice}"
     if out.phase == "complete" and (req := led.request_by_ticket(handle, ticket)) is not None:
         led.update_request(req["request"], returned=1)
     _note_running(led, row, node, got, out)

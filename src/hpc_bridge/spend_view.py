@@ -237,3 +237,9 @@ def with_session_spend(app: AppCtx, out: Answer) -> Answer:
         out.session_spend_basis = bill.basis.get(bill.unit)
         out.session_spend_other = bill.other or None
     return out
+
+
+def without_session_spend(out: Answer) -> Answer:
+    """The answer of one who is not to know what the session has cost: "not known", whatever an inner tool filled."""
+    out.session_spend = out.session_spend_unit = out.session_spend_basis = out.session_spend_other = None
+    return out

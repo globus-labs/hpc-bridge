@@ -119,6 +119,23 @@ async def test_A2_a_job_whose_command_outlived_the_sync_wait_is_adopted_by_the_n
     assert rows and rows[0]["source"] == "adopt", ("the job is not on the ledger", out)
 
 
+async def test_a_gated_submits_own_wait_is_the_calls(world, monkeypatch):
+    """run_shell(confirm_spend=True, wait_s=…): the approved command waits as long as its call says (this world's usual wait: 0.05 s)."""
+    from hpc_bridge import commands
+    from hpc_bridge.core import Core
+
+    first = await _confirmed(world.app, command="sleep 60", envelope={"cap": 20})
+    real, waits = commands.wait_result, []
+
+    async def wait_result(fut, timeout):
+        waits.append(timeout)
+        return await real(fut, max(timeout, 30.0))   # (what it submits is not this test's)
+
+    monkeypatch.setattr(commands, "wait_result", wait_result)
+    await Core(world.app).call().run_shell(f"sbatch {_hand_script(world)}", shape="login", confirm_spend=True, wait_s=0.01)
+    assert 0.01 in waits and len(_others(world, first)) == 1, waits
+
+
 # A3: the gate recognises these forms; the yes runs them as they are, and the job that appeared is adopted
 @pytest.mark.parametrize("wrap", ["command sbatch", "timeout 60 sbatch", "nohup sbatch", "env sbatch", "nice sbatch",
                                   "exec sbatch"])

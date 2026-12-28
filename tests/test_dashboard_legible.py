@@ -361,6 +361,31 @@ def test_the_page_s_totals_and_words_for_the_jobs_not_counted_now(r2):
     assert got["finishedNodes"] == "1 of 5 sampled" and "5 nodes, 1 sampled" in got["finishedLead"]
 
 
+@pytest.mark.skipif(NODE is None, reason="the page's script runs under node")
+def test_an_adopted_job_the_scheduler_lists_no_more_says_so_on_the_page(r2):
+    """Not "its walltime has run out": it has none that hpc-bridge knows (`governance.adopted_stale_at`)."""
+    from tests.test_dashboard_legible_r3 import _run_js
+
+    tmp, now, _refs, _p = r2
+    led = Ledger.open(tmp)
+    try:
+        led.reserve_job("env-bbbbbbbbbbb2", "job-00000000ad0f", session="s1", worst_case=8.0, nodes=1, rate=1.0,
+                        state="running", native_id="5599.pbs01", partition="workq", source="adopt", now=now - 5 * DAY)
+        led.update_job("job-00000000ad0f", sched_state="UNKNOWN", meter_source="missing", committed=8.0)
+        governance.end_ran_out(led, [dict(led.job("job-00000000ad0f"))], now, unlisted={"job-00000000ad0f"})
+        p = telemetry.timeline(led, now, minutes=180)
+    finally:
+        led.close()
+    h = _by(p, "job-00000000ad0f")
+    assert (h["live"], h["phase"], h["unlisted"]) == (False, "unconfirmed", True)
+    got = _run_js(p, """
+        const h = DATA.holders.find((x) => x.ref === "job-00000000ad0f");
+        return {line: goneWords(h), notes: jobNotes(h, holderSummary(h, windowOf("1h"))).textContent};""")
+    assert got["line"].startswith("not read running since it was adopted")   # (its adoption may have seen it run)
+    assert got["line"].endswith("the scheduler lists it no more") and "walltime" not in got["line"]
+    assert "lists it neither queued nor running" in got["notes"] and "walltime has run out" not in got["notes"]
+
+
 def test_the_r2_page_in_jsdom(tmp_path):
     from tests.test_dashboard_billing import _run_page
 

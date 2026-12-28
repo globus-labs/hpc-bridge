@@ -195,6 +195,8 @@ python -m live.run --only crux --level runs --dry-run     # show partition, size
 
 ### Checks still owed
 
+- Crux's personal route with `filesystems=home:eagle` (the seed's line since 2026-12-27): its live check ran with `home`.
+  The registry's own Crux entry has the old line until the next upload.
 - Lost results after a host sleep: no live check of the recovery (warm session, sleep, then a call).
 - `value_t4_bridge` on the fake cluster has not been re-run since the login-stop fixes.
 - The value study's runner does not expect Claude Code's own background-event turns.

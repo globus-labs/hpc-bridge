@@ -309,7 +309,7 @@ async def test_the_boundary_fills_only_what_no_builder_set_and_a_detach_keeps_th
 
 # The functions that may set `session_spend` (and its unit) themselves: the boundary alone. A teardown and a facility
 # detach had carried their own, read before the binding reset to 0; the reset keeps the session's total now.
-_BY_HAND = {("spend_view.py", "with_session_spend")}
+_BY_HAND = {("spend_view.py", "with_session_spend"), ("spend_view.py", "without_session_spend")}
 
 
 def _sets_session_spend(node: ast.AST) -> bool:

@@ -848,7 +848,7 @@ async def test_the_crux_seed_offers_both_routes_proven_live():
     assert p.ssh_host == "crux.alcf.anl.gov" and p.auth_method == "mfa-otp" and p.allocation is None
     assert (p.compute.scheduler, p.compute.interface) == ("pbs", "hsn0")
     assert endpoint_venv.is_line(p.compute.env_setup), p.compute.env_setup
-    assert p.compute.scheduler_options == "#PBS -l filesystems=home"
+    assert p.compute.scheduler_options == "#PBS -l filesystems=home:eagle"   # the projects' data too
     assert {s.name: s.kind for s in p.defaults.partitions or ()}["debug"] == "whole_node"   # inherited
     prof = profile_from_catalog_entry(p, user="x-u", account="")
     assert prof.endpoint_name == "hpc-bridge-crux-personal" and prof.scratch_root == "/home/x-u/.hpc-bridge"
@@ -864,8 +864,7 @@ async def test_the_crux_seed_offers_both_routes_proven_live():
 
 async def test_a_crux_job_carries_the_facility_filesystems_directive_before_its_own():
     """Crux (2026-12-10, the user's own session): submit_job's script named no filesystems, and Crux's qsub refused it
-    ("Resource: filesystems is required to be set") — a block on the same route carries `#PBS -l filesystems=home`,
-    and so must every job and swarm script. The facility's lines come first, so the job's own directives win."""
+    ("Resource: filesystems is required to be set") — a block on the same route carries the route's own line, and so must every job and swarm script. The facility's lines come first, so the job's own directives win."""
     from hpc_bridge import sched_jobs
     from hpc_bridge.catalog.bundled import BundledCatalog
     from hpc_bridge.facility.remote import profile_from_catalog_entry
@@ -880,7 +879,7 @@ async def test_a_crux_job_carries_the_facility_filesystems_directive_before_its_
                            shape=None)
     script = sched_jobs.job_script(app, job_id="job-0123456789ab", envelope_id="env-0123456789ab", spec=spec, deadline=0.0)
     head = [ln for ln in script.splitlines() if ln.startswith("#PBS ")]
-    assert head[0] == "#PBS -l filesystems=home", head
+    assert head[0] == "#PBS -l filesystems=home:eagle", head
     assert {"#PBS -l select=1:ncpus=128", "#PBS -l place=scatter:excl", "#PBS -q debug", "#PBS -A MyProject",
             "#PBS -l walltime=02:00:00"} <= set(head[1:]), head
     # a Slurm facility's own lines too (a details= cluster's constraint), never a shell line among them

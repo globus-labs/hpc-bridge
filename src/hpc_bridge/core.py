@@ -16,7 +16,6 @@ import asyncio
 import contextlib
 import contextvars
 import functools
-import sqlite3
 import sys
 import time
 from collections.abc import Awaitable, Callable
@@ -326,22 +325,6 @@ async def _run_batch(
 async def _status(app: AppCtx, id: str | None = None, detail: str = "summary", offset: int = 0,  # noqa: A002
                   limit: int = 50, wait_s: float = 0.0, facility: str | None = None,
                   active_only: bool = False, *, agent: Agent = IMPLICIT) -> BatchStatus:
-    out = await _status_of(app, id, detail, offset, limit, wait_s, facility, active_only, agent)
-    out._tells_spend = _may_know_the_spend(app, agent)
-    return out
-
-
-def _may_know_the_spend(app: AppCtx, agent: Agent) -> bool:
-    """Whether a status may say what the session has cost, and what still bills: not to a swarm's worker, nor where the
-    ledger, which says who is one, cannot be read."""
-    try:
-        return waits._own(app, agent) is None
-    except (LedgerError, sqlite3.Error):
-        return False
-
-
-async def _status_of(app: AppCtx, id: str | None, detail: str, offset: int, limit: int, wait_s: float,  # noqa: A002
-                     facility: str | None, active_only: bool, agent: Agent) -> BatchStatus:
     if detail == "services":   # what programs on the nodes advertise: of one id, or of all this session holds
         return await services.answer(app, agent, id, facility=facility, active_only=active_only, offset=offset,
                                      limit=limit)
@@ -615,6 +598,7 @@ class ToolCall:
     async def connect_facility(self, facility: str, ssh_host: str | None = None,
                                details: FacilityDetails | None = None,
                                route: str | None = None) -> ConnectFacilityResult:
+        self.app.call.tells_spend = calls._may_know_the_spend(self.app, self.agent)
         res = await _connect_facility(self.app, facility, ssh_host=ssh_host, details=details, route=route)
         if self.app.call.bound is not None:   # what is said around the answer is of the facility it bound
             self.app = self.app.on(self.app.call.bound)
@@ -688,12 +672,13 @@ class ToolCall:
     @calls._fills_spend
     @_says_its_facility
     async def run_shell(self, command: str, session_id: str = "default", shape: str = DEFAULT_SHAPE,
-                        confirm_spend: bool = False, node: str | None = None) -> ShellOutcome:
+                        confirm_spend: bool = False, node: str | None = None,
+                        wait_s: float | None = None) -> ShellOutcome:
         agent = self.agent
         try:
             app = self._on(node)
             if node is not None:
-                return await swarm_nodes.node_shell(app, agent, node, command, session_id, shape, confirm_spend)
+                return await swarm_nodes.node_shell(app, agent, node, command, session_id, shape, confirm_spend, wait_s)
             if (got := await calls._swarm_door(app, agent, command, shape, confirm_spend)) is not None:
                 return calls._refused_shell(app, shape, got[1], got[0])   # a billed path in a swarm: refused at once
             if agent.foreign(session_id):
@@ -701,7 +686,7 @@ class ToolCall:
             # cut only here (`for_agent`: each stream's marked end): _run_shell's own callers read it whole
             return dispatch.for_agent(await commands._run_shell(
                 app, command, calls._agent_session(agent, session_id), shape, agent_call=True,
-                confirm_spend=confirm_spend, agent=agent))
+                confirm_spend=confirm_spend, agent=agent, sync_wait=commands.bounded_wait(wait_s)))
         except Exception as exc:  # noqa: BLE001
             return self._shell_failure("run_shell", exc)
 
@@ -790,9 +775,7 @@ class ToolCall:
                                  wait_s, facility, active_only, agent=self.agent)
         except Exception as exc:  # noqa: BLE001
             reason, notice = _failure("status", exc)
-            out = BatchStatus(batch_id=id, phase="refused", reason=reason, notice=notice)
-            out._tells_spend = _may_know_the_spend(self.app, self.agent)
-            return out
+            return BatchStatus(batch_id=id, phase="refused", reason=reason, notice=notice)
 
     async def node_telemetry(self, id: str | None = None, facility: str | None = None,  # noqa: A002
                              hours: float = 1.0, detail: str = "summary", offset: int = 0,

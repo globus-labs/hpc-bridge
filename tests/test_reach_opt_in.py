@@ -147,7 +147,8 @@ def test_the_server_reads_the_flag_once_when_it_starts(value, count, said):
 async def test_reach_off_run_shell_refuses_node_and_confirm_spend_and_runs_nothing(monkeypatch, world, args):  # noqa: F811
     ran = []
 
-    async def fake(command, ctx, session_id="default", shape="compute", confirm_spend=False, node=None, facility=None):
+    async def fake(command, ctx, session_id="default", shape="compute", confirm_spend=False, node=None, facility=None,
+                   wait_s=None):
         ran.append(command)
         return ShellOutcome(phase="complete", block_state="warm", exit_code=0)
 

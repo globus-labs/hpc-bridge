@@ -12,6 +12,7 @@ from typing import Any, Literal, NamedTuple, TypeVar, cast
 
 from . import (
     calls,
+    config,
     counterpart_driver,
     dispatch,
     earlier,
@@ -338,6 +339,22 @@ async def _detect_submission(command: str, shape: str) -> Submission | None:
         return None
 
 
+TAKEN_WAIT_S = 5.0   # how long a command handed back at once waits for Globus to give it a task id
+
+
+async def _taken(fut: Any) -> None:
+    """Until Globus has taken the command (the SDK sends it from a thread of its own, and only then knows its task id),
+    or it is done, for TAKEN_WAIT_S at most."""
+    until = time.monotonic() + TAKEN_WAIT_S
+    while getattr(fut, "task_id", "") is None and not fut.done() and time.monotonic() < until:
+        await asyncio.sleep(0.05)
+
+
+def bounded_wait(wait_s: float | None) -> float | None:
+    """run_shell's `wait_s` as a sync-wait: from 0 to SYNC_WAIT_S (NaN: 0). None: the usual one."""
+    return None if wait_s is None else max(0.0, min(float(wait_s), config.SYNC_WAIT_S))
+
+
 async def _dispatch_counted(
     app: AppCtx, rt: ShapeRuntime, runner: BlockRunner, shape: str, session_id: str, command: str,
     payload: Callable[[], str], *, agent_call: bool, reset: bool = False, submission: Submission | None = None,
@@ -370,8 +387,9 @@ async def _dispatch_counted(
     included. `env`: the session env's (nonce, activation) the payload carries (block environments), kept on the handle
     the same way — a refusal polled later is still a command that never ran (review S9).
 
-    `sync_wait`: a shorter sync-wait than the runner's (an internal call that must hand back a poll handle within a
-    bound of its own: `_stop_cancelled`).
+    `sync_wait`: a shorter sync-wait than the runner's (the agent's own `wait_s`, or an internal call that must hand
+    back a poll handle within a bound of its own: `_stop_cancelled`). An agent's command handed back so soon first waits
+    for Globus to take it (`_taken`): its Globus task id is what a later server finds it by.
 
     `stop_key`: the command is a stoppable login-shape command of the agent's (session_shell `wrap(stoppable=True)`,
     with this result key). A client cancel then also STOPS it (`_start_stop`, started in the same synchronous step as
@@ -411,6 +429,8 @@ async def _dispatch_counted(
             if fut is None:  # the submit itself timed out: nothing was sent
                 out = dispatch.failure_outcome(exc, "warm")
             else:  # still running past the sync-wait -> a poll handle, NOT a kill
+                if agent_call and sync_wait is not None:
+                    await _taken(fut)
                 async with app.lock:
                     _hand_back(rt, sent_block)  # the handle takes over as the liveness signal, in the same locked step
                     counted = None
@@ -418,7 +438,7 @@ async def _dispatch_counted(
                         return _released_under_outcome(app, None, runner.walltime, own_job=driver is not None)
                     task_id = _register_task(app, shape, session_id, command, fut, runner.walltime, sent_at=sent_at,
                                              runtime=rt, reset=reset, submission=sub, guard=guard, env=env,
-                                             block=sent_block)
+                                             block=sent_block, asked_wait_s=sync_wait)
                     released = app.shapes.get(shape) is not rt
                     ended = released or not warmth._on_live_block(rt, sent_block)   # (ended while it waited)
                     out = _with_submission_notice(
@@ -426,7 +446,8 @@ async def _dispatch_counted(
                                          block_state="cold" if ended else "warm",
                                          block_left_s=None if ended else _block_left_s(rt),
                                          from_start=rt.block.scheduler_start is not None,
-                                         kills=getattr(runner, "kills_at_ceiling", True)), sub, shape)
+                                         kills=getattr(runner, "kills_at_ceiling", True),
+                                         asked_wait_s=sync_wait), sub, shape)
                     gid = getattr(fut, "task_id", None)
                     if isinstance(gid, str) and ledger_session.is_task_uuid(gid):
                         out.globus_task_id = gid
@@ -714,6 +735,9 @@ async def _run_shell(
     It never confirms a
     block (ensure_endpoint_up does).
 
+    `sync_wait` (the tool's `wait_s`, by `bounded_wait`): how long to wait for the command before handing back its task;
+    None: the runner's own, about SYNC_WAIT_S.
+
     `read` (an internal read, `_login_reader`): never provisions — see `_not_up_for_read`."""
     if agent_call and session_id.startswith(calls._RESERVED_SESSION_PREFIX):
         return _reserved_session_outcome(session_id)
@@ -724,7 +748,8 @@ async def _run_shell(
     if gate is not None and not confirm_spend:
         return sched_jobs.gated_outcome(app, gate, sub)  # type: ignore[arg-type]
     if gate is not None:
-        return calls._said_landed(app, await _run_held(app, command, session_id, shape, gate, agent=agent))
+        return calls._said_landed(app, await _run_held(app, command, session_id, shape, gate, agent=agent,
+                                                       sync_wait=sync_wait))
     # block environments: the session's env, for the agent's own commands only (never hpc-bridge's internal session).
     # One still being built on the login node runs nothing yet — answered before anything is counted or sent.
     use = envs.for_command(app) if agent_call else envs.ForCommand()
@@ -784,7 +809,7 @@ def _env_outcome(app: AppCtx, shape: str, use: envs.ForCommand) -> ShellOutcome:
 
 
 async def _run_held(app: AppCtx, command: str, session_id: str, shape: str, envelope: dict, *,
-                    agent: Agent = IMPLICIT) -> ShellOutcome:
+                    agent: Agent = IMPLICIT, sync_wait: float | None = None) -> ShellOutcome:
     """D2 after the user's yes (round 3, the user's decision): the hand submit runs UNMODIFIED, inside one remote shell
     that lists the user's jobs immediately before it and — into the session dir — immediately after it ends
     (`sched_jobs.hand_command`); its `hand` ledger row is written in the same locked step as the dispatch's count, with
@@ -806,7 +831,7 @@ async def _run_held(app: AppCtx, command: str, session_id: str, shape: str, enve
     out = await _dispatch_counted(app, rt, runner, shape, session_id, command,
                                   lambda: session_shell.wrap(held, session, guard=guard, result_key=key,
                                                              kill_after_s=kill_after),
-                                  agent_call=True, submission=None, guard=guard, result_key=key)
+                                  agent_call=True, submission=None, guard=guard, result_key=key, sync_wait=sync_wait)
     out, found = await sched_jobs.finish_hand(app, hand, out)
     if not found:
         sub = await _detect_submission(command, shape)
@@ -930,7 +955,8 @@ async def _poll_task(app: AppCtx, task_id: str, wait: float = 0.0,
     return _running_outcome(app, task_id, ceiling_s, client_cancelled=cancelled, reset=reset, block_state=block,
                             block_left_s=_block_left_s(current) if block == "warm" else None,
                             from_start=current is not None and current.block.scheduler_start is not None,
-                            kills=handle.shape != "login", stop=handle.stop if still is None else still.stop)
+                            kills=handle.shape != "login", stop=handle.stop if still is None else still.stop,
+                            asked_wait_s=handle.asked_wait_s)
 
 
 def _earlier_command(app: AppCtx, task_id: str) -> str | ShellOutcome | None:

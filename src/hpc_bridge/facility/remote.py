@@ -66,6 +66,7 @@ _UUID_RE = re.compile(r"^[0-9a-fA-F-]{36}$")
 # ---------------------------------------------------------------- SSH transport
 
 
+PREAUTH_PERSIST = "8h"  # how long the connection a user signs in to stays open without use (`SshTarget.preauth_argv`)
 _SAFE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")  # endpoint names spliced into remote shell paths
 
 
@@ -245,9 +246,11 @@ class SshTarget:
         """argv that opens a ControlMaster INTERACTIVELY (no BatchMode, so ssh prompts) on the same `%C`
         ControlPath `argv()` uses, so `ControlMaster=auto` joins it. Requires `control_dir`. With `command`, ssh runs it
         over the master already open, if there is one, else opens one and leaves it open behind it (`uname -n`: which
-        login node hpc-bridge's connection reaches)."""
+        login node hpc-bridge's connection reaches). It stays open for 8 h without use (PREAUTH_PERSIST), so that the
+        gaps in a working day need no second one-time code."""
         opts = ["ssh", *(["-fN", "-o", "ControlMaster=yes"] if command is None else ["-o", "ControlMaster=auto"]),
-                "-o", f"ControlPath={self._control_path()}", "-o", "ControlPersist=1h"]
+                "-o", f"ControlPath={self._control_path()}",
+                "-o", f"ControlPersist={PREAUTH_PERSIST}"]
         if self.host_key_alias:  # a pinned login node: verify against the alias the user trusted (live 2026-09-04:
             opts += ["-o", f"HostKeyAlias={self.host_key_alias}"]  # without it the pin's name is an UNKNOWN host)
         if self.key_path:
@@ -2350,7 +2353,7 @@ class SlurmFacility:
         # The shared SSH connection (ControlMaster) is never closed here: hpc-bridge borrows it. The user's own
         # terminal, another session or a sweep may ride the same socket (an ALCF alias's ControlPath is hpc-bridge's
         # cm dir on purpose), and closing it ended the user's MFA sign-in (Crux, 2026-12-10). Its own ControlPersist
-        # ends it: 60 s idle for one hpc-bridge's ssh opened, an hour for one the sign-in command opened
+        # ends it: 60 s idle for one hpc-bridge's ssh opened, 8 h for one the sign-in command opened
         # (`preauth_argv`), the user's own config's for theirs. `ssh_kept`: the command that closes it now — the
         # user's to run, said so in the notice ("" with multiplexing off: there is no shared connection).
         target = getattr(self.cli, "target", None)
