@@ -137,6 +137,13 @@ installed plugin only when that version changes); git tags mark releases.
   facility's endpoint. The file is read and never run. A link, a FIFO, another user's file or a malformed one is not used, and
   the sample says that `custom` could not be read. A filesystem that hangs costs only these numbers.
 - **`node_telemetry(id="block at …")` takes either name of a facility with two routes**, whichever one the block came up by.
+- **CPU use that cannot be read is said, not left out.** Some Slurm sites (SDSC Expanse) count the CPU time of all jobs on a
+  node together, so a job's own cannot be read there. Its samples then had no CPU use, and nothing said why. `cpu` is now in
+  `unread`, the node page says that it could not be read, and such a node is never called idle. The shared figure is not shown
+  as the job's.
+- **A node with no GPU no longer says that its GPUs could not be read** where the site's one system image puts `nvidia-smi` on
+  every node. When `nvidia-smi` fails, the node's PCI bus is asked. Only a bus that was read in full, with no GPU on it, means
+  that there is none.
 - **A job cancelled soon after it started is said to have held its nodes**, even while its bill is still zero.
 - **A session no longer carries one job's `HPCB_METRICS_*`, `HPCB_SERVICES_*` or `HPCB_FABRIC_HOST` into the next.**
 
