@@ -2752,7 +2752,8 @@ class DropIns:
             self._give_up(path, late=True)
             return None
         except asyncio.CancelledError:
-            self._give_up(path, late=False)
+            if fut.cancelled():   # (else it had been answered: what waits for this path by now is another asker's)
+                self._give_up(path, late=False)
             raise
 
 

@@ -883,6 +883,7 @@ async def test_a_look_let_go_while_its_file_is_read_does_not_ban_the_file(tmp_pa
     hold, looks = threading.Event(), []
     real = cp.see_services
     monkeypatch.setattr(cp, "see_services", lambda at, was: looks.append(at) or (hold.wait() and real(at, was)))
+    monkeypatch.setattr(cp, "DROP_IN_S", 60.0)
     ins, said = cp.DropIns(), Said()
     ad = cp.Advertiser(FakeNode(_file(tmp_path, ONE)), ins)
     try:
@@ -919,6 +920,19 @@ async def test_a_read_let_go_while_it_waits_for_a_thread_is_never_made(monkeypat
     assert not made and await ins.get("/next", lambda: "read") == "read"
 
 
+async def test_an_asker_let_go_once_it_was_answered_takes_no_other_s_read_back(monkeypatch):
+    """Its own read is over by then: one of the same file that waits for a thread is the next asker's."""
+    ins, taken = cp.DropIns(), []
+    monkeypatch.setattr(ins, "_ask", lambda path, read, deliver: deliver("read") or True)
+    monkeypatch.setattr(ins, "_give_up", lambda path, late: taken.append(path))
+    asked = asyncio.ensure_future(ins.get("/m", lambda: None))
+    await asyncio.sleep(0)                                         # it asks…
+    await asyncio.sleep(0)                                         # …and the answer is there, before it has gone on
+    asked.cancel()
+    await asyncio.gather(asked, return_exceptions=True)
+    assert not taken
+
+
 @pytest.mark.parametrize("let_go", [False, True], ids=["waited for", "let go"])
 async def test_a_read_that_takes_too_long_is_left_alone_for_a_while(monkeypatch, let_go):
     """Whether its asker waited it out or was let go meanwhile, it is its read that was slow: it is not tried again for
@@ -926,7 +940,7 @@ async def test_a_read_that_takes_too_long_is_left_alone_for_a_while(monkeypatch,
     once."""
     now = [1000.0]
     ins, hold = cp.DropIns(clock=lambda: now[0]), threading.Event()
-    monkeypatch.setattr(cp, "DROP_IN_S", 60.0 if let_go else 0.2)
+    monkeypatch.setattr(cp, "DROP_IN_S", 60.0 if let_go else 1.0)
     asked = [asyncio.ensure_future(ins.get(f"/slow/{i}", lambda: hold.wait() and "late")) for i in range(cp.DROP_IN_THREADS)]
     try:
         await _until(lambda: len(ins._reading) == cp.DROP_IN_THREADS or all(a.done() for a in asked))

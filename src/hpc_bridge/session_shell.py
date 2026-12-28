@@ -375,8 +375,9 @@ _RESULT_TEE = ("; } > >(__hb_tee=tee; __hb_tail=tail; command -v gnutee >/dev/nu
 # The `tee` runs beside the shell, and whoever waits for the shell reads its stdout as soon as it has gone
 # (ShellFunction, a node's program: a file): so the shell ends once the `tee` has passed everything on. Until 2026-12-27
 # it did not wait, and about 3 in 100 of the commands that call `exit` themselves, or end under `set -e`, had no output
-# (the red test_a_command_s_own_trap_stands[exits] on main). A program left running that holds the command's stdout
-# keeps the `tee` too: at most TEE_WAIT_S. (The EXIT trap closes the shell's own stdout first: from 5.2 on, bash still
+# (the red test_a_command_s_own_trap_stands[exits] on main). A program left running keeps the `tee` too: one that holds
+# the command's stdout, and on Linux any (it inherits the shell's own end of the pipe, whatever its stdout is). So at
+# most TEE_WAIT_S. (The EXIT trap closes the shell's own stdout first: from 5.2 on, bash still
 # has the pipe there when a function called `exit`.) By `kill -0`, as it is no child of this shell; its trace is
 # nobody's. A command that ends at once may be here before the `tee`'s pid is: first until that is written, or its
 # writer has gone without (a full disk), then until the `tee` has. One that has ended and was never reaped (process 1

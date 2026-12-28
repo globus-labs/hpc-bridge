@@ -715,6 +715,16 @@ def test_a_command_cut_at_its_ceiling_leaves_no_zero(tmp_path):
 
 
 @bash_only
+@pytest.mark.slow
+@pytest.mark.skipif(shutil.which("timeout") is None, reason="needs coreutils' timeout")
+def test_the_wait_for_an_output_never_makes_a_commands_own_124_a_cut(tmp_path):
+    """What follows a command runs past the ceiling's check: it is not the command's time."""
+    r = subprocess.run(["bash", "-c", runner._under_ceiling("exit 124", 4, after="sleep 3\n")], capture_output=True,
+                       text=True, timeout=30)
+    assert (r.returncode, r.stderr) == (124, "")
+
+
+@bash_only
 @pytest.mark.parametrize("does, rc, says", [
     ("trap 'echo mine' TERM; touch MARK; bash -c 'WAIT'; echo after; (exit 3)", "3", "mine\nafter\n"),
     ("trap 'echo mine; exit 4' TERM; touch MARK; bash -c 'WAIT'; echo after", "4", "mine\n"),
