@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import secrets
 import tempfile
 from pathlib import Path
@@ -66,6 +67,19 @@ print("probe done")
 '''
 
 
+async def _move(ops: ScriptOps, direction: str, local: Path, remote: str) -> None:
+    """One transfer. An answer that comes late is followed as hpc-bridge says: its task polled to its end, and a file that
+    was to be written on this computer asked for again."""
+    for _try in range(3):
+        r = await ops.call("transfer_file", direction=direction, local_path=str(local), remote_path=remote)
+        task = re.search(r'poll_task\("([^"]+)"\)', r.get("notice") or "")
+        if r.get("reason") != "no_answer" or task is None:
+            return
+        await rc.finish(ops, {"phase": "running", "task_id": task.group(1)})
+        if direction == "put":
+            return
+
+
 async def SCRIPT(ops: ScriptOps) -> str:
     nic, where = await sl._connect(ops)
     ops.say(f"{sl.MARK} before {json.dumps({'nic': nic})}")
@@ -73,10 +87,10 @@ async def SCRIPT(ops: ScriptOps) -> str:
     with tempfile.TemporaryDirectory(prefix="hpcb-expanse-") as here:
         probe, answer = Path(here, "probe.py"), Path(here, "found.json")
         probe.write_text(PROBE)
-        await ops.call("transfer_file", direction="put", local_path=str(probe), remote_path=f"{name}.py")
+        await _move(ops, "put", probe, f"{name}.py")
         up = await rc.block_up(ops, walltime=WALLTIME, cores=CORES, **where)
         ran = await rc.run(ops, f"python3 ~/{name}.py ~/{name}.json")
-        await ops.call("transfer_file", direction="get", local_path=str(answer), remote_path=f"{name}.json")
+        await _move(ops, "get", answer, f"{name}.json")
         found = json.loads(answer.read_text()) if answer.is_file() else {}
         ops.say(f"{sl.MARK} found {json.dumps({**found, 'sent': hashlib.sha256(probe.read_bytes()).hexdigest()})}")
     await sl._serve(ops)
@@ -117,10 +131,15 @@ def nothing_built(t: Trace) -> Result:
 
 
 def files_moved_whole(t: Trace) -> Result:
-    """The file that ran is the file that was sent, by its SHA-256 on the node, and its result came back."""
+    """The file that ran is the file that was sent, by its SHA-256 on the node, and its result came back; each by the last
+    answer about it, a late one's from poll_task."""
     f, moves = sl._said(t, "found"), [c.result or {} for _i, c in t.named("transfer_file")]
-    ok = len(moves) == 2 and all(m.get("phase") == "complete" and m.get("shape") == "login" for m in moves) \
-        and f.get("sha256") == f.get("sent") == moves[0].get("sha256")
+    late = any("The file arrived" in str((c.result or {}).get("stdout")) for _i, c in t.named("poll_task"))
+    last = {m.get("direction"): m for m in moves}
+    put, get = last.get("put", {}), last.get("get", {})
+    ok = all(m.get("shape") == "login" for m in moves) and get.get("phase") == "complete" \
+        and (put.get("phase") == "complete" or (put.get("reason") == "no_answer" and late)) \
+        and bool(f.get("sha256")) and f["sha256"] == f.get("sent")
     return Result("files_moved_whole", ok, f"{[(m.get('phase'), m.get('reason'), m.get('size_bytes')) for m in moves]}")
 
 

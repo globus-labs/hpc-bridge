@@ -254,3 +254,35 @@ def test_the_two_programs_do_on_a_node_what_the_script_says_of_them(tmp_path):
     finally:
         server.kill()
         server.wait()
+
+
+# ---- expanse_live: a file whose answer comes late ---------------------------------------------------------------------------
+
+LATE = {"phase": "failed", "reason": "no_answer", "shape": "login",
+        "notice": 'No answer came within 5 s, … It is task login-1 now: poll_task("login-1") says how it ended.'}
+WHOLE = {"phase": "complete", "shape": "login"}
+ARRIVED = {"phase": "complete", "exit_code": 0, "stdout": "The file arrived after its call had ended: it is probe.py …"}
+NOT_WRITTEN = {"phase": "complete", "exit_code": 1, "stdout": "", "stderr": "… nothing was written on this computer."}
+
+
+@pytest.mark.parametrize(("put", "get", "polls", "ran", "whole"), [
+    ([WHOLE], [WHOLE], [], "aa", True),
+    ([LATE], [WHOLE], [{"phase": "running", "task_id": "login-1"}, ARRIVED], "aa", True),   # sent once, and followed
+    ([WHOLE], [LATE, WHOLE], [NOT_WRITTEN], "aa", True),                                    # asked for again
+    ([LATE], [WHOLE], [{**NOT_WRITTEN, "stderr": "another file is there"}], "aa", False),
+    ([WHOLE], [WHOLE], [], "bb", False),                                                    # another file ran
+    ([WHOLE], [{"phase": "failed", "reason": "missing", "shape": "login"}], [], "aa", False),
+], ids=["whole", "late-put", "late-get", "late-put-lost", "another-file", "no-result"])
+async def test_a_transfer_that_answers_late_is_followed_as_hpc_bridge_says(tmp_path, put, get, polls, ran, whole):
+    from agentic.scenarios import expanse_live
+    from agentic.tests._support import _ScriptOps
+
+    ops = _ScriptOps({"transfer_file": [{**r, "direction": d} for d, rs in (("put", put), ("get", get)) for r in rs],
+                      "poll_task": polls})
+    await expanse_live._move(ops, "put", tmp_path / "probe.py", "probe.py")
+    await expanse_live._move(ops, "get", tmp_path / "found.json", "found.json")
+    assert not any(ops.answers.values()), ops.answers                                      # each answer was waited for
+    found = f"{expanse_live.sl.MARK} found " + json.dumps({"sha256": ran, "sent": "aa"})
+    calls = [ToolCall.of(f"mcp__hpc-bridge__{tool}", args, res) for tool, args, res in ops.calls]
+    got = expanse_live.files_moved_whole(Trace(calls, [found], [len(calls)], t0=T0))
+    assert got.ok is whole, got
