@@ -99,6 +99,7 @@ next connect (Perlmutter report, left-over local state). A `details=` for the id
 - `env_said_install`: whether the install warning was said.
 - `env_runner` and `env_runner_key`: the build user endpoint on the login node, and the endpoint and config it was made for.
 - `TaskHandle.env`: a polled command's env (nonce, activation), so a refusal read later is still a command that never ran (S9).
+- `TaskHandle.reads`: a file transfer's ([[transfer]] `_late`): makes a command's result of its answer, whoever reads it (`warmth._finished_outcome`). None: a command.
 
 They outlive a stop. A binding change or teardown forgets them ([[warmth]] `_drop_all_shapes`, which also closes the runner).
 

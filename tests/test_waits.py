@@ -42,6 +42,7 @@ from hpc_bridge import (
     sched_jobs,
     server,
     session_shell,
+    stopping,
     swarm,
     swarm_nodes,
     waits,
@@ -1176,7 +1177,7 @@ async def test_no_status_tells_a_swarms_worker_what_the_session_has_cost(tmp_pat
 async def test_no_call_tells_a_swarms_worker_what_the_session_has_cost(tmp_path, monkeypatch):
     """`status` and `wait_for` told a worker nothing of the session's spend, while its next `run_shell` gave the figure
     and why it grows. No tool that carries the figure does now: a command on the login node, on its own node, or refused
-    on the block; a poll; a block or a batch that is not its to start; a stop. Nor does any where the ledger that says
+    on the block; a poll; a block or a batch that is not its to start; a stop or a teardown. Nor does any where the ledger that says
     who is a worker cannot be read. The coordinator, and any agent beside a swarm, is told as before."""
     w, sid = await _a_swarm(tmp_path, monkeypatch, agents=2)
     handle = (await _assign(w, sid, "alice")).handle
@@ -1194,7 +1195,8 @@ async def test_no_call_tells_a_swarms_worker_what_the_session_has_cost(tmp_path,
              ("run_shell", {"command": "true"}), ("poll_task", {"task_id": ran.task_id or f"{handle}.1"}),
              ("poll_task", {"task_id": "login-999"}), ("reset_session", {"shape": "login"}), ("reset_session", {}),
              ("ensure_endpoint_up", {"shape": "login"}), ("ensure_endpoint_up", {}),
-             ("run_batch", {"command": "echo {x}", "rows": [{"x": 1}]}), ("run_batch", {"batch_id": "bat-ffffffffffff"})]
+             ("run_batch", {"command": "echo {x}", "rows": [{"x": 1}]}), ("run_batch", {"batch_id": "bat-ffffffffffff"}),
+             ("stop_endpoint", {}), ("teardown_endpoint", {})]   # (the coordinator's asks first, and ends nothing)
     for tool, args in calls:
         assert (await told(W1, tool, **args), await told(COORD, tool, **args)) == (False, True), (tool, args)
 
@@ -1208,9 +1210,57 @@ async def test_no_call_tells_a_swarms_worker_what_the_session_has_cost(tmp_path,
 
 
 @needs_bash
+@pytest.mark.parametrize("op", ["stop", "teardown"])
+async def test_a_swarms_worker_stops_and_tears_down_nothing(op, tmp_path, monkeypatch):
+    """Not even asked: the question lists the session's running jobs with what each has cost, and its yes would end the
+    coordinator's block and jobs. So too where the ledger that says who is a worker cannot be read; then the answer still
+    says how the user ends the block. The coordinator is asked, as before; a former worker once its swarm has closed. In
+    this server every other agent counts as a worker, a main conversation that was cleared since too: so the refusal says
+    how the swarm ends without its coordinator."""
+    w, sid = await _a_swarm(tmp_path, monkeypatch, agents=2)
+    await _on(w, W1, (await _assign(w, sid, "alice")).handle, "true")
+    _env, [job] = _jobs(Core(w.app), w.app.here.key)
+    _ledger().update_job(job, charged=7.77)
+    monkeypatch.setattr("hpc_bridge.elsewhere.held", lambda _app: pytest.fail("the other facilities were named"))
+    acted, tool, inner = [], f"{op}_endpoint", getattr(stopping, f"_{op}_endpoint")
+
+    async def acts(app, *a, **kw):
+        acted.append(a)
+        return await inner(app, *a, **kw)
+
+    monkeypatch.setattr(stopping, f"_{op}_endpoint", acts)
+    sent = len(w.login.commands)
+    cleared = Agent(root="the-new-conversation", main=True)
+    for who, args in ((W1, {}), (W1, dict.fromkeys(("jobs", "campaigns", "swarms"), "cancel")), (cleared, {})):
+        st = await _as(w.app, who, tool, **args)
+        assert (st.status, st.reason, st.session_spend, st.elsewhere) == ("refused", "swarm_worker", None, []), st
+        assert not st.jobs and not st.swarms and job not in str(st) and "7.77" not in str(st), st
+        assert "nothing was ended" in st.notice and "Ask the coordinator" in st.notice, st.notice
+        assert f"`hpc-bridge close {sid}`" in st.notice, st.notice
+
+    def unread(*_a):
+        raise LedgerError("made to be unreadable")
+
+    with monkeypatch.context() as m:
+        m.setattr(swarm, "worker_in", unread)
+        for who in (W1, COORD):
+            st = await _as(w.app, who, tool, jobs="cancel", swarms="cancel")
+            assert (st.status, st.reason, st.session_spend) == ("refused", "ledger_unreadable", None), st
+            assert not st.jobs and "`qdel <job>`" in st.notice and "Tell the user now" in st.notice, st.notice
+    assert acted == [] and len(w.login.commands) == sent and w.sched.calls("qdel") == [], (acted, w.login.commands[sent:])
+    monkeypatch.setattr("hpc_bridge.elsewhere.held", lambda _app: [])
+    st = await _as(w.app, COORD, tool)
+    assert st.status == "needs_confirmation" and st.jobs and st.swarms and len(acted) == 1, st
+    _ledger()._con.execute("update swarm set state = 'closed' where id = ?", (sid,))
+    st = await _as(w.app, W1, tool)
+    assert st.status == "needs_confirmation" and st.jobs and len(acted) == 2, st
+
+
+@needs_bash
 @pytest.mark.parametrize("who, told", [(COORD, True), (W1, False)])
 async def test_a_connect_tells_a_swarms_worker_no_session_spend(tmp_path, monkeypatch, who, told):
-    """Its answer has no `session_spend`, but its notice said the figure in words."""
+    """Its answer has no `session_spend`, but its notice said the figure in words, and later what a block billed there
+    does to a figure priced by a charge factor."""
     from hpc_bridge import binding, spend_view
     from tests.fakes import FakeCatalog, FakeFacility, fake_entry
 
@@ -1222,8 +1272,11 @@ async def test_a_connect_tells_a_swarms_worker_no_session_spend(tmp_path, monkey
     other.workers = 1
     monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, *, account, **_: other)
     monkeypatch.setattr(binding, "make_catalog", lambda: FakeCatalog([fake_entry(id="b", facility_key="x")]))
+    w.app.charge_factor = 2.0
+    w.app.billed_on.add("elsewhere")
     out = await _as(w.app, who, "connect_facility", facility="b")
-    assert ("7.77" in (out.notice or ""), "spend so far" in (out.notice or "")) == (told, told), out
+    says = [words in (out.notice or "") for words in ("7.77", "spend so far", "HPC_BRIDGE_CHARGE_FACTOR")]
+    assert says == [told] * 3, out
 
 
 @pytest.mark.parametrize("tool", ["cancel", "status"])

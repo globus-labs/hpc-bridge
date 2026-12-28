@@ -42,6 +42,7 @@ from .models import (
     ShellOutcome,
     SwarmResult,
     TelemetryView,
+    TransferResult,
     WaitResult,
 )
 
@@ -343,6 +344,16 @@ def _preauth(st: PreauthStatus, call: Call) -> str:
             "failed": "one-time SSH login failed"}.get(st.phase, f"SSH login: {st.phase}")
 
 
+def _transfer(out: TransferResult, call: Call) -> str:
+    """transfer_file's answer: which way, how much; never a path."""
+    way = "sent to" if out.direction == "put" else "fetched from"
+    if out.phase == "complete":
+        return _join(f"file {way} {_lead(call) or 'the facility'}", f"{out.size_bytes or 0:,} bytes")
+    if out.phase == "cold_start":
+        return _join(_lead(call), "login node coming up — nothing sent yet")
+    return _join(_lead(call), f"transfer {out.phase}", _reason(out.reason))
+
+
 def _login_shell(out: LoginShellResult, call: Call) -> str:
     took = _elapsed(call.elapsed_s)
     fac = _lead(call)
@@ -506,6 +517,7 @@ _HEADLINES: tuple[tuple[type, Callable[[Any, Call], str]], ...] = (
     (LoginStatus, _login),
     (PreauthStatus, _preauth),
     (LoginShellResult, _login_shell),
+    (TransferResult, _transfer),
     (BatchStatus, _batch),
     (JobStatus, _submitted),
     (CancelResult, _cancelled),

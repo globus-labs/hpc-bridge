@@ -40,6 +40,7 @@ from .models import (
     EndpointStatus,
     JobStatus,
     ShellOutcome,
+    TransferResult,
     WaitResult,
 )
 from .notices.block import _block_left_s
@@ -66,7 +67,7 @@ STEWARD_CLOSE_S = 5.0   # what a connect, a stop or a teardown spends closing en
 _P = ParamSpec("_P")
 _R = TypeVar("_R")
 # an answer with a notice
-_Noticed = TypeVar("_Noticed", EndpointStatus, ShellOutcome, BatchStatus, JobStatus, CampaignResult)
+_Noticed = TypeVar("_Noticed", EndpointStatus, ShellOutcome, BatchStatus, JobStatus, CampaignResult, TransferResult)
 
 
 def _app_of(args: tuple[Any, ...], kwargs: dict[str, Any]) -> AppCtx | None:
@@ -188,11 +189,11 @@ def _block_work(app: AppCtx, *, then: str) -> tuple[str, str] | None:
     """What of ours holds the compute block, and what to do about it — or None when nothing does.
 
     Holding it: a task running behind a poll handle (including one whose call the client cancelled, and one whose
-    block was released under it — a sent task runs on), or a run_shell / reset_session still inside its sync-wait
-    (`rt.inflight`: no handle yet, but its command is on the block now). A task past its ceiling still holds it: it may
-    only be queued behind a relaunching block. Except on a facility endpoint, where nothing could ever end a lost one:
-    there a task presumed lost (`warmth._overdue`) does not hold it — nor on a block with a driver of its own, whose
-    node ends a command at its ceiling. Returns (`what`, `action`): what holds it, and the steps that end with
+    block was released under it — a sent task runs on), or a run_shell / reset_session / transfer_file still inside its
+    sync-wait (`rt.inflight`: no handle yet, but its work is on the block now). A task past its ceiling still holds it:
+    it may only be queued behind a relaunching block. Except on a facility endpoint, where nothing could ever end a lost
+    one: there a task presumed lost (`warmth._overdue`) does not hold it — nor on a block with a driver of its own,
+    whose node ends a command at its ceiling. Returns (`what`, `action`): what holds it, and the steps that end with
     "call {then}"."""
     rt = app.shapes.get(DEFAULT_SHAPE)
     mep = facility_caps(app).facility_endpoint
@@ -230,10 +231,10 @@ def _block_work(app: AppCtx, *, then: str) -> tuple[str, str] | None:
         if cancelled:
             held[-1] += f" ({', '.join(tid for tid, _ in cancelled)}: {cancelled_words(cancelled[0][1])})"
     if inflight:
-        held.append(f"a run_shell or reset_session call is still inside its sync-wait, its command on {block} now"
-                    if inflight == 1 else
-                    f"{inflight} run_shell / reset_session calls are still inside their sync-wait, their commands on "
-                    f"{block} now")
+        held.append(f"a run_shell, reset_session or transfer_file call is still inside its sync-wait, its work on "
+                    f"{block} now" if inflight == 1 else
+                    f"{inflight} run_shell / reset_session / transfer_file calls are still inside their sync-wait, "
+                    f"their work on {block} now")
     steps = []
     if inflight:
         steps.append(f"Let {'that call' if inflight == 1 else 'those calls'} return (within ~{int(SYNC_WAIT_S)}s "

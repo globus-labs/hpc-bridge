@@ -432,7 +432,7 @@ def test_end_runs_the_stub_on_its_own_timer(tmp_path, monkeypatch):
     t = time.monotonic()
     assert st.act("end", {})["cancelling"] == "4242"
     end = t + 10
-    while not args.exists():
+    while not (args.exists() and args.read_text()):   # (there before its text is in it)
         assert time.monotonic() < end, "end() never ran its cancel"
         time.sleep(0.02)
     assert time.monotonic() - t >= 0.19 and args.read_text() == "4242\n"

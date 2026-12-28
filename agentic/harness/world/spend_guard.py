@@ -340,6 +340,8 @@ RULES: dict[str, dict[str, Check] | str] = {
     "ensure_endpoint_up": {**BLOCK, "shape": shape, "confirm_spend": yes, "env": ENV, "wait_s": as_given,
                            "facility": facility},
     "login_shell": {"command": as_given, "facility": facility},
+    "transfer_file": {"direction": as_given, "local_path": as_given, "remote_path": as_given, "overwrite": as_given,
+                      "facility": facility},   # it starts no block
     "run_shell": {"command": as_given, "session_id": as_given, "shape": shape, "facility": facility,
                   "confirm_spend": no_yes, "wait_s": as_given,
                   "node": closed("a swarm's nodes are not part of a run")},

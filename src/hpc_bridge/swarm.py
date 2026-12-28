@@ -407,6 +407,18 @@ def _ends(sid: str) -> str:
             "terminal.")
 
 
+def as_its_worker(swarms: frozenset[str]) -> str:
+    """The subject of a refusal to a worker (`worker_in`), which says why this agent is one: a main conversation that
+    was cleared, say, is no longer the agent that opened the swarm."""
+    return (f"swarm {' and '.join(sorted(swarms))} is open or still ending, and this agent is not its coordinator but "
+            "counts as its worker. Until it has closed, a worker")
+
+
+def how_they_end(swarms: frozenset[str]) -> str:
+    """…and the way on where the coordinator is there no more: the user's own command."""
+    return " ".join(_ends(sid) for sid in sorted(swarms))
+
+
 def worker_refusal(app: AppCtx, agent: Agent) -> tuple[str, str] | None:
     """A worker's refusal of spend (and of open_swarm), as (reason, notice) — an agent whose role could not be read is
     refused as one too — or None (no swarm open, or this agent is a coordinator)."""

@@ -32,7 +32,7 @@ LAYERS = ("tool_titles", "block_runner", "facility_manager", "reconciler", "ledg
           "elsewhere", "pool_backend", "pool_terms", "block_terms", "globus_tasks", "task_polls", "node_job",
           "counterpart_driver", "session_block", "bring_up", "commands", "swarm_sched", "mep_pool", "chunk_evidence",
           "counterpart_pool", "counterpart_block", "backends", "work_queue", "stopping", "telemetry_view",
-          "waits", "core")
+          "transfer", "waits", "core")
 
 
 def _tree(name: str) -> ast.Module:

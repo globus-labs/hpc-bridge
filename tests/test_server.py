@@ -2008,8 +2008,9 @@ async def test_a_program_that_runs_on_is_handed_back_after_the_calls_own_wait_an
     assert (done.phase, done.stdout.split()) == ("complete", ["up", "over"]), done
 
 
-async def _waits_of(monkeypatch, **args) -> list[float]:
-    """How long run_shell(**args) waited for a command that does not end: on the login node and on the block."""
+async def _waits_of(monkeypatch, *, said=None, usual=110.0, **args) -> list[float]:
+    """How long run_shell(**args) waited for a command that does not end: on the login node and on the block, where a
+    call that names no wait waits `usual`. `said`: what each answer's notice says of it."""
     from hpc_bridge import commands
     from hpc_bridge.core import Core
 
@@ -2017,7 +2018,7 @@ async def _waits_of(monkeypatch, **args) -> list[float]:
     facility.workers = 1
     app = AppCtx(facility=facility, profile=Profile())
     app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: _FakeRunner(
-        eid, _Res(0, "", ""), pending=True, timeout=110.0)
+        eid, _Res(0, "", ""), pending=True, timeout=usual)
     _confirm_slurm(app)
     waits: list[float] = []
 
@@ -2029,6 +2030,7 @@ async def _waits_of(monkeypatch, **args) -> list[float]:
     for shape in ("login", "compute"):
         out = await Core(app).call().run_shell("sleep 999", shape=shape, **args)
         assert out.phase == "running" and out.task_id.startswith(shape), out
+        assert said is None or said in out.notice, out.notice
     return waits
 
 
@@ -2038,6 +2040,12 @@ async def _waits_of(monkeypatch, **args) -> list[float]:
 async def test_a_calls_own_wait_is_from_nothing_to_the_usual_one(monkeypatch, wait_s, waits):
     """None is the runner's own wait, as it was; nothing an agent sends makes a call wait longer than that."""
     assert await _waits_of(monkeypatch, wait_s=wait_s) == [waits] * 2
+
+
+async def test_a_call_says_how_long_it_waited_not_how_long_it_was_asked_to(monkeypatch):
+    """A block with a short walltime makes every wait there short: a call that asked for 100 s said it had made it."""
+    assert await _waits_of(monkeypatch, wait_s=100, usual=20.0, said="past the 20 s its call waited") == [20.0] * 2
+    assert await _waits_of(monkeypatch, wait_s=5, usual=20.0, said="past the 5 s its call waited") == [5.0] * 2
 
 
 async def test_a_call_that_asks_no_wait_waits_as_before(monkeypatch):

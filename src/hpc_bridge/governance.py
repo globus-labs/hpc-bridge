@@ -486,14 +486,15 @@ def record_reading(led: Ledger, j: dict[str, Any], r: meter.Reading, now: float,
 # rerun job is in the live listing, queued or running, so its absence there means it is not billing now — past PBS's
 # job history nothing else would ever say so. Its hold stays as last read (its worst case), and a later reading that
 # lists it live revives it (`record_reading`).
-# An adopted job with no such bound — nothing ever read it running, or it has no time limit of its own — ends the same
-# way once that listing lacks it past its envelope's deadline, or ADOPTED_STALE_S after it was last listed
-# (`adopted_stale_at`). One on Crux, UNKNOWN for 16 days, had kept a stop from releasing the session's own block.
+# A job with no such bound — nothing ever read it running (one that waited in the queue and was deleted there), it has
+# no time limit of its own, or it is an array — ends the same way once that listing lacks it past its envelope's
+# deadline, or UNLISTED_STALE_S after it was last listed (`unlisted_stale_at`), whether adopted or submitted here. An
+# adopted one on Crux, UNKNOWN for 16 days, had kept a stop from releasing the session's own block.
 RAN_OUT = "walltime"   # its `meter_source` once ended so
 RAN_OUT_GRACE_S = earlier.WALLTIME_GRACE_S
 RAN_OUT_REASON = ("its walltime ran out since it was last seen running: it has ended (unconfirmed — the scheduler has "
                   "not listed it since)")
-ADOPTED_STALE_S = 24 * 3600.0   # an adopted job with no bound of its own: how long after it was last seen it is kept
+UNLISTED_STALE_S = 24 * 3600.0   # a job with no bound of its own: how long after it was last listed it is kept
 # …and the reason of one the live listing lists no more (the decision above)
 GONE_REASON = ("the scheduler lists it neither queued nor running, long enough after it was last seen: it has ended "
                "(unconfirmed — its accounting lists it no more)")
@@ -542,16 +543,20 @@ def ran_out_at(j: dict[str, Any], *, unlisted: bool = False) -> float | None:
     return seen + limit + RAN_OUT_GRACE_S
 
 
-def adopted_stale_at(j: dict[str, Any], deadline: float | None) -> float | None:
-    """When adopted job `j`, which an OK reading whose live listing answered does not list, is taken to have ended,
-    though `ran_out_at` knows no bound for it (never read running, no time limit of its own, an array): its envelope's
-    `deadline` plus the grace, or ADOPTED_STALE_S after it was adopted or any reading last listed it (`listed_at`: a
-    queued one too), whichever is first. None: not an adopted job, or not live. Never sooner than the grace after it
-    was last listed."""
-    if j.get("source") != "adopt" or j.get("state") not in JOB_LIVE or not j.get("native_id"):
+def unlisted_stale_at(j: dict[str, Any], deadline: float | None) -> float | None:
+    """When job `j`, which an OK reading whose live listing answered does not list, is taken to have ended, though
+    `ran_out_at` knows no bound for it (last read queued or held, no time limit of its own, an array): its envelope's
+    `deadline` plus the grace, or UNLISTED_STALE_S after it was submitted or adopted or any reading last listed it
+    (`listed_at`: a queued one too), whichever is first. None: neither submit_job's nor an adopted one (a compute
+    block's reservation and a campaign's block end by rules of their own), not live, or no time known to count from.
+    Never sooner than the grace after it was last listed."""
+    if (j.get("source") or "submit_job") not in ("submit_job", "adopt") or j.get("state") not in JOB_LIVE \
+            or not j.get("native_id"):
         return None
     last = max(float(j.get(k) or 0.0) for k in ("created_at", "metered_at", "live_seen_at", "listed_at"))
-    stale = last + ADOPTED_STALE_S
+    if last <= 0:
+        return None
+    stale = last + UNLISTED_STALE_S
     return stale if deadline is None else min(stale, max(float(deadline), last) + RAN_OUT_GRACE_S)
 
 
@@ -617,7 +622,7 @@ def end_ran_out(led: Ledger, rows: list[dict[str, Any]], now: float, *, unlisted
     a stop does not count it, and its status never says "more". One that may rerun is only said past its walltime
     (`past_words`, its reason): still live and counted, so a stop asks for it, offers its cancel and is never `down`
     on it — unless it is in `unlisted` (the tick's: the ids an OK reading whose live listing answered does not list),
-    which ends it as above, an adopted job too, one with no bound of its own at `adopted_stale_at` (GONE_REASON; the
+    which ends it as above, an adopted job too, one with no bound of its own at `unlisted_stale_at` (GONE_REASON; the
     maintainer's decision of 2026-12-17). Either keeps its hold as last read (what it charged plus what it could still
     bill: its full walltime), never less, until a reading that lists it settles it (`record_reading`: what it ran, or
     running again)."""
@@ -631,7 +636,7 @@ def end_ran_out(led: Ledger, rows: list[dict[str, Any]], now: float, *, unlisted
             continue
         by = ran_out_at(j, unlisted=gone)
         if by is None and gone:
-            by = adopted_stale_at(j, (led.envelope(str(j["envelope_id"])) or {}).get("deadline"))
+            by = unlisted_stale_at(j, (led.envelope(str(j["envelope_id"])) or {}).get("deadline"))
         if by is None or now <= by:
             continue
         if j.get("no_requeue") or gone:

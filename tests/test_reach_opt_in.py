@@ -38,6 +38,7 @@ REPL = {"ensure_endpoint_up", "authenticate", "complete_login", "complete_preaut
         "reset_session"}
 MANAGE = {"status", "cancel"}                          # see and end reach work: always there
 LOOK = {"node_telemetry", "wait_for"}                  # how the nodes are used, and one wait for anything: always there
+MOVE = {"transfer_file"}                               # one small file, never on a new billed block: always there
 REPORT = {"report_issue"}                              # drafts a bug report for hpc-bridge itself: always there
 START = {"run_batch", "submit_job", "open_campaign", "open_swarm", "assign_node"}
 HIDDEN_ARGS = {"confirm_spend", "node"}                # run_shell's: an envelope's yes, a swarm's node
@@ -65,11 +66,11 @@ def _mcp(app, reach: bool) -> FastMCP:
 
 
 async def test_reach_off_registers_the_repl_tools_and_the_tools_that_manage_reach_work():
-    assert set(await _tools(False)) == REPL | MANAGE | LOOK | REPORT
+    assert set(await _tools(False)) == REPL | MANAGE | LOOK | MOVE | REPORT
 
 
 async def test_reach_on_registers_every_tool():
-    assert set(await _tools(True)) == REPL | MANAGE | LOOK | REPORT | START
+    assert set(await _tools(True)) == REPL | MANAGE | LOOK | MOVE | REPORT | START
 
 
 async def test_reach_off_run_shell_takes_no_node_and_no_confirm_spend_nor_says_them():
@@ -124,7 +125,7 @@ def test_an_invalid_flag_falls_back_to_off_and_says_so(monkeypatch, capsys, valu
     assert "HPC_BRIDGE_REACH" in err and repr(value) in err and "off" in err, err
 
 
-@pytest.mark.parametrize(("value", "count", "said"), [(None, 17, False), ("1", 22, False), ("maybe", 17, True)])
+@pytest.mark.parametrize(("value", "count", "said"), [(None, 18, False), ("1", 23, False), ("maybe", 18, True)])
 def test_the_server_reads_the_flag_once_when_it_starts(value, count, said):
     """The real start: a fresh interpreter imports the server, as `hpc-bridge` does, and lists its tools."""
     env = {k: v for k, v in os.environ.items() if k != "HPC_BRIDGE_REACH"}

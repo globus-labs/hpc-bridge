@@ -1283,7 +1283,7 @@ def _refused_on_its_node(handle: TaskHandle, out: ShellOutcome) -> bool:
             or (handle.env is not None and envs.refusal(out.exit_code, out.stderr_snippet, handle.env[0]) is not None))
 
 def _wrong_block_outcome(app: AppCtx, shape: str, runtime: ShapeRuntime | None, guard: session_shell.Guard,
-                         refused: session_shell.Refusal, *, reset: bool = False,
+                         refused: session_shell.Refusal, *, reset: bool = False, what: str = "command",
                          at: float | None = None, epoch: int | None = None) -> ShellOutcome:
     """A command the guard refused: it reached another scheduler job than the block it was sent for (`guard.job`), and
     did NOT run. While that block is still the confirmed one, this is the reap `_confirm_worker` makes when a different
@@ -1291,9 +1291,9 @@ def _wrong_block_outcome(app: AppCtx, shape: str, runtime: ShapeRuntime | None, 
     to the latest it could have lived, spend asked again, the replacement not adopted until the user confirms it.
     `runtime`: the shape runtime the command was sent on (None: the current one) — a released one is never marked.
     `epoch`: its runtime's block_epoch when it was sent — a partition/account switch since means the terms the answer
-    names are the next block's, not the replacement's it reached."""
+    names are the next block's, not the replacement's it reached. `what`: what it was, where not a command."""
     rt = app.shapes.get(shape)
-    what = "reset_session" if reset else "command"
+    what = "reset_session" if reset else what
     old = guard.job
     new = f"job {refused.job}" if refused.job is not None else "a job whose id hpc-bridge cannot read"
     if rt is None or (runtime is not None and runtime is not rt):  # released under it: nothing here to mark or ask
@@ -2286,7 +2286,8 @@ def _settle_refusals(app: AppCtx, shape: str, rt: ShapeRuntime) -> None:
                 and _same_block(rt, h.block)
                 and (refused := _guard_refusal(_finished_outcome(h), h.guard)) is not None):
             was = rt.reap.why
-            _wrong_block_outcome(app, shape, rt, h.guard, refused, reset=h.reset, at=h.done_at, epoch=h.epoch)
+            _wrong_block_outcome(app, shape, rt, h.guard, refused, reset=h.reset, what=h.what, at=h.done_at,
+                                 epoch=h.epoch)
             if was is None and rt.reap.why is not None:
                 rt.reap.told = False
 
@@ -2601,7 +2602,8 @@ def _busy_session(app: AppCtx, shape: str, session_id: str) -> str | None:
 def _register_task(app: AppCtx, shape: str, session_id: str, command: str, fut, ceiling_s: float, *,
                    sent_at: float | None = None, client_cancelled: bool = False, runtime: ShapeRuntime | None = None,
                    reset: bool = False, submission: Submission | None = None, guard: session_shell.Guard | None = None,
-                   env: Any = None, block: Block | None = None, asked_wait_s: float | None = None) -> str:
+                   env: Any = None, block: Block | None = None, asked_wait_s: float | None = None,
+                   reads: Callable[[Any], Any] | None = None) -> str:
     """Register a still-running task as a poll handle and return its id. Caller holds app.lock — or calls it in one
     synchronous step with no await around it (a cancelled call, which must not wait for the lock), which nothing can
     interleave with either. `sent_at`: when the command went out (monotonic), which its ceiling is counted from —
@@ -2611,7 +2613,8 @@ def _register_task(app: AppCtx, shape: str, session_id: str, command: str, fut, 
     block only (`_same_block`), so a block a reap or a rejection started during the sync-wait is never vouched for.
     `guard`: its wrong-block guard (the job and nonce), so a refusal found when it is polled is still the
     replacement found. `env`: its env's (nonce, activation) — block environments — so a refusal found when it is
-    polled is still a command that never ran (review S9). `asked_wait_s`: the sync-wait its call asked for, if any."""
+    polled is still a command that never ran (review S9). `asked_wait_s`: the sync-wait its call asked for, if any.
+    `reads`: what makes a command's result of its answer, where that is none (a file transfer's)."""
     app.task_seq += 1
     task_id = f"{shape}-{app.task_seq}"
     sent_on = runtime if runtime is not None else app.shapes.get(shape)
@@ -2633,6 +2636,7 @@ def _register_task(app: AppCtx, shape: str, session_id: str, command: str, fut, 
         env=env,
         block=block,
         asked_wait_s=asked_wait_s,
+        reads=reads,
     )
 
     def _stamp(_f: object) -> None:  # runs on the SDK's thread when the task resolves; one float assignment
@@ -2672,7 +2676,7 @@ def _resolve_task(app: AppCtx, task_id: str) -> ShellOutcome | None:
     if handle.guard is not None and (refused := _guard_refusal(out, handle.guard)) is not None:
         # refused on a replacement block, however late it is polled (a client-cancelled call's command included)
         return _wrong_block_outcome(app, handle.shape, handle.runtime, handle.guard, refused, reset=handle.reset,
-                                    at=handle.done_at, epoch=handle.epoch)
+                                    what=handle.what, at=handle.done_at, epoch=handle.epoch)
     if handle.env is not None:   # block environments: its env refused it on the node — it ran nothing (review S9)
         nonce, act = handle.env
         if (ref := envs.refusal(out.exit_code, out.stderr_snippet, nonce)) is not None:
@@ -2693,6 +2697,8 @@ def _finished_outcome(handle: TaskHandle) -> ShellOutcome:
     """A finished handle's result, shaped exactly as execute() would shape it."""
     try:
         res = handle.future.result()  # done -> returns at once (or raises the task's own exception)
+        if handle.reads is not None:
+            res = handle.reads(res)
     except Exception as exc:  # noqa: BLE001 - a failed task is an outcome, not a raise
         return dispatch.failure_outcome(exc, "warm")
     return dispatch.complete_outcome(res, "warm")

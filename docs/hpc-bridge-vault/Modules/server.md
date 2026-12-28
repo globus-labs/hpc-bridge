@@ -13,6 +13,7 @@
 | `ensure_endpoint_up` | [[bring_up]] |
 | `run_shell`, `poll_task`, `reset_session`, `login_shell` | [[commands]] |
 | `stop_endpoint`, `teardown_endpoint` | [[stopping]] |
+| `transfer_file` | [[transfer]] |
 | `open_swarm`, `assign_node` | [[swarm]], [[swarm_nodes]] |
 
 What each tool takes and answers: [[The MCP tools]].

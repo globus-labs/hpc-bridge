@@ -72,7 +72,7 @@ pi mcp add hpc-bridge --exposure direct -- uvx --python 3.13 --from git+https://
 ```
 
 Then add `"timeout": 300` to the `hpc-bridge` entry in `~/.pi/agent/mcp.json` (Pi's default is 60 s, and the first
-start takes about a minute). `pi mcp list` should show `hpc-bridge: connected, 17 tools` (22 with
+start takes about a minute). `pi mcp list` should show `hpc-bridge: connected, 18 tools` (23 with
 `HPC_BRIDGE_REACH=1`: see [below](#turning-on-the-reach-tools)).
 
 - **`--exposure direct` matters.** Pi's default exposure (`codemode`) keeps MCP tools away from the model.

@@ -235,6 +235,8 @@ class FacilityContext:
     # is at it, never under `lock`.
     leaving: list[BlockDriver] = field(default_factory=list)
     ending: asyncio.Lock = field(default_factory=asyncio.Lock)
+    # Held by the one transfer_file that is under way here (transfer._there), never under `lock`.
+    transferring: asyncio.Lock = field(default_factory=asyncio.Lock)
     # every block derived from a batch's rows whose terms an answer of THIS process quoted (`block_terms.quote_key`:
     # the facility, endpoint, partition, account and size): a yes starts a derived block only when it is one of them — a
     # new sized batch's (review round 2) and a resumed one's (round 1): one call had started a block no answer had

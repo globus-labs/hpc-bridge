@@ -16,6 +16,7 @@ TOOL_TITLES = {
     "stop_endpoint": "Stop the block (stop spending)",
     "teardown_endpoint": "Tear down the endpoint",
     "login_shell": "Run a command on the login node over SSH",
+    "transfer_file": "Copy a small file to or from a facility",
     "status": "Check a batch, job or campaign",
     "cancel": "Cancel a batch, job or campaign",
     "wait_for": "Wait for jobs, batches and commands",

@@ -30,9 +30,9 @@ installed plugin only when that version changes); git tags mark releases.
 - **A refused stop and `poll_task` agree on the time left.** A command that outlasted its call's wait was counted from the
   end of that wait, so the stop said up to two minutes too much. It is now counted from when it was sent, and never past
   the end of its block.
-- **An adopted job that the scheduler no longer knows stops holding up your stops.** A job you adopted that hpc-bridge had
-  never seen running, or that has no time limit, was counted as able to bill for good, even when the scheduler listed it
-  no more. A stop then kept the session's own block up, and billing, until you said to keep that job. Such a job now ends as
+- **A job that the scheduler no longer knows stops holding up your stops.** A job you adopted that hpc-bridge had never seen
+  running, or that has no time limit, was counted as able to bill for good, even when the scheduler listed it no more. So
+  was a job or an array submitted with `submit_job` that was last seen waiting in the queue. A stop then kept the session's own block up, and billing, until you said to keep that job. Such a job now ends as
   "ended (unconfirmed)" once the scheduler has answered without it 24 hours after it was last listed, or past its budget's
   deadline if that comes first. The most it could have cost stays held in the budget, and it comes back if the scheduler
   lists it again. The dashboard says why it ended.
@@ -45,8 +45,8 @@ installed plugin only when that version changes); git tags mark releases.
   and commands, on any facility this session is connected to). It answers as soon as one of them has news, or after `wait_s`,
   at most 90 s. The answer says which ids changed, and gives each one's state now. It only reads: it never takes a command's
   output, which `poll_task` still returns, and never takes over a batch or a campaign whose hpc-bridge server has stopped:
-  it says so at once, and `status(id)` does that. It is always there, so with `node_telemetry` below there are now 17 tools by
-  default, and 22 with `HPC_BRIDGE_REACH=1`.
+  it says so at once, and `status(id)` does that. It is always there, so with `node_telemetry` and `transfer_file` below there
+  are now 18 tools by default, and 23 with `HPC_BRIDGE_REACH=1`.
 - **`status(id, wait_s=…)` waits for every kind of id**, up to 90 s (it was 60 s): jobs, envelopes, campaigns and swarms as
   well as batches. The session's other calls go on while it waits.
 - **All the waits of a session share one question to each facility's scheduler**, about every 8 s, however many jobs they
@@ -69,8 +69,13 @@ installed plugin only when that version changes); git tags mark releases.
   waits until the swarm has ended.
 - **No answer gives a worker the session's total cost**, or says why it grows. `session_spend` is left out of every tool's
   answer to it, and `connect_facility` no longer names the figure. Where hpc-bridge's ledger, which says who is a worker,
-  cannot be read, it is left out for everyone. A worker still sees its own swarm's budget, and a stop that asks about running
-  jobs still lists what each has cost.
+  cannot be read, it is left out for everyone. A worker still sees its own swarm's budget.
+- **A worker of a swarm can no longer stop or tear down anything.** `stop_endpoint` and `teardown_endpoint` refuse it before
+  they ask or end anything. Before, their question listed the session's running jobs with what each had cost, and a yes could
+  end the coordinator's block and jobs. Where hpc-bridge's ledger cannot be read, both now answer `refused` for everyone (it
+  was `draining`), still with the command that ends the block by hand. While a swarm is open, every agent of that session but
+  the one that opened it counts as a worker, a conversation you cleared with `/clear` too. The refusal names the swarm, and
+  `hpc-bridge close <swarm>` in your own terminal ends it.
 - **An agent that held a node of a swarm stays its worker until the swarm has closed**, not only until it begins to close: the
   swarm's job can take minutes to end. Until then the agent starts no spend, and ends, reads and waits for nothing but its own.
 
@@ -93,6 +98,22 @@ installed plugin only when that version changes); git tags mark releases.
   about 1,000 pipes open, as on a node full of batch rows. A row or a `run_shell` command then ended with 141, or kept its exit
   code and lost what it had printed. hpc-bridge now uses GNU's `tee` and `tail`, which Ubuntu installs beside its own. A short
   row there can also no longer wait about 10 s for its output to be read.
+
+### Moving files
+
+- **A small file goes to a facility, or comes back, without SSH: a new tool, `transfer_file`.** It copies one file of at most
+  1 MiB between your computer and the facility, over the endpoint. Any file works, a binary one too. What is in the file never
+  appears in the answer, which gives its size, its SHA-256 and where it is. Both ends check the SHA-256, and the file is put in
+  place whole or not at all. A file that is already there stays, unless the call says `overwrite=True`. A new file on the
+  facility is usually readable by you alone: `chmod` it for a project's group. For a bigger file the answer points to `scp`,
+  `rsync` and Globus Transfer.
+- **It never starts a billed block.** On an endpoint of your own it runs on the free login node. A facility's own endpoint has
+  none, so there the file goes through your compute block while that is up and idle, and is refused otherwise.
+- **A file that has not arrived after a minute becomes a task.** `poll_task` says how it ended, and a stop waits for it or
+  names it, as for a command.
+- **It leaves your credentials alone.** Nothing in `~/.ssh`, `~/.globus_compute` or `~/.hpc-bridge` is read or written, on
+  either side, also where a link leads there, or where `GLOBUS_COMPUTE_USER_DIR` or `HPC_BRIDGE_STATE_DIR` has moved the last
+  two. Links, directories and pipes are refused, and so is a worker of a swarm.
 
 ### How your nodes are used
 

@@ -363,7 +363,7 @@ def test_the_page_s_totals_and_words_for_the_jobs_not_counted_now(r2):
 
 @pytest.mark.skipif(NODE is None, reason="the page's script runs under node")
 def test_an_adopted_job_the_scheduler_lists_no_more_says_so_on_the_page(r2):
-    """Not "its walltime has run out": it has none that hpc-bridge knows (`governance.adopted_stale_at`)."""
+    """Not "its walltime has run out": it has none that hpc-bridge knows (`governance.unlisted_stale_at`)."""
     from tests.test_dashboard_legible_r3 import _run_js
 
     tmp, now, _refs, _p = r2

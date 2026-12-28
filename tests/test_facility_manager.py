@@ -602,13 +602,17 @@ async def test_a_ledger_that_is_busy_never_fails_what_names_the_other_facilities
     assert "anvil stays connected" in elsewhere.kept_words(delta)[0]
 
 
-async def test_a_stop_names_a_swarm_on_another_facility_whoever_asked_for_it(tmp_path, monkeypatch):
+async def test_a_stop_names_a_swarm_on_another_facility(tmp_path, monkeypatch):
+    """To its coordinator. Every other agent of this server is refused as a worker while the swarm is open, on whichever
+    facility it asks, and is told how the swarm ends."""
     w = pbs_world(tmp_path)
     sid = (await _open(w, _fake_globus(monkeypatch))).swarm.swarm_id
     other = w.app.facility_manager.bind(FacilityContext(facility=FakeFacility(), machine="other"), default=False)
     other.state.endpoint_id = "ep-other"
     _scripted_login(monkeypatch)
     st = await Core(w.app).call(Agent("stranger", root="another-conversation"), "other").stop_endpoint()
+    assert (st.status, st.reason) == ("refused", "swarm_worker") and f"`hpc-bridge close {sid}`" in st.notice, st
+    st = await Core(w.app).call(Agent(COORD), "other").stop_endpoint()
     (kept,) = st.elsewhere
     assert (kept.endpoint_id, kept.swarms) == (EID, [sid]) and sid in st.notice, st
 
