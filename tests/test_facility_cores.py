@@ -632,8 +632,8 @@ async def test_a_queue_that_takes_no_small_job_refuses_a_campaign_and_a_job_befo
     app = _ssh(tmp_path, (main, big)).app
     out = await _ssh_ask(app, {**SSH_POOL, "partition": "prod"})
     assert out.phase == "refused" and "fewer than 3 nodes" in (out.notice or ""), out
-    assert "nodes=3" not in out.notice and "another partition (main)" in out.notice, out.notice
+    assert "3 nodes or more" not in out.notice and "another partition (main)" in out.notice, out.notice
     assert (await _ssh_ask(app, SSH_POOL)).phase == "needs_confirmation"
     job = await _submit(app, partition="prod")
-    assert job.phase == "refused" and "fewer than 3 nodes" in (job.notice or "") and "nodes=3 or more" in job.notice, job
+    assert job.phase == "refused" and "fewer than 3 nodes" in (job.notice or "") and "3 nodes or more" in job.notice, job
     assert (await _submit(app, partition="prod", nodes=3)).phase == "needs_confirmation"

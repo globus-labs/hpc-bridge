@@ -163,7 +163,8 @@ installed plugin only when that version changes); git tags mark releases.
   hpc-bridge has run there yet, so how a node reaches Academy's exchange is still left open.
 - **A queue that takes no small job refuses one before it is submitted.** Polaris's `prod` takes 10 nodes or more, and
   hpc-bridge offered a one-node block there, which PBS refuses. Now a block, a campaign, a job or a swarm below the minimum
-  is refused at once, and the answer names the queues that take it. A registry entry states the minimum with a
+  is refused at once, and the answer names the queues that take it. Each Polaris queue has its most nodes per job in the
+  registry too, so a request over it is refused in the same way. A registry entry states the minimum with a
   partition's new `min_nodes_per_job`. On a PBS machine of your own it is read from `qstat -Qf`, and such a queue is not
   proposed as the default while another is there.
 
@@ -247,7 +248,7 @@ installed plugin only when that version changes); git tags mark releases.
 - **The suite's own interrupt tests end every process they start**, and pass when pytest runs in the background of a shell.
 - **A test's name no longer quotes the time of day**, which could stop a parallel run with "Different tests were collected".
 - **The live runner counts a job that was cancelled in the queue as free.** Slurm gives such a job no billing, and its cost read
-  as unknown. A job that ran, and whose billing the record does not say, is still unknown.
+  as unknown. A job that ran, and whose billing or running time the record does not say, is still unknown.
 - **`expanse_live` removes its two files from the facility home however it ends**, and knows the Python a node program runs on
   through a symlink. A system Python that does not answer with its version counts as none.
 - **The live tier's scenarios are in eight folders by domain**, `agentic/scenarios/<domain>/<name>.py`: `core`, `spend`,

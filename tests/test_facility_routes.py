@@ -835,6 +835,8 @@ async def test_a_one_node_block_on_polariss_prod_is_refused_not_proposed(tmp_pat
     assert "queue 'prod' takes no job of fewer than 10 nodes" in res.notice and submitted(w) == [], res.notice
     assert "debug, debug-scaling, preemptable, capacity" in res.notice
     assert res.block is None or res.block.queue != "prod", res.block
+    eight = await server._ensure_endpoint_up(w.app, shape="compute", partition="prod", nodes=8)
+    assert "or another queue (debug-scaling, preemptable)." in eight.notice, eight.notice     # those that take 8
     ten = await server._ensure_endpoint_up(w.app, shape="compute", partition="prod", nodes=10)
     assert ten.status == "needs_confirmation" and (ten.block.queue, ten.block.nodes) == ("prod", 10), ten
 

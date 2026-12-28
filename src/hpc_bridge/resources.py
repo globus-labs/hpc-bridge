@@ -626,7 +626,7 @@ def too_few_nodes(nodes: int, shape: PartitionShape | None, *, word: str = "part
     others = ", ".join([p.name for p in partitions if p.name != shape.name and (p.min_nodes_per_job or 1) <= nodes
                         and (p.max_nodes_per_job or nodes) >= nodes][:6])
     return (f"{word} {shape.name!r} takes no job of fewer than {_n(least, 'node')}, and this one asks for {nodes}: the "
-            f"scheduler refuses it. Ask for {'' if one_node else f'nodes={least} or more, or '}another {word}"
+            f"scheduler refuses it. Ask for {'' if one_node else f'{least} nodes or more, or '}another {word}"
             + (f" ({others})." if others else "."))
 
 

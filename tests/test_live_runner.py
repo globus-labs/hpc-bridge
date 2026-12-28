@@ -2643,6 +2643,8 @@ def test_the_accounting_is_read_by_job_id_on_both_schedulers_and_counted_in_each
     assert r.charge(again, "SU", 3600.0) == pytest.approx(1.0)          # the run it did have
     cut = r.parse_accounting("slurm", "1", "1|CANCELLED by 1000|60|1|\n1|CANCELLED|0|0|\nHPCB_SACCT_RC=0")
     assert r.charge(cut, "SU", 3600.0) is None                          # it ran, and its billing is not said
+    odd = r.parse_accounting("slurm", "1", "1|CANCELLED|Unknown|1|\nHPCB_SACCT_RC=0")
+    assert not odd.read and r.charge(odd, "SU", 3600.0) is None           # how long it ran is not said: not read, never 0
     assert not r.parse_accounting("slurm", "1", "sacct: error: slurmdbd down\nHPCB_SACCT_RC=1\n").read
     assert not r.parse_accounting("slurm", "1", "HPCB_SACCT_RC=0\n").left        # not listed yet: still waiting
     done = r.parse_accounting("pbs", "8150.polaris-pbs-01", _qstat("F"))

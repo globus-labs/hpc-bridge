@@ -677,7 +677,9 @@ def parse_accounting(scheduler: str | None, job: str, stdout: str) -> Acct:
         cols = line.split("|")
         if len(cols) < 5 or not cols[0][:1].isdigit() or meter.base_id(cols[0]) != base:
             continue
-        tres, state, elapsed = cols[4], (cols[1].split() or ["UNKNOWN"])[0], _num(cols[2] or "0") or 0.0
+        tres, state, elapsed = cols[4], (cols[1].split() or ["UNKNOWN"])[0], _num(cols[2] or "0")
+        if elapsed is None:   # how long it ran is not said, so neither is whether it ran
+            return Acct(False, False)
         runs.append(Run(elapsed, _num(cols[3]) or meter.tres(tres, "node"), meter.tres(tres, "billing"),
                         meter.tres(tres, "cpu"), meter.tres(tres, "gres/gpu"),
                         meter.started(meter.Row(base, None, "", state, elapsed, None, None))))

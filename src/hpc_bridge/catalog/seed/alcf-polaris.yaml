@@ -52,15 +52,20 @@
     extra:
       scheduler_options: "#PBS -l filesystems=home:eagle"
     # Polaris's compute nodes, all alike (ALCF's system docs): 1 AMD EPYC Milan (32 cores), 512 GB, 4 NVIDIA A100;
-    # jobs get whole nodes. A campaign's gpus= pins one worker per GPU, at most these 4 (batch phase 3b). `prod` takes no
-    # job of fewer than 10 nodes (qstat -Qf, read 2026-12-28: resources_min.nodect = 10): qsub refuses it.
+    # jobs get whole nodes. A campaign's gpus= pins one worker per GPU, at most these 4 (batch phase 3b). The fewest and
+    # the most nodes of a job are each queue's own (qstat -Qf, read 2026-12-28: resources_min.nodect and
+    # resources_max.nodect): `prod` takes no job of fewer than 10, and qsub refuses one.
     partitions:
-      - {name: debug, kind: whole_node, cores: 32, memory_gb: 512, gpus: 4, why: "ALCF Polaris: whole nodes, 4 A100s"}
-      - {name: debug-scaling, kind: whole_node, cores: 32, memory_gb: 512, gpus: 4, why: "ALCF Polaris: whole nodes"}
-      - {name: prod, kind: whole_node, cores: 32, memory_gb: 512, gpus: 4, min_nodes_per_job: 10,
+      - {name: debug, kind: whole_node, cores: 32, memory_gb: 512, gpus: 4, max_nodes_per_job: 2,
+         why: "ALCF Polaris: whole nodes, 4 A100s"}
+      - {name: debug-scaling, kind: whole_node, cores: 32, memory_gb: 512, gpus: 4, max_nodes_per_job: 10,
+         why: "ALCF Polaris: whole nodes"}
+      - {name: prod, kind: whole_node, cores: 32, memory_gb: 512, gpus: 4, min_nodes_per_job: 10, max_nodes_per_job: 496,
          why: "ALCF Polaris: whole nodes, 10 or more per job"}
-      - {name: preemptable, kind: whole_node, cores: 32, memory_gb: 512, gpus: 4, why: "ALCF Polaris: whole nodes"}
-      - {name: capacity, kind: whole_node, cores: 32, memory_gb: 512, gpus: 4, why: "ALCF Polaris: whole nodes"}
+      - {name: preemptable, kind: whole_node, cores: 32, memory_gb: 512, gpus: 4, max_nodes_per_job: 10,
+         why: "ALCF Polaris: whole nodes"}
+      - {name: capacity, kind: whole_node, cores: 32, memory_gb: 512, gpus: 4, max_nodes_per_job: 4,
+         why: "ALCF Polaris: whole nodes"}
   provenance: curated
   last_validated: 2026-12-12
   verification:                    # written by python -m live.run --only <id> --level runs

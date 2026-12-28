@@ -323,12 +323,12 @@ def test_a_queue_that_takes_no_small_job_refuses_one_and_names_the_queues_that_d
     parts = (debug, prod, big)
     why = resources.refusal(_uec(), prod, named={"partition"}, word="queue", partitions=parts)
     assert "queue 'prod' takes no job of fewer than 10 nodes" in why and "this one asks for 1" in why
-    assert "nodes=10 or more, or another queue (debug)" in why and "large" not in why     # one that takes this size
+    assert "Ask for 10 nodes or more, or another queue (debug)." in why and "large" not in why     # one that takes this size
     assert "another queue." in resources.refusal(_uec(**{NODES: 9}), prod, named={NODES}, word="queue", partitions=parts)
     assert resources.refusal(_uec(**{NODES: 10}), prod, named={NODES}, partitions=parts) is None
     # a facility endpoint's block is one node: more is no way out there
     mep = resources.refusal(_uec(), prod, named={"partition"}, word="queue", partitions=parts, channel="mep")
-    assert "nodes=10" not in mep and "Ask for another queue (debug)" in mep
+    assert "10 nodes or more" not in mep and "Ask for another queue (debug)." in mep
     assert PartitionShape(name="q", min_nodes_per_job="10").min_nodes_per_job == 10
     assert PartitionShape(name="q", min_nodes_per_job=-1).min_nodes_per_job is None         # read leniently
 
