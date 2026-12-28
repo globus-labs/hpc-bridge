@@ -292,7 +292,7 @@ __hb_snap __hb_B_ __hb_BN
 [ -f @@SD@@/.env ] && . @@SD@@/.env 2>/dev/null
 @@SCRUB@@@@ENV@@@@OPEN@@eval "$(printf %s @@B64@@ | base64 -d)"@@TEE@@
 __hb_rc=$?
-@@RESULT@@pwd >| @@SD@@/.cwd.hb$$ 2>/dev/null
+@@RESULT@@pwd >| @@SD@@/.cwd.hb"$$" 2>/dev/null
 # The persist loops run in a known shell state whatever the command left (review NS8: its `set -x` would trace every
 # value, `set -a` export the wrapper's own variables, an `IFS=:` join every name into one word, a nocasematch match
 # names loosely), restored after; the wrapper's own `__hb_*` variables are never the session's.
@@ -319,7 +319,7 @@ if [ "$__hb_sifz" = 1 ]; then IFS=$__hb_sifs; else unset IFS; fi
 [ "$__hb_sncm" = 0 ] || shopt -s nocasematch
 case "$__hb_so" in *a*) set -a;; esac; case "$__hb_so" in *e*) set -e;; esac; case "$__hb_so" in *u*) set -u;; esac
 @@EXIT@@case "$__hb_so" in *x*) set -x;; esac
-exit $__hb_rc
+exit "$__hb_rc"
 """
 
 # The session's env (block environments, hpc_bridge.envs), activated AFTER the session's own .env (so it wins over a
@@ -362,26 +362,43 @@ _ENV_GONE = r"""  for __hb_n in $__hb_PN; do
 # stdout passes through `tee` as it always did, its last 4 kB also go to `results/<key>/tail`, and its exit status to
 # `results/<key>/rc` — readable after the service's 30-minute window and after a restart that lost the handle.
 # GNU's `tee` where there are two (Ubuntu from 25.10: `tee` is uutils' there, which can crash as it starts, the command
-# then dead of SIGPIPE or its output lost: row_wrapper.sh). `exec`: one process, whose pid `$!` is (`__hb_tp`).
+# then dead of SIGPIPE or its output lost: row_wrapper.sh).
+# The `tee` is no child of the command's shell: the substitution's own shell (`__hb_tp`) starts it in the background,
+# writes its pid to `results/<key>/tee` and ends. From 5.1 on, bash's plain `wait` waits for process substitutions too,
+# and the `tee` ends only when the command does: until 2026-12-27 `a & b & wait` hung there until its time was up.
+# (`<&0`: a background command's stdin is /dev/null otherwise.)
 _RESULT_OPEN = "{ __hb_tp=$!; "
 _RESULT_TEE = ("; } > >(__hb_tee=tee; __hb_tail=tail; command -v gnutee >/dev/null 2>&1 && __hb_tee=gnutee; "
                "command -v gnutail >/dev/null 2>&1 && __hb_tail=gnutail; "
-               'exec "$__hb_tee" >("$__hb_tail" -c 4096 > @@SD@@/results/@@KEY@@/tail 2>/dev/null))')
+               '"$__hb_tee" >("$__hb_tail" -c 4096 > @@SD@@/results/@@KEY@@/tail 2>/dev/null) <&0 & '
+               "echo \"$!\" >| @@SD@@/results/@@KEY@@/tee)")
 # The `tee` runs beside the shell, and whoever waits for the shell reads its stdout as soon as it has gone
 # (ShellFunction, a node's program: a file): so the shell ends once the `tee` has passed everything on. Until 2026-12-27
 # it did not wait, and about 3 in 100 of the commands that call `exit` themselves, or end under `set -e`, had no output
 # (the red test_a_command_s_own_trap_stands[exits] on main). A program left running that holds the command's stdout
 # keeps the `tee` too: at most TEE_WAIT_S. (The EXIT trap closes the shell's own stdout first: from 5.2 on, bash still
-# has the pipe there when a function called `exit`.) By `kill -0`, as bash before 4.4 cannot `wait` for it; its trace is
-# nobody's. The command may have emptied PATH or unset it, `set -u` on: the system's own `sleep`, never one from the
-# directory it is in.
+# has the pipe there when a function called `exit`.) By `kill -0`, as it is no child of this shell; its trace is
+# nobody's. A command that ends at once may be here before the `tee`'s pid is: first until that is written, or its
+# writer has gone without (a full disk), then until the `tee` has. One that has ended and was never reaped (process 1
+# of some containers reaps nothing) has gone too. The command may have emptied PATH or unset it, `set -u` on: the
+# system's own `sleep`, never one from the directory it is in. IFS may hold digits: `read` would drop the pid's last.
 TEE_WAIT_S = 2
-_RESULT_READ = ("__hb_read() {\n"
-                "  __hb_i=0\n"
-                f"  while [ -n \"${{__hb_tp:-}}\" ] && [ \"$__hb_i\" -lt {TEE_WAIT_S * 50} ] "
-                "&& builtin kill -0 \"$__hb_tp\"; do\n"
-                "    PATH=\"/usr/bin:/bin${PATH:+:$PATH}\" command sleep 0.02; __hb_i=$((__hb_i+1))\n"
-                "  done\n"
+_RESULT_READ = ("__hb_nap() {\n"
+                f"  [ \"$__hb_i\" -lt {TEE_WAIT_S * 50} ] || return 1\n"
+                "  PATH=\"/usr/bin:/bin${PATH:+:$PATH}\" command sleep 0.02; __hb_i=$((__hb_i+1))\n"
+                "}\n"
+                "__hb_there() {\n"
+                "  builtin kill -0 \"$1\" || return 1\n"
+                "  __hb_ts=; [ ! -r \"/proc/$1/stat\" ] || IFS= builtin read -r __hb_ts < \"/proc/$1/stat\"\n"
+                "  case \"$__hb_ts\" in *\") Z \"*) return 1;; esac\n"
+                "}\n"
+                "__hb_read() {\n"
+                "  [ -n \"${__hb_tp:-}\" ] || return 0\n"
+                "  __hb_i=0; __hb_tf=${__hb_rcf%/rc}/tee\n"
+                "  while [ ! -s \"$__hb_tf\" ] && __hb_there \"$__hb_tp\" && __hb_nap; do :; done\n"
+                "  __hb_tp=; IFS= builtin read -r __hb_tp < \"$__hb_tf\"\n"
+                "  [ -n \"$__hb_tp\" ] || return 0\n"
+                "  while __hb_there \"$__hb_tp\" && __hb_nap; do :; done\n"
                 "  __hb_tp=\n"
                 "}\n")
 # An EXIT trap, so a command that calls `exit` itself (it runs in this shell) still leaves its status. In a shell that a
@@ -599,6 +616,8 @@ if [ -n "$__hb_t" ]; then
     sleep 0.2 2>/dev/null || sleep 1
   done
   [ -n "$__hb_tf" ] && rm -f "$__hb_tf"
+elif [ -n "$__hb_held" ]; then
+  kill -CONT $__hb_held 2>/dev/null   # its last process left the tree between a read and its STOP: resumed, as above
 fi
 # whatever carries this command's own key (the wrapper exports it: `__hb_stopkey`) and was not there when the stop began
 # was started during it — by a process that forked and then ended, its child reparented out of every tree: KILLed too,

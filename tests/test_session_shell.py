@@ -1,9 +1,11 @@
 import contextlib
 import os
+import shlex
 import shutil
 import signal
 import subprocess
 import time
+from pathlib import Path
 
 import pytest
 
@@ -98,7 +100,7 @@ def test_wrap_hardens_permissions_and_persists_state():
     assert f"{sd}/.cwd" in w and f"{sd}/.env" in w
     # persisted through files of the wrapper's own, renamed into place (`>|`: a noclobber the command set never stops
     # them; the rename: a wrapper killed mid-write never leaves a cut .env — review round 1 of #386, K1)
-    assert f"pwd >| {sd}/.cwd.hb$$" in w and f"mv -f {sd}/.cwd.hb$$ {sd}/.cwd" in w
+    assert f'pwd >| {sd}/.cwd.hb"$$"' in w and f"mv -f {sd}/.cwd.hb$$ {sd}/.cwd" in w
     assert f">| {sd}/.env.hb$$ 2>/dev/null" in w and f"mv -f {sd}/.env.hb$$ {sd}/.env" in w
 
 
@@ -204,7 +206,7 @@ def test_behaviour_user_modified_ambient_var_persists(tmp_path):
 def test_wrap_preserves_exit_code():
     w = wrap("false", Session("s", "/r"))
     assert "__hb_rc=$?" in w
-    assert "exit $__hb_rc" in w
+    assert 'exit "$__hb_rc"' in w
 
 
 def test_reset_command_removes_state_files():
@@ -750,8 +752,12 @@ def _reads_late(bin_, monkeypatch):
     ("cd HERE; unset PATH; echo hi; exit 9", 9, "hi\n"),
     ("cd HERE; set -u; unset PATH; echo hi; exit 9", 9, "hi\n"),
     ("cd HERE; PATH=:$PATH:; echo hi; exit 9", 9, "hi\n"),
+    ("IFS=1; echo hi; (exit 1)", 1, "hi\n"),
+    ("IFS=0123456789; echo hi", 0, "hi\n"),
+    ("IFS=0123456789; echo hi; exit 9", 9, "hi\n"),
 ], ids=["ends", "exits", "set -e", "in a function", "after a pipe", "a trap of its own", "a job of its own", "PATH elsewhere",
-        "PATH empty", "no PATH", "no PATH, set -u", "PATH with the directory it is in"])
+        "PATH empty", "no PATH", "no PATH, set -u", "PATH with the directory it is in", "IFS its status", "IFS every digit",
+        "IFS every digit, exits"])
 def test_what_a_command_said_is_all_there_when_its_shell_has_ended(tmp_path, monkeypatch, does, rc, says):
     """Its stdout is a file that is read as soon as the shell has gone (Globus Compute's ShellFunction, a node's program):
     until 2026-12-27 a command that called `exit` itself could be gone before the `tee` had passed anything on. It ends with
@@ -773,6 +779,108 @@ def test_what_a_command_said_is_all_there_when_its_shell_has_ended(tmp_path, mon
     assert (r.returncode, said, err.read_text()) == (rc, says, "")
     assert (tmp_path / "sessions/default/results/k1/rc").read_text() == f"{rc}\n"
     assert not (tmp_path / "planted").exists()
+
+
+def _waits_for(tmp_path, pid, ifs=" "):
+    """The wrapper's wait for its `tee`, by the pid in its file; its limit is a minute here."""
+    (tmp_path / "tee").write_text(pid)
+    text = session_shell._RESULT_READ.replace(f"-lt {session_shell.TEE_WAIT_S * 50} ", "-lt 3000 ")
+    # (`__hb_tp`: the shell that wrote the pid, gone by now)
+    text += f"__hb_rcf={shlex.quote(str(tmp_path / 'rc'))}; __hb_tp=$(sh -c 'echo $$'); IFS={shlex.quote(ifs)}; __hb_read"
+    return subprocess.Popen(["bash", "-c", text], stderr=subprocess.PIPE, text=True)
+
+
+@bash_only
+def test_the_tee_is_waited_for_by_its_whole_pid_whatever_ifs_is(tmp_path):
+    """`read` takes the last digit off a pid when IFS has it, and it is nowhere else in the pid."""
+    tees = []
+    try:
+        while not tees or str(tees[-1].pid).count(str(tees[-1].pid)[-1]) > 1:
+            tees.append(subprocess.Popen(["cat"], stdin=subprocess.PIPE))
+        pid = str(tees[-1].pid)
+        waits = _waits_for(tmp_path, f"{pid}\n", ifs=pid[-1])
+        with pytest.raises(subprocess.TimeoutExpired):
+            waits.wait(timeout=1)
+        tees[-1].stdin.close()
+        tees[-1].wait(timeout=30)
+        waits.wait(timeout=30)
+        assert waits.communicate()[1].count("\n") <= 1      # (`kill`'s own word that it has gone)
+    finally:
+        for p in tees:
+            p.kill()
+            p.wait()
+            p.stdin.close()
+
+
+@bash_only
+def test_a_tee_without_a_pid_is_not_asked_after(tmp_path):
+    waits = _waits_for(tmp_path, "")                         # (a full disk: its file is there and empty)
+    assert waits.communicate(timeout=30)[1].count("kill") <= 1, "only the shell that should have written it"
+
+
+@bash_only
+@pytest.mark.skipif(not os.path.isdir("/proc/self"), reason="no /proc to tell a zombie by")
+def test_a_tee_that_has_ended_and_nobody_reaped_is_not_waited_for(tmp_path):
+    """The `tee` is nobody's child, so process 1 reaps it. In a container that may be a program that never does: every
+    command then took 2 s more, the wait's whole limit."""
+    tee = subprocess.Popen(["true"])                         # ended, and ours to reap: a zombie until then
+    try:
+        _Running.until(lambda: ") Z " in Path(f"/proc/{tee.pid}/stat").read_text())
+        _waits_for(tmp_path, f"{tee.pid}\n").communicate(timeout=20)
+    finally:
+        tee.wait()
+
+
+def _bash_has(version):
+    """Whether the `bash` a command runs under is that new, as (major, minor)."""
+    said = subprocess.run(["bash", "-c", "echo ${BASH_VERSINFO[0]} ${BASH_VERSINFO[1]}"], capture_output=True, text=True)
+    return tuple(int(n) for n in said.stdout.split()) >= version
+
+
+@bash_only
+@pytest.mark.parametrize("does, rc, says", [
+    ("sleep 0.1 & sleep 0.2 & wait; echo all", 0, "all\n"),
+    ("wait; echo none", 0, "none\n"),
+    ("for i in 1 2 3; do (sleep 0.1; echo one) & done; wait", 0, "one\none\none\n"),
+    ("(exit 3) & wait $!; echo $?; exit 4", 4, "3\n"),
+    ("(exit 3) & wait -n; echo $?", 0, "3\n"),
+    ("set -e; sleep 0.1 & wait; echo hi; false", 1, "hi\n"),
+    ("f() { sleep 0.1 & wait; echo hi; exit 5; }; f", 5, "hi\n"),
+    ("trap 'wait; echo tidied' EXIT; sleep 0.1 & echo hi", 0, "hi\ntidied\n"),
+], ids=["two jobs", "no job", "a loop's", "one by its pid", "the next to end", "set -e", "in a function", "in its own trap"])
+@pytest.mark.parametrize("tee", ["at once", "late"])
+def test_a_command_waits_for_its_own_jobs_and_not_for_the_wrapper_s(tmp_path, monkeypatch, does, rc, says, tee):
+    """From 5.1 on, bash's plain `wait` waits for process substitutions too. The wrapper's `tee` was one, and it ends when
+    the command does: `a & b & wait` hung until its time was up, and what it had said was lost (until 2026-12-27)."""
+    if "wait -n" in does and not _bash_has((4, 3)):
+        pytest.skip("this bash has no wait -n")
+    if tee == "late":
+        _reads_late(tmp_path / "bin", monkeypatch)
+    out, err = tmp_path / "stdout", tmp_path / "stderr"
+    with open(out, "w") as fh, open(err, "w") as efh:
+        p = subprocess.Popen(["bash", "-c", wrap(does, Session("default", str(tmp_path)), result_key="k1")], stdout=fh,
+                             stderr=efh, start_new_session=True)
+        try:
+            assert p.wait(timeout=20) == rc
+            said = out.read_text()
+        finally:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(p.pid, signal.SIGKILL)
+    assert (said, err.read_text()) == (says, "")
+    kept = says.replace("tidied\n", "")  # a trap of its own runs when the shell ends, past the wrapper's `tee`
+    _Running.until(lambda: (tmp_path / "sessions/default/results/k1/tail").read_text() == kept)
+
+
+@bash_only
+def test_a_command_refused_before_it_ran_waits_for_no_output(tmp_path):
+    """Its `tee` never started: a second command of a stopped key ends at once."""
+    text = wrap("echo never", Session("default", str(tmp_path)), result_key="k1", stoppable=True)
+    (tmp_path / "sessions/default/results/k1").mkdir(parents=True)
+    (tmp_path / "sessions/default/results/k1/stop").touch()
+    limit = f"-lt {session_shell.TEE_WAIT_S * 50} "
+    assert text.count(limit) == 1
+    r = subprocess.run(["bash", "-c", text.replace(limit, "-lt 3000 ")], capture_output=True, text=True, timeout=30)
+    assert (r.returncode, r.stdout) == (143, "")
 
 
 @bash_only
