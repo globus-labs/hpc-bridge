@@ -9,7 +9,16 @@ from typing import Any, Literal, NamedTuple
 
 from . import config, queues, resources
 from .config import _parse_hhmmss
-from .context import AppCtx, ShapeRuntime, facility_caps, facility_meta, facility_ssh, facility_uep, sched_of
+from .context import (
+    AppCtx,
+    ShapeRuntime,
+    facility_caps,
+    facility_meta,
+    facility_ssh,
+    facility_uep,
+    sched_of,
+    scheduler_of,
+)
 from .cost import _block_nodes
 from .models import (
     BLOCK_WALLTIME,
@@ -125,9 +134,12 @@ def block_terms(app: AppCtx, rt: ShapeRuntime, *, named: Collection[str] = ()) -
     if secs != _parse_hhmmss(walltime):
         walltime = _hhmmss(secs) if secs else None
         walltime_source = "default" if secs else None   # the facility's own line (walltime= is refused over it)
-    # the most it can bill runs past the walltime by the charge allowance (a facility may bill a job past it), in the
-    # allocation's own unit where the registry states one (`cost_line`, the one writer every terms model shares)
-    billed = resources.bill_bound_s(secs) if secs > 0 else 0
+    # the most it can bill runs past the walltime by the charge allowance (a facility may bill a job past it), or to the
+    # queue's minimum charge, in the allocation's own unit where the registry states one (`cost_line`, the one writer
+    # every terms model shares)
+    got = resources.rate_of(size, shape, scheduler_of(app))
+    min_h = resources.min_hours(shape, got[0] if got is not None and got[1] == resources.BILLING_UNITS else None)
+    billed = resources.billed_hours(secs, min_h) * 3600 if secs > 0 else 0
     line = cost_line(app, resources.charge(size, shape, billed) if nodes is not None else None, shape)
     size_source: SizeSource
     if size.proposed:   # its cores are hpc-bridge's proposal, whatever else this call named (the node count)
@@ -146,9 +158,9 @@ def block_terms(app: AppCtx, rt: ShapeRuntime, *, named: Collection[str] = ()) -
         account_required=facility_meta(app).account_required,
         account_hint=origin.account_hint if origin is not None else None,
         nodes=nodes, walltime=walltime, walltime_source=walltime_source,
-        # node-hours (the session spend's unit) up to the cent, never under the hours a block can bill: its walltime
-        # and the charge allowance past it
+        # node-hours (the session spend's unit) up to the cent, never under the hours a block can bill
         max_node_hours=resources.cents_up(nodes * billed / 3600) if nodes is not None and secs > 0 else None,
+        min_charge_h=min_h,
         compute_only=not facility_caps(app).has_login_channel,
         whole_node=size.whole_node, cores_per_node=size.cores, memory_gb=size.memory_gb,
         memory_default=size.memory_default,

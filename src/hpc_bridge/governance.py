@@ -77,6 +77,7 @@ from .sched_channel import (
     _down,
     _held_rate_of,
     _login_words,
+    _min_hours_of,
     _new_id,
     _no_answer,
     _over_users_ssh,
@@ -951,6 +952,7 @@ async def _tick(app: AppCtx, was: CallEndpoint, *, envelope_ids: list[str] | Non
         elif view.ok:
             accts = {a for a in envelope_accounts(e) if a}
             un = meter.unledgered(view, known_e, set(), accounts=accts or None, rate_of=_held_rate_of(app),
+                                  min_h=_min_hours_of(app),
                                   horizon_s=max(0.0, float(e["deadline"]) - now),
                                   since=meter.window(view, float(e["created_at"]), now))
             if not view.live_read:   # squeue did not answer: what only it listed is unread, never gone (#368 r1)
@@ -2020,7 +2022,8 @@ async def _held_now(app: AppCtx, accounts: list[str], exclude: list[str], horizo
     accts = {a for a in accounts if a}
     # every row marked before the exclusions apply: hpc-bridge's own block is never excluded (review round 1)
     return True, _less_excluded(_mark_session_blocks(app, meter.unledgered(
-        view, known, set(), accounts=accts or None, rate_of=_held_rate_of(app), horizon_s=horizon_s, since=since)),
+        view, known, set(), accounts=accts or None, rate_of=_held_rate_of(app), min_h=_min_hours_of(app),
+        horizon_s=horizon_s, since=since)),
         set(exclude)), ""
 
 
@@ -2351,9 +2354,10 @@ def _block_price(app: AppCtx, uec: dict[str, Any]) -> tuple[_Price | None, float
         return None, 0.0
     counts = ceiling_unit() if ceiling() is not None else UNIT if sh is not None and sh.billing else NODE_HOURS
     rate, unit = float(size.nodes), NODE_HOURS
-    if counts == UNIT and (got := resources.rate_of(size, sh, scheduler_of(app))) is not None:
+    got = resources.rate_of(size, sh, scheduler_of(app))
+    if counts == UNIT and got is not None:
         rate, unit = got[0], got[1]
-    min_h = sh.min_charge_h if sh is not None else None
+    min_h = resources.min_hours(sh, got[0] if got is not None and got[1] == UNIT else None)
     return _Price(size, rate, unit, min_h, rate * resources.billed_hours(wall, min_h)), wall
 
 

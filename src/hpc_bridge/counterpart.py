@@ -182,8 +182,11 @@ GPUS_LISTED = 64           # nvidia-smi's rows read, at most (the job's own pick
 READ_MAX = 65536           # a /proc or cgroup file is read this far, at most
 # a GPU with no nvidia-smi to read it (Aurora's Intel GPUs: gap 1 of the Aurora scale scenarios): its DRM device's PCI
 # vendor under /sys/class/drm — Intel, AMD, NVIDIA. A node that has one reads its GPUs `unknown`, never "none"
-GPU_VENDORS = {0x8086: "intel", 0x1002: "amd", 0x10DE: "nvidia"}
+NVIDIA = 0x10DE
+GPU_VENDORS = {0x8086: "intel", 0x1002: "amd", NVIDIA: "nvidia"}
 DRM_ENTRIES_MAX = 64       # /sys/class/drm entries looked at, at most
+# an nvidia-smi that fails may be a shared image's, on a node with no GPU: the PCI bus tells (`no_gpu`)
+PCI_DEVICES_MAX = 1024     # a bus of more devices than this is not read: it tells nothing
 _DRM_DEVICE = re.compile(r"^(card|renderD)[0-9]+$")   # a DRM device node (not a connector: card0-HDMI-A-1)
 # Intel's GPUs: xpu-smi, on the PATH or else the newest these match (Aurora's: a module, never loaded)
 XPU_SMI_PATHS = ("/opt/aurora/*/spack/unified/*/install/linux-x86_64/xpu-smi-*/bin/xpu-smi",)
@@ -2044,6 +2047,14 @@ def _num(path: str) -> float | None:
         return None
 
 
+def _hex(path: str) -> int | None:
+    """A PCI device's `vendor` or `class`: "0x10de"."""
+    try:
+        return int((_text(path) or "").strip(), 16)
+    except ValueError:
+        return None
+
+
 def _keyed(path: str, key: str) -> float | None:
     """`key N` in a cgroup's flat-keyed file (cpu.stat, memory.events, memory.oom_control)."""
     for line in (_text(path) or "").splitlines():
@@ -2113,7 +2124,7 @@ class NodeSampler:
     under SAMPLE_CMD_S, and not run again for GPU_BACKOFF_S after it failed). The node's own numbers are taken once per
     half period for every agent of this process (one monitor per node); a job's CPU use is the change in its cgroup's
     CPU time since its last sample. Paths and commands are the tests' seams (`sys`: /sys, where a node's GPU devices
-    are found with no nvidia-smi: `gpu_makers`; `xpu_paths`)."""
+    are found with no nvidia-smi: `gpu_makers`, and its PCI bus: `no_gpu`; `xpu_paths`)."""
 
     def __init__(self, *, proc: str = "/proc", cgroup: str = "/sys/fs/cgroup",
                  popen: Callable[..., Any] = subprocess.Popen, which: Callable[[str], str | None] = shutil.which,
@@ -2124,6 +2135,7 @@ class NodeSampler:
         self.sys, self.xpu_paths = sys, xpu_paths
         self._makers: frozenset[str] | None = None   # `gpu_makers`: read once
         self._intel_cards = 0                        # ... and its Intel `card<N>` entries: a dump lists them all
+        self._no_gpu: bool | None = None             # `no_gpu`: read once
         self._xpu_exe: str | None = None             # `xpu_smi`: found once ("" none)
         self._xpu_proc: tuple[Any, float, bool] | None = None   # a dump not yet read: (process, started, killed)
         self._xpu_read: tuple[float, list[dict[str, Any]] | None] | None = None   # the last read: (started, rows)
@@ -2204,14 +2216,15 @@ class NodeSampler:
             return "v2", {"": os.path.join(self.cgroup, v2.lstrip("/"))}
         return None
 
-    def job(self, pid: int | None) -> tuple[dict[str, Any], bool]:
+    def job(self, pid: int | None) -> tuple[dict[str, Any], bool, bool]:
         """The job's cgroup: CPUs in use (cores busy since its last look), its CPUs (its cpuset, else its CPU quota),
-        memory in use and its limit (MB; no limit: None), and its OOM kills. And whether any of it was read."""
+        memory in use and its limit (MB; no limit: None), and its OOM kills. And whether any of it was read, and
+        whether its CPU time was (a first look reads it, with no CPUs in use to say yet)."""
         out: dict[str, Any] = {"job_cpu_used": None, "job_cpus": None, "job_mem_mb": None, "job_mem_limit_mb": None,
                                "job_oom_kills": None}
         cg = self.job_cgroup(pid)
         if cg is None:
-            return out, False
+            return out, False, False
         kind, d = cg
         if kind == "v2":
             base = d[""]
@@ -2251,7 +2264,7 @@ class NodeSampler:
         out.update(job_cpus=cpus, job_mem_mb=_r(None if mem is None else mem / 1048576.0, 0),
                    job_mem_limit_mb=_r(None if lim is None else lim / 1048576.0, 0),
                    job_oom_kills=None if oom is None else int(oom))
-        return out, any(v is not None for v in (used, mem, oom, cpus))
+        return out, any(v is not None for v in (used, mem, oom, cpus)), used is not None
 
     # ---- the GPUs ----------------------------------------------------------------------------------------------
     def gpu_makers(self) -> frozenset[str]:
@@ -2269,11 +2282,7 @@ class NodeSampler:
         except OSError:
             names = []
         for name in names:
-            text = (_text(os.path.join(base, name, "device", "vendor")) or "").strip()
-            try:
-                vendor = int(text, 16)
-            except ValueError:
-                continue
+            vendor = _hex(os.path.join(base, name, "device", "vendor"))
             if vendor in GPU_VENDORS:
                 found.add(GPU_VENDORS[vendor])
                 if GPU_VENDORS[vendor] == "intel" and name.startswith("card"):
@@ -2283,6 +2292,28 @@ class NodeSampler:
 
     def gpu_devices(self) -> bool:
         return bool(self.gpu_makers())
+
+    def no_gpu(self) -> bool:
+        """Whether this node's PCI bus shows that it has no GPU: every device's vendor and class read, and none a GPU
+        maker's (GPU_VENDORS) display controller (0x03) or processing accelerator (0x12), nor anything of NVIDIA's (its
+        NVSwitch: the GPUs beside it may have left the bus). Asked only where nvidia-smi
+        is there and does not answer: a site's one image puts it on its CPU nodes too. Any doubt is False: a bus
+        unreadable, empty or past PCI_DEVICES_MAX, one device unread. Never the DRM devices' word (`gpu_makers`): a
+        headless NVIDIA node may have none. Read once."""
+        if self._no_gpu is None:
+            base = os.path.join(self.sys, "bus", "pci", "devices")
+            try:
+                names = os.listdir(base)
+            except OSError:
+                names = []
+            none = 0 < len(names) <= PCI_DEVICES_MAX
+            for name in names if none else ():
+                vendor, cls = (_hex(os.path.join(base, name, f)) for f in ("vendor", "class"))
+                if vendor in (None, NVIDIA) or cls is None or (vendor in GPU_VENDORS and cls >> 16 in (0x03, 0x12)):
+                    none = False
+                    break
+            self._no_gpu = none
+        return self._no_gpu
 
     def xpu_smi(self) -> str | None:
         """xpu-smi: the PATH's, else the newest executable `xpu_paths` match; found once a process."""
@@ -2340,12 +2371,14 @@ class NodeSampler:
         where there is no nvidia-smi, and whether that read is unknown: nvidia-smi failed, ran past SAMPLE_CMD_S, or
         is in its GPU_BACKOFF_S after that, or another sample's nvidia-smi is still running — or there is no
         nvidia-smi on a node that has GPUs all the same (`gpu_devices`), which is unknown, never "no GPUs" — Intel's
-        read by xpu-smi where found (`_xpu`, fresh for two periods: `max_age` is half of one).
+        read by xpu-smi where found (`_xpu`, fresh for two periods: `max_age` is half of one). An nvidia-smi that does
+        not answer on a node whose PCI bus shows no GPU (`no_gpu`) is no GPUs, nothing unknown; its rows, where it
+        lists any, are believed over the bus.
 
         The lock is never waited on: a probe still running (an nvidia-smi on a wedged GPU, in uninterruptible sleep,
         can outlive every bound) makes every later read `unknown` at once, so no sample piles up behind it."""
         if not self._gpu_lock.acquire(blocking=False):
-            return None, True
+            return None, not self.no_gpu()
         try:
             now = self.clock()
             if self._gpus is not None and now - self._gpus[0] < max_age:
@@ -2356,11 +2389,14 @@ class NodeSampler:
                 xpu = self.xpu_smi() if self.gpu_makers() == {"intel"} else None   # another maker's: unread
                 got = self._xpu(xpu, now, 4.0 * max_age) if xpu else (None, self.gpu_devices())
             elif now < self._gpu_off_until or self._still_running():
-                got = (None, True)
+                got = (None, not self.no_gpu())
             else:
                 got = self._nvidia_smi(exe)
                 if got[1]:   # failed or ran past its bound: not run again for a while
                     self._gpu_off_until = self.clock() + GPU_BACKOFF_S
+                    got = (None, not self.no_gpu())
+                elif got[0]:
+                    self._no_gpu = False   # it has GPUs, on the bus or not: a later failure is unknown
             self._gpus = (now, *got)
             return got
         finally:
@@ -2433,7 +2469,9 @@ class NodeSampler:
         process serving another job's steward sees the job's that carries it: `gpu` is then unknown) — or, with
         `whole_node` (its job holds the node alone: no other job's process runs there, #395), every GPU nvidia-smi
         lists, whatever its cgroup and whatever the scheduler named. `unknown` names what could not be read (`node`,
-        `cgroup`, `gpu` — a node with GPUs that nvidia-smi does not read, `gpu_devices`, included). The node's own use
+        `cgroup`, `cpu` — its cgroup read, its CPU time not: on cgroup v1 a site may count that in its daemon's own
+        cgroup, shared by every job — `gpu` — a node with GPUs that nvidia-smi does not read, `gpu_devices`, included,
+        never one whose PCI bus shows none, `no_gpu`). The node's own use
         (NODE_WIDE: on a shared node, other users' work too) goes only where the job's cgroup could not be read —
         node-wide numbers in its place, said by `cgroup` in `unknown`. Never raises."""
         unknown: list[str] = []
@@ -2444,13 +2482,15 @@ class NodeSampler:
         if node.get("node_cpu_pct") is None and node.get("mem_total_mb") is None:
             unknown.append("node")
         try:
-            job, read = self.job(pid)
+            job, read, cpu_read = self.job(pid)
         except Exception:  # noqa: BLE001
-            job, read = {}, False
+            job, read, cpu_read = {}, False, False
         if not read:
             unknown.append("cgroup")
         else:   # the job's own numbers were read: nothing of the rest of the node's use is sent
             node = {k: v for k, v in node.items() if k not in NODE_WIDE}
+            if not cpu_read:
+                unknown.append("cpu")
         gpus: list[dict[str, Any]] | None = None
         try:
             mine, theirs = self.job_cgroup(self.me), self.job_cgroup(pid)
@@ -2461,7 +2501,8 @@ class NodeSampler:
                 if listed is not None and not gpu_unknown:
                     gpus, gpu_unknown = self.job_gpus(listed)
             else:   # another job's view, or GPUs no scheduler's list names (xpu-smi's own ids: no dump started):
-                gpu_unknown = self.which("nvidia-smi") is not None or self.gpu_devices()   # unknown, if any
+                # unknown, if the node has any
+                gpu_unknown = self.gpu_devices() or (self.which("nvidia-smi") is not None and not self.no_gpu())
         except Exception:  # noqa: BLE001
             gpus, gpu_unknown = None, True
         if gpu_unknown:

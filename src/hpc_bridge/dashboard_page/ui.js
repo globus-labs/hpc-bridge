@@ -198,11 +198,12 @@ function visible(win) {
 }
 /* What bills now, over the live holders only (a job past its walltime since its last reading is in none of it): the
    nodes they hold — reporting, not reporting, not sampled — and their rates, idle time and its accrual, each unit
-   apart (never added across units; a rate not known here is said, never 0); and the nodes reporting whose GPUs are
-   unread at their newest sample (`gpuUnread`: whether they idle cannot be told). And what is held against the caps for
+   apart (never added across units; a rate not known here is said, never 0); and the nodes reporting whose GPUs, or
+   whose CPU, are unread at their newest sample (`gpuUnread`, `cpuUnread`: whether they idle cannot be told — but for a
+   node whose CPU is unread and whose GPUs tell: at work, or idle while billed already). And what is held against the caps for
    what bills nothing now: the jobs counted in nothing now (`capUnconfirmed`) and the queued swarms (`capQueued`). */
 function fleetTotals(sums) {
-  const t = {live: 0, held: 0, reporting: 0, quiet: 0, notSampled: 0, gpuUnread: 0, bill: {}, waste: {}, acc: {},
+  const t = {live: 0, held: 0, reporting: 0, quiet: 0, notSampled: 0, gpuUnread: 0, cpuUnread: 0, bill: {}, waste: {}, acc: {},
              rateUnknown: 0, unread: 0, capHeld: {}, capUnconfirmed: 0, capQueued: 0};
   const add = (o, u, v) => { o[u] = (o[u] || 0) + v; };
   for (const s of sums) {
@@ -219,7 +220,9 @@ function fleetTotals(sums) {
     const reporting = h.nodes.filter((nd) => nd.current && !nd.now.ended && !nd.now.silent), on = reporting.length;
     t.held += h.held; t.reporting += on; t.notSampled += h.notSampled;
     t.quiet += Math.max(0, h.held - on - h.notSampled);
-    t.gpuUnread += reporting.filter((nd) => nd.now.lastP >= 0 && (nd.fl[nd.now.lastP] & B_GUNK)).length;
+    t.gpuUnread += reporting.filter((nd) => unreadNow(nd, B_GUNK)).length;
+    const gpusTell = (nd) => nd.now.waste || (nd.gx[nd.now.lastP] !== NA && nd.gx[nd.now.lastP] >= GPU_IDLE);
+    t.cpuUnread += reporting.filter((nd) => unreadNow(nd, B_CUNK) && !gpusTell(nd)).length;
     if (h.rate == null) t.rateUnknown++; else add(t.bill, h.unit, h.rate);
     if (s.wasteRate) add(t.waste, h.wunit, s.wasteRate);
     if (s.wasteAcc) add(t.acc, h.wunit, s.wasteAcc);
@@ -228,14 +231,15 @@ function fleetTotals(sums) {
 }
 /* Which nodes billing now nothing can be said of, for the summary line's idle part: "4 nodes not sampled", "4 nodes
    not sampled, 1 no report", "1 node no report", "1 node not sampled, GPUs unread on 2 nodes" — "" where every node
-   held reports and every GPU reporting is read. "Nothing idle while billed now" is said only then: a node not
-   sampled, or silent, or whose GPUs are unread (Intel's with no xpu-smi, another job's view of a node), is unknown,
-   never idle and never not idle. */
+   held reports and every GPU and CPU reporting is read. "Nothing idle while billed now" is said only then: a node not
+   sampled, or silent, or whose GPUs are unread (Intel's with no xpu-smi, another job's view of a node), or whose CPU is
+   (a site that counts it in its daemon's cgroup), is unknown, never idle and never not idle. */
 function idleUnknownWords(tot) {
   const parts = [];
   if (tot.notSampled) parts.push(plural(tot.notSampled, "node") + " not sampled");
   if (tot.quiet) parts.push((parts.length ? tot.quiet.toLocaleString("en-US") : plural(tot.quiet, "node")) + " no report");
   if (tot.gpuUnread) parts.push("GPUs unread on " + plural(tot.gpuUnread, "node"));
+  if (tot.cpuUnread) parts.push("CPU unread on " + plural(tot.cpuUnread, "node"));
   return parts.join(", ");
 }
 /* A unit as said of `v` of it: "1 node-hour", "5 node-hours". */
@@ -357,7 +361,7 @@ function renderFilters(bar, win) {
 }
 
 /* ---------- legend: only what is on screen ---------- */
-/* `items`: any of "ramp" (with `rampLabel`), "waste", "risk", "oom", "silent", "notSampled", "blank", "band". */
+/* `items`: any of "ramp" (with `rampLabel`), "waste", "risk", "oom", "silent", "unread", "notSampled", "blank", "band". */
 function legend(items, rampLabel) {
   const has = (k) => items.includes(k);
   const ramp = el("span", {class: "ramp"}, ...C.ramp.map((c) => el("i", {style: "background:" + c})));
@@ -368,6 +372,7 @@ function legend(items, rampLabel) {
     has("risk") ? el("span", {class: "item"}, icon("risk"), "memory ≥ 90 % of its limit") : null,
     has("oom") ? el("span", {class: "item"}, icon("failure"), "OOM kill") : null,
     has("silent") ? el("span", {class: "item"}, el("span", {class: "sw hatch"}), "no report (unknown, not idle)") : null,
+    has("unread") ? el("span", {class: "item"}, el("span", {class: "sw hatch"}), "could not be read (unknown, not idle)") : null,
     has("notSampled") ? el("span", {class: "item"}, el("span", {class: "sw nosample"}), "not sampled (nothing samples that node: unknown, not idle)") : null,
     has("blank") ? el("span", {class: "item", text: "blank: not held then"}) : null);
 }

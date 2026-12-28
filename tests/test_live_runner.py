@@ -3009,6 +3009,9 @@ class _FakeBilled:
     def gpu_weight(self, app, queue):
         return None
 
+    def shape(self, app, queue):
+        return None
+
     async def fingerprint(self, uuid):
         self.calls.append(("fingerprint", uuid))
         return {"endpoint_version": "4.21.0", "python_version": "3.13.15", "template_sha256": "a" * 64,

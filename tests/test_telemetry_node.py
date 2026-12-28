@@ -11,10 +11,11 @@ nvidia-smi that is a callable handed in — no command is put on any PATH. What 
     monitor per node: a node's shared process reads the node once for every job it serves);
 (c) the job's cgroup at Slurm's job level (every step under it), v2 and v1: CPU cores in use since its last look, its
     CPUs (cpuset, else its CPU quota), memory and its limit ("max" and v1's huge number are no limit), OOM kills; a path
-    that climbs is refused;
+    that climbs is refused; its CPU time unread beside numbers that were read → `cpu` unknown, never the shared
+    cgroup's or the node's in its place;
 (d) the GPUs: nvidia-smi's rows (N/A → none), at most GPUS_MAX; no nvidia-smi → none and NOT unknown; one that fails or
-    runs past its bound → unknown, and not run again for GPU_BACKOFF_S; the GPUs are the job's only when its cgroup is
-    this process's own (else `gpu` unknown);
+    runs past its bound → unknown, unless the node's PCI bus was read and holds no GPU, and not run again for
+    GPU_BACKOFF_S; the GPUs are the job's only when its cgroup is this process's own (else `gpu` unknown);
 (e) a sampler that fails says `unknown`, never raises; `sampled` is bounded by SAMPLE_S;
 (f) the event: `Steward.sample_event` takes the next seq, carries the steward's identity and only the sample's fields,
     stays small, and is None once its terminal event is claimed;
@@ -182,11 +183,11 @@ def test_a_node_with_no_proc_is_unknown_not_an_error(tmp_path):
 def test_the_job_s_cgroup_is_read_at_slurm_s_job_level(tmp_path):
     s, _, job, clock, _ = _world(tmp_path)
     assert s.job_cgroup(JOB_PID) == ("v2", {"": str(job)})
-    first, read = s.job(JOB_PID)
-    assert read and first["job_cpu_used"] is None          # its first look: no change to measure yet
+    first, read, cpu_read = s.job(JOB_PID)
+    assert read and cpu_read and first["job_cpu_used"] is None   # its first look: no change to measure yet
     _w(job / "cpu.stat", "usage_usec 40000000\n")          # +30 s of CPU…
     clock.t += 10.0                                        # …in 10 s: 3 cores busy
-    got, _ = s.job(JOB_PID)
+    got, *_ = s.job(JOB_PID)
     assert got == {"job_cpu_used": 3.0, "job_cpus": 5, "job_mem_mb": 2048.0, "job_mem_limit_mb": 8192.0,
                    "job_oom_kills": 1}
 
@@ -196,7 +197,7 @@ def test_no_memory_limit_and_a_cpu_quota_in_place_of_a_cpuset(tmp_path):
     (job / "cpuset.cpus.effective").unlink()
     _w(job / "memory.max", "max\n")
     _w(job / "cpu.max", "400000 100000\n")
-    got, _ = s.job(JOB_PID)
+    got, *_ = s.job(JOB_PID)
     assert got["job_mem_limit_mb"] is None and got["job_cpus"] == 4
 
 
@@ -212,12 +213,72 @@ def test_cgroup_v1_is_read_too(tmp_path):
     _w(cg / "cpuset/slurm/uid_1000/job_77/cpuset.cpus", "0-7\n")
     kind, dirs = s.job_cgroup(JOB_PID)
     assert kind == "v1" and dirs["memory"].endswith("memory/slurm/uid_1000/job_77")
-    s.job(JOB_PID)
+    assert s.sample(JOB_PID, 60)["unknown"] == []          # its first look: no CPU use yet, and nothing unknown
     _w(cg / "cpu,cpuacct/slurm/uid_1000/job_77/cpuacct.usage", str(25 * 10 ** 9))
     clock.t += 10.0
-    got, read = s.job(JOB_PID)
-    assert read and got == {"job_cpu_used": 2.0, "job_cpus": 8, "job_mem_mb": 3072.0, "job_mem_limit_mb": None,
-                            "job_oom_kills": 2}
+    got, read, cpu_read = s.job(JOB_PID)
+    assert read and cpu_read and got == {"job_cpu_used": 2.0, "job_cpus": 8, "job_mem_mb": 3072.0,
+                                         "job_mem_limit_mb": None, "job_oom_kills": 2}
+
+
+# a Slurm site on cgroup v1 that tracks memory, cpuset and freezer per job, its CPU accounting in the daemon's cgroup
+V1_SHARED_CPU = (
+    "18:freezer:/slurm/uid_1000/job_4242/step_batch\n"
+    "17:devices:/slurm/uid_1000/job_4242/step_batch/task_0\n"
+    "16:cpuset:/slurm/uid_1000/job_4242/step_batch\n"
+    "15:cpu,cpuacct:/system.slice/slurmd.service\n"
+    "14:blkio:/system.slice/slurmd.service\n"
+    "13:pids:/system.slice/slurmd.service\n"
+    "12:perf_event:/\n"
+    "11:rdma:/\n"
+    "10:hugetlb:/\n"
+    "9:net_cls,net_prio:/\n"
+    "3:memory:/slurm/uid_1000/job_4242/step_batch/task_0\n")
+
+
+def _v1_shared_cpu(tmp_path, **kw):
+    """A job of such a site: its own memory and cpuset, and the daemon's CPU time beside them, readable."""
+    s, proc, _, clock, calls = _world(tmp_path, me_line=V1_SHARED_CPU, job_line=V1_SHARED_CPU, **kw)
+    cg = tmp_path / "cg"
+    _w(cg / "memory/slurm/uid_1000/job_4242/memory.usage_in_bytes", str(3 * 1024 ** 3))
+    _w(cg / "memory/slurm/uid_1000/job_4242/memory.limit_in_bytes", str(4 * 1024 ** 3))
+    _w(cg / "memory/slurm/uid_1000/job_4242/memory.oom_control", "oom_kill_disable 0\nunder_oom 0\noom_kill 0\n")
+    _w(cg / "cpuset/slurm/uid_1000/job_4242/cpuset.cpus", "4-5\n")
+    _w(cg / "cpu,cpuacct/system.slice/slurmd.service/cpuacct.usage", str(5 * 10 ** 9))
+    return s, proc, cg, clock, calls
+
+
+def test_on_v1_with_cpu_accounting_in_the_daemon_s_cgroup_the_job_s_cpu_is_unknown(tmp_path):
+    """Seen on a real site: memory was sent, no CPU use, and nothing said. The daemon's CPU time is every job's on the
+    node, and so is the node's: neither is sent as this job's."""
+    s, proc, cg, clock, _ = _v1_shared_cpu(tmp_path)
+    for _look in (1, 2):
+        got = s.sample(JOB_PID, 60)
+        assert got["unknown"] == ["cpu"] and got["job_cpu_used"] is None, got
+        assert (got["job_mem_mb"], got["job_mem_limit_mb"], got["job_cpus"]) == (3072.0, 4096.0, 2)
+        assert not set(cp.NODE_WIDE) & set(got), got
+        clock.t += 60.0
+        _w(cg / "cpu,cpuacct/system.slice/slurmd.service/cpuacct.usage", str(65 * 10 ** 9))
+        _w(proc / "stat", _stat(400, 1600))
+
+
+def test_a_job_s_cpu_time_that_cannot_be_read_is_unknown_on_v1_and_v2(tmp_path):
+    line = ("12:memory:/slurm/uid_1000/job_77/step_batch\n4:cpu,cpuacct:/slurm/uid_1000/job_77/step_batch\n")
+    s, *_ = _world(tmp_path / "v1", job_line=line)
+    _w(tmp_path / "v1/cg/memory/slurm/uid_1000/job_77/memory.usage_in_bytes", "1048576\n")   # no cpuacct.usage
+    assert s.sample(JOB_PID, 60)["unknown"] == ["cpu"]
+    s, _, job, clock, _ = _world(tmp_path / "v2")
+    assert s.sample(JOB_PID, 60)["unknown"] == []                          # read, with no earlier look: only not known yet
+    clock.t += 60.0
+    (job / "cpu.stat").unlink()
+    got = s.sample(JOB_PID, 60)
+    assert got["unknown"] == ["cpu"] and got["job_mem_mb"] == 2048.0 and not set(cp.NODE_WIDE) & set(got)
+
+
+def test_a_job_level_cgroup_with_nothing_readable_is_cgroup_unknown_not_cpu(tmp_path):
+    s, *_ = _world(tmp_path, job_line=V1_SHARED_CPU)                       # its paths named, no file of them there
+    got = s.sample(JOB_PID, 60)
+    assert got["unknown"] == ["cgroup"] and set(cp.NODE_WIDE) <= set(got)
 
 
 @pytest.mark.parametrize("line", ["0::/system.slice/../../etc\n", "0::relative/path\n", "garbage\n", "",
@@ -297,6 +358,107 @@ def test_an_nvidia_smi_that_fails_is_unknown_and_not_run_again_for_a_while(tmp_p
         assert len(calls) == 1 and smi.killed == 1 and smi.waits == [cp.SAMPLE_CMD_S, 1.0]
     else:
         assert len(calls) == 2
+
+
+CPU_BUS = {"0000:00:00.0": ("0x8086", "0x060000"),      # Intel's, and no GPU: a host bridge
+           "0000:03:00.0": ("0x102b", "0x030000"),      # the BMC's Matrox display
+           "0000:17:00.0": ("0x15b3", "0x020700")}      # a network card
+
+
+def _pci(tmp: Path, devices: dict[str, tuple[str, str]]) -> None:
+    """A /sys whose PCI bus holds `devices` (address → vendor, class), as the kernel writes them."""
+    (tmp / "sys/bus/pci/devices").mkdir(parents=True, exist_ok=True)
+    for name, (vendor, cls) in devices.items():
+        _w(tmp / "sys/bus/pci/devices" / name / "vendor", vendor + "\n")
+        _w(tmp / "sys/bus/pci/devices" / name / "class", cls + "\n")
+
+
+def _smi(how: str) -> FakeSmi:
+    return {"exit": FakeSmi(rc=9), "stuck": FakeSmi(stuck=True), "oserror": FakeSmi(raises=OSError("no driver"))}[how]
+
+
+@pytest.mark.parametrize("whole", [True, False], ids=["whole-node", "slice"])
+@pytest.mark.parametrize("how", ["exit", "stuck", "oserror"])
+def test_a_failing_nvidia_smi_on_a_node_whose_bus_holds_no_gpu_is_no_gpu(tmp_path, how, whole):
+    """A shared OS image: nvidia-smi on a CPU-only node, with no driver and no GPU, and a BMC's display on its bus and
+    in DRM. No GPU, nothing unknown — in the back-off too — and the back-off and the one-at-a-time rule stay."""
+    s, _, _, clock, calls = _world(tmp_path, me_line=V2_LINE, smi=_smi(how))
+    _pci(tmp_path, CPU_BUS)
+    _w(tmp_path / "sys/class/drm/card0/device/vendor", "0x102b\n")
+    for _look in (1, 2):
+        got = s.sample(JOB_PID, 60, whole)
+        assert got["gpus"] is None and got["unknown"] == [], got
+        clock.t += cp.GPU_BACKOFF_S - 1
+    assert len(calls) == 1
+    clock.t += 31
+    assert s.sample(JOB_PID, 60, whole)["unknown"] == []
+    assert len(calls) == (1 if how == "stuck" else 2)
+
+
+def test_a_probe_still_running_on_a_node_whose_bus_holds_no_gpu_is_no_gpu(tmp_path):
+    s, *_ = _world(tmp_path, me_line=V2_LINE, smi=FakeSmi())
+    _pci(tmp_path, CPU_BUS)
+    with s._gpu_lock:                                        # another sample's nvidia-smi, not back yet
+        assert s.gpus(30.0) == (None, False)
+
+
+def test_another_job_s_gpus_on_a_node_whose_bus_holds_none_are_not_unknown(tmp_path):
+    s, _, _, _, calls = _world(tmp_path, smi=FakeSmi(rc=9))   # this process: another cgroup
+    _pci(tmp_path, CPU_BUS)
+    got = s.sample(JOB_PID, 60)
+    assert got["gpus"] is None and got["unknown"] == [] and calls == []
+
+
+GPU_BUSES = {"nvidia-3d": {**CPU_BUS, "0000:65:00.0": ("0x10de", "0x030200")},
+             "amd-accelerator": {**CPU_BUS, "0000:65:00.0": ("0x1002", "0x120000")},
+             "intel-display": {**CPU_BUS, "0000:00:02.0": ("0x8086", "0x030000")},   # integrated, maybe: doubt
+             "nvswitch-alone": {**CPU_BUS, "0000:65:00.0": ("0x10de", "0x068000")},   # its GPUs have left the bus
+             "empty": {},
+             "one-unreadable": {**CPU_BUS, "0000:65:00.0": ("", "")},
+             "no-class": {"0000:03:00.0": ("0x102b", "what")}}
+
+
+@pytest.mark.parametrize("bus", list(GPU_BUSES))
+def test_a_failing_nvidia_smi_stays_unknown_where_the_bus_holds_a_gpu_or_cannot_tell(tmp_path, bus):
+    """No DRM card in any of them: a headless NVIDIA node often has none, so DRM never says there is no GPU."""
+    for at, me_line, whole in (("whole", V2_LINE, True), ("slice", V2_LINE, False), ("other-job", None, False)):
+        s, *_ = _world(tmp_path / at, me_line=me_line, smi=FakeSmi(rc=9))
+        _pci(tmp_path / at, GPU_BUSES[bus])
+        assert s.sample(JOB_PID, 60, whole)["unknown"] == ["gpu"], at
+
+
+def test_a_bus_past_its_cap_is_unknown_and_the_bus_is_read_once(tmp_path, monkeypatch):
+    monkeypatch.setattr(cp, "PCI_DEVICES_MAX", len(CPU_BUS) - 1)
+    s, *_ = _world(tmp_path, me_line=V2_LINE, smi=FakeSmi(rc=9))
+    _pci(tmp_path, CPU_BUS)
+    assert s.sample(JOB_PID, 60)["unknown"] == ["gpu"]
+    monkeypatch.setattr(cp, "PCI_DEVICES_MAX", len(CPU_BUS))
+    s, _, _, clock, _ = _world(tmp_path / "b", me_line=V2_LINE, smi=FakeSmi(rc=9))
+    _pci(tmp_path / "b", CPU_BUS)
+    assert s.sample(JOB_PID, 60)["unknown"] == []
+    _pci(tmp_path / "b", GPU_BUSES["nvidia-3d"])
+    clock.t += 60
+    assert s.sample(JOB_PID, 60)["unknown"] == []            # a device does not come under a job: never read again
+
+
+def test_nvidia_smi_s_rows_are_believed_over_the_bus_and_its_later_failure_is_unknown(tmp_path):
+    """Some GPUs are not on PCI: what nvidia-smi lists is there, whatever the bus says — then, and once it fails."""
+    smi = FakeSmi("0, GPU-a, 37, 1024, 40960\n")
+    s, _, _, clock, _ = _world(tmp_path, me_line=V2_LINE, smi=smi)
+    _pci(tmp_path, CPU_BUS)
+    got = s.sample(JOB_PID, 60, True)
+    assert [g["util"] for g in got["gpus"]] == [37.0] and got["unknown"] == []
+    smi.rc = 9
+    clock.t += 60
+    assert s.sample(JOB_PID, 60, True)["unknown"] == ["gpu"]
+
+
+def test_with_no_nvidia_smi_the_bus_is_not_asked_and_an_unread_gpu_stays_unknown(tmp_path):
+    """Intel's compute GPUs with no nvidia-smi and no xpu-smi: DRM's word, as before."""
+    s, *_ = _world(tmp_path, me_line=V2_LINE)
+    _pci(tmp_path, {**CPU_BUS, "0000:18:00.0": ("0x8086", "0x038000")})
+    _w(tmp_path / "sys/class/drm/card0/device/vendor", "0x8086\n")
+    assert s.sample(JOB_PID, 60, True)["unknown"] == ["gpu"] and s.sample(JOB_PID, 60)["unknown"] == ["gpu"]
 
 
 def test_while_an_abandoned_nvidia_smi_lives_no_other_starts_however_many_back_offs_pass(tmp_path):

@@ -545,6 +545,24 @@ def test_a_yes_that_raises_a_budget_is_booked_at_the_new_cap_before_it_is_sent(t
         assert refusal is None and run.total() == pytest.approx(24.9)
 
 
+@pytest.mark.parametrize(("cap", "booked"), [(1.0, 1.0), (0.45, 0.0)])
+def test_a_short_block_is_booked_at_the_least_its_facility_charges(tmp_path, cap, booked):
+    """Two cores for ten minutes are 0.44 SU by the clock, and SDSC Expanse charges 1: under a cap of 0.45 SU it is refused."""
+    client = Client(tmp_path, _limits(unit="SU", cap=cap))
+    client.ok("connect_facility", _connected(walltime="00:10:00", cores_per_node=2, whole_node=False, max_node_hours=0.5,
+                                             max_charge=1.0, charge_unit="SU"), facility="crux")
+    assert (client.call("ensure_endpoint_up", shape="compute", confirm_spend=True) is None) == bool(booked)
+    assert client.total() == pytest.approx(booked)
+
+
+def test_a_block_at_a_minimum_charge_fits_a_cap_of_that_charge():
+    """Three cores reach 1 SU in a third of an hour, which the terms round up to 0.34: 3 x 0.34 was refused under a cap of 1."""
+    terms = {"nodes": 1, "walltime": "00:10:00", "cores_per_node": 3, "max_node_hours": 0.34, "min_charge_h": 1 / 3,
+             "max_charge": 1.0, "charge_unit": "SU"}
+    assert spend_guard.worst_case(terms, "SU") == pytest.approx(1.0)
+    assert spend_guard.worst_case({**terms, "max_node_hours": 1.0}, "SU") == pytest.approx(3.0)   # node-hours that say more hold
+
+
 def test_billing_units_are_read_as_su(tmp_path):
     client = Client(tmp_path, _limits(unit="SU", cap=5.0))
     client.ok("submit_job", _job_question(envelope={"unit": "billing units", "cap": 3.0}), **JOB)

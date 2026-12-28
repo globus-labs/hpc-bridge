@@ -215,6 +215,9 @@ class _FakeSteward:
     def gpu_weight(self, app: Any, queue: Any) -> None:
         return None
 
+    def shape(self, app: Any, queue: Any) -> None:
+        return None
+
     async def fingerprint(self, uuid: str) -> dict:
         return {"endpoint_version": "4.21.0"}
 
@@ -684,15 +687,14 @@ def test_the_dry_runs_expectations_come_from_the_registry():
     fac = steward_checks.expect(anvil_mep, one_core, "shared", ssh=False)
     assert fac.node_program is False and fac.block_footprint is True   # one core: 1896 MB, over a block's 1456
     expanse = entries["expanse"].route("personal")
-    # 1000 MB, and no block memory there: too small for a steward beside a worker pool, and a personal route has
-    # neither (its node program is both)
+    # a personal route has no steward beside a worker pool: its node program is both
     small = steward_checks.expect(expanse, one_core, "debug", ssh=True)
-    assert small.block_footprint is True and small.block_memory_mb == 1000
+    assert small.block_footprint is True and small.block_memory_mb == 2000 and small.block_default_mb == 1024
     assert "small" not in steward_checks.expect_words(small, ssh=True)
-    beside = steward_checks.expect(expanse, one_core, "debug", ssh=False)
+    delta = entries["delta"].route("personal")
+    beside = steward_checks.expect(delta, one_core, "cpu", ssh=False)     # 1000 MB, and none added there (below)
     assert beside.block_footprint is False and beside.block_memory_mb == 1000
     assert "small" in steward_checks.expect_words(beside, ssh=False)
-    delta = entries["delta"].route("personal")
     # a one-core block asks its partition's block memory, as the product does with stewards on (#383): 2000 MB, only
     # where the product's rate rule bills it the same — the one thing a steward changes in a block's request
     raised = steward_checks.expect(delta, one_core, "cpu", ssh=True)
@@ -720,6 +722,9 @@ def test_the_dry_runs_expectations_come_from_the_registry():
     assert "through the facility's proxy" in steward_checks.expect_words(p, ssh=True)
     assert steward_checks.estimate(anvil, "SU", partition="shared", nodes=None, cores=3, gpus=None, whole=None,
                                    walltime="00:05:00") == pytest.approx(0.4)   # 3 cores × (5 + 3 min)
+    expanse = manifest.seed_entries()["expanse"].route("personal")
+    assert steward_checks.estimate(expanse, "SU", partition="debug", nodes=None, cores=1, gpus=None, whole=None,
+                                   walltime="00:05:00") == pytest.approx(1.0)     # 0.14 by the clock; SDSC charges 1
     assert steward_checks.estimate(delta, "GPU-hours", partition="gpuA40x4-interactive", nodes=None, cores=5, gpus=1,
                                    whole=None, walltime="00:05:00") == pytest.approx(0.1333, abs=1e-3)
     assert steward_checks.estimate(polaris, "node-hours", partition="debug", nodes=1, cores=None, gpus=None,

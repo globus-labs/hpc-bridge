@@ -358,7 +358,7 @@ def spec_of(app: AppCtx, *, command: Any, session_id: str, account: Any, partiti
         raise JobRefusal("the job's cost cannot be bounded (the partition's cores per node are not known): name "
                          "cores= (a slice) or pick a partition whose node size is known")
     rate, unit, per_hour = got
-    min_h = shape.min_charge_h if shape is not None else None
+    min_h = resources.min_hours(shape, rate if unit == UNIT else None)
     # each task bills its walltime and the charge allowance past it, never below the queue's minimum charge
     per_task = rate * resources.billed_hours(wall, min_h)
     hours = resources.hours_words(wall, min_h)
@@ -2157,12 +2157,11 @@ def _request_rate(app: AppCtx, r: _Request) -> tuple[float, str]:
     return r.rate, UNIT
 
 
-def _worst(app: AppCtx, r: _Request, rate: float, *, horizon_s: float = 0.0) -> tuple[float, float | None]:
-    """(a request's worst case — every task, at `rate`, for its walltime and the charge allowance past it, never below
-    the queue's minimum charge (review B4; resources.billed_hours); one with no walltime (UNLIMITED, a PBS job without
-    one) for `horizon_s` and the allowance —, that minimum)."""
-    shape = resources.shape_of(facility_meta(app).partitions, r.partition)
-    min_h = shape.min_charge_h if shape is not None else None
+def _worst(app: AppCtx, r: _Request, rate: float, unit: str, *, horizon_s: float = 0.0) -> tuple[float, float | None]:
+    """(a request's worst case — every task, at `rate` `unit` an hour, for its walltime and the charge allowance past
+    it, never below the queue's minimum charge (review B4; resources.billed_hours); one with no walltime (UNLIMITED, a
+    PBS job without one) for `horizon_s` and the allowance —, that minimum)."""
+    min_h = resources.least_hours(facility_meta(app).partitions, r.partition, rate if unit == UNIT else None)
     wall = r.walltime_s if r.walltime_s > 0 else horizon_s
     return r.tasks * rate * resources.billed_hours(wall, min_h), min_h
 
@@ -2186,7 +2185,7 @@ def _adopt_row(app: AppCtx, e: dict[str, Any], job_id: str, native: str, r: _Req
     (`_unlimited_words`, `_adopted_words`). Costed by `_request_rate`, in the envelope's unit (the caller checks it)."""
     horizon = _adopt_horizon(e, r)
     rate, unit = _request_rate(app, r)
-    worst, min_h = _worst(app, r, rate, horizon_s=horizon)
+    worst, min_h = _worst(app, r, rate, unit, horizon_s=horizon)
     _ledger(app).reserve_job(e["id"], job_id, session=session, worst_case=worst, tasks=r.tasks, nodes=r.nodes,
                              account=r.account, partition=r.partition, source="adopt", native_id=native,
                              state={"RUNNING": "running"}.get(r.state, "held" if r.held else "queued"),
@@ -2581,7 +2580,7 @@ async def _adopt_existing(app: AppCtx, native: str, *, req: EnvelopeRequest, con
     if (why := unit_mismatch(e, unit)) is not None:   # a yes cannot fix it: refused
         return JobStatus(phase="refused", reason="envelope_unit", envelope=envelope_info(app, e),
                          notice=f"Refused: job {native}: {why}. Nothing was adopted.")
-    worst, _min_h = _worst(app, r, rate)
+    worst, _min_h = _worst(app, r, rate, unit)
     if not confirm_spend:
         return JobStatus(phase="needs_confirmation", reason="adopt", envelope=envelope_info(app, e),
                          notice=(f"Job {native} would be counted against envelope {e['id']} at its full request "

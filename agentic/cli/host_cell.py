@@ -39,6 +39,7 @@ from live import runs, signin
 if TYPE_CHECKING:
     from agentic.cli.cell import Stopper
     from agentic.harness.checks.invariants import ToolCall
+    from hpc_bridge.models import PartitionShape
 
 NOT_RUN = 2
 ENV_FILE = REPO / "agentic" / ".env"
@@ -446,12 +447,12 @@ def _job_cost(plan: Plan, run: FacilityRun, job: dict[str, Any], until: float, e
     return None
 
 
-def _price(plan: Plan, partition: str | None) -> tuple[float | None, float | None]:
-    """How the facility's billing units become the cap's unit, as the live runner reads them: the catalog's factor, and
-    one GPU's weight on the partition."""
+def _price(plan: Plan, partition: str | None) -> tuple[float | None, float | None, PartitionShape | None]:
+    """How the facility's billing units become the cap's unit, as the live runner reads them: the catalog's factor, one
+    GPU's weight on the partition, and the partition, for the least a job is charged there."""
     units = plan.entry.defaults.allocation_units
     shape = resources.shape_of(plan.entry.defaults.partitions, partition)
     factor = float(units.billing_per_unit) if units and units.unit_for(shape) == plan.limits.unit else None
     weight = (shape.billing or {}).get("gpu") if shape is not None else None
-    return factor, float(weight) if weight else None
+    return factor, float(weight) if weight else None, shape
 

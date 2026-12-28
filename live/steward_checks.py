@@ -218,7 +218,8 @@ def estimate(entry: Any, unit: str, *, partition: str | None, nodes: int | None,
              gpus: int | None, whole: bool | None, walltime: str) -> float | None:
     """A block's or a job's cost in `unit`, estimated from the registry's partition (the dry run's; the runner's
     budget check reads hpc-bridge's own terms when it runs): node-hours its nodes × hours; SU its cores × hours × the
-    partition's CPU weight (one SU a core-hour where the registry converts billing to SU: Expanse); GPU-hours its GPUs
+    partition's CPU weight (one SU a core-hour where the registry converts billing to SU: Expanse), and at least the
+    partition's minimum charge; GPU-hours its GPUs
     × hours × one GPU's weight over the registry's billing per GPU-hour (Delta), else one — the hours its walltime and
     the 3 min a facility may bill past it (resources.billed_hours), as the terms count them. None when not known."""
     from hpc_bridge import resources as res
@@ -238,7 +239,9 @@ def estimate(entry: Any, unit: str, *, partition: str | None, nodes: int | None,
         if c is None:
             return None
         weight = 1.0 if units is not None else float(billing.get("cpu") or 1.0)
-        return n * c * h * weight
+        per_unit = float(units.billing_per_unit) if units is not None else 1.0
+        least = float(getattr(shape, "min_charge", None) or 0.0) / per_unit
+        return max(n * c * h * weight, least)
     if unit == "GPU-hours":
         g = (getattr(shape, "gpus", None) if whole else gpus) or 0
         if not g:
@@ -805,7 +808,7 @@ class Witness:
             got = await self._read_end(api, app, self.t.scheduler, native, sleep, clock)
             j["scheduler"] = got
             acct, why = await self._job_bill(api, app, native, price, sleep, clock)
-            sched = runs.charge(acct, price.unit, price.per_unit, price.gpu_weight) if acct is not None else None
+            sched = runs.bill_of(acct, price) if acct is not None else None
             j["bill"] = {"worst": price.worst, "scheduler": sched, "unit": price.unit, "why": why or None}
             try:
                 ctx.ledger.settle(entry, sched)
@@ -929,7 +932,7 @@ def job_price(terms: Any, unit: str, facility: Any) -> runs.Price | None:
     secs = runs._secs(terms.walltime)
     if not secs:
         return None
-    h, n = res.billed_hours(secs), int(terms.nodes or 1)
+    h, n = res.billed_hours(secs, getattr(terms, "min_charge_h", None)), int(terms.nodes or 1)
     shape = None
     with contextlib.suppress(Exception):
         from hpc_bridge import resources
@@ -959,7 +962,7 @@ def job_price(terms: Any, unit: str, facility: Any) -> runs.Price | None:
     if not cand:
         return None
     return runs.Price(unit, max(cand), n * h, n, per if unit != "node-hours" else None,
-                      float(billing["gpu"]) if unit == "GPU-hours" and billing.get("gpu") else None)
+                      float(billing["gpu"]) if unit == "GPU-hours" and billing.get("gpu") else None, shape)
 
 
 def terms_for_budget(terms: Any) -> Any:

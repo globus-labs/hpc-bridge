@@ -12,6 +12,13 @@ installed plugin only when that version changes); git tags mark releases.
   nothing, and a block that is up stays up. It answers `needs_confirmation` with the bigger block's own terms, and the
   next yes starts it. A smaller block, or a first call that names its block where no terms were stated yet, starts as
   before. The driving-hpc skill tells the agent to get a bigger block's terms first, so the user is asked once.
+- **SDSC Expanse's minimum charge is in the terms.** SDSC charges at least 1 SU for any job, and the scheduler's record does
+  not show it: a 10-minute block of two cores was quoted 0.44 SU and cost 1. A block's terms, a job's, a campaign's and the
+  budgets that hold them now count it on Expanse's `shared` and `debug`. Budgets count it for the jobs you start there
+  yourself, too. A registry entry states such a minimum with a partition's new `min_charge`, in the units of its charge
+  weights. A minimum in hours (`min_charge_h`) now counts in a block's terms as well, which had left it out.
+- **Expanse's `debug` queue has a price.** Its node size, default memory and charge weights are in the registry, so its terms
+  state a cost, also for a block that asks for memory, and propose a few cores as on `shared`.
 - **A block that came and went between two calls is now counted and named.** On a facility endpoint, `ensure_endpoint_up` could
   answer `provisioning`, and its block could then start, wait out its idle window and end before the next call. That block
   billed the allocation, but no answer named it and `session_spend` left it out, and the next call started another one on the
@@ -133,6 +140,13 @@ installed plugin only when that version changes); git tags mark releases.
   facility's endpoint. The file is read and never run. A link, a FIFO, another user's file or a malformed one is not used, and
   the sample says that `custom` could not be read. A filesystem that hangs costs only these numbers.
 - **`node_telemetry(id="block at …")` takes either name of a facility with two routes**, whichever one the block came up by.
+- **CPU use that cannot be read is said, not left out.** Some Slurm sites (SDSC Expanse) count the CPU time of all jobs on a
+  node together, so a job's own cannot be read there. Its samples then had no CPU use, and nothing said why. `cpu` is now in
+  `unread`, the node page says that it could not be read, and such a node is never called idle. The shared figure is not shown
+  as the job's.
+- **A node with no GPU no longer says that its GPUs could not be read** where the site's one system image puts `nvidia-smi` on
+  every node. When `nvidia-smi` fails, the node's PCI bus is asked. Only a bus that was read in full, with no GPU on it, means
+  that there is none.
 - **A job cancelled soon after it started is said to have held its nodes**, even while its bill is still zero.
 - **A session no longer carries one job's `HPCB_METRICS_*`, `HPCB_SERVICES_*` or `HPCB_FABRIC_HOST` into the next.**
 
@@ -209,6 +223,10 @@ installed plugin only when that version changes); git tags mark releases.
 - **Two new scripted scenarios for waiting**: `wait_for_heterogeneous` waits for a job, a batch and a command at once,
   and `wait_for_federated` waits over two facilities (it needs `HPCB_MEP_EMAIL`).
 - **A new scripted scenario, `service_advertise_lifecycle`** (the `site` profile): a server in one job, a client in another.
+- **A new scripted scenario, `expanse_live`** (the `pbs` profile, or a real facility's personal route): which Python runs the
+  node program on a node whose own may be too old, files both ways without SSH, and a service on the node's network.
+- **The check that a run on a real facility left nothing behind uses the open sign-in** also when the endpoint's login node is
+  recorded by name. It opened a new connection there, which a sign-in with a second factor refuses.
 - **A scenario can hide a capability from the model** (`ScenarioSpec.hide`). Two pairs of scenarios use it to compare the
   same task with a tool and without: `ab_diagnosis_with` and `_without` (`node_telemetry`), and `ab_orchestration_with` and
   `_without` (`wait_for` and services). `python -m agentic.harness.checks.wave3a_ab` prints the table.

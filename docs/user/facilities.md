@@ -45,9 +45,16 @@ More facilities operate Globus Compute multi-user endpoints (NeSI's, in early ac
 so adding one is a registry entry plus a live check; see the vault's
 [MEP facilities survey](../hpc-bridge-vault/Reference/MEP%20facilities%20survey.md).
 
+## What SDSC Expanse charges for a short job
+
+SDSC charges [at least 1 SU for any job](https://expanse-docs.sdsc.edu/job-charging), however short: two cores for ten
+minutes would be 0.33 SU by the clock, and cost 1. On `shared` and `debug`, the terms the agent shows you say so before
+anything starts, and `session_spend` and a job's cost count it. Several short commands on one block cost less than a job for
+each.
+
 ## SDSC Expanse and its login nodes
 
-SDSC's [Expanse user guide](https://www.sdsc.edu/systems/expanse/user_guide.html) ("Logging in to Expanse", notes
+SDSC's [Expanse user guide](https://expanse-docs.sdsc.edu/system-access) ("Logging in to Expanse", notes
 and hints) asks you not to use the login nodes "as hosts for running workflow management tools". The registry
 reaches Expanse by the SSH bootstrap, which runs a Globus Compute endpoint (a small manager process, idle between
 tasks) on the login node and leaves it running between sessions so the next connect needs no SSH. The free

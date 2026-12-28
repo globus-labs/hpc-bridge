@@ -46,6 +46,7 @@ WEIGHTS = {
     ("delta", "gpuA40x4"): (31.25, 8.0, 500.0, True),
     ("delta", "cpu"): (1000.0, 512.0, 0.0, True),
     ("expanse", "shared"): (3600.0, 1800.0, 0.0, True),
+    ("expanse", "debug"): (3600.0, 1800.0, 0.0, True),
     ("deltaai", "ghx4"): (13.888888, 9.06195, 1000.0, False),
 }
 
@@ -235,7 +236,8 @@ def _uec(fac, **kw) -> dict:
     return {**base, **kw}
 
 
-@pytest.mark.parametrize(("entry_id", "part"), [("expanse", "shared"), ("delta", "gpuA40x4"), ("delta", "cpu")])
+@pytest.mark.parametrize(("entry_id", "part"), [("expanse", "shared"), ("expanse", "debug"), ("delta", "gpuA40x4"),
+                                                ("delta", "cpu")])
 async def test_a_one_core_block_asks_2000_mb_at_the_same_bill_and_its_job_says_so(monkeypatch, entry_id, part):
     fac = await _ssh_facility(monkeypatch, entry_id)
     shape = resources.shape_of(fac.profile.partitions, part)
@@ -270,14 +272,10 @@ async def test_with_stewards_off_a_one_core_block_asks_no_block_memory(monkeypat
     assert "#SBATCH --cpus-per-task=1" in asked and not [ln for ln in asked if "--mem" in ln], asked
 
 
-async def test_a_rate_not_known_adds_no_memory(monkeypatch):
-    """Round 2, F3: Expanse's `debug` (its node not described: no rate either way) cannot show the memory is free."""
-    fac = await _ssh_facility(monkeypatch, "expanse")
-    shape = resources.shape_of(fac.profile.partitions, "debug")
-    size = fac.block_size(_uec(fac, partition="debug", cores_per_node=1))
-    assert size.send_mem is None, size
+def test_a_rate_not_known_adds_no_memory():
+    """Round 2, F3: a partition whose node is not described (no rate either way) cannot show the memory is free."""
     probe = resources.Size(whole_node=None, wire_slice=True, cores=1, memory_gb=0.9, memory_default=True)
-    floored = shape.model_copy(update={"block_memory_mb": 2000})
+    floored = PartitionShape(name="s", mem_per_core_mb=1000, block_memory_mb=2000)
     assert resources.rate_of(probe, floored, "slurm") is None
     assert resources.with_block_memory(probe, floored, "slurm") is probe          # rate None: nothing added
 
@@ -293,7 +291,7 @@ def test_an_enforced_share_adds_no_memory():
 async def test_a_block_of_more_cores_or_an_asked_memory_is_unchanged(monkeypatch):
     fac = await _ssh_facility(monkeypatch, "expanse")
     two = fac.block_size(_uec(fac, partition="shared", cores_per_node=2))
-    assert two.send_mem is None and two.memory_default and resources.mem_mb(two.memory_gb) <= 2000, two
+    assert two.send_mem is None and two.memory_default and resources.mem_mb(two.memory_gb) == 2048, two
     asked = fac.block_size(_uec(fac, partition="shared", cores_per_node=1, mem_per_node=1))
     assert asked.send_mem == 1, asked
 
@@ -302,7 +300,7 @@ async def test_no_other_facility_states_a_block_memory():
     for e in BundledCatalog().entries():
         for route in e.routes():
             for s in e.route(route).defaults.partitions or ():
-                if (e.id, s.name) not in {("expanse", "shared")} and e.id != "delta":
+                if (e.id, s.name) not in {("expanse", "shared"), ("expanse", "debug")} and e.id != "delta":
                     assert s.block_memory_mb is None, (e.id, route, s.name)
 
 

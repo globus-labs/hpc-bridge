@@ -83,7 +83,7 @@ async def test_a_one_core_job_may_carry_its_nodes_steward_process(entry, part, k
     ("delta", "gpuA40x4", {"cores": 1}, False),                        # 1000 MB, ~544 MB beside the pool
     ("delta", "gpuA40x4", {"cores": 2}, True),                         # 2000 MB
     ("delta", "gpuA40x4", {"cores": 1, "memory_gb": 2}, True),         # 2048 MB asked
-    ("expanse", "debug", {"cores": 1}, False),                         # 1000 MB
+    ("expanse", "debug", {"cores": 1}, False),                         # 1024 MB
     ("expanse", "debug", {"cores": 1, "memory_gb": 2}, True),          # the same SU there: a core and 2 GB
     ("expanse", "shared", {"cores": 2}, True),
 ])
@@ -170,14 +170,14 @@ async def test_expanse_a_one_core_job_may_carry_its_nodes_steward_process(monkey
 
 
 async def test_expanse_a_two_core_block_says_its_default_memory_and_gets_its_steward(monkeypatch, tmp_path):
-    """The block's own sizing: two cores of `shared` hold 2000 MB by default — the terms say it, and its steward is
+    """The block's own sizing: two cores of `shared` hold 2 GB by default — the terms say it, and its steward is
     placed; without the memory a core the block's memory was unknown (`small`)."""
     for drop, ok in ((False, True), (True, False)):
         app = await _expanse(monkeypatch, tmp_path, drop_memory=drop)
         uec = {"compute": True, "partition": "shared", "cores_per_node": 2, "exclusive": False,
                "walltime": "00:30:00"}
         size = app.facility.block_size(uec)
-        assert (size.memory_default, size.memory_gb) == ((True, 1.9) if ok else (False, None)), size
+        assert (size.memory_default, size.memory_gb) == ((True, 2.0) if ok else (False, None)), size
         assert stewards.block_footprint(app, uec) is ok
     compute = await _shape("expanse", "compute")
     assert compute.kind == "whole_node" and compute.mem_per_core_mb is None    # whole nodes: no default per core

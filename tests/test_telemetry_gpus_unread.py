@@ -12,6 +12,10 @@ said "nothing idle while billed now", though nothing could tell whether those GP
   GPU-billed as any whole-node job whose node lists GPUs (#395), and "GPU idle while billed" fires as it does for
   NVIDIA's — busy, it does not;
 - its node's page says "6 GPUs" (no "× ? GB") and draws no GPU memory chart it has no size for.
+
+The CPU part unread is said the same way: where a site counts CPU time in its daemon's own cgroup (cgroup v1), a job's
+samples carry its memory and name `cpu` unknown. "CPU unread on N nodes", its cells "?", never "nothing idle while
+billed now" and never "no report".
 """
 from __future__ import annotations
 
@@ -35,7 +39,7 @@ INTEL_BUSY = [{"util": 80.0 + i, "mem": 30720.0, "total": None} for i in range(6
 
 PROBE = """
     const win = windowOf("1h"), sums = DATA.holders.map((x) => holderSummary(x, win)), tot = fleetTotals(sums);
-    return {line: summaryLine(tot, win).textContent, gpuUnread: tot.gpuUnread,
+    return {line: summaryLine(tot, win).textContent, gpuUnread: tot.gpuUnread, cpuUnread: tot.cpuUnread,
             waste: sums.map((s) => s.wasteNow.length), gpuWaste: sums.some((s) => s.flagKeys.includes("gpu"))};"""
 
 
@@ -51,10 +55,10 @@ def _job(tmp_path, *, nodes: int = 1, node_gpus: int | None = 6, whole: bool = T
     return led, now
 
 
-def _samples(led, now: float, *, gpus, unknown=(), cpu: float = 50.0, minutes: int = 10,
+def _samples(led, now: float, *, gpus, unknown=(), cpu: float | None = 50.0, minutes: int = 10,
              host: str = "x9999c0s0b0n0", ref: str = REF) -> None:
     """A steward of the job heard start and sampling once a minute for `minutes`, up to now: its job using `cpu` % of
-    its 208 CPUs, its GPUs `gpus` (None: none listed), `unknown` the parts it could not read."""
+    its 208 CPUs (None: not read), its GPUs `gpus` (None: none listed), `unknown` the parts it could not read."""
     agent = str(uuid.uuid4())
     if led.steward_box("job", ref) is None:
         led.add_steward_box("job", ref, mailbox=str(uuid.uuid4()), why_none=None,
@@ -63,7 +67,8 @@ def _samples(led, now: float, *, gpus, unknown=(), cpu: float = 50.0, minutes: i
                           "host": host, "job": "7700002", "task": None, "scheduler": "pbs"}, now - minutes * 60 - 30)
     rows = [(telemetry.clean_sample({"v": 1, "kind": "sample", "agent": agent, "seq": 2 + i, "host": host,
                                      "t": now - (minutes - i) * 60 + 5, "period_s": 60.0,
-                                     "job_cpu_used": cpu / 100 * 208, "job_cpus": 208, "job_mem_mb": 1000.0,
+                                     "job_cpu_used": None if cpu is None else cpu / 100 * 208, "job_cpus": 208,
+                                     "job_mem_mb": 1000.0,
                                      "job_mem_limit_mb": None, "job_oom_kills": 0, "gpus": gpus,
                                      "unknown": list(unknown)}), now - (minutes - i) * 60 + 6)
             for i in range(minutes)]
@@ -126,6 +131,65 @@ def test_a_cpu_node_busy_is_still_nothing_idle(tmp_path):
     _samples(led, now, gpus=None)
     got = _page_js(telemetry.timeline(led, now), PROBE)
     assert "nothing idle while billed now" in got["line"] and got.get("gpuUnread", 0) == 0, got
+
+
+# ---- the CPU unread: can't tell --------------------------------------------------------------------------------------
+
+def test_a_node_whose_cpu_is_unread_says_can_t_tell_and_is_not_no_report(tmp_path):
+    """A CPU node of a site whose daemon's cgroup holds the CPU time: its memory reads, its CPU does not. It reports
+    (never "no report"), and it is neither idle while billed nor "nothing idle"."""
+    led, now = _job(tmp_path, node_gpus=0)
+    _samples(led, now, gpus=None, cpu=None, unknown=["cpu"])
+    p = telemetry.timeline(led, now)
+    [h] = [x for x in telemetry.view(led, now) if x.ref == REF]
+    assert h.flags == [] and p["holders"][0]["nodes"][0]["cpuSrc"] == "job"
+    got = _page_js(p, PROBE)
+    assert "idle while billed now: can't tell (CPU unread on 1 node)" in got["line"], got
+    assert "nothing idle" not in got["line"] and "no report" not in got["line"], got
+    assert (got["cpuUnread"], got["gpuUnread"], got["waste"]) == (1, 0, [0]), got
+
+
+def test_beside_nodes_not_sampled_the_cpu_unread_is_one_of_the_unknowns(tmp_path):
+    led, now = _job(tmp_path, nodes=2, node_gpus=0)
+    _samples(led, now, gpus=None, cpu=None, unknown=["cpu"])
+    got = _page_js(telemetry.timeline(led, now), PROBE)
+    assert "idle unknown: 1 node not sampled, CPU unread on 1 node" in got["line"], got
+    assert "nothing idle" not in got["line"] and "no report" not in got["line"]
+
+
+def test_the_idle_words_name_the_cpu_unread():
+    got = _page_js({"T": 60, "now": time.time() // 60 * 60, "rules": telemetry.timeline_rules(), "facilities": [],
+                    "kinds": [], "holders": []}, """
+        return [idleUnknownWords({notSampled: 0, quiet: 0, gpuUnread: 0, cpuUnread: 2}),
+                idleUnknownWords({notSampled: 1, quiet: 0, gpuUnread: 1, cpuUnread: 1})];""")
+    assert got == ["CPU unread on 2 nodes", "1 node not sampled, GPUs unread on 1 node, CPU unread on 1 node"]
+
+
+def test_gpus_read_judge_a_node_whose_cpu_is_unread(tmp_path):
+    """Its GPUs tell: busy, the node is not idle, whatever its CPUs do; at rest while billed, it is GPU idle."""
+    led, now = _job(tmp_path)
+    _samples(led, now, gpus=INTEL_BUSY, cpu=None, unknown=["cpu"])
+    got = _page_js(telemetry.timeline(led, now), PROBE)
+    assert "nothing idle while billed now" in got["line"] and got["cpuUnread"] == 0, got
+    led, now = _job(tmp_path / "rest")
+    _samples(led, now, gpus=INTEL_IDLE, cpu=None, unknown=["cpu"])
+    [h] = [x for x in telemetry.view(led, now) if x.ref == REF]
+    assert [f.key for f in h.flags] == ["gpu_idle_billed"], h.flags
+    got = _page_js(telemetry.timeline(led, now), PROBE)
+    assert got["gpuWaste"] and got["cpuUnread"] == 0 and "can't tell" not in got["line"], got
+
+
+def test_the_page_s_cells_say_the_cpu_could_not_be_read(tmp_path):
+    """The overview's CPU cell is "?" as a GPU cell unread is, and the node's own chart names it: never "no report",
+    which is a node that said nothing."""
+    led, now = _job(tmp_path, node_gpus=0)
+    _samples(led, now, gpus=None, cpu=None, unknown=["cpu"])
+    got = _page_js(telemetry.timeline(led, now), f"""
+        const h = DATA.holders.find((x) => x.ref === {json.dumps(REF)}), win = windowOf("1h"), nd = h.nodes[0];
+        return {{cpu: holderNow(h, win).cpu, unknown: holderNow(h, win).cpuUnknown, last: nd.now.lastP === T - 1,
+                 silent: nd.now.silent, flags: holderSummary(h, win).flagKeys, page: nodeDetail(nd, win).textContent}};""")
+    assert got["cpu"] is None and got["unknown"] and got["last"] and not got["silent"] and got["flags"] == [], got
+    assert "could not be read" in got["page"], got["page"]
 
 
 # ---- Intel GPUs read: judged as NVIDIA's ---------------------------------------------------------------------------

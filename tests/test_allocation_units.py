@@ -118,7 +118,8 @@ def _price(app: AppCtx, terms, unit: str):
     r_ = _runs()
     billed = r_.Billed()
     return r_.price_of(terms, unit, billed.per_unit(app, terms, unit),
-                       billed.gpu_weight(app, terms.queue) if unit == "GPU-hours" else None)
+                       billed.gpu_weight(app, terms.queue) if unit == "GPU-hours" else None,
+                       billed.shape(app, terms.queue))
 
 
 def _ran(blk):
@@ -132,8 +133,7 @@ def _ran(blk):
 def _bill(sacct: str, price):
     """The runner's reading of a scheduler record, as `settle` reads it, in the price's unit and by its factor."""
     r_ = _runs()
-    return r_.charge(r_.parse_accounting("slurm", sacct.split("|", 1)[0], sacct), price.unit, price.per_unit,
-                     price.gpu_weight)
+    return r_.bill_of(r_.parse_accounting("slurm", sacct.split("|", 1)[0], sacct), price)
 
 
 def _billing_basis(partition: str, cores: int, gpus: int, hours: float) -> tuple[float, str]:
@@ -331,23 +331,52 @@ async def test_a_partition_whose_kind_has_no_unit_named_keeps_billing_units():
     assert (gpu.block.max_charge, gpu.block.charge_unit) == (1.05, "GPU-hours"), gpu.block
 
 
-# SDSC Expanse `shared`'s TRESBillingWeights, read live 2026-12-12 (the seed's comment): a core 3600, a GB 1800, under
-# MAX_TRES — SDSC's "the number of cores or the fraction of the memory requested, whichever is larger"; an SU is 3600.
+# SDSC Expanse's TRESBillingWeights on `shared` and `debug`, read live 2026-12-28 (the seed's comment): a core 3600, a GB
+# 1800, under MAX_TRES — SDSC's "the number of cores or the fraction of the memory requested, whichever is larger"; an SU
+# is 3600, and "the minimum charge for any job is 1 SU".
 EXPANSE_CPU_W, EXPANSE_MEM_W, EXPANSE_SU = 3600.0, 1800.0, 3600.0
 
 
-@pytest.mark.parametrize(("kw", "billing_h"), [
-    ({"cores": 1}, max(EXPANSE_CPU_W, EXPANSE_MEM_W * 1000 / 1024)),                 # its default: the core bills
-    ({"cores": 1, "memory_gb": 16}, max(EXPANSE_CPU_W, EXPANSE_MEM_W * 16)),          # 16 GB: 8 SU an hour, never 1
+@pytest.mark.parametrize("partition", ["shared", "debug"])
+@pytest.mark.parametrize(("kw", "walltime", "billing_h"), [
+    ({"cores": 1}, "00:05:00", EXPANSE_CPU_W),                                         # its default memory: the core bills
+    ({"cores": 2}, "00:10:00", 2 * EXPANSE_CPU_W),                                      # the live check's block
+    ({"cores": 1, "memory_gb": 16}, "00:05:00", EXPANSE_MEM_W * 16),                    # 16 GB: 8 SU an hour, never 1
+    ({"cores": 8}, "00:30:00", 8 * EXPANSE_CPU_W),                                      # past the minimum
 ])
-async def test_expanse_shared_states_its_charge_with_its_memory(kw, billing_h):
-    """PR #383's review round 2, F1: Expanse `shared`'s weights are in the registry, so its terms charge memory as SDSC
-    bills it — the bill figured here from the weights alone, never from hpc-bridge's own rate rule."""
+async def test_expanse_states_its_charge_with_its_memory_and_never_under_one_su(partition, kw, walltime, billing_h):
+    """The bill figured here from SDSC's own words and weights, never from hpc-bridge's rate rule (PR #383's review round
+    2, F1). A 10-minute job on 2 cores was quoted 0.44 SU, its record said 0.0417, and the allocation lost 1."""
     app = _ssh_app("expanse", "abc123")
-    r = await _terms(app, account="abc123", partition="shared", walltime="00:05:00", **kw)
-    su = billing_h * (8 / 60) / EXPANSE_SU   # its 5 min walltime and the 3 a facility may bill past it
-    assert r.block.charge_unit == "SU" and r.block.max_charge == pytest.approx(math.ceil(su * 100) / 100), r.block
-    assert r.block.max_node_hours == 0.14
+    b = (await _terms(app, account="abc123", partition=partition, walltime=walltime, **kw)).block
+    hours = (int(walltime[3:5]) + 3) / 60                                               # and the 3 min past its walltime
+    su = max(1.0, math.ceil(billing_h * hours / EXPANSE_SU * 100 - 1e-9) / 100)
+    assert (b.max_charge, b.charge_unit) == (pytest.approx(su), "SU"), b
+    assert b.max_node_hours == pytest.approx(math.ceil(max(hours, EXPANSE_SU / billing_h) * 100 - 1e-9) / 100), b
+
+
+@pytest.mark.parametrize(("cores", "walltime"), [(3, "00:10:00"), (7, "00:04:00"), (12, "00:01:00")])
+async def test_a_block_at_expanses_minimum_fits_a_cap_of_one_su(cores, walltime):
+    """The live runner multiplied the cores by the terms' node-hours, which are rounded up to the cent: 3 cores for 10
+    minutes read 1.02 SU where the terms say 1.00, so a cap of 1 SU refused them."""
+    app = _ssh_app("expanse", "abc123")
+    b = (await _terms(app, account="abc123", partition="debug", walltime=walltime, cores=cores)).block
+    assert b.max_charge == 1.0, b
+    price = _price(app, b, "SU")
+    assert price.worst == pytest.approx(1.0) and price.from_node_hours(1.0) == pytest.approx(cores)
+    b.max_node_hours = 1.0                                         # node-hours that say more are still believed
+    assert _price(app, b, "SU").worst == pytest.approx(cores)
+    # and its bill: a job over within a second is charged it too, one that never ran is not
+    for state, bill in (("COMPLETED", 1.0), ("CANCELLED", 0.0)):
+        assert _bill(f"7|{state}|0|1|billing={cores * 3600},cpu={cores},mem=2G,node=1\nHPCB_SACCT_RC=0\n", price) == bill
+
+
+async def test_expanses_debug_memory_is_priced_not_unknown():
+    """A block on `debug` that names its memory had no price (its size was not described), and a run's spend guard refuses
+    what it cannot price."""
+    b = (await _terms(_ssh_app("expanse", "abc123"), account="abc123", partition="debug", walltime="00:10:00", cores=2,
+                      memory_gb=4)).block
+    assert (b.whole_node, b.max_charge, b.memory_share_known) == (False, 1.0, True), b
 
 
 # ---- 4. the live runner reads the bill by the product's own factor -----------------------------------------------------
@@ -375,8 +404,8 @@ async def test_the_runners_gpu_hours_are_the_products_never_the_partitions_own_w
 async def test_the_runners_factor_is_the_terms_own_else_none():
     """Billed.per_unit: the registry's billing units per unit exactly where the terms converted the block's cost (their
     `charge_unit` is the registry's name for it) — Delta's 1000 in GPU-hours and in core-hours — or, where the terms
-    quote no cost at all, where the registry names the cap's own unit for the block's partition (Expanse's 3600 in SU:
-    no weights curated). Else None: no factor, and main's rules (Anvil; a kind the registry names no unit for)."""
+    quote no cost at all, where the registry names the cap's own unit for the block's partition (Expanse's 3600 in SU
+    on `compute`: no weights curated). Else None: no factor, and main's rules (Anvil; a kind the registry names no unit for)."""
     r_ = _runs()
     billed = r_.Billed()
     for partition, extra in (("gpuA40x4", {"gpus": 1}), ("gpuH200x8", {"gpus": 1}), ("cpu", {})):
@@ -384,7 +413,7 @@ async def test_the_runners_factor_is_the_terms_own_else_none():
         t = (await _terms(delta, account=DELTA_ACCOUNT, partition=partition, cores=4, **extra)).block
         assert t.charge_unit in ("GPU-hours", "core-hours") and billed.per_unit(delta, t, "GPU-hours") == 1000.0
     expanse = _ssh_app("expanse", "abc123")
-    t = (await _terms(expanse, account="abc123", partition="debug", cores=1, walltime="00:05:00")).block
+    t = (await _terms(expanse, account="abc123", partition="compute", walltime="00:05:00")).block
     assert t.max_charge is None and billed.per_unit(expanse, t, "SU") == 3600.0
     assert billed.per_unit(expanse, t, "GPU-hours") is None              # the registry names no GPU unit there
     anvil = _ssh_app("anvil", ANVIL_ACCOUNT)
@@ -444,8 +473,9 @@ SWEEPS = [
     # (the worst cases count the 3 min a facility may bill past each walltime)
     ("anvil", "personal", "SU", {"partition": "shared", "cores": 1, "walltime": "00:15:00"}, 0.3,
      _sacct(45, "billing=1,cpu=1,mem=1896M,node=1"), 0.0125),                                    # 2026-12-12
-    ("expanse", "personal", "SU", {"partition": "debug", "cores": 1, "walltime": "00:05:00"}, 0.14,
-     _sacct(37, "billing=3600,cpu=1,mem=1G,node=1"), 0.0103),                                    # 2026-12-13
+    # 2026-12-13. The record says 0.0103 SU, and so did what was published; SDSC charges 1
+    ("expanse", "personal", "SU", {"partition": "debug", "cores": 1, "walltime": "00:05:00"}, 1.0,
+     _sacct(37, "billing=3600,cpu=1,mem=1G,node=1"), 1.0),
     ("delta", "personal", "GPU-hours", {"partition": "gpuA40x4-interactive", "gpus": 1, "walltime": "00:05:00"}, 0.14,
      _sacct(81, "billing=1000,cpu=8,gres/gpu=1,mem=8000M,node=1"), 0.0225),                      # 2026-12-13
     ("deltaai", "personal", "GPU-hours", {"partition": "ghx4", "gpus": 1, "walltime": "00:15:00"}, 0.36,

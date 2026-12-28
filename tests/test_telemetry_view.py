@@ -604,6 +604,16 @@ async def test_where_the_job_s_own_use_was_not_read_the_node_s_is_named_as_the_n
     assert n == {"host": "c000", "age_s": 30, "node_cpu_pct": 52.0, "node_mem_pct": 7.8, "unread": ["cgroup"]}
 
 
+async def test_where_only_the_job_s_cpu_was_not_read_it_is_named_and_its_memory_shown(s):
+    """cgroup v1 with the CPU time counted in the daemon's cgroup: `cpu` unread, no CPU figure of any kind, no flag."""
+    body = {k: v for k, v in BUSY.items() if k not in ("job_cpu_used", "node_cpu_pct", "load1", "mem_used_mb")}
+    _sampled(s, _job(s), [{**body, "unknown": ["cpu"]}])
+    out = _sent(await _ask(s))
+    [n] = out["nodes"]
+    assert n["unread"] == ["cpu"] and n["mem_pct"] > 0 and not {"cpu_pct", "node_cpu_pct", "node_mem_pct"} & set(n), n
+    assert "flags" not in n, n
+
+
 # ---- the bounds ------------------------------------------------------------------------------------------------------
 
 async def test_the_worst_nodes_come_first_and_the_pages_miss_none(s):

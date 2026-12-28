@@ -836,6 +836,12 @@ def test_the_node_s_word_that_a_metrics_file_was_no_use_is_kept():
     assert got is not None and got["unknown"] == ["custom"] and "custom" not in got
 
 
+def test_the_node_s_word_that_its_job_s_cpu_was_not_read_is_kept():
+    got = telemetry.clean_sample({"v": 1, "kind": "sample", "agent": AGENT, "seq": 1, "job_mem_mb": 4096.0,
+                                  "unknown": ["gpu", "cpu"]})
+    assert got is not None and got["unknown"] == ["cpu", "gpu"] and got["job_mem_mb"] == 4096.0
+
+
 @pytest.mark.parametrize("age", [None, "12", True, -1.0, float("nan"), float("inf")])
 def test_metrics_with_no_age_are_not_kept(age):
     """Their age is what tells a running job's numbers from those an earlier run left: with none, they say nothing."""
@@ -961,6 +967,8 @@ def test_cpu_idle_oom_and_memory_near_the_limit():
     now = 1000.0 * 60
     assert _keys(_h([_pt(now - 60 * (5 - i), cpu=1.0) for i in range(5)], bills_gpu=False, now=now)) == [
         "cpu_idle_billed"]
+    unread = [_pt(now - 60 * (5 - i), cpu=None) for i in range(5)]              # its CPU unread: not known, not idle
+    assert _keys(_h(unread, bills_gpu=False, now=now)) == []
     assert _keys(_h([_pt(now, mem=95.0)], now=now)) == ["mem_near_limit"]
     assert _keys(_h([_pt(now, mem=80.0)], now=now)) == []
     h = _h([_pt(now, oom=2)], live=False, now=now)                               # an OOM kill: whatever its state

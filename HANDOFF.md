@@ -102,7 +102,7 @@ scripts/fresh_user_session.sh                  # as a brand-new user (scratch to
 |---|---|
 | Unit tests | 10,860 passed, 63 skipped (10,923 collected: 10,024 not marked `slow`, 899 marked) |
 | `agentic/tests` | 3,688 passed, 1 skipped |
-| Live-agent tier (`agentic/scenarios/`) | 151 scenarios in eight folders by domain, of which 79 define a script (no model); `python -m agentic sweep --tier smoke` runs a dozen of them on two clusters |
+| Live-agent tier (`agentic/scenarios/`) | 152 scenarios in eight folders by domain, of which 80 define a script (no model); `python -m agentic sweep --tier smoke` runs a dozen of them on two clusters |
 | Fake cluster | 18 profiles (`agentic/fakecluster/profiles/`); 4 network topologies |
 
 The `returning` sweep profile also runs one scenario once for each of the 22 rows of

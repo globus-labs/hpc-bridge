@@ -78,6 +78,13 @@ def _held_rate_of(app: AppCtx) -> Any:
     return lambda r: held_rate(app, r.partition, r.nodes, r.cpus)
 
 
+def _min_hours_of(app: AppCtx) -> Any:
+    """`resources.least_hours` for a scheduler row, by its partition, rate and unit: what the facility charges a job
+    that hpc-bridge did not start, at the least."""
+    parts = facility_meta(app).partitions
+    return lambda partition, rate, unit: resources.least_hours(parts, partition, rate if unit == UNIT else None)
+
+
 class JobRefusal(ValueError):
     """submit_job's arguments cannot make a job (the reason is the text)."""
 
@@ -1449,7 +1456,7 @@ def _priced(app: AppCtx, uec: dict[str, Any], wall: float) -> _Price | None:
     if got is None or not wall:
         return None
     rate, unit, _per = got
-    min_h = sh.min_charge_h if sh is not None else None
+    min_h = resources.min_hours(sh, rate if unit == UNIT else None)
     return _Price(size, rate, unit, min_h, rate * resources.billed_hours(wall, min_h))
 
 
