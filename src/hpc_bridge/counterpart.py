@@ -3873,6 +3873,7 @@ class Exchange:
         self.proxy = proxy_of(self.url, proxy)
         self.auth = watch.headers.get("Authorization")   # what is sent until it is refused, or a run begins (`renew`)
         self.refused: str | None = None   # the last one refused with none newer to send in its place
+        self.hung_up = False   # an open listen stream was closed at this end (`AgentRun._wake_old_end`)
         self._idle: list[tuple[HTTPConnection, float]] = []   # connections kept for the next request, and since when
         self._context: list[ssl.SSLContext] = []   # one, once a connection needed it
         self._lock = threading.Lock()
@@ -4049,6 +4050,9 @@ class Exchange:
                 os.close(told)   # no thread to
                 raise
             return float(await over)
+        except asyncio.CancelledError:
+            self.hung_up = True
+            raise
         finally:
             os.close(tell)
 
@@ -4191,10 +4195,10 @@ class AgentRun:
                    retries: int | None = None) -> None:
         """One request beside its open listen stream. The exchange looked at that stream's credential when it was
         opened, and keeps one that brings messages open for good: so a refusal here gives the stream LISTEN_S more, and
-        then the run ends as refused. Not at once: a stream closed at this end loses the next message, and one that
-        brings none ends by itself within that time, and loses none. A request that gets through takes that back (a
-        newer credential came; or it was not the credential: a 403 is also what a message to another identity's mailbox
-        gets)."""
+        then the run ends as refused. Not at once: a stream closed at this end loses the next message (what
+        `_wake_old_end` is for), and one that brings none ends by itself within that time, and loses none. A request
+        that gets through takes that back (a newer credential came; or it was not the credential: a 403 is also what a
+        message to another identity's mailbox gets)."""
         try:
             await self.ex.call(method, path, body, timeout=timeout, retries=retries)
         except Exception as exc:
@@ -4215,6 +4219,8 @@ class AgentRun:
         agent listening; it cannot bring back what a cut took: the exchange's end of a stream a proxy cut can go on
         taking messages until its own timeout, and those are lost (a call then times out and is sent again, a renewal
         repeats)."""
+        if self.ex.hung_up:
+            await self._wake_old_end()
         while True:
             try:
                 wait = await persist(lambda: self.ex.listen(self.box["mailbox"], self._heard))
@@ -4231,6 +4237,18 @@ class AgentRun:
                             self.uid, why(exc), REOPEN_S)
                 wait = REOPEN_S
             await asyncio.sleep(wait)
+
+    async def _wake_old_end(self) -> None:
+        """An earlier run of this agent closed its stream while it was open (its credential refused: `_ask`). The
+        exchange's end of that one waits on for up to LISTEN_S, takes one message more, and only then finds nobody
+        there: the message is lost. So it is sent one here that asks nothing, before it can take a caller's. If that
+        end has gone by itself meanwhile, this run gets the message, and drops it (`_heard`)."""
+        self.ex.hung_up = False
+        try:
+            await asyncio.wait_for(self._put({"src": self.id, "dest": self.id, "tag": str(uuid.uuid4()), "label": None,
+                                              "kind": "response"}, SUCCESS, CALL_S), CALL_S)
+        except Exception as exc:  # noqa: BLE001 - it listens all the same: at worst one call is lost, and asked again
+            log.warning("its own first message did not reach the exchange (%s): the first call may be lost", why(exc))
 
     async def _heartbeat(self) -> None:
         """The exchange told that it is there. hpc-bridge never reads that (a steward's own `heartbeat` event, or a
