@@ -56,6 +56,28 @@ installed plugin only when that version changes); git tags mark releases.
 - **A worker of a swarm has the status of its own swarm and of nothing else.** While a swarm is open, `status(id)` from any
   agent but its coordinator refuses another job's, batch's, campaign's, envelope's or swarm's id (`unknown_id`). It reads
   nothing of it first, and no longer takes over a batch or a campaign whose server has stopped.
+- **…and lists and ends nothing else.** `status()` with no id shows a worker its own swarm alone, not the session's other
+  records, how many there are or what they cost. `cancel` gives back a node of its own (`cancel("hnd-…")`) and refuses every
+  other id; before, a worker could cancel any job, batch, campaign or budget whose id it had. This holds for every agent but
+  the coordinator while the swarm is open, so one that began a job before the swarm asks the coordinator to cancel it, or
+  waits until the swarm has ended. No status of a worker's says what the session has cost.
+- **An agent that held a node of a swarm stays its worker until the swarm has closed**, not only until it begins to close: the
+  swarm's job can take minutes to end. Until then the agent starts no spend, and ends, reads and waits for nothing but its own.
+
+### Running commands
+
+- **The output of a command that calls `exit` itself, or stops under `set -e`, no longer goes missing.** hpc-bridge could read
+  it before all of it was written, and the answer then had the exit code and no output (about 3 in 100 of them, more on a busy
+  machine). It now waits for the end of the output, and at most 2 s where a program left running still holds it.
+- **A command that waits for its own background jobs no longer hangs.** With bash 5.1 or newer on the machine, `a & b & wait`
+  (a `wait` that names no job) in `run_shell` never came back: it ended when its time was up, and what it had printed was lost.
+  A `wait` for one job (`wait $!`) and batch rows were never affected.
+- **A command that leaves digits in `IFS` keeps its exit code.** `run_shell` answered 255 or 2, with an error about `exit`,
+  where the code held one of those digits.
+- **Output no longer goes missing on Ubuntu 26.04.** Its own `tee` (uutils 0.10) can crash as it starts when the user has
+  about 1,000 pipes open, as on a node full of batch rows. A row or a `run_shell` command then ended with 141, or kept its exit
+  code and lost what it had printed. hpc-bridge now uses GNU's `tee` and `tail`, which Ubuntu installs beside its own. A short
+  row there can also no longer wait about 10 s for its output to be read.
 
 ### How your nodes are used
 

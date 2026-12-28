@@ -275,13 +275,15 @@ def test_r2_a_slot_busy_results_end_is_counted_from_when_its_time_left_was_read(
 @pytest.mark.skipif(_BASH is None, reason="needs bash")
 def test_e6_a_result_that_says_nothing_quotes_the_wrappers_own_stderr(tmp_path):
     """E6: a row that failed with no output and no reason quotes the tail of the wrapper's own stderr (kept in the
-    attempt directory, never /dev/null). Here the stream readers' `tail` fails on the node, saying why on stderr."""
+    attempt directory, never /dev/null). Here the stream readers' `tail` (`gnutail` where the node has it: Ubuntu) fails on
+    the node, saying why on stderr."""
     bindir = tmp_path / "bin"
     bindir.mkdir()
     real = next(p for p in ("/usr/bin/tail", "/bin/tail") if os.path.exists(p))
-    (bindir / "tail").write_text("#!/bin/sh\nif [ $# -eq 2 ]; then cat >/dev/null; echo 'tail: simulated failure' >&2; "
-                                 f"exit 1; fi\nexec {real} \"$@\"\n")
-    (bindir / "tail").chmod(0o755)
+    for name in ("tail", "gnutail"):
+        (bindir / name).write_text("#!/bin/sh\nif [ $# -eq 2 ]; then cat >/dev/null; echo 'tail: simulated failure' >&2; "
+                                   f"exit 1; fi\nexec {real} \"$@\"\n")
+        (bindir / name).chmod(0o755)
     node_tmp = tmp_path / "nodetmp"
     node_tmp.mkdir()
     rep, _script = _run_row(tmp_path, "exit 3", node_tmp, path=f"{bindir}:{os.environ['PATH']}")

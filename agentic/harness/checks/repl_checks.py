@@ -79,11 +79,13 @@ async def settle(ops) -> None:
 
 
 async def _settled(ops, wait_s: float) -> list[dict]:
-    """The session's block rows still live or not read when `wait_s` is over; [] as soon as there are none."""
+    """The session's block rows with no last word yet when `wait_s` is over; [] as soon as there are none: still live, not
+    read, or `unlisted` (the scheduler lists the job no more, and its accounting had not said what it billed)."""
     deadline = time.monotonic() + wait_s
     while True:
         rows = [r for r in own_jobs.tables()[0].get("job", []) if r["source"] == own_jobs.SESSION
-                and r["state"] != "refused" and (r["state"] in own_jobs.LIVE or own_jobs.unread(r))]
+                and r["state"] != "refused" and (r["state"] in own_jobs.LIVE or own_jobs.unread(r)
+                                                or r["meter_source"] == "unlisted")]
         if not rows or time.monotonic() > deadline:
             return rows
         await ops.sleep(WATCH_S)

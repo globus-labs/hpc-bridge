@@ -33,6 +33,7 @@ from agentic.tests._support import (
 
 HERE = Path(__file__).resolve().parent
 
+ON_REQUEST = ("figure on request", "unlisted until asked")   # the stop leaves the bill unread; `status` reads it
 NODES = ("node-a", "node-b")
 # The commands of a job's node, as far as the cells use them: `$HPCB_NODE` says which one a process is on.
 _BIN = {
@@ -145,13 +146,16 @@ class _Machine:
     def stop(self, a: dict) -> dict:
         if self.wrong == "never down":
             return {"status": "draining", "spend_stopped": False}
-        if self.wrong != "figure on request":
+        if self.wrong not in ON_REQUEST:
             self._end()
+        elif self.wrong == "unlisted until asked":   # its job is off the scheduler's list, its bill not read yet
+            for row in self.rows:
+                self.run.set("job", row, state="ended", meter_source="unlisted")
         return {"status": "down", "spend_stopped": True, "session_spend": 0.01}
 
     def status(self, a: dict) -> dict:
         assert a["id"] == ENV
-        if self.wrong == "figure on request":
+        if self.wrong in ON_REQUEST:
             self._end()
         return {"session_spend": 0.01}
 
@@ -223,8 +227,10 @@ def test_a_block_of_our_own_that_is_not_its_rows_fails(wrong, scheduler, monkeyp
     assert {name for name, (ok, _d) in got.items() if not ok} == {_OWN_WRONG[wrong][0]}, got
 
 
-def test_a_bill_that_is_final_only_when_asked_for_is_asked_for(monkeypatch, tmp_path):
-    got = _play(CORE, "slurm", "figure on request", monkeypatch, tmp_path)
+@pytest.mark.parametrize("scheduler", _WHERE)
+@pytest.mark.parametrize("how", ON_REQUEST)
+def test_a_bill_that_is_final_only_when_asked_for_is_asked_for(how, scheduler, monkeypatch, tmp_path):
+    got = _play(CORE, scheduler, how, monkeypatch, tmp_path)
     assert all(ok for ok, _ in got.values()), got
 
 

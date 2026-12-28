@@ -658,6 +658,8 @@ async def test_with_telemetry_off_the_shipped_sampler_connects_only_to_say_a_ser
         await _gather(ex, reader, box, got, lambda g: len(g) > 1, what="its end never came")
         assert [(e["kind"], e["services"]) for e in got[1:]] == [("services", [])] and got[1]["seq"] > got[0]["seq"]
         (job / "exit_code").write_text("0\n")
+        # (once it has seen that: a look at the file that was under way at the exit may still say what it finds)
+        await _until(lambda: "its job is ending" in _log(job), s=20, what="it never saw its job's exit")
         name(json.dumps([{"name": "late", "port": 6380}]))
         await _until(lambda: proc.poll() is not None, s=20, what="it outlived its job's exit")
         assert proc.returncode == 0 and await _events(ex, reader, box) == []

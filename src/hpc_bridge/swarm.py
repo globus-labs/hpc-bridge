@@ -439,6 +439,29 @@ def _member(app: AppCtx, agent: Agent, row: dict[str, Any]) -> bool:
                                   for h in ledger_session.ledger_of(app).swarm_handles(row["id"], live=True))
 
 
+def _was_given(app: AppCtx, agent: Agent) -> str | None:
+    """A swarm that has not closed yet, whether or not its job is ending, which `agent` ever held a node of. (A close
+    retires the handles at once; the job's end takes its time.)"""
+    led = ledger_session.ledger_if_any(app)
+    if led is None or not agent.name:
+        return None
+    return next((str(s["id"]) for s in led.swarms(states=("open", "closing")) if _coordinator(dict(s)) != agent.name
+                 and any(h.get("agent_id") == agent.name for h in led.swarm_handles(str(s["id"])))), None)
+
+
+def _is_ending(app: AppCtx, sid: str) -> bool:
+    return sid not in _held(app) and all(r["id"] != sid for r in _open_rows(app))
+
+
+def _until_closed(sid: str) -> str:
+    return f"swarm {sid}, which this agent held a node of, is ending, and until it has closed"
+
+
+def _wait_for_the_close(sid: str) -> str:
+    return (f"status(\"{sid}\") says when it has closed; until then ask its coordinator. Free login-shape commands "
+            "still run.")
+
+
 def _role(app: AppCtx, agent: Agent) -> tuple[str, str] | None:
     """This agent's role in an open swarm: ("swarm_open", the swarm it coordinates), ("swarm_main", a swarm a
     harness's main agent coordinates, for a call that names nothing — no stamp, no `_meta`: in hooked Claude Code a
@@ -447,7 +470,10 @@ def _role(app: AppCtx, agent: Agent) -> tuple[str, str] | None:
     (roles and swarm_sched.callers go by name; a stop on the swarm's own endpoint lists the swarm by endpoint, as
     before) —), ("swarm_worker", the swarm it is a worker of — in
     this process every agent but its coordinator (phase 2), in any process an agent of its conversation or bound to one
-    of its nodes), or None. Read from the ledger, so a restarted server holds them."""
+    of its nodes; and one that ever held a node of it stays its worker until it has closed, as `waits._own` and
+    node_telemetry have it (`_was_given`): what the coordinator and the others left running is no more its to end while
+    the swarm's job ends —), or None: the coordinator's own rule lifts as the swarm begins to close. Read from the
+    ledger, so a restarted server holds them."""
     live = _held(app)
     rows = _open_rows(app)
     for r in rows:
@@ -458,6 +484,7 @@ def _role(app: AppCtx, agent: Agent) -> tuple[str, str] | None:
         return "swarm_main", main
     worker_of = next(iter(live), None) if live and not any(s["coordinator"] == agent.name for s in live.values()) \
         else next((r["id"] for r in rows if _coordinator(r) != agent.name and _member(app, agent, r)), None)
+    worker_of = worker_of or _was_given(app, agent)
     return None if worker_of is None else ("swarm_worker", worker_of)
 
 
@@ -508,6 +535,10 @@ def spend_refusal(app: AppCtx, agent: Agent) -> tuple[str, str] | None:
             f"Refused, nothing was started: a swarm of this user's ({sid}) is open, and while it is open its "
             "coordinator's other billed paths are refused — its budget is the one the user confirmed, and this call, "
             f"which names no agent, is held to that. {_unnamed_way_on(sid)} Free login-shape commands still run.")
+    if _is_ending(app, sid):
+        return reason, (
+            f"Refused, nothing was started: {_until_closed(sid)} this agent may start no spend (a billed block, a job, "
+            f"a batch, a campaign, another swarm). {_wait_for_the_close(sid)}")
     return reason, (
         f"Refused, nothing was started: swarm {sid} is open, and while it is open only its coordinator — the agent "
         "that asked for it — may start spend (a billed block, a job, a batch, a campaign, another swarm). "
@@ -530,6 +561,11 @@ def submit_refusal(app: AppCtx, agent: Agent, submit: str | None, *, unread: str
     if role is None:
         return None
     reason, sid = role
+    if reason == "swarm_worker" and _is_ending(app, sid):
+        what = (f"the command runs `{submit}`, a scheduler job submitted by hand" if submit is not None else
+                f"hpc-bridge could not read the command to check it for a scheduler job submitted by hand ({unread})")
+        return reason, (f"Refused, nothing ran: {what}, and {_until_closed(sid)} this agent submits none. "
+                        f"{advice + ' ' if submit is None else ''}{_wait_for_the_close(sid)}")
     if submit is not None:
         why = (f"Refused, nothing ran: the command runs `{submit}`, a scheduler job submitted by hand, and while swarm "
                f"{sid} is open no agent of it submits one — its coordinator neither: the job would bill outside the "

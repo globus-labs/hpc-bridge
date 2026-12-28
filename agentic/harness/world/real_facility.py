@@ -48,6 +48,7 @@ class FacilityRun:
     control_dir: str        # the folder of the shared ssh sign-ins
     folder: str             # the run's own folder: its state, its plugin data, its scratch
     note: str               # what the operator is told of its limits, after the scenario's own request
+    stewards: bool = False  # the scenario asks for them, and for the nodes' samples, which ride them
 
     @property
     def state(self) -> Path:
@@ -125,7 +126,7 @@ def server_env(run: FacilityRun) -> dict[str, str]:
            "HPC_BRIDGE_CATALOG_FILE": str(run.catalog),
            "HPC_BRIDGE_SSH_CONTROL_DIR": run.control_dir,
            "HPC_BRIDGE_TEST_GUARD": "1",
-           "HPC_BRIDGE_STEWARDS": "0"}
+           "HPC_BRIDGE_STEWARDS": "1" if run.stewards else "0"}
     if run.route == "personal":
         env["HPC_BRIDGE_ENDPOINT_NAME"] = run.endpoint_name
     if agent := os.environ.get("SSH_AUTH_SOCK"):   # an ssh key the maintainer's agent holds; some operators drop it

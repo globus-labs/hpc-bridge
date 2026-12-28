@@ -39,8 +39,10 @@ from hpc_bridge import (
     governance,
     ledger_session,
     sched_channel,
+    sched_jobs,
     server,
     session_shell,
+    swarm,
     swarm_nodes,
     waits,
     warmth,
@@ -50,8 +52,8 @@ from hpc_bridge.agents import Agent
 from hpc_bridge.commands import LoginWorker
 from hpc_bridge.context import AppCtx
 from hpc_bridge.core import Core
-from hpc_bridge.ledger import Ledger, Owner
-from hpc_bridge.models import WaitResult
+from hpc_bridge.ledger import Ledger, LedgerError, Owner
+from hpc_bridge.models import CancelResult, WaitResult
 from hpc_bridge.warmth import _shape_runtime
 from tests.support.facility_pool import POOL, _opened, _pool_runners, _rows, world
 from tests.support.node_block import node_jobs
@@ -1048,6 +1050,163 @@ async def test_a_swarms_worker_gets_the_status_of_its_own_swarm_and_of_nothing_e
     assert own.reason is None and own.swarm.swarm_id == sid and len(own.swarm.nodes) == 1, own
     for ident in (job, env, theirs, sid):                 # …and its coordinator, asked the same, is told
         assert (await _as(w.app, COORD, "status", id=ident)).reason != "unknown_id", ident
+
+
+@needs_bash
+@pytest.mark.slow
+async def test_a_swarms_worker_ends_the_node_it_holds_and_nothing_else(tmp_path, monkeypatch):
+    """One refusal for an id that exists and one that does not, for every kind, its own swarm's too: before anything is
+    written, or asked of a node or of the scheduler."""
+    w, sid = await _a_swarm(tmp_path, monkeypatch, agents=2)
+    led = _ledger()
+    mine, bobs = [(await _assign(w, sid, who)).handle for who in ("alice", "bob")]
+    for who, handle in ((W1, mine), (W2, bobs)):                            # (its first command makes the node its own)
+        await _on(w, who, handle, "true")
+    env, [job] = _jobs(Core(w.app), w.app.here.key)
+    ids = (bobs, f"{bobs}.1", sid, str(led.swarm(sid)["job_id"]), job, env, "hnd-ffffffffffff", "swm-ffffffffffff",
+           "job-ffffffffffff", "env-ffffffffffff", "batch-ffffffffffff", "camp-ffffffffffff", "compute-1", "nonsense")
+    said = set()
+    with monkeypatch.context() as m:
+        for module, name in ((swarm_nodes, "release"), (swarm_nodes, "cancel_swarm"), (sched_jobs, "cancel"),
+                             (work_queue, "cancel_campaign"), (work_queue, "cancel")):
+            m.setattr(module, name, lambda *_a, _n=name, **_kw: pytest.fail(f"{_n} was reached"))
+        for ident in ids:
+            for mode in ("drain", "abort"):
+                out = await _as(w.app, W1, "cancel", id=ident, mode=mode)
+                assert out.status == "refused", (ident, out)
+                said.add(out.model_dump_json().replace(ident, "X"))
+    assert len(said) == 1 and 'cancel(\\"hnd-' in said.pop(), said
+    assert led.swarm(sid)["state"] == "open" and led.job(job)["state"] == "queued"
+
+    out = await _as(w.app, W1, "cancel", id=mine)                           # its own node goes back all the same…
+    assert out.status in ("down", "draining") and led.swarm_handle(mine)["released_at"] is not None, out
+    unused = (await _assign(w, sid, "alice")).handle                        # (one it was given and never used, too)
+    out = await _as(w.app, W1, "cancel", id=unused)
+    assert out.status == "down" and led.swarm_handle(unused)["released_at"] is not None, out
+    assert led.swarm_handle(bobs)["released_at"] is None
+    out = await _as(w.app, COORD, "cancel", id=bobs)                        # …and its coordinator takes any node back
+    assert out.status in ("down", "draining") and led.swarm_handle(bobs)["released_at"] is not None, out
+
+
+@needs_bash
+async def test_who_held_a_node_is_a_worker_until_its_swarm_has_closed(tmp_path, monkeypatch, rests):
+    """While its job is about ending, too, and with its node given back: it may end, start, read and wait for nothing of
+    the session's. The coordinator's own rule ends as the swarm begins to close, and one that held no node has none then."""
+    w, sid = await _a_swarm(tmp_path, monkeypatch, agents=2)
+    handle = (await _assign(w, sid, "alice")).handle
+    await _on(w, W1, handle, "true")
+    assert (await _as(w.app, W1, "cancel", id=handle)).status == "down"
+    _env, [job] = _jobs(Core(w.app), w.app.here.key)
+    asked = []
+
+    async def cancelled(_app, ident, *_a, **_kw):
+        asked.append(ident)
+        return CancelResult(id=ident, status="down")
+
+    monkeypatch.setattr(sched_jobs, "cancel", cancelled)
+
+    async def answers(who):
+        """What it is told of the session's job, and of a start of its own: the reasons, None where it may."""
+        end = await _as(w.app, who, "cancel", id=job)
+        wait = await _as(w.app, who, "wait_for", ids=[job], wait_s=0)
+        return ([asked.pop() if asked else end.status, wait.items[0].error, (await _as(w.app, who, "status", id=job)).reason]
+                + [(await _as(w.app, who, tool, id=job, **more)).reason
+                   for tool, more in (("status", {"detail": "services"}), ("node_telemetry", {}))]
+                + [(swarm.spend_refusal(w.app, Agent(id=who, root=COORD)) or (None,))[0],
+                   (swarm.submit_refusal(w.app, Agent(id=who, root=COORD), "qsub") or (None,))[0]])
+
+    kept_out = ["refused", *["unknown_id"] * 4, "swarm_worker", "swarm_worker"]
+    may = [job, None, None, None, None, None, None]
+    assert await answers(W1) == kept_out == await answers(W2)
+    assert (await answers(COORD))[5:] == ["swarm_open", "swarm_open"]
+    w.sched.knob(cancel_lag=1000)                                           # its job is some time about ending
+    await _as(w.app, COORD, "cancel", id=sid, mode="abort")
+    assert _ledger().swarm(sid)["state"] == "closing"
+    assert await answers(W1) == kept_out
+    assert await answers(COORD) == may == await answers(W2)
+    _reason, why = swarm.spend_refusal(w.app, Agent(id=W1))
+    _reason, hand = swarm.submit_refusal(w.app, Agent(id=W1), "qsub")
+    assert all(sid in said and "closed" in said and "is open" not in said for said in (why, hand)), (why, hand)
+    out = await _as(w.app, W1, "submit_job", command="hostname", confirm_spend=True)
+    assert (out.phase, out.reason) == ("refused", "swarm_worker"), out
+    with monkeypatch.context() as m:                                        # (in a server of its own, the same)
+        m.setattr("hpc_bridge.swarm._held", lambda app: {})
+        assert await answers(W1) == kept_out
+    _ledger()._con.execute("update swarm set state = 'closed' where id = ?", (sid,))
+    assert await answers(W1) == may
+
+
+@needs_bash
+async def test_no_status_tells_a_swarms_worker_what_the_session_has_cost(tmp_path, monkeypatch):
+    """Nor why its spend grows, which can name another facility: of every kind of status, and where the ledger that says
+    who is a worker cannot be read."""
+    w, sid = await _a_swarm(tmp_path, monkeypatch, agents=2)
+    handle = (await _assign(w, sid, "alice")).handle
+    await _on(w, W1, handle, "true")
+    _env, [job] = _jobs(Core(w.app), w.app.here.key)
+    monkeypatch.setattr("hpc_bridge.calls._behind_notes", lambda _app: ["A BLOCK ELSEWHERE BILLS."])
+
+    async def told(who, **args):
+        out = await _as(w.app, who, "status", **args)
+        spend, note = out.session_spend is not None, "A BLOCK ELSEWHERE BILLS." in (out.notice or "")
+        assert spend == note, (who, args, out)
+        return spend
+
+    every = [{"detail": d, **i} for d in ("summary", "services") for i in ({}, {"id": sid}, {"id": job}, {"id": "job-ffffffffffff"})]
+    for args in every:
+        assert (await told(W1, **args), await told(COORD, **args)) == (False, True), args
+
+    async def fails(*_a, **_kw):
+        raise RuntimeError("made to fail")
+
+    with monkeypatch.context() as m:
+        m.setattr("hpc_bridge.core._status", fails)
+        assert (await told(W1), await told(COORD)) == (False, True)
+    for exc in (LedgerError("made to be unreadable"), sqlite3.OperationalError("made to be unreadable")):
+        def unread(*_a, _exc=exc):
+            raise _exc
+
+        with monkeypatch.context() as m:
+            m.setattr(waits, "_own", unread)
+            for args in every:
+                assert not await told(W1, **args) and not await told(COORD, **args), args
+
+
+@pytest.mark.parametrize("tool", ["cancel", "status"])
+async def test_a_swarms_worker_is_not_told_which_facility_an_id_of_anothers_is_on(tool, monkeypatch):
+    session, _bound = _facilities("alpha", "beta")
+    _env, [job] = _jobs(session, "beta")
+    asks = {named: getattr(session.call(Agent(id="conv-1"), named), tool) for named in ("alpha", "beta")}
+    assert "beta" in (await asks["alpha"](job)).notice                      # (any other agent is)
+    monkeypatch.setattr("hpc_bridge.swarm._role", lambda _app, _agent: ("swarm_worker", "swm-0123456789ab"))
+    said = {(await getattr(session.call(Agent(id="conv-1"), named), tool)(ident)).notice.replace(ident, "X")
+            for named in ("alpha", "beta") for ident in (job, "job-ffffffffffff")}
+    assert len(said) == 1 and "beta" not in said.pop(), said
+
+
+@needs_bash
+@pytest.mark.slow
+async def test_a_swarms_worker_lists_its_own_swarm_and_nothing_else(tmp_path, monkeypatch):
+    """`status()` with no id: no other record, not even how many there are, and no look at the login node."""
+    w, sid = await _a_swarm(tmp_path, monkeypatch, agents=2)
+    env, [job] = _jobs(Core(w.app), w.app.here.key)
+    looked = []
+
+    async def footprint(_app, out, **_kw):
+        looked.append(out)
+        return out
+
+    monkeypatch.setattr("hpc_bridge.commands._with_footprint", footprint)
+    here = w.app.here.key
+    for args, shown in (({}, [sid]), ({"active_only": True}, [sid]), ({"facility": here}, [sid]), ({"offset": 1}, [])):
+        out = await _as(w.app, W1, "status", **args)
+        assert ([e.id for e in out.entries], out.total, out.next_offset) == (shown, 1, None), (args, out)
+        assert "its own swarm" in out.notice and not {job, env} & set(out.notice.split()), out
+        assert out.session_spend is None, out                               # (nor what the session's blocks have cost)
+    assert looked == []
+
+    out = await _as(w.app, COORD, "status")                                 # its coordinator is shown all of it
+    assert {sid, job, env} <= {e.id for e in out.entries} and out.total > 3 and len(looked) == 1, out
 
 
 @needs_bash
