@@ -220,6 +220,10 @@ installed plugin only when that version changes); git tags mark releases.
 - **Two new scripted scenarios for waiting**: `wait_for_heterogeneous` waits for a job, a batch and a command at once,
   and `wait_for_federated` waits over two facilities (it needs `HPCB_MEP_EMAIL`).
 - **A new scripted scenario, `service_advertise_lifecycle`** (the `site` profile): a server in one job, a client in another.
+- **A new scripted scenario, `expanse_live`** (the `pbs` profile, or a real facility's personal route): which Python runs the
+  node program on a node whose own may be too old, files both ways without SSH, and a service on the node's network.
+- **The check that a run on a real facility left nothing behind uses the open sign-in** also when the endpoint's login node is
+  recorded by name. It opened a new connection there, which a sign-in with a second factor refuses.
 - **A scenario can hide a capability from the model** (`ScenarioSpec.hide`). Two pairs of scenarios use it to compare the
   same task with a tool and without: `ab_diagnosis_with` and `_without` (`node_telemetry`), and `ab_orchestration_with` and
   `_without` (`wait_for` and services). `python -m agentic.harness.checks.wave3a_ab` prints the table.
