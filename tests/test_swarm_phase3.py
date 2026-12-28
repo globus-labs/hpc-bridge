@@ -414,21 +414,18 @@ def _alive(pid: int) -> bool:
     return True
 
 
-def test_the_counterpart_is_a_standalone_file_the_stdlib_only_at_import():
+def test_the_counterpart_is_a_standalone_file_that_imports_nothing_but_the_standard_library():
+    """The ratchet: whatever a node's Python 3.10 has is all that the file may import, at its top or in a function, and
+    by no other way (an import by name)."""
     path = SRC / "counterpart.py"
     tree = ast.parse(path.read_text())
-    top: set[str] = set()
-    for node in tree.body:
-        if isinstance(node, ast.Import):
-            top |= {a.name.split(".")[0] for a in node.names}
-        elif isinstance(node, ast.ImportFrom) and node.level == 0:
-            top.add((node.module or "").split(".")[0])
-    assert top <= set(sys.stdlib_module_names) | {"__future__"}, top - set(sys.stdlib_module_names)
-    every = {(n.module or "").split(".")[0] for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)}
+    froms = [n for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)]
+    assert all(n.level == 0 for n in froms)
+    every = {(n.module or "").split(".")[0] for n in froms}
     every |= {a.name.split(".")[0] for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
-    assert "hpc_bridge" not in every and "academy" in every        # academy: only inside main(), on the node
-    calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and getattr(n.func, "id", "") == "RuntimeConfig"]
-    assert calls and all(any(k.arg == "allowed_deserializers" for k in c.keywords) for c in calls)   # JSON only (A1)
+    assert every <= set(sys.stdlib_module_names) | {"__future__"}, every - set(sys.stdlib_module_names)
+    assert not every & {"importlib", "runpy", "pkgutil", "tomllib"}      # (tomllib: 3.11's)
+    assert not [n for n in ast.walk(tree) if isinstance(n, ast.Name) and n.id == "__import__"]
     # The one scheduler command in the file is the cancel of the caller's own job, built in cancel_command and nowhere
     # else: every string in the code naming qdel or scancel (docstrings aside: words, never run) lies in that one
     # function. Two callers: the steward role's end() (Stewards.md §2), and the backstop of a node that stopped for

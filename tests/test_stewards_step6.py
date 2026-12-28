@@ -642,11 +642,13 @@ async def test_a_steward_waiting_for_a_credential_still_tells_its_job_s_samplers
         p.wait()
 
 
-def test_refused_is_academys_403_or_401_and_nothing_else():
-    from academy.exception import BadEntityIdError, ForbiddenError, UnauthorizedError
+def test_refused_is_the_exchanges_403_or_401_and_nothing_else():
+    def answered(status: int) -> counterpart.ClientResponseError:
+        return counterpart.ClientResponseError(status, "/mailbox/listen")
 
-    assert counterpart.refused(ForbiddenError("no")) and counterpart.refused(UnauthorizedError("no"))
-    assert not counterpart.refused(BadEntityIdError("x")) and not counterpart.refused(TimeoutError())
+    assert counterpart.refused(answered(403)) and counterpart.refused(answered(401))
+    assert not any(counterpart.refused(answered(s)) for s in (400, 404, 407, 419, 502))
+    assert not counterpart.refused(counterpart.ProxyError(403)) and not counterpart.refused(TimeoutError())
     assert not counterpart.refused(None)
 
 
@@ -1033,14 +1035,14 @@ async def test_the_node_process_serves_a_requeued_run_under_the_old_pid_as_a_new
     def exit_(code: int) -> None:
         raise Exited(code)
 
-    async def serve_steward(_factory, st, _agent, _slot, _name, _watch, *, need_exp):
+    async def serve_steward(_ex, st, _agent, _slot, _name, _watch, *, need_exp):
         served.append((st.cancel_id, st.batch, st.batch_start))
         tasks.append(asyncio.current_task())
         await asyncio.Event().wait()
         return "never"
 
     monkeypatch.setattr(counterpart, "serve_steward", serve_steward)
-    monkeypatch.setattr(counterpart, "steward_factory", lambda cfg, headers: None)
+    monkeypatch.setattr(counterpart, "connect", lambda cfg, watch: None)
     monkeypatch.setattr(counterpart, "steward_agent", lambda *a: None)
     monkeypatch.setattr(counterpart, "pid_alive", lambda pid, start=None: (pid, start) in alive)
     monkeypatch.setattr(counterpart, "HOST_SCAN_S", 0.02)
@@ -1067,8 +1069,7 @@ async def test_the_node_process_serves_a_requeued_run_under_the_old_pid_as_a_new
     own = request(SLURM_TASK, 101, "s-own")
     other = request({"SLURM_JOB_ID": "7000"}, 202, "s-earlier")
     watch = types.SimpleNamespace(check=lambda: None, path=str(tmp_path / "credential"))
-    host = asyncio.ensure_future(counterpart._host_main({}, {}, watch, spool, str(own["key"]), "c1", [],
-                                                        hosted=False))
+    host = asyncio.ensure_future(counterpart._host_main({}, watch, spool, str(own["key"]), "c1", [], hosted=False))
     try:
         await until(lambda: len(served) == 2)
         alive.discard((202, "s-earlier"))                                     # the earlier run ended; requeued,

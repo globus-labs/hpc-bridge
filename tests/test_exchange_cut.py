@@ -3,20 +3,21 @@
 The hosted exchange's SSE streams get cut (a reset, an early close: on Aurora direct, on Crux through the ALCF proxy,
 from a laptop). Academy 1.0.0's `HttpExchangeTransport.listen` lets the cut's `aiohttp.ClientPayloadError` escape —
 its PR #449 retries only OPENING the request — so the client's listener dies, and with it a Runtime's agent: on Aurora
-the lead counterpart exited after 92 s and its job ended. `counterpart.guard_listen` is the stopgap, used at both ends.
+the lead counterpart exited after 92 s and its job ended. `exchange.guard_listen` is the laptop's stopgap; the node's own
+client listens again by itself (`counterpart.AgentRun`).
 
-These tests run REAL Academy (client, Runtime and its own exchange server, `academy.exchange.cloud.app`) on
+These tests run REAL Academy (its client, a Runtime and its own exchange server, `academy.exchange.cloud.app`) on
 127.0.0.1, with one addition: `CuttingExchange.cut()` closes the open listen streams mid-body, as the cut did. What
 they pin (each written failing first, against 8eed39b):
 (1) the guarded listen survives a cut and delivers the next message;
-(2) the counterpart's Runtime (the shipped file's own `main()`, run as the node runs it) keeps running across a cut;
+(2) the counterpart's agent (the shipped file's own `main()`, run as the node runs it) keeps running across a cut;
 (3) hpc-bridge's exchange client keeps receiving replies across a cut.
 And a STALL (round 3b, written failing first against 8267cde): a half-open stream (a laptop's sleep, a proxy or NAT
 dropping its state silently) sends nothing more and raises nothing — Academy's default client timeout has no read
 bound, so its listen waited forever. Both ends now bound a read (`counterpart.SOCK_READ_S`; the hosted exchange pings
-every 15 s), and the guard reconnects on the timeout too:
+every 15 s), and listen again on the timeout too:
 (4) the guarded listen survives a stall and delivers the next message;
-(5) the counterpart's Runtime keeps answering across a stall;
+(5) the counterpart's agent keeps answering across a stall;
 (6) hpc-bridge's exchange client keeps receiving replies across a stall.
 And the one "started" message (the slice-7 fix's round 2, the user's decision): (7) the shipped counterpart's `main()`,
 run as the node runs it, sends its id to a swarm's mailbox that hpc-bridge made (`AcademyExchange.new_mailbox`), and
@@ -155,9 +156,9 @@ async def test_the_guarded_listen_survives_a_cut_and_delivers_the_next_message(u
     from academy.exchange.cloud.client import HttpExchangeTransport, _HttpConnectionInfo
     from academy.message import Message, PingRequest
 
-    from hpc_bridge import counterpart
+    from hpc_bridge import exchange
 
-    counterpart.guard_listen()
+    exchange.guard_listen()
     ex = CuttingExchange()
     url = await ex.start()
     info = _HttpConnectionInfo(url=url, additional_headers={})
@@ -302,9 +303,9 @@ async def test_the_guarded_listen_survives_a_stalled_stream_and_delivers_the_nex
     from academy.exchange.cloud.client import HttpExchangeTransport, _HttpConnectionInfo
     from academy.message import Message, PingRequest
 
-    from hpc_bridge import counterpart
+    from hpc_bridge import exchange
 
-    counterpart.guard_listen()
+    exchange.guard_listen()
     ex = CuttingExchange()
     url = await ex.start()
     bound = aiohttp.ClientTimeout(total=None, sock_connect=30, sock_read=1.0)     # the real one's 60 s, lowered

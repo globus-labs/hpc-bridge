@@ -160,7 +160,7 @@ import asyncio, sys, time
 sys.path.insert(0, sys.argv[1])
 from hpc_bridge import counterpart as cp
 
-async def agent(cfg, node, *_a, **_k):      # what its Academy agent does with a call, and at the node's end
+async def agent(cfg, node, *_a, **_k):      # what its agent does with a call, and at the node's end
     for i, cmd in enumerate(sys.argv[3:]):
         got = await asyncio.to_thread(node.act, "run", {"command": cmd, "session": f"s{i}"})
         assert "ticket" in got, got
@@ -168,7 +168,7 @@ async def agent(cfg, node, *_a, **_k):      # what its Academy agent does with a
     while not node.stopped:
         await asyncio.sleep(0.05)
 
-cp._swarm_main, cp.read_config, cp.guard_listen = agent, dict, lambda **kw: None
+cp._swarm_main, cp.read_config = agent, dict
 cp.run_swarm(["--swarm", "swm-0123456789ab", "--job", "job-00000000aa01", "--node", "0", "--dir", sys.argv[2],
               "--dead-man-s", "900", "--deadline", str(time.time() + 900), "--native", "9000001.made-up", "--lead"])
 """

@@ -383,14 +383,14 @@ async def test_the_guard_lets_a_connect_timeout_through(monkeypatch):
     import aiohttp
     from academy.exchange.cloud.client import HttpExchangeTransport
 
-    from hpc_bridge import counterpart
+    from hpc_bridge import exchange
 
     async def opening_times_out(self, timeout=None):
         raise aiohttp.ConnectionTimeoutError("Connection timeout to host")      # the opening's, Academy's own
         yield                                                                   # (an async generator)
 
     monkeypatch.setattr(HttpExchangeTransport, "listen", opening_times_out)
-    counterpart.guard_listen()
+    exchange.guard_listen()
     me = types.SimpleNamespace(mailbox_id="m", _retry_time_ms=10)
     with pytest.raises(aiohttp.ConnectionTimeoutError):
         await asyncio.wait_for(HttpExchangeTransport.listen(me).__anext__(), 2)  # type: ignore[arg-type]
