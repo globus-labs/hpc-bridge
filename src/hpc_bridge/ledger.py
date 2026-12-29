@@ -2452,8 +2452,11 @@ class Ledger:
         return None if r is None else dict(r)
 
     def jobs(self, *, envelope_id: str | None = None, envelope_ids: Iterable[str] | None = None,
-             states: Iterable[str] | None = None) -> list[dict[str, Any]]:
+             states: Iterable[str] | None = None, led: bool = False) -> list[dict[str, Any]]:
+        """`led`: only those with a node program whose lead is known, with the mailbox it writes to."""
         q, args = f"{self._JOB} where 1=1", list[Any]()
+        if led:
+            q += " and mailbox is not null and lead_agent is not null"
         if envelope_id is not None:
             q += " and envelope_id = ?"
             args.append(envelope_id)
@@ -2465,7 +2468,7 @@ class Ledger:
             st = list(states)
             q += f" and state in ({','.join('?' * len(st))})"
             args += st
-        return [dict(r) for r in self._con.execute(q + " order by created_at", args)]
+        return _dicts(self._con.execute(q + " order by created_at", args))
 
     def update_job(self, job_id: str, **fields: Any) -> None:
         if not fields:

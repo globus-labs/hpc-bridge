@@ -313,7 +313,7 @@ def _node_jobs_to_read(app: AppCtx, led: Ledger, waiting: set[_Key]) -> list[dic
 
     here = {facility_key(on) for on in app.views() if on.state.endpoint_id}
     out = []
-    for j in led.jobs(states=JOB_LIVE):
+    for j in led.jobs(states=JOB_LIVE, led=True):
         if not (stewards.runs_node_program(j) and j.get("mailbox") and j.get("lead_agent")):
             continue
         e = led.envelope(str(j["envelope_id"])) or {}

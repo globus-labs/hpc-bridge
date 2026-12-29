@@ -1,8 +1,9 @@
 """One server for many clients: 100 of them waiting at once beside a swarm of 200 nodes (the gate of Wave 3C-1).
 
 All of a server's calls run on one event loop, so what one of them does there, every other waits behind. Measured is how
-late that loop runs a timer while everybody waits, the swarm's leases are renewed and its nodes accounted, and the
-ledger changes the whole time; and each client is told of its own work and spend alone."""
+late that loop runs a timer while everybody waits, some read the telemetry of all the nodes and their bill, the swarm's
+leases are renewed and its nodes accounted, and the ledger changes the whole time; and each client is told of its own
+work and spend alone."""
 from __future__ import annotations
 
 import asyncio
@@ -13,12 +14,12 @@ from collections.abc import AsyncIterator
 
 import pytest
 
-from hpc_bridge import ledger_session, swarm_nodes, waits
+from hpc_bridge import ledger_session, spend_view, swarm_nodes, waits
 from hpc_bridge.agents import Agent
 from hpc_bridge.context import AppCtx
 from hpc_bridge.core import Core
 from hpc_bridge.governance import Tick
-from hpc_bridge.models import SwarmTerms
+from hpc_bridge.models import SwarmTerms, TelemetryView
 from tests.support.sessions import _facilities
 
 CLIENTS, NODES = 100, 200
@@ -75,7 +76,12 @@ def _swarm(app: AppCtx) -> None:
     sid = led.ask_swarm(SID, facility="alpha", endpoint_id="ep-alpha", root_id="the-swarms", coordinator="coord",
                         identity="user", terms=terms.model_dump(), digest="d", owner=me)["id"]
     assert sid == SID and led.open_swarm(SID)["state"] == "open"
-    led.update_swarm(SID, job_id="job-swarm", heartbeat=now)
+    led.add_envelope("env-swarm", facility="alpha", account=None, unit="node-hours", cap=400.0, deadline=now + 86400,
+                     approved_by=SID, owner=me, endpoint_id="ep-alpha")
+    led.reserve_job("env-swarm", "job-swarm", session=SID, source="swarm", worst_case=400.0, walltime_s=7200.0,
+                    rate=float(NODES), scheduler="slurm", nodes=NODES, deadline=now + 86400)
+    led.update_job("job-swarm", native_id="999", state="running", sched_state="RUNNING", metered_at=now)
+    led.update_swarm(SID, job_id="job-swarm", heartbeat=now, started_at=now - 600)
     led.add_swarm_nodes(SID, "job-swarm", NODES)
     for i in range(CLIENTS):
         handle = f"hnd-{i:012x}"
@@ -84,6 +90,10 @@ def _swarm(app: AppCtx) -> None:
     with led._tx(immediate=True) as c:
         c.execute("update swarm_node set state = case when handle is null then 'free' else 'assigned' end, "
                   "acct_at = ?, last_seen = ?, counterpart = 'cp-' || idx", (now, now))
+    led.add_samples("job", "job-swarm", [
+        ({"agent": f"cp-{i}", "seq": m, "t": now - 60 * m, "host": f"n{i}", "period_s": 60.0, "job_cpus": 64,
+          "job_cpu_used": 32.0, "job_mem_mb": 8000.0, "job_mem_limit_mb": 16000.0, "unknown": []}, now - 60 * m)
+        for i in range(NODES) for m in range(8)])
 
 
 def _job(app: AppCtx, i: int) -> str:
@@ -116,6 +126,13 @@ async def _tick(app: AppCtx) -> None:
     swarm_nodes.accrue(led, SID, time.time())
 
 
+async def _watch(world: Core, client, told: list[TelemetryView]) -> None:
+    """A client that asks for the telemetry of all the nodes again and again, and for its bill."""
+    while True:
+        told.append(await world.call(Agent("coord"), client=client).node_telemetry(SID))
+        spend_view.session_bill(world.app.for_client(client))
+
+
 @pytest.mark.slow
 async def test_a_hundred_clients_wait_beside_a_swarm_of_200_nodes_and_the_loop_stays_on_time(world: Core):
     app, idle, lag = world.app, _Lag(), _Lag()
@@ -127,7 +144,8 @@ async def test_a_hundred_clients_wait_beside_a_swarm_of_200_nodes_and_the_loop_s
         async with idle.measured():
             await asyncio.sleep(0.5)
         async with lag.measured():
-            running = []
+            told: list[TelemetryView] = []
+            running = [asyncio.ensure_future(_watch(world, c, told)) for c in clients[::10]]
             for i, (c, job) in enumerate(zip(clients, jobs, strict=True)):   # each request comes in by itself
                 for call in (world.call(client=c).wait_for([job], 60),
                              world.call(Agent(f"worker-{i}"), client=c).wait_for([SID], 60)):
@@ -142,6 +160,7 @@ async def test_a_hundred_clients_wait_beside_a_swarm_of_200_nodes_and_the_loop_s
         for t in running:
             t.cancel()
         await asyncio.gather(*running, return_exceptions=True)
+        assert told and {(t.phase, (t.nodes_shown or 0) + (t.nodes_omitted or 0)) for t in told} == {("shown", NODES)}
         if _p99(lag.late) < LAG_S:
             break
     late, work, noise = (_p99(x) * 1e3 for x in (lag.late, lag.cpu, idle.late))
