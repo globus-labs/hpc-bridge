@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from hpc_bridge import server, warmth
+from hpc_bridge import sched_channel, server, warmth
 from hpc_bridge.context import AppCtx
 from hpc_bridge.profile import Profile
 from hpc_bridge.runner import CanaryResult
@@ -224,6 +224,27 @@ async def test_the_login_shape_does_not_wait_for_a_check_of_the_block():
     assert out.phase == "complete" and runners["login"].commands and not block.done()
     runners["compute"].go.set()
     assert (await block).status == "up"
+
+
+async def test_a_users_login_command_does_not_wait_for_hpc_bridges_own_reads_of_the_scheduler():
+    """A poll that is on, and one that waits for that one to end: neither has the turn or the lock meanwhile."""
+    app, runners = _slow_app()
+    first = asyncio.create_task(server._run_shell(app, "hostname", shape="login"))
+    while "login" not in runners:
+        await asyncio.sleep(0)
+    login = runners["login"]
+    login.go.set()
+    await first
+    login.pending = True   # the scheduler does not answer
+    poll = await app.login_channel.runner(app)("sacct")
+    assert poll.phase == "running" and app.login_channel.busy(app)
+    next_poll = asyncio.create_task(sched_channel._login_free(app, 60.0))
+    await _settled()
+    login.pending = False
+    async with asyncio.timeout(5):
+        out = await server._run_shell(app, "squeue", shape="login")
+    assert out.phase == "complete" and len(login.commands) == 3 and not next_poll.done()
+    next_poll.cancel()
 
 
 async def test_a_call_that_comes_after_the_check_sends_its_own():
