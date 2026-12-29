@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 from . import config as _config
 from .block_runner import BlockDriver, BlockRunner, Gone
 from .catalog.entry import CatalogEntry
+from .changes import Changes
 from .facility.base import (
     Facility,
     FacilityCapabilities,
@@ -711,6 +712,8 @@ class SessionState:
     # The host-sleep counter as the last tool call read it (warmth.sleep_counter: seconds this machine has slept since
     # boot, as far as its clocks say). What is said of a sleep found since is each client's (`ClientCtx.wake_note`).
     sleep_mark: float | None = None
+    # Word to the session's waits that something changed (waits)
+    changes: Changes = field(default_factory=Changes, repr=False, compare=False)
     # Batch phase 1 (work_queue): the durable ledger (opened on first use), this process's lease identity, and
     # whether each batch gets a background admission/collection loop (tests drive `work_queue.tick` themselves).
     ledger: Any = None

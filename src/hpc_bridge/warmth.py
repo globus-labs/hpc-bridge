@@ -1117,6 +1117,7 @@ def _drop_all_shapes(app: AppCtx, *, bank: bool) -> float:
     app.charge_unit = None  # the binding's allocation listing said it
     app.allocations_unread = False
     app.state = EndpointState()
+    app.changes.poke()   # a wait for something of this binding ends
     return _total_session_spend(app)
 
 def _note_dispatch(rt: ShapeRuntime, out: ShellOutcome, *, at: float | None = None) -> None:
@@ -2708,9 +2709,12 @@ def _register_task(app: AppCtx, shape: str, session_id: str, command: str, fut, 
         reads=reads,
     )
 
+    ended = app.changes.poke
+
     def _stamp(_f: object) -> None:  # runs on the SDK's thread when the task resolves; one float assignment
         if handle.done_at is None and not fut.cancelled():  # a cancel (teardown) is not activity on the block
             handle.done_at = time.monotonic()
+        ended()   # a wait for it looks
 
     fut.add_done_callback(_stamp)  # an already-done future calls it at once
     app.tasks[task_id] = handle

@@ -377,8 +377,9 @@ async def test_a_read_cut_off_by_a_re_bind_is_not_taken_for_one(began, rests, ti
         go.set()
         await asyncio.wait_for(asyncio.gather(*session.app.reconciler.running(waits._READ)), LIMIT_S)
     after = _waiting(session.call().wait_for([job], 0))
-    await rests()
-    go.set()
+    if not go.is_set():
+        await rests()
+        go.set()
     out = await _done(after)
     assert out.timed_out and "not read" not in out.items[0].note and ticks.calls == [("alpha", (env,))] * 2, out
 

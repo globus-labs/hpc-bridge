@@ -1,6 +1,7 @@
 """One wait for everything that takes time: `wait_for`, and `status(wait_s)`.
 
-A wait only looks. What this process and its ledger hold is read every POLL_S (free: `_Watch.look`); what must be asked
+A wait only looks. What this process and its ledger hold is read (free: `_Watch.look`) at once when this process changed
+any of it (`changes.Changes`), and every POLL_S for the clock and for what another process did. What must be asked
 elsewhere — a facility's scheduler, a queue's pass, a swarm's mailbox or node — is asked beside it by a reader, one for
 each, so that a slow or failed one never holds up the news of another. A facility's scheduler has one for all the waits
 of the session (`_SchedulerReads`). The wait ends as soon as one id has news:
@@ -51,7 +52,8 @@ from .swarm_sched import _coordinator
 from .warmth import _past_ceiling
 
 MAX_IDS = 20
-POLL_S = 0.5         # how often a wait looks at what this process and its ledger hold
+POLL_S = 3.0         # how often a wait looks at what this process and its ledger hold, when nothing here changed it
+GAP_S = 0.1          # …and how soon after a look at the earliest, however much changes
 SCHEDULER_S = 8.0    # how often one facility's scheduler is asked: one read for all that any wait looks at there
 JOIN_S = 5.0         # …and how soon after a read, for a wait that began since and that it did not cover
 NODE_S = 10.0        # how long one question about a swarm node's command waits on that node
@@ -784,7 +786,7 @@ def _queue_pass(on: AppCtx, qid: str) -> Callable[[], Awaitable[str | None]]:
 # ---- the wait --------------------------------------------------------------------------------------------------------
 
 async def _rest(news: asyncio.Event, s: float) -> None:
-    """`s` seconds, or until a read came back. (By name: a test acts once a wait rests.)"""
+    """`s` seconds, or until a read came back or something changed. (By name: a test acts once a wait rests.)"""
     with contextlib.suppress(TimeoutError):
         await asyncio.wait_for(news.wait(), s)
     news.clear()
@@ -799,26 +801,30 @@ async def _until_news(watches: list[_Watch], wait: float) -> tuple[list[_Asked],
         w.before = w.now = w.look()
     news = asyncio.Event()
     readers: list[_Asked] = []
-    try:
-        for r in _readers([w for w in watches if not w.news], news):
-            readers.append(r)
-        while True:
-            for w in watches:
-                w.refresh()
-            waited = time.monotonic() - began
-            first = all(r.first for r in readers)
-            if any(w.error == "endpoint_changed" for w in watches):
-                break
-            if any(w.news for w in watches):
-                limit = 0.0 if first else GRACE_S
-            else:
-                limit = wait if first else max(wait, FIRST_S)
-            if waited >= limit:
-                break
-            await _rest(news, min(POLL_S, limit - waited))
-    finally:
-        for r in readers:
-            r.stop()
+    with watches[0].app.changes.heard_by(news):
+        try:
+            for r in _readers([w for w in watches if not w.news], news):
+                readers.append(r)
+            while True:
+                for w in watches:
+                    w.refresh()
+                looked = time.monotonic()
+                waited = looked - began
+                first = all(r.first for r in readers)
+                if any(w.error == "endpoint_changed" for w in watches):
+                    break
+                if any(w.news for w in watches):
+                    limit = 0.0 if first else GRACE_S
+                else:
+                    limit = wait if first else max(wait, FIRST_S)
+                if waited >= limit:
+                    break
+                await _rest(news, min(POLL_S, limit - waited))
+                if (early := looked + min(GAP_S, POLL_S) - time.monotonic()) > 0:
+                    await asyncio.sleep(early)
+        finally:
+            for r in readers:
+                r.stop()
     return readers, waited
 
 

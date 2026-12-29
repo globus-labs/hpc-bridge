@@ -27,7 +27,7 @@ import sqlite3
 import subprocess
 import sys
 import time
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from decimal import Decimal
 from pathlib import Path
@@ -1118,6 +1118,7 @@ class Ledger:
     def __init__(self, path: Path, con: sqlite3.Connection) -> None:
         self.path = path
         self._con = con
+        self.on_write: Callable[[], None] = _nobody   # called after each write (ledger_session.ledger_of)
         self.lease_stale_s = LEASE_STALE_S
         self.pid_alive = _pid_alive          # a seam: the tests decide which pids are alive
         self.proc_start = proc_start         # a seam: when a pid's process started
@@ -1200,7 +1201,7 @@ class Ledger:
         return str(self._con.execute("pragma journal_mode").fetchone()[0]).lower()
 
     def _tx(self, immediate: bool = False):
-        return _Tx(self._con, immediate)
+        return _Tx(self._con, immediate, self.on_write)
 
     # -- batches ---------------------------------------------------------------------------------------------------
     def add_batch(self, batch_id: str, *, command: str, rows: list[Any], task_walltime_s: float, capacity: int,
@@ -3396,14 +3397,20 @@ def _busy(exc: BaseException) -> LedgerBusy | None:
                       "written; call it again.")
 
 
+def _nobody() -> None:
+    """`Ledger.on_write` of a ledger whose writes nobody waits for."""
+
+
 class _Tx:
     """A transaction on an autocommit connection: BEGIN (IMMEDIATE when asked) … COMMIT, ROLLBACK on error — and when
     the COMMIT itself fails (a full disk, an I/O error), so the connection is never left inside a transaction that
     holds the write lock. A wait for the write lock given up — at BEGIN IMMEDIATE, at a deferred transaction's first
-    write, at COMMIT — is rolled back and raised as `LedgerBusy` (`_busy`)."""
+    write, at COMMIT — is rolled back and raised as `LedgerBusy` (`_busy`). `on_write` is called once a row it changed
+    is committed."""
 
-    def __init__(self, con: sqlite3.Connection, immediate: bool) -> None:
-        self._con, self._immediate = con, immediate
+    def __init__(self, con: sqlite3.Connection, immediate: bool, on_write: Callable[[], None]) -> None:
+        self._con, self._immediate, self._on_write = con, immediate, on_write
+        self._changes = con.total_changes
 
     def __enter__(self) -> sqlite3.Connection:
         try:
@@ -3427,6 +3434,8 @@ class _Tx:
             if (busy := _busy(err)) is not None:
                 raise busy from err
             raise
+        if self._con.total_changes != self._changes:
+            self._on_write()
 
     def _rollback(self) -> None:
         """Roll back what is still open — after some errors (a full disk, an I/O error) SQLite has rolled back itself —

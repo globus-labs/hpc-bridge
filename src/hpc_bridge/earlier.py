@@ -44,7 +44,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from . import binding, config, meter, resources
+from . import binding, config, ledger_session, meter, resources
 from .catalog.entry import CatalogEntry
 from .context import (
     DEFAULT_SHAPE,
@@ -173,9 +173,7 @@ def _me_ns() -> str | None:
 
 def _ledger(app: AppCtx) -> Ledger:
     """The ledger, opened on first use (as batch's). Raises when it cannot be opened."""
-    if app.ledger is None:
-        app.ledger = Ledger.open()
-    return app.ledger
+    return ledger_session.ledger_of(app)
 
 
 def _scheduler(app: AppCtx) -> str | None:
