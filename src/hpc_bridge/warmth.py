@@ -456,6 +456,7 @@ def _drain_shape_tasks(app: AppCtx, shape: str, *, driven: bool = True) -> None:
     for tid in [tid for tid, h in app.tasks.items() if h.shape == shape and not h.future.done()
                 and (driven or h.block is None or h.block.driver is None)]:
         app.tasks.pop(tid, None)
+        app.changes.poke()
 
 # ---- a wait's look (ensure_endpoint_up's `wait_s`: bring_up._wait_for_block)
 # -------------------------------------------
@@ -661,6 +662,7 @@ def _settle_handle(app: AppCtx, h: TaskHandle, look: Look) -> None:
         own.set_exception(service_failure(look))
     h.future = own
     h.done_at = answered_at(look, time.monotonic())
+    app.changes.poke()
 
 
 def take_wake_note(app: AppCtx) -> str | None:
@@ -813,6 +815,8 @@ async def _confirm_worker(app: AppCtx, shape: str, *, force: bool) -> BlockState
     if not force and rt.block.warm_confirmed_at is not None and now - rt.block.warm_confirmed_at < CANARY_TTL_S:
         rt.block.cold_since = None
         return "warm"
+    if not _may_bill(rt):
+        return "provisioning"   # its block was found gone while this call waited above: nothing is sent, spend is asked
     timeout = canary_timeout_s()
     if watch is not None:
         # a wait's look reads the check it watched — that check's own answer, never another — and sends none
@@ -825,11 +829,12 @@ async def _confirm_worker(app: AppCtx, shape: str, *, force: bool) -> BlockState
             return _as_left(rt)
         result = landed
     else:
-        block = rt.block
+        block, bound = rt.block, app.state.endpoint_id
         async with app.turns.aside(shape):
             result = await runner.canary(timeout=timeout)
-        if rt.runner is not runner or rt.block is not block:
-            return _as_left(rt)   # its block was found gone, or its runner rebuilt, meanwhile: no news about this one
+        if rt.runner is not runner or rt.block is not block or app.state.endpoint_id != bound:
+            # its block was found gone, its runner rebuilt or its endpoint replaced meanwhile: no news about this one
+            return _as_left(rt)
     rt.last_canary = result  # keep failures too: the error text is the diagnosis the caller needs
     if result.ok:
         _heard_from(app, result, now)
@@ -907,6 +912,12 @@ async def _confirm_worker(app: AppCtx, shape: str, *, force: bool) -> BlockState
         # (inside the grace after a repair restarted the endpoint's user endpoints, a conflict is that start in
         # progress, not a streak: c08, 2026-10-31, read "NO LONGER transient" twelve seconds after the repair)
     return "provisioning"
+
+
+def _may_bill(rt: ShapeRuntime) -> bool:
+    """The user's yes to this shape's block stands, or it bills nothing. Read again after each wait and before a check
+    is sent, which may start a block: a call that reads a result needs no turn, and may have found the block gone."""
+    return rt.spend_confirmed or not _billable(rt)
 
 
 def _as_left(rt: ShapeRuntime) -> BlockState:
@@ -1622,7 +1633,7 @@ async def _provision(
         rt.spend_confirmed = True  # ack persists for this block (cleared when it is reaped, rejected or switched)
         start_clock(rt, app, reservation)
         rt.reap, rt.switch = Reap(), Switch()
-        rt.unstarted = None
+        rt.unstarted = rt.looked = None   # (a look from before this yes was at another block)
         new_request = not kicked_up  # this confirmation asks for a block (not one already answering)
         if new_request:  # its cold-start grace (#32) starts now, never on an earlier request's clock
             rt.block.cold_since = None
@@ -1644,6 +1655,8 @@ async def _provision(
                 block = await _endpoint_up(app, shape)
         else:
             block = await _endpoint_up(app, shape)
+        if not _may_bill(rt):
+            return "needs_confirmation"   # another call found the block gone meanwhile, and said so
         if new_request and earlier.unread(app, app.state.endpoint_id):
             # THE one check before a billed block starts: other servers' records of the endpoint this bring-up knows
             # now (by its id, whatever path led here) are read first — off the lock, by the caller, which then decides
@@ -1756,7 +1769,7 @@ async def _provision(
         rt.block.may_be_queued = rt.last_canary
     elif checked and block != "warm" and _rejected_now(rt):  # this call's check: the scheduler refused the submission
         _void_rejected(app, rt)
-    if rt.reap.why is not None and not rt.reap.told:  # the check just found the block gone (_confirm_worker)
+    if rt.reap.why is not None and not _may_bill(rt):   # found gone by this check, or by another call meanwhile
         rt.reap.told = True
         return "needs_confirmation"
     return block
@@ -1783,8 +1796,12 @@ async def _endpoint_up(app: AppCtx, shape: str) -> BlockState:
         started = not handle.reused
         _forget_checks(app, started)   # (before anything below can raise: review round 1 of #391, P1)
     unbound = app.state.endpoint_id is None   # the facility's own provision, no bootstrap step, starts it
-    async with turns.aside(shape):
-        block, state = await ensure_warm(app.facility, app.profile, app.state)
+    while True:
+        read = app.state.endpoint_id
+        async with turns.aside(shape):
+            block, state = await ensure_warm(app.facility, app.profile, app.state)
+        if app.state.endpoint_id == read:
+            break   # (else another shape's call bound the one a repair started, and that one's status is read)
     app.state = state
     _forget_checks(app, unbound and not state.reused)
     # Before the first runner for this endpoint exists: learn the worker_init the endpoint was configured with, so
@@ -1813,10 +1830,13 @@ def _note_looked(app: AppCtx, rt: ShapeRuntime, state: BlockState, failed: Excep
 def _looked_while_waiting(app: AppCtx, shape: str, rt: ShapeRuntime) -> Looked | None:
     """The look at this shape that ended while this call waited for its turn, which is then this call's too: no second
     status read and no second check, a forced one or not. So many calls on a block that is starting send one check, and
-    wait for it once. None: there was none, or it was a wait's (warmth.WATCH), which sends no check, and this call may
-    send one."""
+    wait for it once. None: there was none; or it was a wait's (warmth.WATCH), which sends no check, and this call may
+    send one; or it found the shape up through a runner that is to be rebuilt since (a new Globus login), and this
+    call's work goes out on the new one."""
     looked = rt.looked
     if looked is None or looked.ended <= app.turns.asked_at(shape) or looked.endpoint_id != app.state.endpoint_id:
+        return None
+    if looked.state == "warm" and rt.runner_stale:
         return None
     return looked if not looked.watched or WATCH.get() is not None else None
 
@@ -1983,7 +2003,7 @@ def _work_on_the_endpoint(app: AppCtx, shape: str) -> str:
         held.append(f"task(s) {', '.join(live[:4])}{' …' if len(live) > 4 else ''} still running")
     if waiting:
         held.append(f"{waiting} command(s) still waiting for their result")
-    held += [f"the bring-up of the {other} shape" for other in SHAPES if other != shape and app.turns.taken(other)]
+    held += [f"the bring-up of the {other} shape" for other in app.turns.at_work_beside(shape)]
     return " and ".join(held)
 
 

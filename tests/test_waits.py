@@ -59,6 +59,7 @@ from hpc_bridge.context import AppCtx
 from hpc_bridge.core import Core
 from hpc_bridge.ledger import Ledger, LedgerError, Owner
 from hpc_bridge.models import CancelResult, WaitResult
+from hpc_bridge.runner import Look
 from hpc_bridge.warmth import _shape_runtime
 from tests.support.facility_pool import POOL, _opened, _pool_runners, _rows, world
 from tests.support.node_block import node_jobs
@@ -243,8 +244,37 @@ async def test_a_hundred_waits_are_woken_a_few_a_turn_and_a_round_begins_only_so
         bus.poke()                                        # more, at once: heard of in the next round
         await asyncio.wait_for(news[0].wait(), LIMIT_S)
         assert loop.time() - began >= 0.2
+        while bus._under_way:
+            await asyncio.sleep(0)
     bus.poke()                                            # nobody listens any more
     assert not bus._poked and not bus._waits and not bus._due
+
+
+async def test_looks_that_take_long_leave_the_loop_to_the_others():
+    """Something changes all the time, and a round of looks takes longer than `ROUND_S`: back to back, they would have
+    the event loop to themselves."""
+    bus, looks = changes.Changes(), [0.0]
+
+    async def waits_on() -> None:
+        news = asyncio.Event()
+        with bus.heard_by(news):
+            while True:
+                await news.wait()
+                news.clear()
+                at = time.thread_time()
+                while time.thread_time() - at < 0.02:     # its look
+                    pass
+                looks[0] += time.thread_time() - at
+
+    calls = [asyncio.create_task(waits_on()) for _ in range(8)]
+    began = time.monotonic()
+    while time.monotonic() - began < 2:
+        bus.poke()
+        await asyncio.sleep(0.01)
+    for c in calls:
+        c.cancel()
+    await asyncio.gather(*calls, return_exceptions=True)
+    assert 0.16 <= looks[0] <= 0.35 * (time.monotonic() - began), looks
 
 
 # ---- it holds nothing while it rests ---------------------------------------------------------------------------------
@@ -563,6 +593,25 @@ async def test_a_command_no_longer_held_here_is_never_said_to_be_complete(how, r
     else:
         assert item.error == "endpoint_changed", item
     assert (await session.call().poll_task(task)).phase == "failed"
+
+
+@pytest.mark.parametrize("how", ["found at the service", "its block was stopped"])
+async def test_what_ends_a_command_without_its_result_landing_wakes_the_wait_too(how, monkeypatch, ticks):
+    monkeypatch.setattr(waits, "POLL_S", 3600.0)
+    session, runner, task = await _long_command()
+    wait = _waiting(session.call().wait_for([task], 90))
+    await asyncio.sleep(2 * changes.ROUND_S)
+    assert not wait.done()
+    if how == "found at the service":                     # by another call's poll_task, which asked by the task's id
+        async def look_up(_fut, force=False):
+            return Look(state="success", result=_Res(0, "slept\n", ""))
+
+        runner.look_up = look_up
+        await session.call().poll_task(task, 0)
+    else:
+        warmth._drain_shape_tasks(session.app, "compute")
+    [item] = (await _done(wait)).items
+    assert item.done, item
 
 
 @pytest.mark.parametrize("by", ["guard", "env"])

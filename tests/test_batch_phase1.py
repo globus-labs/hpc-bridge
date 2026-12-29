@@ -947,6 +947,35 @@ async def test_after_a_restart_a_non_idempotent_row_absent_from_the_task_group_i
     assert states[1] == "done" and states[2] == "lost", states
 
 
+@pytest.mark.parametrize(("idempotent", "settled"), [(True, "backlog"), (False, "lost")])
+async def test_a_row_sent_a_moment_before_its_server_died_is_not_called_unsent_at_once(idempotent, settled):
+    """Its batch is taken over at once, and its POST may still be on the way to the service: the task group lists
+    nothing for it yet. Called unsent then, it ran twice, or its result was lost."""
+    from hpc_bridge import server, work_queue
+    from hpc_bridge.ledger import Ledger, Owner
+
+    app, _rt, runner = await _batch_app(workers=4)
+    out = await _start(app, n=6, idempotent=idempotent)
+    runner.futures[0].finish(_ok_report(0))
+    await work_queue.tick(app, out.batch_id)                                # the group id is on the record now
+    app.ledger._con.execute("update task set task_id = null where batch_id = ? and idx = 2", (out.batch_id,))
+    runner.group_tasks.remove(runner.futures[2].task_id)
+    app.ledger.close()
+    app2, rt2, runner2 = await _batch_app(workers=4)
+    runner2.group_tasks, runner2.task_group_id = list(runner.group_tasks), runner.task_group_id
+    app2.batch_owner = _owner(pid=os.getpid() + 100_000, host=Owner.here().host)
+    app2.ledger = Ledger.open()
+    app2.ledger.pid_alive = lambda pid: pid != os.getpid()
+    rt2.runner = runner2
+    await server._status(app2, out.batch_id)
+    q, led = app2.batches[out.batch_id], app2.ledger                        # (taken over: its heartbeat was fresh)
+    assert led.task(out.batch_id, 2)["state"] == "in_flight"
+    led._con.execute("update task set admitted_at = admitted_at - 31 where batch_id = ?", (out.batch_id,))
+    q.last_unsent = 0.0
+    await work_queue._reconcile(app2, q)
+    assert led.task(out.batch_id, 2)["state"] == settled
+
+
 @pytest.mark.parametrize("renamed", [False, True], ids=["same-host-name", "another-host-name"])
 async def test_a_batch_whose_server_died_reads_paused_at_the_new_servers_first_status(renamed):
     """Live 2026-10-31 (batch_restart_resume): the new server's first status, seconds after the kill, read the ledger's

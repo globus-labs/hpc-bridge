@@ -93,7 +93,8 @@ NODE_POLL_MAX_S = 60.0            # one poll_task of a node's command waits at m
 #                                   so. Not imported from counterpart: the node program stays out of the server's
 #                                   imports (its signal table names SIGUSR1, which Windows lacks).
 SILENT_S = 3 * RENEW_S            # 3 missed renewals: a counterpart silent this long is `lost` (never `down`)
-STALE_S = 3 * RENEW_S             # an owner whose heartbeat is this old, and whose process is gone, is taken over
+STALE_S = 3 * RENEW_S             # an owner whose heartbeat is this old, and whose process is gone, is taken over (at
+#                                   once, where it is known to be gone: Ledger.take_swarm)
 HANDLE = re.compile(r"^hnd-[0-9a-f]{12}$")
 TASK = re.compile(r"^(hnd-[0-9a-f]{12})\.(\d+)$")
 
@@ -956,9 +957,12 @@ async def _renew(app: AppCtx, row: dict[str, Any], now: float) -> None:
         except Exception as exc:  # noqa: BLE001 - no answer, whatever the reason
             return n, exc
 
+    answers = await asyncio.gather(*(one(n) for n in nodes))
+    as_now = {n["idx"]: n for n in led.swarm_nodes(row["id"])}   # a worker may have given one back meanwhile
     heard: dict[int, dict[str, Any]] = {}
-    for n, got in await asyncio.gather(*(one(n) for n in nodes)):
-        if isinstance(got, dict) and "lease_until" in got:
+    for asked, got in answers:
+        n = as_now.get(asked["idx"], asked)
+        if n["state"] != "ended" and isinstance(got, dict) and "lease_until" in got:
             fields: dict[str, Any] = {"last_seen": now, "running": _work(got)}   # what may run: never freed with it
             if n["state"] == "lost":   # heard again: a node with no holder is free only with nothing of it running
                 fields["state"] = "assigned" if n.get("handle") else ("draining" if fields["running"] else "free")
@@ -1034,18 +1038,18 @@ async def _tick_one(app: AppCtx, row: dict[str, Any], now: float) -> None:
         except Exception:  # noqa: BLE001 - not read this look
             got = None
         if got is None and row["state"] == "closing" and _past_its_life(led, row, now):
-            accrue(led, sid, now)
+            accrue(led, sid, _now())   # (never `now`, here and below: a call may have accounted for the nodes since)
             _unconfirmed(led, row, j, native)
             return
         if got is not None and got[0] == "GONE":
-            accrue(led, sid, now)
+            accrue(led, sid, _now())
             _finished(led, row, j, got, await _refusal(app, row))
             return
         # (its state and bill: the meter's, read from the same listing by `_read_job`)
         if got is not None and got[1] is not None and got[0] in ("R", "RUNNING", "B"):
             _start_at(led, sid, min(float(got[1]), now))   # once it runs (never an expected start), never after now
             row = led.swarm(sid) or row
-    accrue(led, sid, now)
+    accrue(led, sid, _now())
     if row.get("started_at"):
         try:
             await _discover(app, row, now)

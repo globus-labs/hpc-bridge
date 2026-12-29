@@ -11,14 +11,18 @@ from pathlib import Path
 
 import pytest
 
-from hpc_bridge import sched_channel, server, warmth
+from hpc_bridge import binding, config, sched_channel, server, warmth
 from hpc_bridge.context import AppCtx
+from hpc_bridge.lifecycle import EndpointState
+from hpc_bridge.models import FacilityDetails
 from hpc_bridge.profile import Profile
 from hpc_bridge.runner import CanaryResult
 from hpc_bridge.turns import NotYet, Turns
 from tests.fakes import FakeFacility
 from tests.support.runners import _FakeRunner, _Res
 from tests.support.sessions import _confirm_slurm
+from tests.test_returning_user_fixes import LIVE_B, _VenvGoneFacility
+from tests.test_spend_gate_holes import _mep_app
 
 SRC = Path(__file__).resolve().parents[1] / "src" / "hpc_bridge"
 
@@ -100,6 +104,34 @@ async def test_a_turn_that_does_not_come_in_time_leaves_nothing_held():
     async with turns.one("compute", until=time.monotonic() - 1):   # a free one is taken whatever the time
         pass
     assert turns.free("compute")
+
+
+async def test_a_turn_let_go_of_a_moment_ago_is_the_next_callers_and_the_time_still_holds():
+    """Between a stop's two turns, a bring-up that waited gets the first one's: the stop does not wait it out."""
+    turns, go = Turns(asyncio.Lock()), asyncio.Event()
+
+    async def bring_up() -> None:
+        async with turns.one("compute"), turns.aside("compute"):
+            await go.wait()
+
+    async with turns.one("compute"):
+        waiting = asyncio.create_task(bring_up())
+        await _settled()
+    async with asyncio.timeout(5):
+        with pytest.raises(NotYet):
+            async with turns.one("compute", until=time.monotonic() + 0.05):
+                raise AssertionError("the bring-up was first")
+    go.set()
+    await waiting
+
+
+async def test_a_call_with_every_turn_is_not_at_work_beside_itself():
+    turns = Turns(asyncio.Lock())
+    async with turns.every():
+        assert turns.at_work_beside("login") == []
+    async with turns.one("login"), turns.aside("login"), turns.one("compute"):
+        assert turns.at_work_beside("compute") == ["login"]
+    assert turns.at_work_beside("login") == []
 
 
 async def test_a_call_cancelled_while_it_waits_outside_gives_everything_back():
@@ -294,6 +326,164 @@ async def _yes(app: AppCtx, runners: dict[str, _SlowRunner]):
         await asyncio.sleep(0)
     runners["compute"].go.set()
     return await call
+
+
+# ---- what changed while a call waited outside ------------------------------------------------------------------------
+
+class _SlowStatus(FakeFacility):
+    """The endpoint's status is read when the test says so: `hold()` holds the next read, until `go`."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.workers = 1
+        self.held: asyncio.Event | None = None
+        self.reading, self.go = asyncio.Event(), asyncio.Event()
+
+    def hold(self) -> None:
+        self.reading, self.go = asyncio.Event(), asyncio.Event()
+        self.held = self.go
+
+    async def manager_online(self, endpoint_id: str) -> bool:
+        go, self.held = self.held, None
+        if go is not None:
+            self.reading.set()
+            await go.wait()
+        return await super().manager_online(endpoint_id)
+
+
+def _app_with_slow_status(answer: CanaryResult | None = None) -> tuple[AppCtx, list[_FakeRunner]]:
+    app, built = AppCtx(facility=_SlowStatus(), profile=Profile()), []
+
+    def factory(eid, user_endpoint_config=None, **_kw):
+        built.append(_FakeRunner(eid, _Res(0, "ran", ""),
+                                 canary_result=answer or CanaryResult(ok=True, worker_host="n1")))
+        return built[-1]
+
+    app.runner_factory = factory
+    _confirm_slurm(app)
+    return app, built
+
+
+async def test_no_check_is_sent_once_the_users_yes_is_void():
+    """A check may start a billed block. A poll needs no turn, and finds the block of the yes gone while a bring-up
+    reads the endpoint's status: the user is asked, and nothing goes out meanwhile."""
+    app = _mep_app("100")
+    assert (await server._ensure_endpoint_up(app, confirm_spend=True)).status == "up"
+    rt = app.shapes["compute"]
+    rt.runner.pending = True
+    out = await server._run_shell(app, "python train.py")
+    handle = app.tasks[out.task_id]
+    handle.future.finish(_Res(86, "", f"HPCB_WRONG_BLOCK {handle.guard.nonce} 101\n"))   # it met another job
+    reading, go, status, sent = asyncio.Event(), asyncio.Event(), app.facility.manager_online, rt.runner.canaries
+
+    async def slow(eid):
+        reading.set()
+        await go.wait()
+        return await status(eid)
+
+    app.facility.manager_online = slow
+    look = asyncio.create_task(server._ensure_endpoint_up(app))
+    await reading.wait()
+    polled = await server._poll_task(app, out.task_id)
+    assert polled.phase == "needs_confirmation" and not look.done()
+    go.set()
+    assert (await look).status == "needs_confirmation"
+    assert rt.runner.canaries == sent and not rt.spend_confirmed
+
+
+async def test_a_yes_void_while_an_earlier_answer_is_read_sends_no_check_either():
+    app = _mep_app("100")
+    await server._ensure_endpoint_up(app, confirm_spend=True)
+    rt = app.shapes["compute"]
+    rt.block.warm_confirmed_at = None   # (its next use is checked)
+    sent = rt.runner.canaries
+
+    async def stale_answer(**_kw):
+        warmth._mark_reaped(app, rt, "the block is gone", None)
+        rt.reap.told = True   # another call said so
+
+    rt.runner.stale_answer = stale_answer
+    assert (await server._ensure_endpoint_up(app)).status == "needs_confirmation"
+    assert rt.runner.canaries == sent
+
+
+async def test_a_connect_repairs_the_endpoint_it_binds(monkeypatch):
+    """Its login check meets a broken environment. It has every shape's turn itself, which is no work that the repair
+    would end."""
+    fac = _VenvGoneFacility()
+    fac.reused = True
+    app = AppCtx(facility=fac, profile=Profile(), machine="f-new")
+    app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: _FakeRunner(
+        eid, _Res(0, "", ""), canary_result=None if fac.fixed else CanaryResult(ok=False, error=LIVE_B))
+    monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, *, account, **_: fac)
+    monkeypatch.setattr(config, "_control_settings", lambda: (None, 60))
+    out = await server._connect_facility(app, "f-new", ssh_host="login", details=FacilityDetails(
+        ssh_host="login", interface="eth0", env_setup="true", scratch_root="/s/{user}", partition="debug"))
+    assert fac.repaired == 1 and not app.env_repair_deferred and out.phase != "provisioning", out
+
+
+async def test_a_status_read_leaves_the_endpoint_a_repair_bound_meanwhile():
+    app, built = _app_with_slow_status()
+    app.state = EndpointState(endpoint_id="old", reused=True)
+
+    async def repair(profile, eid, *, wanted=None):
+        raise AssertionError("it has run already")
+
+    app.facility.repair_endpoint_env = repair
+    over = asyncio.get_running_loop().create_future()   # a repair that a cancelled call left running, over now
+    over.set_result(("rebuilt it", "new"))
+    app.env_repair_tasks["old"] = over
+    app.facility.hold()
+    block = asyncio.create_task(server._ensure_endpoint_up(app))
+    await app.facility.reading.wait()
+    await server._ensure_endpoint_up(app, shape="login")   # it reads how the repair ended
+    app.facility.go.set()
+    assert (await block).status == "up"
+    assert app.state.endpoint_id == "new" and built[-1].endpoint_id == "new"
+
+
+async def test_a_look_at_a_block_on_other_terms_is_no_answer():
+    """The call that chose the other terms was cancelled before its check. The next one sends it."""
+    app, built = _app_with_slow_status(CanaryResult(ok=False, error="timeout"))
+    app.facility.hold()
+    first = asyncio.create_task(server._ensure_endpoint_up(app))
+    await app.facility.reading.wait()
+    switch = asyncio.create_task(server._ensure_endpoint_up(app, partition="other", confirm_spend=True))
+    await _settled()
+    last = asyncio.create_task(server._ensure_endpoint_up(app))
+    await _settled()
+    go = app.facility.go
+    app.facility.hold()   # (the switch's read)
+    go.set()
+    await app.facility.reading.wait()
+    await first
+    sent = sum(r.canaries for r in built)
+    switch.cancel()
+    assert (await last).status == "provisioning"
+    assert sum(r.canaries for r in built) == sent + 1
+    assert app.shapes["compute"].user_endpoint_config["partition"] == "other"
+
+
+async def test_a_command_that_waited_goes_out_under_the_new_globus_login():
+    app, built = _app_with_slow_status()
+    await server._ensure_endpoint_up(app)
+    old = built[-1]
+    app.facility.hold()
+    look = asyncio.create_task(server._ensure_endpoint_up(app))
+    await app.facility.reading.wait()
+    command = asyncio.create_task(server._run_shell(app, "whoami"))
+    await _settled()
+    check = old.canary
+
+    async def canary(*args, **kw):
+        warmth._forget_identity_verdicts(app)   # the user logs in while the check is out
+        return await check(*args, **kw)
+
+    old.canary = canary
+    app.facility.go.set()
+    await look
+    assert (await command).phase == "complete"
+    assert not old.commands and built[-1].commands
 
 
 # ---- in any order ----------------------------------------------------------------------------------------------------

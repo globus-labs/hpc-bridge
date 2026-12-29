@@ -1875,6 +1875,8 @@ async def test_a_second_processs_open_leaves_the_counterparts_to_the_swarms_owne
     out = await _as(w2.app, COORD, "open_swarm", swarm_id=sid)                 # …collected (and owned) in server B
     assert out.phase == "open", out
     w.exchange.start(w)
+    w.app.ledger = _ledger()
+    w.app.ledger.pid_alive = lambda pid: True                                  # B runs (its pid in this test is no one's)
     await swarm_nodes.tick(w.app)                                              # A is not the owner: it takes nothing
     assert not [n for n in _ledger().swarm_nodes(sid) if n.get("counterpart")]
     await swarm_nodes.tick(w2.app)

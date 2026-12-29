@@ -389,9 +389,10 @@ def _done_with(q: Queue) -> None:
 
 
 def _adopt(app: AppCtx, bid: str) -> Queue | None:
-    """A batch this process does not run: take its lease when the holder is gone (a stale heartbeat, a dead pid on
-    this host) — to collect, never to admit: a batch that was admitting asks again (spend lived in that process). None:
-    another server holds it, or it is another facility's to run (`live_work.runs_elsewhere`)."""
+    """A batch this process does not run: take its lease when the holder is gone (at once where its process is known to
+    be, else after a stale heartbeat: `Ledger.take_lease`) — to collect, never to admit: a batch that was admitting asks
+    again (spend lived in that process). None: another server holds it, or it is another facility's to run
+    (`live_work.runs_elsewhere`)."""
     if live_work.runs_elsewhere(app, bid) is not None:
         return None
     led = _led(app)
@@ -2994,9 +2995,9 @@ async def _reconcile(app: AppCtx, q: Queue) -> None:
     """Rows whose task the record does not name (`_unnamed`), looked for where the backend can list tasks (the queue's
     task groups, where it has any): a task the ledger does not know settles, once it answers, the rows its own output
     names (`_place`). While one is still pending nothing is decided. With every task accounted for, what is still
-    without one never answers (`_never_answered`). Where the backend has nowhere to look (no group on the record: the
-    server died before the service's first answer), nothing can be reconciled — a batch's rows are presumed in time
-    instead (`_presume`)."""
+    without one never answers (`_never_answered`), unless it was sent a moment ago (`_on_its_way`). Where the backend
+    has nowhere to look (no group on the record: the server died before the service's first answer), nothing can be
+    reconciled — a batch's rows are presumed in time instead (`_presume`)."""
     led = _led(app)
     rows = _unnamed(app, q)
     # a batch's failed submit is looked for on every pass
@@ -3028,7 +3029,16 @@ async def _reconcile(app: AppCtx, q: Queue) -> None:
         _fail_unplaced(app, q, found.failed[0])
         return
     for t in _unnamed(app, q):
-        _never_answered(app, q, t)
+        if not _on_its_way(app, t):
+            _never_answered(app, q, t)
+
+
+def _on_its_way(app: AppCtx, t: dict[str, Any]) -> bool:
+    """A row that a dead server sent a moment ago: its POST may not have reached the service's lists yet, so that no
+    task answers for it says nothing. (Its queue is taken over at once: `Ledger.take_lease`.)"""
+    sender = (str(t["sent_host"] or ""), int(t["sent_pid"] or 0), t["sent_start"])
+    return (t["state"] == "in_flight" and not ledger_session.owner_of(app).same_as(*sender)
+            and _now() - float(t["admitted_at"] or 0.0) < _led(app).lease_stale_s)
 
 
 def _place(app: AppCtx, q: Queue, tid: str, answer: Answer) -> str | None:
