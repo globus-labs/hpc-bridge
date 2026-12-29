@@ -1318,6 +1318,13 @@ class GlobusRunner:
         self._canary_fut = None
         return _canary_result(fut.result(), answered)
 
+    async def look_first(self) -> None:
+        """The look `canary` begins with, taken before it (unless `stale_answer` just took it): `canary` then sends its
+        check, which may start a billed block, with no wait before it, so its caller asks whether it may right here."""
+        fut = self._canary_fut
+        if fut is not None and (self._looked_first is None or self._looked_first[0] is not fut):
+            self._looked_first = (fut, *await self._first_look(fut))
+
     @property
     def check_sent_at(self) -> float | None:
         """When the last check was sent (time.monotonic)."""

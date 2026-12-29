@@ -30,7 +30,8 @@ And the one client every swarm of a server shares, replaced while a call is in f
 call it carries is answered;
 (10) a new client that cannot be made leaves the old one answering, and the calls after it try again;
 (11) a mailbox read that stops early closes its connection, though the reads share one session: left open, the exchange
-goes on putting the mailbox's messages into it, unread, and they never reach the next read.
+goes on putting the mailbox's messages into it, unread, and they never reach the next read;
+(12) closing it waits for no client still being made, for the token held or for an older one.
 """
 from __future__ import annotations
 
@@ -523,7 +524,7 @@ async def test_a_mailbox_read_takes_the_message_while_the_clients_listener_is_st
         await ex.stop()
 
 
-# ---- (9)-(11) the one client, shared: replaced under a call, and a read that stops early ------------------------------
+# ---- (9)-(12) the one client, shared: replaced under a call, and a read that stops early ------------------------------
 
 class NoNewMailbox(CuttingExchange):
     """Academy's exchange, which makes no mailbox while `refusing` is set (so no new client), and counts the asks. A
@@ -669,3 +670,21 @@ async def test_a_read_that_stops_early_ends_its_stream_at_the_exchange(shared):
     await post(2)
     await hb.read_events(box, keep, budget_s=5.0)
     assert got == [0, 1, 2] and len(lines) == 3 and not hb._session.closed, failed
+
+
+async def test_closing_waits_for_no_client_that_is_still_being_made():
+    from hpc_bridge.exchange import AcademyExchange
+
+    async def silent(reader, writer):
+        await reader.read()
+        writer.close()
+
+    server = await asyncio.start_server(silent, "127.0.0.1", 0)    # it takes a request and answers nothing
+    hb = AcademyExchange(f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}", None)
+    for token in ("tok-1", "tok-2"):                               # each call starts the making of a client
+        hb.adopt_token(token)
+        with pytest.raises(TimeoutError):
+            await hb.call(str(uuid.uuid4()), "status", {}, timeout=0.2)
+    await asyncio.wait_for(hb.close(), 5)
+    assert not hb._tasks
+    server.close()

@@ -3065,10 +3065,12 @@ def _place(app: AppCtx, q: Queue, tid: str, answer: Answer) -> str | None:
 
 def _fail_unplaced(app: AppCtx, q: Queue, said: str) -> None:
     """A task of the campaign's groups failed: it was sent, and its answer names no chunk. No row is then called never
-    sent: each chunk still unplaced is settled from that failure, as a batch settles a failed task (review round 2)."""
+    sent: each chunk still unplaced is settled from that failure, as a batch settles a failed task (review round 2) —
+    but not one sent a moment ago (`_on_its_way`), whose task may not be listed yet."""
     why = (f"a task of the campaign's task group failed at the service ({said[:200]}), and the record cannot tell "
            "which of its unplaced chunks it was: each is settled from that failure, never sent again on a presumption")
-    for chunk in sorted({str(t["chunk"]) for t in _unnamed(app, q) if t.get("chunk") and not t.get("task_id")}):
+    for chunk in sorted({str(t["chunk"]) for t in _unnamed(app, q)
+                         if t.get("chunk") and not t.get("task_id") and not _on_its_way(app, t)}):
         _settle(app, q, chunk, Answer(error=why))
 
 

@@ -958,16 +958,19 @@ async def _renew(app: AppCtx, row: dict[str, Any], now: float) -> None:
             return n, exc
 
     answers = await asyncio.gather(*(one(n) for n in nodes))
-    as_now = {n["idx"]: n for n in led.swarm_nodes(row["id"])}   # a worker may have given one back meanwhile
+    as_now = {n["idx"]: n for n in led.swarm_nodes(row["id"])}
     heard: dict[int, dict[str, Any]] = {}
     for asked, got in answers:
         n = as_now.get(asked["idx"], asked)
         if n["state"] != "ended" and isinstance(got, dict) and "lease_until" in got:
-            fields: dict[str, Any] = {"last_seen": now, "running": _work(got)}   # what may run: never freed with it
-            if n["state"] == "lost":   # heard again: a node with no holder is free only with nothing of it running
-                fields["state"] = "assigned" if n.get("handle") else ("draining" if fields["running"] else "free")
-            if n["state"] == "draining" and not fields["running"]:
-                fields["state"] = "free"
+            fields: dict[str, Any] = {"last_seen": now}
+            if all(n.get(k) == asked.get(k) for k in ("state", "handle", "running")):
+                fields["running"] = _work(got)   # what may run: never freed with it
+                if n["state"] == "lost":   # heard again: a node with no holder is free only with nothing of it running
+                    fields["state"] = "assigned" if n.get("handle") else ("draining" if fields["running"] else "free")
+                if n["state"] == "draining" and not fields["running"]:
+                    fields["state"] = "free"
+            # else a worker ran something or gave the node back since: this answer may be from before. The next one says
             heard[int(n["idx"])] = fields
     led.update_swarm_nodes(row["id"], heard)
 

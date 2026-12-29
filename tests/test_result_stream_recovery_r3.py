@@ -65,6 +65,26 @@ async def test_t1_unreadable_handles_after_a_wake_send_no_check_and_never_reap_a
     assert rt.handles_unproven                                                   # looked up again next call
 
 
+async def test_a_block_found_gone_while_an_earlier_check_is_looked_up_gets_no_new_check():
+    """The check takes the place of one never answered, which is looked up first. Another call finds the block gone in
+    that time, so the user's yes is used up: a check sent now would start a block nobody agreed to."""
+    svc, made, app, rt, _tid = _billed_block_running_a_command(unproven=True)
+    await rt.runner.canary(timeout=0.02)
+    check = rt.runner._canary_fut
+    rt.runner._canary_submitted_at -= runner_mod._CANARY_MAX_WAIT_S + 1   # so the next one is sent in its place
+    svc.done(made[0].sent[0].task_id, _Res("done\n"), ago=30.0)           # the command ended: it vouches for nothing
+    look_up, sends = rt.runner.look_up, sum(len(m.sent) for m in made)
+
+    async def gone_meanwhile(fut, **how):
+        if fut is check:
+            warmth._mark_reaped(app, rt, "another call found it gone", None)
+        return await look_up(fut, **how)
+
+    rt.runner.look_up = gone_meanwhile
+    assert await warmth._confirm_worker(app, "compute", force=False) == "provisioning"
+    assert not rt.spend_confirmed and sum(len(m.sent) for m in made) == sends
+
+
 async def test_t1_once_the_service_reads_again_the_running_command_vouches():
     _svc, made, app, rt, _tid = _billed_block_running_a_command(unproven=True)
     sends = sum(len(m.sent) for m in made)

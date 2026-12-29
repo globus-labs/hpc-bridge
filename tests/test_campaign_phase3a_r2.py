@@ -195,7 +195,8 @@ async def test_a_failed_task_in_the_group_is_settled_from_its_failure_never_sent
     old.run_queued(world)                                   # the rows ran (their attempts claimed) ...
     for fut in old.futures:                                 # ... but the service has the tasks failed
         rest[fut.task_id] = ("failed", "ManagerLost: the worker's manager was lost")
-    world.app.ledger._con.execute("update task set task_id = null where batch_id = ?", (b.batch_id,))
+    world.app.ledger._con.execute(   # sent a while ago: the service lists all of it
+        "update task set task_id = null, admitted_at = admitted_at - 31 where batch_id = ?", (b.batch_id,))
     w2 = _new_app(world)
     _service(w2, rest)
     sent = _sent(world)
@@ -204,6 +205,25 @@ async def test_a_failed_task_in_the_group_is_settled_from_its_failure_never_sent
     assert _sent(world) == sent, "a row whose task the service lists as failed was sent again"
     rows = [t["state"] for t in w2.app.ledger.tasks(b.batch_id)]
     assert rows == ["lost", "lost"], rows
+
+
+async def test_a_chunk_sent_a_moment_ago_is_not_settled_from_another_ones_failure(world):
+    """A server died just after it sent two chunks: one's task failed, the other's is not on the service's list yet."""
+    from hpc_bridge import server
+
+    rest = _service(world)
+    c = (await _opened(world.app)).campaign
+    b = await _rows(world.app, c.campaign_id, 2)
+    old = _pool_runners(world, c.token)[0]
+    rest[old.futures[0].task_id] = ("failed", "ManagerLost: the worker's manager was lost")
+    old.group_tasks.remove(old.futures[1].task_id)
+    world.app.ledger._con.execute("update task set task_id = null where batch_id = ?", (b.batch_id,))
+    w2 = _new_app(world)
+    _service(w2, rest)
+    sent = _sent(world)
+    await server._open_campaign(w2.app, campaign_id=c.campaign_id, confirm_spend=True)
+    assert [t["state"] for t in w2.app.ledger.tasks(b.batch_id)] == ["in_flight", "in_flight"]
+    assert _sent(world) == sent
 
 
 # ---- 3. no resume on an envelope that admits nothing ------------------------------------------------------------------

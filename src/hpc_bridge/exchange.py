@@ -296,6 +296,7 @@ class AcademyExchange:   # pragma: no cover - the live client: exercised by the 
         self._rebuilt_at: float | None = None
         self._uses: collections.Counter[Any] = collections.Counter()   # calls and reads on each client and session now
         self._replaced: set[Any] = set()           # clients and sessions replaced under a call or a read
+        self._makings: set[asyncio.Task[None]] = set()   # every try still out: an older token's is `_making` no more
         self._tasks: set[asyncio.Task[None]] = set()   # clients being made or closed
 
     @classmethod
@@ -367,6 +368,8 @@ class AcademyExchange:   # pragma: no cover - the live client: exercised by the 
         one after another, each would wait out an exchange that does not answer."""
         if self._making is None or self._making.done():
             self._making = self._start(self._new_client())
+            self._makings.add(self._making)
+            self._making.add_done_callback(self._makings.discard)
         return self._making
 
     async def _new_client(self) -> None:
@@ -442,9 +445,9 @@ class AcademyExchange:   # pragma: no cover - the live client: exercised by the 
 
     async def close(self) -> None:
         """The server is going: the client and the reads' session closed, and those replaced, whatever still uses them;
-        each with a bound (`_close_client`)."""
-        if self._making is not None:
-            self._making.cancel()
+        each with a bound (`_close_client`). No client is made any more."""
+        for making in self._makings:
+            making.cancel()
         for it in {self._client, self._session, *self._replaced} - {None}:
             self._start(_close_client(it))
         self._replaced.clear()

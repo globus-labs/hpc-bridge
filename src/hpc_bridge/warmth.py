@@ -830,11 +830,17 @@ async def _confirm_worker(app: AppCtx, shape: str, *, force: bool) -> BlockState
         result = landed
     else:
         block, bound = rt.block, app.state.endpoint_id
+
+        def moved() -> bool:
+            """Its block was found gone, its runner rebuilt or its endpoint replaced: a check is no news of this one."""
+            return rt.runner is not runner or rt.block is not block or app.state.endpoint_id != bound
+
         async with app.turns.aside(shape):
-            result = await runner.canary(timeout=timeout)
-        if rt.runner is not runner or rt.block is not block or app.state.endpoint_id != bound:
-            # its block was found gone, its runner rebuilt or its endpoint replaced meanwhile: no news about this one
-            return _as_left(rt)
+            if callable(look := getattr(runner, "look_first", None)):
+                await look()   # `canary` waits for nothing more before it sends: the yes is read right here
+            result = await runner.canary(timeout=timeout) if _may_bill(rt) and not moved() else None
+        if result is None or moved():
+            return _as_left(rt) if _may_bill(rt) else "provisioning"
     rt.last_canary = result  # keep failures too: the error text is the diagnosis the caller needs
     if result.ok:
         _heard_from(app, result, now)
