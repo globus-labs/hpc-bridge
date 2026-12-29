@@ -455,8 +455,14 @@ def _drain_shape_tasks(app: AppCtx, shape: str, *, driven: bool = True) -> None:
     stays too (only the runner goes, not the block)."""
     for tid in [tid for tid, h in app.tasks.items() if h.shape == shape and not h.future.done()
                 and (driven or h.block is None or h.block.driver is None)]:
-        app.tasks.pop(tid, None)
-        app.changes.poke()
+        _let_go(app, tid)
+
+
+def _let_go(app: AppCtx, task_id: str) -> TaskHandle | None:
+    """The handle of a command still running, given up. Its future ends nothing, so the waits for it are told here."""
+    handle = app.tasks.pop(task_id, None)
+    app.changes.poke()
+    return handle
 
 # ---- a wait's look (ensure_endpoint_up's `wait_s`: bring_up._wait_for_block)
 # -------------------------------------------
@@ -741,11 +747,11 @@ def _runner_for(app: AppCtx, shape: str) -> BlockRunner:
 def _void_warm(rt: ShapeRuntime) -> None:
     """Force a check on the next call without saying the block is gone: void the warm confirmation, and keep it as the
     block's last proof of life (`block.last_proof_at`), which the idle presumption and the billing bound still count
-    from."""
+    from. That call may have waited for its turn meanwhile: a look from before is no answer for it either."""
     block = rt.block
     if block.warm_confirmed_at is not None:  # the latest wins: a late poll can set an older one over a newer one
         block.last_proof_at = max(block.warm_confirmed_at, block.last_proof_at or block.warm_confirmed_at)
-    block.warm_confirmed_at = None
+    block.warm_confirmed_at = rt.looked = None
 
 def _single_block(rt: ShapeRuntime) -> bool:
     """One block at most (max_blocks 1: every template and registry entry we know, and a facility template's own
@@ -1938,6 +1944,7 @@ async def _repair_env(app: AppCtx, shape: str, cause: str | None) -> bool:
         app.env_repairs[new_eid] = app.env_repairs[eid]
         app.env_repaired.add(new_eid)
         app.state = replace(app.state, endpoint_id=new_eid)
+        app.changes.poke()   # a wait for something on the old one ends
         _workers_started(app, new_eid)
     grace = time.monotonic() + _REPAIR_CONFLICT_GRACE_S
     for other in app.shapes.values():
@@ -2320,8 +2327,9 @@ def _repoint(app: AppCtx, shape: str, rt: ShapeRuntime, updates: dict[str, Any])
     _settle_refusals(app, shape, rt)
     _check_reaped(app, shape, rt)  # a reap that already happened must not hide behind the switch
     # a re-ask's "the size was read again … the block would hold X" names a block this change replaces: the terms
-    # after it are the new ones, said as such (review round 2: it was still said after cores=4)
-    rt.unstarted = None
+    # after it are the new ones, said as such (review round 2: it was still said after cores=4). And a look at the old
+    # block is no answer for a call that waited (one that needs no yes would take it: `_looked_while_waiting`)
+    rt.unstarted = rt.looked = None
     # every derived block a batch's answer quoted was quoted on the terms this change replaces: a yes to one is asked
     # again (review round 3: 65 CPUs quoted on one partition started on another after ensure_endpoint_up moved it)
     app.batch_quoted.clear()

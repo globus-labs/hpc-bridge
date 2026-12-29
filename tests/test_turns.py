@@ -11,10 +11,10 @@ from pathlib import Path
 
 import pytest
 
-from hpc_bridge import binding, config, sched_channel, server, warmth
+from hpc_bridge import binding, config, sched_channel, server, shapes, warmth
 from hpc_bridge.context import AppCtx
 from hpc_bridge.lifecycle import EndpointState
-from hpc_bridge.models import FacilityDetails
+from hpc_bridge.models import FacilityDetails, ShellOutcome
 from hpc_bridge.profile import Profile
 from hpc_bridge.runner import CanaryResult
 from hpc_bridge.turns import NotYet, Turns
@@ -442,8 +442,40 @@ async def test_a_status_read_leaves_the_endpoint_a_repair_bound_meanwhile():
     assert app.state.endpoint_id == "new" and built[-1].endpoint_id == "new"
 
 
-async def test_a_look_at_a_block_on_other_terms_is_no_answer():
-    """The call that chose the other terms was cancelled before its check. The next one sends it."""
+@pytest.mark.parametrize("since", ["the host slept", "a command was lost"])
+async def test_a_look_from_before_the_block_was_doubted_is_no_answer(since, monkeypatch):
+    """The first call found the block up, then something said that it may be gone. The call that waited checks it: it
+    said `provisioning`, with no check sent."""
+    app, runners = _slow_app()
+    note = warmth._note_looked
+
+    def noted(app, rt, state, failed=None):
+        note(app, rt, state, failed)
+        if rt.runner.canaries > 1:
+            return
+        if since == "the host slept":
+            assert warmth._wake(app)
+        else:
+            warmth._note_dispatch(rt, ShellOutcome(phase="failed", block_state="cold"))
+
+    monkeypatch.setattr(warmth, "_note_looked", noted)
+    first = asyncio.create_task(server._ensure_endpoint_up(app))
+    while "compute" not in runners:
+        await asyncio.sleep(0)
+    await runners["compute"].asked.wait()
+    waited = asyncio.create_task(server._ensure_endpoint_up(app))
+    await _settled()
+    runners["compute"].go.set()
+    await first
+    assert (await waited).status == "up" and runners["compute"].canaries == 2
+
+
+@pytest.mark.parametrize("billed", [True, False])
+async def test_a_look_at_a_block_on_other_terms_is_no_answer(billed, monkeypatch):
+    """The call that chose the other terms was cancelled before its check. The next one sends it, also where the block
+    needs no yes, which the change of terms would have taken back."""
+    if not billed:
+        monkeypatch.setattr(shapes, "billable", lambda _uec: False)
     app, built = _app_with_slow_status(CanaryResult(ok=False, error="timeout"))
     app.facility.hold()
     first = asyncio.create_task(server._ensure_endpoint_up(app))
@@ -455,7 +487,7 @@ async def test_a_look_at_a_block_on_other_terms_is_no_answer():
     go = app.facility.go
     app.facility.hold()   # (the switch's read)
     go.set()
-    await app.facility.reading.wait()
+    await asyncio.wait_for(app.facility.reading.wait(), 10)   # (it takes no earlier look either)
     await first
     sent = sum(r.canaries for r in built)
     switch.cancel()

@@ -355,10 +355,11 @@ class AcademyExchange:   # pragma: no cover - the live client: exercised by the 
         """The user client of the token held now, made if there is none."""
         self._follow_token()
         while self._client is None:
-            making = self._make()
+            key, making = self._key, self._make()
             await asyncio.wait({making})   # (never cancels it: a call out of time leaves it to the others)
-            making.result()
-            self._follow_token()           # a token adopted meanwhile: a client of its own
+            if making.cancelled() or key == self._key_now():
+                making.result()
+            self._follow_token()           # a token adopted meanwhile: a client of its own, whatever became of that one
         if self._stale:
             self._make()   # behind this call, which goes out by the client in use
         return self._client
@@ -367,16 +368,16 @@ class AcademyExchange:   # pragma: no cover - the live client: exercised by the 
         """The making of a user client, one at a time: the calls that wait for it share the one try, and its failure —
         one after another, each would wait out an exchange that does not answer."""
         if self._making is None or self._making.done():
-            self._making = self._start(self._new_client())
+            self._making = self._start(self._new_client(self._key, self._factory))
             self._makings.add(self._making)
             self._making.add_done_callback(self._makings.discard)
         return self._making
 
-    async def _new_client(self) -> None:
-        """A user client made, then put in the place of the one in use. If it cannot be made, that one stays."""
-        key = self._key
+    async def _new_client(self, key: tuple[str, str] | None, factory: Any) -> None:
+        """A user client made, then put in the place of the one in use. If it cannot be made, that one stays. (`key`,
+        `factory`: those of the call that asked, whatever is adopted before this runs.)"""
         try:
-            client = await self._factory.create_user_client(start_listener=True)
+            client = await factory.create_user_client(start_listener=True)
         except Exception as exc:
             from academy.exception import ForbiddenError
 

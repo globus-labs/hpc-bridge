@@ -2934,6 +2934,8 @@ class Ledger:
             return False
         with self._tx(immediate=True) as c:
             r = c.execute("select * from swarm where id = ?", (swarm_id,)).fetchone()
+            if r is None:
+                return False
             mine = is_mine(r)
             if not mine and not is_free(r):   # another server took it since the look
                 return False
@@ -3190,7 +3192,8 @@ class Ledger:
         """The swarm's node-seconds since the last look, each into one bucket of its node by the node's state (and into
         its handle's, for a node an agent holds): `swarm_nodes.accrue`. ONE transaction for all the nodes, which it
         reads itself: each tick does this on the event loop, and one transaction a node took 400 for 200 nodes. A node
-        whose job has not started (no `acct_at`) or that has ended is left as it is."""
+        whose job has not started (no `acct_at`) or that has ended is left as it is. Where the clock was set back,
+        `acct_at` goes back with it: what passes from then on is counted, not only what passes the old time."""
         buckets = {"free": "free_s", "starting": "starting_s", "lost": "lost_s", "refused": "lost_s"}
         with self._tx(immediate=True) as c:
             for n in c.execute("select idx, state, running, handle, acct_at from swarm_node where swarm_id = ? and "

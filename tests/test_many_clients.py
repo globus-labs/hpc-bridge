@@ -177,7 +177,7 @@ async def test_a_hundred_clients_wait_beside_a_swarm_of_200_nodes_and_the_loop_s
             t.cancel()
         await asyncio.gather(*running, return_exceptions=True)
         assert told and {(t.phase, (t.nodes_shown or 0) + (t.nodes_omitted or 0)) for t in told} == {("shown", NODES)}
-        if _p99(lag.late) < LAG_S:
+        if _p99(lag.late) < LAG_S and _p99(lag.cpu) < LAG_S / 2:
             break
     late, work, noise = (_p99(x) * 1e3 for x in (lag.late, lag.cpu, idle.late))
     said = f"at the 99th percentile {late:.0f} ms late with {work:.0f} ms of work; an idle loop {noise:.0f} ms late"

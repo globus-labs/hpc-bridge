@@ -49,6 +49,7 @@ from hpc_bridge import (
     stopping,
     swarm,
     swarm_nodes,
+    swarm_sched,
     waits,
     warmth,
     work_queue,
@@ -250,6 +251,19 @@ async def test_a_hundred_waits_are_woken_a_few_a_turn_and_a_round_begins_only_so
     assert not bus._poked and not bus._waits and not bus._due
 
 
+def test_a_result_that_comes_in_after_the_loop_is_closed_raises_nothing():
+    """On a thread of the Globus SDK's, where nobody would catch it."""
+    bus = changes.Changes()
+    wait = bus.heard_by(asyncio.Event())
+
+    async def waits_on() -> None:
+        wait.__enter__()
+
+    asyncio.run(waits_on())
+    bus.poke()
+    assert bus._waits and not bus._poked
+
+
 async def test_looks_that_take_long_leave_the_loop_to_the_others():
     """Something changes all the time, and a round of looks takes longer than `ROUND_S`: back to back, they would have
     the event loop to themselves."""
@@ -299,6 +313,26 @@ async def test_a_teardown_goes_through_at_once_during_a_wait_and_ends_it(tool, r
     assert (out.phase, out.timed_out, out.woke) == ("changed", False, [job]), out
     assert (mine.error, mine.facility) == ("endpoint_changed", "alpha") and "alpha" in mine.note, mine
     assert (theirs.id, theirs.error, theirs.state, theirs.changed) == (other, None, "queued", False), theirs
+
+
+async def test_a_repair_that_brings_another_endpoint_up_ends_a_wait_at_once(monkeypatch, ticks):
+    """It writes nothing to the ledger, so it says so itself."""
+    monkeypatch.setattr(waits, "POLL_S", 3600.0)
+    monkeypatch.setattr(waits, "SCHEDULER_S", 3600.0)     # (a read's end would wake it as well)
+    session, bound = _facilities("alpha")
+    _env, [job] = _jobs(session, "alpha")
+    app = session.app.on(bound["alpha"])
+    wait = _waiting(session.call().wait_for([job], 90))
+    await asyncio.sleep(2 * changes.ROUND_S)
+    assert not wait.done()
+    over = asyncio.get_running_loop().create_future()     # the facility's part of it
+    over.set_result(("rebuilt it", "another-eid"))
+    app.env_repair_tasks[app.state.endpoint_id] = over
+    async with app.turns.one("login"):
+        assert await warmth._repair_env(app, "login", "No module named 'jinja2'")
+    assert app.state.endpoint_id == "another-eid"
+    [item] = (await _done(wait)).items
+    assert item.error == "endpoint_changed", item
 
 
 async def test_a_status_whose_wait_ends_while_a_teardown_still_runs_says_that_the_endpoint_changed(rests, ticks):
@@ -608,7 +642,8 @@ async def test_a_command_no_longer_held_here_is_never_said_to_be_complete(how, r
     assert (await session.call().poll_task(task)).phase == "failed"
 
 
-@pytest.mark.parametrize("how", ["found at the service", "its block was stopped"])
+@pytest.mark.parametrize("how", ["found at the service", "its block was stopped", "its endpoint is gone",
+                                 "an install presumed lost"])
 async def test_what_ends_a_command_without_its_result_landing_wakes_the_wait_too(how, monkeypatch, ticks):
     monkeypatch.setattr(waits, "POLL_S", 3600.0)
     session, runner, task = await _long_command()
@@ -621,6 +656,13 @@ async def test_what_ends_a_command_without_its_result_landing_wakes_the_wait_too
 
         runner.look_up = look_up
         await session.call().poll_task(task, 0)
+    elif how == "its endpoint is gone":                   # found by another call's poll_task as well
+        session.app.facility.workers = 0
+        assert "ORPHANED" in (await session.call().poll_task(task, 0)).notice
+    elif how == "an install presumed lost":               # past its ceiling, when the next one is asked for
+        handle = session.app.tasks[task]
+        handle.session_id, handle.ceiling_s = "install", -1e6
+        assert (await swarm_sched.install(session.app, "https://exchange.example.invalid/v1", "install"))[0] == "failed"
     else:
         warmth._drain_shape_tasks(session.app, "compute")
     [item] = (await _done(wait)).items

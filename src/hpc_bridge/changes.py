@@ -45,7 +45,10 @@ class Changes:
         """Something changed. From any thread: a command's result lands on one of the SDK's."""
         if self._waits and self._loop is not None and not self._poked:
             self._poked = True
-            self._loop.call_soon_threadsafe(self._round, self._loop)
+            try:
+                self._loop.call_soon_threadsafe(self._round, self._loop)
+            except RuntimeError:   # the loop is closed: a command's result came in after the server
+                self._poked = False
 
     def _round(self, loop: asyncio.AbstractEventLoop) -> None:
         if self._under_way:

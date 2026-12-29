@@ -667,9 +667,10 @@ async def test_a_read_that_stops_early_ends_its_stream_at_the_exchange(shared):
     with pytest.raises(OSError) as failed:                         # held to the end, and with it the read's own frames
         await hb.read_events(box, full, budget_s=5.0)
     await ended()
-    await post(2)
-    await hb.read_events(box, keep, budget_s=5.0)
-    assert got == [0, 1, 2] and len(lines) == 3 and not hb._session.closed, failed
+    for n in (2, 3):                                               # one read to its end leaves its connection to the next
+        await post(n)
+        await hb.read_events(box, keep, budget_s=5.0)
+    assert got == [0, 1, 2, 3] and len(lines) == 3 and not hb._session.closed, failed
 
 
 async def test_closing_waits_for_no_client_that_is_still_being_made():

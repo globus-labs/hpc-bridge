@@ -26,6 +26,7 @@ Nothing reaches a network: (1), (2), (3), (5) and (7) send nothing; (4), (6) and
 """
 from __future__ import annotations
 
+import asyncio
 import time
 import uuid
 
@@ -282,6 +283,35 @@ def test_a_token_is_adopted_unless_the_one_held_is_known_to_last_longer(held, ne
         ex.adopt_token(held[0], at(held[1]))
     ex.adopt_token("tok-b", at(new_h), force=force)
     assert ex._headers() == {"Authorization": "Bearer tok-b"} and ex.token_held() == (True, at(new_h))
+
+
+async def test_a_call_that_waits_for_an_old_tokens_client_goes_on_with_the_new_tokens(monkeypatch):
+    """The old token's client could not be made. That is no answer for a call whose token is another by now."""
+    ex, asked, go = exchange.AcademyExchange("http://127.0.0.1:9", "tok-a"), [], asyncio.Event()
+
+    class Client:
+        async def close(self) -> None:
+            pass
+
+    class Factory:
+        def __init__(self) -> None:
+            self.token = ex._token
+
+        async def create_user_client(self, start_listener=True):
+            asked.append(self.token)
+            if self.token == "tok-a":
+                await go.wait()
+                raise OSError("the exchange cut it")
+            return Client()
+
+    monkeypatch.setattr(ex, "_new_factory", Factory)
+    call = asyncio.create_task(ex._user())
+    while not asked:
+        await asyncio.sleep(0)
+    ex.adopt_token("tok-b")
+    go.set()
+    assert isinstance(await asyncio.wait_for(call, 20), Client) and asked == ["tok-a", "tok-b"]
+    await ex.close()
 
 
 async def test_a_token_the_exchange_refused_gives_way_to_any_other(no_academy_login, hosted_403):

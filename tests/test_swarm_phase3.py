@@ -2330,6 +2330,17 @@ async def test_every_billed_node_hour_is_busy_held_or_free_per_node_and_per_work
         n.act("reset", {})
 
 
+def test_a_clock_set_back_costs_a_node_none_of_its_seconds(tmp_path):
+    from hpc_bridge.ledger import Ledger
+
+    led, sid = Ledger.open(tmp_path / "state"), "swm-0000000000aa"
+    led.add_swarm_nodes(sid, "4242", 1)
+    led.update_swarm_node(sid, 0, state="free", acct_at=1_000.0)
+    for now in (1_050.0, 1_100.0, 1_040.0, 1_090.0, 1_140.0):                 # 100 s, set back by 60 s, 100 s more
+        led.accrue_swarm(sid, now)
+    assert led.swarm_nodes(sid)[0]["free_s"] == 200.0
+
+
 def test_a_swarms_accounting_is_one_transaction_whatever_its_size(tmp_path):
     """Each tick accounts every node on the event loop: with a transaction a node, and one more for a held node's
     handle, 200 nodes took 400. The buckets are those of a node at a time."""

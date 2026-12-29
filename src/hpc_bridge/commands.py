@@ -936,7 +936,7 @@ async def _poll_task(app: AppCtx, task_id: str, wait: float = 0.0,
             resolved = _resolve_task(app, task_id)  # it may have raced to done in the meantime
             if resolved is not None:
                 return resolved
-            orphan = app.tasks.pop(task_id, None)
+            orphan = warmth._let_go(app, task_id)
             if orphan is not None:
                 rt = app.shapes.get(orphan.shape)
                 if rt is not None and (orphan.runtime is None or orphan.runtime is rt):

@@ -246,7 +246,7 @@ async def install(app: AppCtx, exchange_url: str, session: str) -> tuple[str, st
     cmd = node_install.install_cmd(node_install.node_config(app, exchange_url))
     earlier = _session_task(app, session)
     if earlier is not None and warmth._overdue(earlier[1]):
-        app.tasks.pop(earlier[0], None)   # let go of: the next call sends the install afresh
+        warmth._let_go(app, earlier[0])   # the next call sends the install afresh
         return "failed", (f"its install, task {earlier[0]}, has had no result past its ~{int(earlier[1].ceiling_s)} s "
                           f"ceiling and {int(warmth._LOST_TASK_GRACE_S)} s more: presumed lost (the next call sends "
                           "it again)")
