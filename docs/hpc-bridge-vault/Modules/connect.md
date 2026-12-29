@@ -142,6 +142,18 @@ one; everything after the pick sees one route's plain entry (`CatalogEntry.route
   under a name of your own (`notices.phrases.own_cluster`). A read that fails leaves the route to the same
   `_settle_route` after the gate, where the outage is said. `_connect_facility` clears a pending proposal first
   (`AppCtx.proposed_facility`), so even a `choose_route` or a refused route does, as every connect does.
+- **A personal route's own id is a name for it** (2026-12-28; `_personal_base`). Records and answers call Crux's
+  personal route `crux-personal`, and several notices say to connect by the record's name, but no registry entry has that
+  id, so the connect answered `needs_facility_details`. Now, where the registry has nothing by the whole name and two
+  routes for what comes before `-personal`, the connect goes on as `connect_facility('crux', route='personal')`, and
+  everything after the route step is keyed by `crux` (`_Route.facility`). `route="facility"` with such a name is refused.
+  It is not taken so, and the connect goes on as for any other name, where an entry has that very name, where the
+  facility has one route, where this session has a configuration of the user's own by either name (given now, held,
+  dropped), and where `ssh_host=` names another host than the route's (`_has_personal`): a cluster of the user's own may
+  have the name, and its host is never answered with the registry's machine. `HPC_BRIDGE_SSH_HOST` alone does not
+  count: it is a default for clusters the registry does not know. It costs a second registry read, after the first has
+  answered; in an outage the facility is looked for in the offline copy only.
+  `target_key` reads the name the same way, so the guard above holds new calls off.
 - **Read once, success or failure.** What the registry read gave rides `_Route` into `_ladder_entry` — its entry, no
   such facility, or its failure (`_Route.error`) — which takes it instead of reading again: an outage is said after
   one read, not two (each 11–22 s of SDK retries; review round 1). Only a login that lands in a pass of the connect

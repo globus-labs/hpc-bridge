@@ -1047,6 +1047,8 @@ class PersonalRoute(BaseModel):
 # A compute node's reach to the stewards' exchange: a fact of the facility, read by both routes from the entry's compute
 # (`CatalogEntry.route`), since both write one facility home's counterpart.json.
 NODE_REACH_KEYS = ("node_proxy", "node_exchange")
+# what follows a two-route facility's id in the id of its personal route (`CatalogEntry.route`): `crux-personal`
+PERSONAL_SUFFIX = "-personal"
 
 
 # What each route is, in the words a refusal names it by.
@@ -1422,7 +1424,7 @@ class CatalogEntry(BaseModel):
         if name == "facility":
             return self.model_copy(update={"personal": None}, deep=True)
         p = self.personal
-        rid = f"{self.id}-personal"
+        rid = self.id + PERSONAL_SUFFIX
         raw = self.model_dump(mode="json", exclude={"personal", "verification"})
         compute = p.compute.model_dump(mode="json")
         # how a compute node reaches the stewards' exchange is the FACILITY's: both routes write ONE facility home's

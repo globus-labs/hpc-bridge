@@ -42,8 +42,9 @@
     # nodes alike: 208 CPUs as PBS counts them (ncpus), 6 GPUs, 1135 GiB on most; every one `force_exclhost` (a job gets
     # whole nodes). Limits per job: debug 1–2 nodes, 5 min–1 h, one running job per user; debug-scaling 1–256 nodes,
     # 1 h, one running; capacity 1–16 nodes, up to 168 h, two running and five queued per user; prod routes jobs of 256
-    # nodes or more (to small/medium/large and backfill). tiny and backfill-tiny are disabled; the internal, training
-    # and reservation queues (validation, lustre_scaling, alcf_daos_cn, R…) are left out.
+    # nodes or more (to small/medium/large and backfill), so hpc-bridge refuses a smaller one before it is submitted
+    # (`min_nodes_per_job`). tiny and backfill-tiny are disabled; the internal, training and reservation queues
+    # (validation, lustre_scaling, alcf_daos_cn, R…) are left out.
     partitions:
       - {name: debug, kind: whole_node, cores: 208, memory_gb: 1135.2, gpus: 6, max_nodes_per_job: 2,
          why: "ALCF Aurora: pbsnodes sharing=force_exclhost (whole nodes); 1-2 nodes, up to 1 h, one running job per user"}
@@ -51,8 +52,8 @@
          why: "ALCF Aurora: whole nodes; 1-256 nodes, up to 1 h, one running job per user"}
       - {name: capacity, kind: whole_node, cores: 208, memory_gb: 1135.2, gpus: 6, max_nodes_per_job: 16,
          why: "ALCF Aurora: whole nodes; 1-16 nodes, up to 168 h, two running jobs per user"}
-      - {name: prod, kind: whole_node, cores: 208, memory_gb: 1135.2, gpus: 6, max_nodes_per_job: 10624,
-         why: "ALCF Aurora: whole nodes; a routing queue for jobs of 256 nodes or more"}
+      - {name: prod, kind: whole_node, cores: 208, memory_gb: 1135.2, gpus: 6, min_nodes_per_job: 256,
+         max_nodes_per_job: 10624, why: "ALCF Aurora: whole nodes; a routing queue for jobs of 256 nodes or more"}
   provenance: curated
   last_validated: 2026-12-11
   verification:                     # an SSH entry's: the free check's date, by hand (the live runner writes a facility route's only)

@@ -42,7 +42,7 @@ from . import (
     stewards,
     warmth,
 )
-from .catalog.entry import CatalogEntry, facility_id_problem, route_limits, shown
+from .catalog.entry import PERSONAL_SUFFIX, CatalogEntry, facility_id_problem, route_limits, shown
 from .catalog.parsers import PARSERS
 from .context import (
     DEFAULT_SHAPE,
@@ -433,11 +433,12 @@ async def _connect_facility(
     and the connect resolves again — never running the config that other call just dropped (review 2026-10-20). A
     Globus login that landed during the first pass is still named in the answer (`_Again.login_note`)."""
     app.proposed_facility = None  # a draft belongs to the connect that made it: even a route's question clears it
-    step = await _route_step(app, facility, route, details)
+    step = await _route_step(app, facility, route, details, ssh_host)
     if isinstance(step, ConnectFacilityResult):
         return step
     carried = ""
     for _ in range(2):
+        facility = step.facility or facility
         failed = app.failed_details.get(facility) if details is None else None
         res = await _connect(app, facility, ssh_host, details, run_login=run_login, failed=failed, carried=carried,
                              step=step)
@@ -472,12 +473,33 @@ class _Route:
     read failed — which the ladder takes instead of reading the registry again: one read per connect, an outage
     included (its SDK retries take 11–22 s; review round 1). Only a login that lands in a pass of the connect has a
     failed read made again, in that pass (`_connect`): it may have failed on the stored login the gate replaced. A
-    later pass (`_Again`) takes the step as that pass left it."""
+    later pass (`_Again`) takes the step as that pass left it. `facility`: the facility's own name, where the connect
+    was given its personal route's (`_personal_base`); the connect goes on by it."""
 
     route: str | None
     entry: CatalogEntry | None = None
     read: bool = False
     error: Exception | None = None
+    facility: str | None = None
+
+
+def _personal_base(app: AppCtx, facility: str) -> str | None:
+    """`crux` of `crux-personal`, the id that answers and records give a two-route facility's personal route
+    (`CatalogEntry.route`) and that no registry entry has: a connect of that name means that route, where the registry
+    has nothing by the whole name and `_has_personal` holds of what it has by this one. None: a name of another form, or
+    one this session has a configuration of the user's own by, dropped ones too — or has by this one, which is then no
+    name of the registry's."""
+    base = facility.removesuffix(PERSONAL_SUFFIX)
+    if base in ("", facility) or base in app.session_facilities or any(
+            facility in own for own in (app.session_facilities, app.failed_details, app.from_cache)):
+        return None
+    return base
+
+
+def _has_personal(entry: CatalogEntry | None, ssh_host: str | None) -> bool:
+    """Whether a connect by the id of `entry`'s personal route is of that route: it has two, and the call names no other
+    host. One it names is where a cluster of the user's own is, and is never answered with the registry's machine."""
+    return entry is not None and entry.personal is not None and ssh_host in (None, "", entry.personal.ssh_host)
 
 
 def _settle_route(app: AppCtx, facility: str, entry: CatalogEntry, route: str | None) -> str | ConnectFacilityResult:
@@ -522,6 +544,10 @@ def target_key(app: AppCtx, facility: str, ssh_host: str | None, details: Facili
         entry = None
     if entry is None:
         entry = binding.local_catalog_entry(facility)
+    if entry is None and (base := _personal_base(app, facility)) is not None:   # (as `_route_step` takes such a name)
+        whole = binding.local_catalog_entry(base)
+        if whole is not None and _has_personal(whole, ssh_host):
+            return whole.route("personal").id if route != "facility" else None
     if entry is None:   # the BYO cache rung (`_ladder_entry`), read only
         host = ssh_host or app.from_cache.get(facility) or config.ssh_host()
         try:
@@ -578,7 +604,7 @@ def busy(facility: str, other: sched_channel.InFlight) -> ConnectFacilityResult:
 
 
 async def _route_step(
-    app: AppCtx, facility: str, route: str | None, details: FacilityDetails | None,
+    app: AppCtx, facility: str, route: str | None, details: FacilityDetails | None, ssh_host: str | None = None,
 ) -> _Route | ConnectFacilityResult:
     """The facility's route, settled BEFORE anything is done, the Globus login gate included (Planned/Facility routes,
     D3): a facility with two routes and no route named (nor one this session chose) answers choose_route; a route that
@@ -587,7 +613,9 @@ async def _route_step(
     handed to the ladder (`_Route`). A read that fails leaves the route to `_settle_route` after the gate, where the
     outage is said. A configuration given with details= is reached over SSH: its one route is personal. One this
     session already holds for the facility (the ladder's first rung) is settled on as it stands, without a registry
-    read."""
+    read. A personal route's own id (`_personal_base`) names both the facility and the route: a second read, of the
+    facility, once the registry has said that it has nothing by the whole name; in an outage the offline copy alone,
+    never a second wait for the registry."""
     if route is not None and route not in ROUTES:
         return _route_refused(facility, "route is 'facility' (the facility's own multi-user endpoint) or 'personal' "
                                         f"(your own endpoint, which hpc-bridge stands up over SSH), not {shown(route)}")
@@ -600,10 +628,24 @@ async def _route_step(
         # asked or refused on it now; the pick itself is made again on what the ladder resolves (which may not be it)
         held = _settle_route(app, facility, own, route)
         return held if isinstance(held, ConnectFacilityResult) else _Route(route)
+    base = _personal_base(app, facility)
+    entry = whole = error = None
     try:
-        entry = await binding.make_catalog().get(facility)
+        catalog = binding.make_catalog()
+        entry = await catalog.get(facility)
+        if entry is None and base is not None:
+            whole = await catalog.get(base)
     except Exception as exc:  # noqa: BLE001 - an outage is said after the gate, where the facility is resolved
-        return _Route(route, error=exc)
+        error = exc
+        whole = binding.local_catalog_entry(base) if base is not None else None
+    if base is not None and whole is not None and _has_personal(whole, ssh_host):
+        if route == "facility":
+            return _route_refused(facility, f"{facility!r} is the personal route of {base!r}. For the facility's own "
+                                            f"endpoint, call connect_facility({base!r}, route='facility')")
+        chosen = _settle_route(app, base, whole, "personal")
+        return chosen if isinstance(chosen, ConnectFacilityResult) else _Route(chosen, whole, read=True, facility=base)
+    if error is not None:
+        return _Route(route, error=error)
     if entry is None:
         if route == "facility":
             return _route_refused(facility, f"{facility!r} is not in the registry, so it has no facility endpoint "
@@ -640,8 +682,13 @@ async def _connect(
         # a login landed in THIS pass (the gate added its note to what an earlier pass carried): the read before it may
         # have failed on the stored login it replaced, so it is made again. The step goes on with the pass
         # (`_Again.step`), so a later pass never takes the stale failure; in a rare race (a login, then another
-        # pass) that pass may read the registry once more.
-        step = _Route(step.route)
+        # pass) that pass may read the registry once more. By a personal route's own id the ladder has nothing to
+        # find: the route step, which knows such a name, makes that read
+        again = (_Route(step.route) if _personal_base(app, facility) is None
+                 else await _route_step(app, facility, step.route, details, ssh_host))
+        if isinstance(again, ConnectFacilityResult):
+            return again
+        step, facility = again, again.facility or facility
     resolved = await _resolve_entry(app, facility, ssh_host, details, failed, step)
     if isinstance(resolved, ConnectFacilityResult):
         return resolved

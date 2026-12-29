@@ -5,10 +5,10 @@
 # user's Globus identity (an ALCF identity, MobilePASS+, linked to their Globus login) to their ALCF account through
 # PAM. The facility owns the template, read from the endpoint on 2026-12-10: Polaris's with `system=crux`
 # (PBSProProvider on the `hsn0` address; `queue` and `account` required; select_options `system=crux`;
-# scheduler_options default `#PBS -l filesystems=home` — a full override replaces it, so re-include `filesystems=`;
-# max_idletime 240 s; nodes_per_block at most 176; additionalProperties: true, so a misspelt key is silently ignored,
-# not rejected). Workers run the facility's own install: its template appends /opt/globus-compute-agent/venv-py313/bin
-# to PATH after any worker_init, so the entry sends none and the worker matches the user endpoint by construction (no
+# scheduler_options default `#PBS -l filesystems=home` — a value sent replaces it whole, so `defaults.extra` below
+# names both filesystems; max_idletime 240 s; nodes_per_block at most 176; additionalProperties: true, so a misspelt
+# key is silently ignored, not rejected). Workers run the facility's own install: its template appends
+# /opt/globus-compute-agent/venv-py313/bin to PATH after any worker_init, so the entry sends none and the worker matches the user endpoint by construction (no
 # worker_env pin). The client must run Python 3.13 like the workers. ALCF material from mid-2026 gives an older Crux
 # id (d01d0c83-…, the same host's earlier registration, offline); this one is current.
 # The template sends no CPU count, so a block asks PBS for `ncpus=1`; on Crux that does not confine it: the re-prove's
@@ -47,6 +47,11 @@
     nodes_per_block: 1
     init_blocks: 1
     max_blocks: 1
+    # The template's own key, as on Polaris (this route's only: `personal` has its compute.scheduler_options): `home`,
+    # its default, and `eagle`, where the projects' data and environments are. A job sees no filesystem it did not name.
+    # The check of `verification` ran with `home` alone: `home:eagle` has not been checked live on this route.
+    extra:
+      scheduler_options: "#PBS -l filesystems=home:eagle"
     # Crux's queues, read live 2026-12-10 (free, read-only: qstat -Q, qstat -Qf, pbsnodes -a). 256 nodes alike: 256
     # CPUs as PBS counts them (ncpus: 2× AMD EPYC 7742, 128 cores, 2 threads each, lscpu on a block) and 251 GiB. The 244 general nodes are `force_exclhost`
     # (a job gets whole nodes, whatever it asks for); the other 12 are single users' own nodes behind their own queues,

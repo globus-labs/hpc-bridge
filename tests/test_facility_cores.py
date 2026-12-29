@@ -219,6 +219,16 @@ async def test_polariss_facility_route_asks_for_eagle_and_starts_nothing_on_prod
     assert no.phase == "refused" and said in no.notice, no
 
 
+async def test_cruxs_facility_route_asks_for_eagle_as_well_as_home(monkeypatch):
+    """Crux's published template is Polaris's with `system=crux` (read 2026-12-10)."""
+    template = POLARIS_TEMPLATE.replace("system=polaris", "system=crux")
+    app = await _session(monkeypatch, template, POLARIS_SCHEMA, "crux", version="4.20.0")
+    await _ensure_endpoint_up(app, shape="compute", account=ACCOUNT, confirm_spend=True)
+    provider = _render(app.built[-1], template, "4.20.0")["engine"]["provider"]
+    assert (provider["queue"], provider["select_options"]) == ("debug", "system=crux")
+    assert provider["scheduler_options"] == "#PBS -l filesystems=home:eagle"
+
+
 async def test_a_pool_with_more_cores_than_a_node_is_refused_by_name(tmp_path, monkeypatch):
     """Red on 440fcd6: `cores: 200` on `shared` (128-core nodes) went to the wire, where sbatch would refuse it."""
     app = await _campaign_world(tmp_path, monkeypatch)
