@@ -889,3 +889,123 @@ async def test_a_swarm_its_user_confirmed_here_is_in_the_sessions_spend(tmp_path
     assert _said(other)["session_spend"] == 0.0, "the client's that opened it, not another's of this server"
     w.app.swarm_openers.clear()                      # the server restarted: its loop goes on with it, no client opened it
     assert (_said(w.app)["session_spend"], _said(other)["session_spend"]) == (pytest.approx(1.5), 0.0), "said once"
+
+
+# ---- the bill is read at every answer: in few statements, and of few columns --------------------------------------------
+
+_AT = 1_800_000_000.0   # the instant the bills below are read at
+
+
+def _job(app, n: int, *, unit: str = "billing units", facility: str | None = None, session: str | None = None,
+         **row) -> str:
+    """Job `n`, at 4 units an hour for at most two hours: running, and last read ten minutes ago, unless `row` says."""
+    led, eid, jid, by = ledger_session.ledger_of(app), f"env-{n:012x}", f"job-{n:012x}", session or app.session_token
+    led.add_envelope(eid, facility=facility or app.machine, account=None, unit=unit, cap=100.0, deadline=4e9,
+                     approved_by=by, owner=Owner.here())
+    led.reserve_job(eid, jid, session=by, worst_case=8.4, rate=4.0, walltime_s=7200, now=_AT - 7200)
+    led.update_job(jid, **{"state": "running", "meter_source": "sacct", "metered_at": _AT - 600, **row})
+    return jid
+
+
+_UNREAD = {"meter_source": "none", "metered_at": None}
+
+
+def _swarm(app, n: int, *, owner: Owner | None = None, opener: str | None = None) -> None:
+    """A swarm whose job `n` started half an hour ago, by its own look; the accounting has not read it."""
+    led, sid = ledger_session.ledger_of(app), f"swarm-{n}"
+    led.ask_swarm(sid, facility=app.machine, endpoint_id="ep", root_id=None, coordinator="c", identity="i", terms={},
+                  digest=sid, owner=owner or ledger_session.owner_of(app))
+    led.update_swarm(sid, job_id=_job(app, n, session=sid, source="swarm", **_UNREAD), started_at=_AT - 1800)
+    app.swarm_openers[sid] = opener or app.session_token
+
+
+def test_the_bill_is_two_statements_however_many_rows_and_swarms_it_sums(world, monkeypatch):  # noqa: F811
+    """A server of a hundred clients reads one for each answer: a query for each swarm's row was one more each time."""
+    app, led, asked = world.app, ledger_session.ledger_of(world.app), []
+    monkeypatch.setattr(sched_channel, "_now", lambda: _AT)
+    led._con.execute("pragma synchronous = off")
+    done = 0
+    for rows, swarms in ((3, 1), (200, 20)):
+        for n in range(done, rows + swarms):
+            if n < done + swarms:
+                _swarm(app, n)
+            else:
+                _job(app, n, state="done", charged=1.0)
+        done = rows + swarms
+        ran: list[str] = []
+        led._con.set_trace_callback(ran.append)
+        bill = spend_view.session_bill(app)
+        led._con.set_trace_callback(None)
+        mine = led.jobs()
+        assert len(mine) == done, len(mine)
+        assert bill.spent == pytest.approx(sum(2.0 if j["source"] == "swarm" else 1.0 for j in mine)), bill
+        asked.append(len(ran))
+    assert asked == [2, 2], asked
+
+
+def test_the_bill_is_the_sessions_rows_and_its_own_swarms_with_each_unit_apart(world, monkeypatch):  # noqa: F811
+    app, here = world.app, ledger_session.owner_of(world.app)
+    monkeypatch.setattr(sched_channel, "_now", lambda: _AT)
+    _job(app, 1, state="done", charged=1.5)
+    _job(app, 2, state="done", charged=2.5, unit="node-hours", facility="polaris")
+    _job(app, 3, state="done", charged=2.0, own_unit="GPU-hours", own_rate=0.5)
+    _swarm(app, 4)                                                                     # half an hour of it: 2.0
+    _job(app, 5, state="refused", charged=50.0)
+    _job(app, 6, state="done", charged=50.0, session="another-session")
+    _swarm(app, 7, owner=replace(here, pid=here.pid + 1))                              # another server's
+    _swarm(app, 8, owner=replace(here, started="an earlier process of this pid"))
+    _swarm(app, 9, opener="another-client")
+    assert _said(app) == {"session_spend": pytest.approx(3.5), "session_spend_unit": "billing units",
+                          "session_spend_basis": "clock",
+                          "session_spend_other": {"node-hours": pytest.approx(2.5), "GPU-hours": pytest.approx(1.0)}}
+
+
+_RUN = {"charged": 2 / 3, "committed": 7.0, "run_started_at": _AT - 1200, "run_counted_s": 600.0}
+_BLOCK = {"source": "pool_block", **_UNREAD}
+# a job's row as each figure of the bill comes from it, what that is in billing units, and its basis
+_KINDS: dict[str, tuple[dict, float, str | None]] = {
+    "ended": ({"state": "done", "charged": 1.5}, 1.5, "scheduler"),
+    "ended, in the unit its terms named": (
+        {"state": "done", "charged": 3.0, "own_unit": "GPU-hours", "own_rate": 0.5}, 3.0, "scheduler"),
+    "running, not read yet": (_UNREAD, 0.0, None),
+    "a campaign's, up to what its blocks do not hold on rows of their own": (
+        {"source": "campaign", "meter_source": "none", "charged": 3.0, "blocks_held": 5.0}, 3.4, "clock"),
+    "running since a start that was read": (_RUN, 4 / 3, "clock"),
+    "running, up to the scheduler's own limit": ({**_RUN, "walltime_s": 600, "limit_s": 900.0}, 1.0, "clock"),
+    "running, within its queue's minimum": ({**_RUN, "charged": 2.0, "min_charge_h": 0.5}, 2.0, "scheduler"),
+    "an array, two tasks of it running": (
+        {"tasks": 10, "array_counts": '{"RUNNING": 2, "PENDING": 8}', "charged": 1.0, "committed": 70.0}, 7 / 3, "clock"),
+    "over, last read while it ran": (
+        {**_RUN, "state": "cancelled", "array_counts": '{"RUNNING": 1}', "ended_at": _AT - 300}, 1.0, "clock"),
+    "a block, by its session's clock": ({**_BLOCK, "clock_h": 0.25, "clock_at": _AT - 900}, 2.0, "clock"),
+    "a block let go of": (
+        {**_BLOCK, "clock_h": 0.25, "clock_at": _AT - 900, "released_at": _AT - 450}, 1.5, "clock"),
+    "a block that ended unread": (
+        {**_BLOCK, "state": "ended", "native_id": "7", "ended_at": _AT - 600}, 8.4, "worst_case"),
+    "a block that may have been a job": (
+        {**_BLOCK, "state": "ended", "mailbox": "m", "ended_at": _AT - 600}, 8.4, "worst_case"),
+}
+
+
+class _Strict(dict):
+    """A ledger row that fails on a column it was read without: `dict.get` says that it is unset."""
+
+    def get(self, key, default=None):
+        return self[key]
+
+
+@pytest.mark.parametrize("kind", _KINDS)
+def test_each_kind_of_row_is_billed_from_the_columns_that_are_read(world, monkeypatch, kind):  # noqa: F811
+    """`Ledger._BILL_COLUMNS` holds every column that the bill reads of a row, in its own unit and with a factor set."""
+    row, billed, basis = _KINDS[kind]
+    app, rows, hold = world.app, Ledger.session_rows, meter.job_hold
+    monkeypatch.setattr(sched_channel, "_now", lambda: _AT)
+    monkeypatch.setattr(Ledger, "session_rows", lambda *a: [_Strict(r) for r in rows(*a)])
+    monkeypatch.setattr(meter, "job_hold", lambda j: hold(_Strict(j)))
+    _job(app, 1, nodes=2, **row)
+    said = _said(app)
+    assert said["session_spend"] == pytest.approx(billed * row.get("own_rate", 1.0)), said
+    assert said["session_spend_unit"] == row.get("own_unit", "billing units"), said
+    assert said.get("session_spend_basis") == basis, said
+    app.charge_factor = 3.0                                          # a node-hour's price: 2 nodes at 4 units an hour
+    assert _said(app)["session_spend"] == pytest.approx(billed / 4 * 2 * 3.0)

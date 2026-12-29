@@ -1325,15 +1325,20 @@ def row_billed(led: Ledger | None, j: dict[str, Any], now: float | None = None) 
     job's `billed`, the node telemetry page. A swarm's job counts from the start its swarm's own look read
     (swarm_sched: the swarm row's `started_at`), as the swarm's status does, so the two say one figure (the Aurora S2
     run, 2026-12-18: 0.371 node-hours by the swarm's clock beside its envelope's 0.149, neither saying which)."""
-    at = sched_channel._now() if now is None else now
+    sw = None
     if j.get("source") == "swarm" and led is not None:
         try:
             sw = led.swarm_of_job(str(j["id"]))
         except LedgerError:
             sw = None
-        if sw is not None:
-            return meter.billed(j, at, start=sw.get("started_at"), start_read=True)
-    return meter.billed(j, at)
+    return billed_of(j, sw, sched_channel._now() if now is None else now)
+
+
+def billed_of(j: dict[str, Any], swarm: dict[str, Any] | None, now: float) -> meter.Billed:
+    """`row_billed` for a caller that has read the row's `swarm` already (None: the row is no swarm's job)."""
+    if swarm is not None:
+        return meter.billed(j, now, start=swarm.get("started_at"), start_read=True)
+    return meter.billed(j, now)
 
 
 def _envelope_rows(app: AppCtx, e: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -2676,7 +2681,7 @@ async def block_admission(app: AppCtx, shape: str, *, partition: str | None, acc
         # its deadline passed while it was read: the same yes, in an envelope that still admits or one of its own
         return await block_admission(app, shape, partition=partition, account=account, sizing=sizing,
                                      walltime=walltime, agent_id=agent_id)
-    if (out is not None and out.reason == "envelope_ceiling" and not app.lock.locked()
+    if (out is not None and out.reason == "envelope_ceiling" and app.turns.free(shape)
             and rt is not None and rt.block.reservation is not None   # (it holds what the ceiling lacks)
             and withdraw_unasked(app, shape, "its bring-up failed, and the user chose other terms")
             and (b := block_budget(app, uec, agent_id)) is not None
@@ -2690,8 +2695,8 @@ def withdraw_unasked(app: AppCtx, shape: str, why: str) -> bool:
     """The user's yes went to a block whose bring-up failed before anything was sent: that yes is given up, and what it
     held with it, if a ledger holds it (its terms are asked about again). Done where they choose other terms the
     operator's ceiling has no room for beside it, and at a stop or teardown that finds no endpoint. False: there is no
-    such block. Never raises. Nobody else may hold the shape: the caller has app.lock, or saw it free with no await
-    since."""
+    such block. Never raises. Nobody else may be at the shape: the caller has its turn, or saw it free with no await
+    since (`turns.Turns.free`)."""
     from . import cost, warmth
 
     rt = app.shapes.get(shape)

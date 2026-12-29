@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 from . import config as _config
 from .block_runner import BlockDriver, BlockRunner, Gone
 from .catalog.entry import CatalogEntry
+from .changes import Changes
 from .facility.base import (
     Facility,
     FacilityCapabilities,
@@ -35,6 +36,7 @@ from .facility.base import (
 )
 from .facility_manager import FacilityContext, FacilityManager
 from .issue_report import RECENT_KEPT, RecentCall
+from .lifecycle import BlockState
 from .login import LoginFlow
 from .models import FacilityDetails, ShellOutcome, Submission
 from .profile import Profile
@@ -267,6 +269,8 @@ class ShapeRuntime:
     # them when the session's spend is read (cost._total_session_spend).
     spend_accrued: float = 0.0
     last_canary: CanaryResult | None = None
+    # How the last bring-up's look at this shape came out, for the calls that waited for its turn (warmth._provision).
+    looked: Looked | None = None
     # A host sleep was found since this shape's open poll handles last proved anything (warmth.note_wake): until each
     # is looked up by task id (warmth._prove_handles), an open handle is no proof the block is up — its future may be
     # pending on a result stream the sleep ended, for a block that ended during it (review round 2, S3).
@@ -344,6 +348,18 @@ class ShapeRuntime:
     # Why this confirmation's block request could not be recorded for later sessions (hpc_bridge.earlier: the state dir
     # on a network filesystem, a write that failed): the answer that confirmed it says so, once (`earlier.receipt`).
     unrecorded: str | None = None
+
+
+@dataclass(frozen=True)
+class Looked:
+    """How a bring-up's look at a shape came out: the endpoint's status and, where it is online, the check that a worker
+    answers (warmth._provision)."""
+
+    ended: float                 # time.monotonic()
+    endpoint_id: str | None
+    state: BlockState
+    failed: Exception | None     # nothing could be looked at: why
+    watched: bool                # a wait's look, which sends no check (warmth.WATCH)
 
 
 @dataclass(frozen=True)
@@ -696,6 +712,8 @@ class SessionState:
     # The host-sleep counter as the last tool call read it (warmth.sleep_counter: seconds this machine has slept since
     # boot, as far as its clocks say). What is said of a sleep found since is each client's (`ClientCtx.wake_note`).
     sleep_mark: float | None = None
+    # Word to the session's waits that something changed (waits)
+    changes: Changes = field(default_factory=Changes, repr=False, compare=False)
     # Batch phase 1 (work_queue): the durable ledger (opened on first use), this process's lease identity, and
     # whether each batch gets a background admission/collection loop (tests drive `work_queue.tick` themselves).
     ledger: Any = None

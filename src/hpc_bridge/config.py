@@ -436,7 +436,7 @@ CANARY_TTL_S = 45.0  # trust a confirmed worker this long before re-canarying. S
 # task one of its scaling passes sees, so short commands may not keep a block alive (vault: Concepts/Cost control.md).
 TRANSIENT_CONFLICT_LIMIT = 3  # consecutive RESOURCE_CONFLICT dispatch refusals before we stop saying 'call again'
 CANARY_TIMEOUT_S = 8.0  # a live worker answers in ~1-2s; a cold block blows past this -> not warm
-CANARY_TIMEOUT_MAX_S = 120.0  # the test seam's ceiling: the check holds app.lock, so a long one holds stop_endpoint
+CANARY_TIMEOUT_MAX_S = 120.0  # the test seam's ceiling: a stop waits for the check that is out
 _CANARY_SEAM_NOTED: set[str] = set()   # out-of-range seam values already reported (once each, not at every check)
 
 
@@ -445,7 +445,7 @@ def canary_timeout_s() -> float:
     A TEST SEAM, never set in normal use: the agentic harness lengthens it so a block that replaced a cancelled one can
     answer INSIDE the check (scenario `reap_replaced_block` — the reap found by job id, #173). Read at each check.
     It only LENGTHENS the wait, within [CANARY_TIMEOUT_S, CANARY_TIMEOUT_MAX_S]: a shorter wait would read a live block
-    as reaped, and the check holds app.lock (a stop waits behind it). A value below the range, invalid or not finite
+    as reaped, and a stop waits for the check that is out. A value below the range, invalid or not finite
     keeps the default; one above it is capped; either is said once on stderr."""
     raw = env("HPC_BRIDGE_CANARY_TIMEOUT_S")
     val = _env_float("HPC_BRIDGE_CANARY_TIMEOUT_S", CANARY_TIMEOUT_S)

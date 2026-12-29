@@ -16,6 +16,7 @@ import json
 import sys
 import time
 import types
+import uuid
 from pathlib import Path
 
 from tests.swarm_world import new_server, pbs_world, swarm_job
@@ -140,6 +141,128 @@ async def test_a_token_that_would_not_outlive_the_swarm_is_refused_at_its_submit
     assert w.sched.calls("qsub") == [] and _ledger().swarm(sid)["state"] == "closed"
 
 
+async def test_a_big_swarms_renewals_go_a_bounded_number_at_a_time(tmp_path, monkeypatch):
+    """Every client of the server shares the one exchange: 200 nodes renewed all at once would be 200 requests at it."""
+    from hpc_bridge import swarm_nodes
+
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    _clocked(w, monkeypatch)
+    _node_env(w, monkeypatch)
+    sid = (await _open(w, g)).swarm.swarm_id
+    led, now = _ledger(), w.clock()
+    n = 3 * swarm_nodes.RENEW_AT_ONCE + 1
+    led.add_swarm_nodes(sid, led.swarm(sid)["job_id"], n)
+    for i in range(n):
+        led.update_swarm_node(sid, i, counterpart=str(uuid.uuid4()), state="free", last_seen=now)
+    flight: list[int] = []
+
+    class Counting:
+        now = 0
+
+        async def call(self, counterpart, action, args, *, timeout):
+            self.now += 1
+            flight.append(self.now)
+            await asyncio.sleep(0.01)
+            self.now -= 1
+            return {"lease_until": now + 900}
+
+    ex = Counting()
+    monkeypatch.setattr(swarm_nodes, "exchange_of", lambda app: ex)
+    await swarm_nodes._renew(w.app, led.swarm(sid), now + 60)
+    assert len(flight) == n and max(flight) == swarm_nodes.RENEW_AT_ONCE
+    assert [r["last_seen"] for r in led.swarm_nodes(sid)] == [now + 60] * n    # and every one of them renewed
+
+
+async def test_a_node_given_back_while_its_renewal_is_out_can_be_given_out_again(tmp_path, monkeypatch):
+    """It was `lost`, and answers: the next answer, asked for with no holder, frees it."""
+    from hpc_bridge import swarm_nodes
+
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    _clocked(w, monkeypatch)
+    _node_env(w, monkeypatch)
+    sid = (await _open(w, g)).swarm.swarm_id
+    led, now = _ledger(), w.clock()
+    led.add_swarm_nodes(sid, led.swarm(sid)["job_id"], 1)
+    held = led.assign_swarm_node(sid, "w1", "hnd-000000000001", per_agent=1, agents=2, now=now)
+    assert held[0] == "assigned"
+    led.update_swarm_node(sid, 0, state="lost", counterpart=str(uuid.uuid4()), last_seen=now)
+
+    class GivenBack:
+        async def call(self, counterpart, action, args, *, timeout):
+            led.release_swarm_handle("hnd-000000000001", why="its worker", now=now)
+            return {"lease_until": now + 900, "running": 0}
+
+    monkeypatch.setattr(swarm_nodes, "exchange_of", lambda app: GivenBack())
+    await swarm_nodes._renew(w.app, led.swarm(sid), now)
+    assert led.swarm_nodes(sid)[0]["state"] == "lost"
+    await swarm_nodes._renew(w.app, led.swarm(sid), now)
+    assert led.swarm_nodes(sid)[0]["state"] == "free"
+    assert led.assign_swarm_node(sid, "w2", "hnd-000000000002", per_agent=1, agents=2, now=now)[0] == "assigned"
+
+
+async def test_an_answer_from_before_a_command_ran_does_not_free_its_node(tmp_path, monkeypatch):
+    """The node answered `running: 0`; its worker then ran a command and gave the node back, while the look still
+    waited for a silent node."""
+    from hpc_bridge import swarm_nodes
+
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    _clocked(w, monkeypatch)
+    _node_env(w, monkeypatch)
+    sid = (await _open(w, g)).swarm.swarm_id
+    led, now = _ledger(), w.clock()
+    led.add_swarm_nodes(sid, led.swarm(sid)["job_id"], 2)
+    assert led.assign_swarm_node(sid, "w1", "hnd-000000000001", per_agent=1, agents=2, now=now)[0] == "assigned"
+    quick, silent = str(uuid.uuid4()), str(uuid.uuid4())
+    led.update_swarm_node(sid, 0, state="assigned", counterpart=quick, last_seen=now - 60)
+    led.update_swarm_node(sid, 1, state="free", counterpart=silent, last_seen=now)
+    answered, given_back = asyncio.Event(), asyncio.Event()
+
+    class OneSilent:
+        async def call(self, counterpart, action, args, *, timeout):
+            if counterpart == quick:
+                answered.set()
+                return {"lease_until": now + 900, "running": 0}
+            await given_back.wait()
+            raise TimeoutError
+
+    monkeypatch.setattr(swarm_nodes, "exchange_of", lambda app: OneSilent())
+    look = asyncio.create_task(swarm_nodes._renew(w.app, led.swarm(sid), now))
+    await answered.wait()
+    led.note_swarm_running(sid, 0, 1)
+    assert led.release_swarm_handle("hnd-000000000001", why="its worker", now=now, node_state="draining", running=1)
+    given_back.set()
+    await look
+    node = led.swarm_nodes(sid)[0]
+    assert (node["state"], node["running"], node["last_seen"]) == ("draining", 1, now)
+    assert led.assign_swarm_node(sid, "w2", "hnd-000000000002", per_agent=1, agents=2, now=now)[1]["idx"] == 1
+
+
+async def test_a_look_that_was_slow_counts_no_node_second_twice(tmp_path, monkeypatch):
+    """Its renewals took 10 s, and a worker's call accounted for the nodes meanwhile."""
+    from hpc_bridge import swarm_nodes
+
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    _clocked(w, monkeypatch)
+    _node_env(w, monkeypatch)
+    sid, clock = (await _open(w, g)).swarm.swarm_id, w.clock
+    led, began = _ledger(), clock()
+    led.add_swarm_nodes(sid, led.swarm(sid)["job_id"], 1)
+    led.update_swarm_node(sid, 0, state="free", acct_at=began)
+
+    async def slow_renew(app, row, now):
+        clock.advance(10)
+        swarm_nodes.accrue(led, sid, clock())
+
+    monkeypatch.setattr(swarm_nodes, "_renew", slow_renew)
+    await swarm_nodes._tick_one(w.app, led.swarm(sid), began)
+    swarm_nodes.accrue(led, sid, clock())
+    assert led.swarm_nodes(sid)[0]["free_s"] == clock() - began
+
+
 async def test_a_new_tokens_client_closes_the_old_ones_listener(monkeypatch):
     from hpc_bridge import exchange
 
@@ -175,6 +298,7 @@ async def test_a_new_tokens_client_closes_the_old_ones_listener(monkeypatch):
     first = await ex._user()
     ex.adopt_token("tok-2", time.time() + 48 * 3600)                           # another swarm's token
     second = await ex._user()
+    await asyncio.gather(*ex._tasks)                                           # (it is closed behind the caller)
     assert second is not first and first.closed and not second.closed
 
 

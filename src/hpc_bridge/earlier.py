@@ -44,9 +44,10 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from . import binding, config, meter, resources
+from . import binding, config, ledger_session, meter, resources
 from .catalog.entry import CatalogEntry
 from .context import (
+    DEFAULT_SHAPE,
     AppCtx,
     EarlierBlock,
     EarlierView,
@@ -83,6 +84,7 @@ from .notices.earlier import (
     _earlier_user_cancel,
 )
 from .sched_adapter import adapter_for
+from .turns import NotYet
 
 # A read of the scheduler this recent stands for the spend question and the billed start that follow it.
 VIEW_TTL_S = 60.0
@@ -171,9 +173,7 @@ def _me_ns() -> str | None:
 
 def _ledger(app: AppCtx) -> Ledger:
     """The ledger, opened on first use (as batch's). Raises when it cannot be opened."""
-    if app.ledger is None:
-        app.ledger = Ledger.open()
-    return app.ledger
+    return ledger_session.ledger_of(app)
 
 
 def _scheduler(app: AppCtx) -> str | None:
@@ -1045,20 +1045,21 @@ async def stop_cold(app: AppCtx, stop: Stopper, ask: Asker | None = None,
     when they read nothing of ours billing, what they find kept and named, never ended unasked (the branch's review
     round 1). A block of another server that still runs, or of another machine, is named and
     left alone — another machine's is first read against the scheduler (`login_of`: the scratch's login runner), and
-    closed when gone. The session's lock is held throughout: a connect and a confirmation meanwhile cannot have their
-    new block released under them. None: nothing on record, or an endpoint got bound meanwhile (the caller's bound
+    closed when gone. Every shape's turn is this call's throughout: a connect and a confirmation meanwhile cannot have
+    their new block released under them. None: nothing on record, or an endpoint got bound meanwhile (the caller's bound
     stop). `down` with spend_stopped true only when every endpoint's stop said so.
 
     `also`: a question the caller asks itself, outside any one endpoint (its swarms: stopping._cold_swarms), asked with
     theirs — even when none can be reached — before anything is changed anywhere.
 
-    `stop` and `ask` get the scratch and when this stop's budget starts: once its setup is done — the session's lock,
+    `stop` and `ask` get the scratch and when this stop's budget starts: once its setup is done — the session's turns,
     then each endpoint's facility, login and read of another machine's records (`_target`), all of them side by side —
     which takes at most `setup_s` from the call's start (the branch's review round 4: the budget had started before it,
     so a slow setup left the ask's and the Jobs-mode step's reads no time, and nothing bounded the setup; round 5: one
     after another, one slow endpoint's setup had left every later one no time). An endpoint whose setup did not finish
-    in it (or raised), or every one while the lock is held past it, is named as `_target` names it (`_not_reached`):
-    another server's block as that server's, the rest as not reached — never stopped blind, never `down`."""
+    in it (or raised), or every one while another call has a turn past it, is named as `_target` names it
+    (`_not_reached`): another server's block as that server's, the rest as not reached — never stopped blind, never
+    `down`."""
     until = None if setup_s is None else time.monotonic() + setup_s
     rows, whose, problem = _to_stop(app)
     if problem is not None:
@@ -1066,14 +1067,22 @@ async def stop_cold(app: AppCtx, stop: Stopper, ask: Asker | None = None,
     if not rows:
         return None
     by_eid = _by_endpoint(rows)
-    try:   # (a free lock is taken at once, whatever is left: no wait to bound)
-        await (asyncio.wait_for(app.lock.acquire(), _setup_left(until)) if app.lock.locked() else app.lock.acquire())
-    except TimeoutError:
-        return _combined([_not_reached(eid, recs, whose, _LOCK_HELD) for eid, recs in by_eid.items()])
-    targets = [_Target(eid, recs) for eid, recs in by_eid.items()]
     try:
-        if app.state.endpoint_id is not None:
-            return None
+        async with app.turns.every(until=until):
+            if app.state.endpoint_id is not None:
+                return None
+            async with app.turns.aside(DEFAULT_SHAPE):
+                return await _stop_each(app, [_Target(eid, recs) for eid, recs in by_eid.items()], whose, stop,
+                                        login_of, ask=ask, also=also, until=until)
+    except NotYet:
+        return _combined([_not_reached(eid, recs, whose, _LOCK_HELD) for eid, recs in by_eid.items()])
+
+
+async def _stop_each(app: AppCtx, targets: list[_Target], whose: dict, stop: Stopper,
+                     login_of: Callable[[AppCtx], LoginRunner] | None, *, ask: Asker | None,
+                     also: EndpointStatus | None, until: float | None) -> EndpointStatus | None:
+    """`stop_cold`'s work at the endpoints, once no other call can bind the session one."""
+    try:
         # side by side, each within what is left of the setup's time: one endpoint's slow setup never takes another's
         # (the branch's review round 5: one after another, a slow one had left every later one none, on every call)
         await asyncio.gather(*(_set_up(app, t, whose, login_of, until) for t in targets))
@@ -1092,12 +1101,9 @@ async def stop_cold(app: AppCtx, stop: Stopper, ask: Asker | None = None,
         parts = [t.part for t in targets if t.part is not None]
         return _combined(parts) if parts else None   # every record closed by its read: nothing was on record
     finally:
-        try:
-            for t in targets:
-                if t.scratch is not None:
-                    await _close(t.scratch)
-        finally:
-            app.lock.release()
+        for t in targets:
+            if t.scratch is not None:
+                await _close(t.scratch)
 
 
 _LOCK_HELD = ("another hpc-bridge operation of this session (a connect, a bring-up) held it past the time this stop "

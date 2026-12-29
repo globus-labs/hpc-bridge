@@ -194,8 +194,7 @@ async def _close(proc, clients, ex) -> None:
     if proc is not None:
         proc.wait(timeout=10)
     for c in clients:
-        if c._client is not None:
-            await asyncio.gather(asyncio.wait_for(c._client.close(), 5), return_exceptions=True)
+        await c.close()
     await ex.stop()
 
 

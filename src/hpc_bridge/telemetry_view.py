@@ -14,9 +14,11 @@ line per job, block or campaign, and a page of its nodes, those that look wrong 
 It starts, changes and bills nothing."""
 from __future__ import annotations
 
+import asyncio
 import sqlite3
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from typing import Any, NoReturn
 
@@ -45,6 +47,11 @@ _BLOCK_AT = "block at "  # the id of a compute block at a facility other than th
 _BINDS = "A node given to you is yours from your first command on it."
 
 _Key = tuple[str, str]   # a record: its kind and its ref (as steward_box and telemetry.by_holder key them)
+
+# The one thread the answers are read in. With 200 nodes a read takes tens of ms, most of it Python over their samples,
+# and the event loop serves every other client meanwhile. One thread, not one a call: they share the interpreter with
+# the loop, so more of them would answer no sooner and keep the loop waiting its turn behind them all.
+_READER = ThreadPoolExecutor(max_workers=1, thread_name_prefix="node-telemetry")
 
 # what each flag (telemetry.flags_of) means, and what an agent can do about it
 _IDLE_FOR = f"in each of its last {telemetry.IDLE_N} samples"
@@ -116,15 +123,27 @@ async def answer(app: AppCtx, agent: Agent, *, id: str | None = None, facility: 
             return TelemetryView(phase="empty", hours=ask.hours, notice=_said(
                 *ask.clamped, "Nothing is recorded on this machine yet: no job, block or campaign was started here."))
         look = _Look(app, led, agent, ask)
-        unread = await _refreshed(app, led, look.scope())
-        # what may be seen is decided again now: while it waited, a worker's node may have gone to another worker
-        return _view(led, ask, look.scope(), unread, telemetry._now(), look.named, sampled=telemetry.on(app))
+        scope = look.scope()
+        unread = await _refreshed(app, led, scope)
+        while True:
+            view = await asyncio.get_running_loop().run_in_executor(
+                _READER, _read, look, scope, unread, telemetry.on(app))
+            # what may be seen is decided again now: while it waited, a worker's node may have gone to another worker
+            if (now_seen := look.scope()) == scope:
+                return view
+            scope = now_seen
     except _Refused as exc:
         return TelemetryView(phase="refused", reason=exc.reason, notice=exc.notice)
     except (LedgerError, sqlite3.Error) as exc:
         return TelemetryView(phase="refused", reason="ledger_unreadable", notice=(
             f"hpc-bridge's ledger, which keeps the samples, could not be read ({type(exc).__name__}: "
             f"{str(exc).rstrip('.')[:200]}). Call again; if it still cannot be read, tell the user."))
+
+
+def _read(look: _Look, scope: _Scope, unread: str, sampled: bool) -> TelemetryView:
+    """The answer, read in `_READER`'s thread. (Of the app, `named` reads only which facilities are bound.)"""
+    with look.led.snapshot() as led:
+        return _view(led, look.ask, scope, unread, telemetry._now(), replace(look, led=led).named, sampled=sampled)
 
 
 def _said(*parts: str) -> str:
@@ -541,8 +560,8 @@ def _killed_around(led: Ledger, scope: _Scope, h: Holding) -> bool:
     """A worker's node that another handle had before: the kills counted rose between the last sample before it was
     given and the first one after, so whose process it was cannot be told."""
     idx = int((h.node or {}).get("idx") or 0)
-    at, sw = (scope.given or {}).get((h.ref, idx)), led.swarm_of_job(h.ref)
-    if at is None or sw is None or not any(
+    at = (scope.given or {}).get((h.ref, idx))
+    if at is None or (sw := led.swarm_of_job(h.ref)) is None or not any(
             x["idx"] == idx and x["assigned_at"] < at for x in led.swarm_handles(str(sw["id"]))):
         return False
     return _kills(led.sample_from(str(h.agent), at)) > _kills(led.sample_before(str(h.agent), at))

@@ -22,11 +22,14 @@ command out polled each in turn. The rules a wait keeps, each with its test here
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
+import contextlib
 import itertools
 import json
 import math
 import os
 import sqlite3
+import threading
 import time
 import uuid
 from types import SimpleNamespace
@@ -35,6 +38,7 @@ import pytest
 
 from hpc_bridge import (
     bring_up,
+    changes,
     envs,
     governance,
     ledger_session,
@@ -45,6 +49,7 @@ from hpc_bridge import (
     stopping,
     swarm,
     swarm_nodes,
+    swarm_sched,
     waits,
     warmth,
     work_queue,
@@ -55,6 +60,7 @@ from hpc_bridge.context import AppCtx
 from hpc_bridge.core import Core
 from hpc_bridge.ledger import Ledger, LedgerError, Owner
 from hpc_bridge.models import CancelResult, WaitResult
+from hpc_bridge.runner import Look
 from hpc_bridge.warmth import _shape_runtime
 from tests.support.facility_pool import POOL, _opened, _pool_runners, _rows, world
 from tests.support.node_block import node_jobs
@@ -165,6 +171,126 @@ async def _still_waits(rests, wait: asyncio.Task) -> None:
     assert not wait.done(), wait.result()
 
 
+# ---- it looks when something changed ---------------------------------------------------------------------------------
+
+async def _took(wait: asyncio.Task, change) -> float:
+    """How long after `change` the resting `wait` answered."""
+    await asyncio.sleep(2 * changes.ROUND_S)   # (it rests, and the last round of looks is over)
+    assert not wait.done(), wait.result()
+    at = time.monotonic()
+    change()
+    await _done(wait)
+    return time.monotonic() - at
+
+
+@pytest.mark.parametrize("what", ["a write to the ledger", "a command's result"])
+async def test_a_change_in_this_process_ends_a_wait_at_once(what, ticks, monkeypatch):
+    """…and not at its next look: there is none here. (The best of five: a busy machine is late now and then.)"""
+    monkeypatch.setattr(waits, "POLL_S", 3600.0)
+    session, _bound = _facilities("alpha")
+    took = []
+    for _ in range(5):
+        if what == "a command's result":
+            fut: concurrent.futures.Future = concurrent.futures.Future()
+            ident = warmth._register_task(session.app, "compute", "default", "sleep 60", fut, 3600.0)
+            by = threading.Thread(target=fut.set_result, args=(_Res(0, "out", ""),))   # as the SDK's own thread does
+            took.append(await _took(_waiting(session.call().wait_for([ident], 90)), by.start))
+        else:
+            _env, [job] = _jobs(session, "alpha")
+            took.append(await _took(_waiting(session.call().wait_for([job], 90)), lambda job=job: (
+                session.app.ledger.update_job(job, state="running", sched_state="RUNNING"))))
+    assert min(took) < 0.1, took
+
+
+async def test_what_another_process_writes_is_found_at_the_next_look(ticks, monkeypatch):
+    monkeypatch.setattr(waits, "POLL_S", 0.5)
+    session, _bound = _facilities("alpha")
+    _env, [job] = _jobs(session, "alpha")
+    other = Ledger.open()
+    assert await _took(_waiting(session.call().wait_for([job], 90)), lambda: other.update_job(
+        job, state="running", sched_state="RUNNING")) < LIMIT_S
+
+
+async def test_a_look_that_changes_nothing_wakes_nobody(ticks, monkeypatch):
+    """Neither a read of the ledger nor a write that touches no row: a wait's own look would else wake every other."""
+    session, _bound = _facilities("alpha")
+    _env, [job] = _jobs(session, "alpha")
+    pokes = []
+    session.app.ledger.on_write = lambda: pokes.append(1)
+    session.app.ledger.job(job)
+    session.app.ledger.update_job("job-none", state="running")
+    assert not pokes
+    session.app.ledger.update_job(job, state="running")
+    assert pokes == [1]
+
+
+async def test_a_hundred_waits_are_woken_a_few_a_turn_and_a_round_begins_only_so_often(monkeypatch):
+    monkeypatch.setattr(changes, "ROUND_S", 0.2)
+    bus, loop = changes.Changes(), asyncio.get_running_loop()
+    news = [asyncio.Event() for _ in range(100)]
+    with contextlib.ExitStack() as hears:
+        for n in news:
+            hears.enter_context(bus.heard_by(n))
+        began = loop.time()
+        bus.poke()
+        bus.poke()
+        most = last = 0
+        while last < 100:
+            await asyncio.sleep(0)
+            now = sum(n.is_set() for n in news)
+            most, last = max(most, now - last), now
+        assert most == changes.WAKE_EACH
+        for n in news:
+            n.clear()
+        bus.poke()                                        # more, at once: heard of in the next round
+        await asyncio.wait_for(news[0].wait(), LIMIT_S)
+        assert loop.time() - began >= 0.2
+        while bus._under_way:
+            await asyncio.sleep(0)
+    bus.poke()                                            # nobody listens any more
+    assert not bus._poked and not bus._waits and not bus._due
+
+
+def test_a_result_that_comes_in_after_the_loop_is_closed_raises_nothing():
+    """On a thread of the Globus SDK's, where nobody would catch it."""
+    bus = changes.Changes()
+    wait = bus.heard_by(asyncio.Event())
+
+    async def waits_on() -> None:
+        wait.__enter__()
+
+    asyncio.run(waits_on())
+    bus.poke()
+    assert bus._waits and not bus._poked
+
+
+async def test_looks_that_take_long_leave_the_loop_to_the_others():
+    """Something changes all the time, and a round of looks takes longer than `ROUND_S`: back to back, they would have
+    the event loop to themselves."""
+    bus, looks = changes.Changes(), [0.0]
+
+    async def waits_on() -> None:
+        news = asyncio.Event()
+        with bus.heard_by(news):
+            while True:
+                await news.wait()
+                news.clear()
+                at = time.thread_time()
+                while time.thread_time() - at < 0.02:     # its look
+                    pass
+                looks[0] += time.thread_time() - at
+
+    calls = [asyncio.create_task(waits_on()) for _ in range(8)]
+    began = time.monotonic()
+    while time.monotonic() - began < 2:
+        bus.poke()
+        await asyncio.sleep(0.01)
+    for c in calls:
+        c.cancel()
+    await asyncio.gather(*calls, return_exceptions=True)
+    assert 0.16 <= looks[0] <= 0.35 * (time.monotonic() - began), looks
+
+
 # ---- it holds nothing while it rests ---------------------------------------------------------------------------------
 
 @pytest.mark.parametrize("tool", ["wait_for", "status"])
@@ -187,6 +313,39 @@ async def test_a_teardown_goes_through_at_once_during_a_wait_and_ends_it(tool, r
     assert (out.phase, out.timed_out, out.woke) == ("changed", False, [job]), out
     assert (mine.error, mine.facility) == ("endpoint_changed", "alpha") and "alpha" in mine.note, mine
     assert (theirs.id, theirs.error, theirs.state, theirs.changed) == (other, None, "queued", False), theirs
+
+
+async def test_a_repair_that_brings_another_endpoint_up_ends_a_wait_at_once(monkeypatch, ticks):
+    """It writes nothing to the ledger, so it says so itself."""
+    monkeypatch.setattr(waits, "POLL_S", 3600.0)
+    monkeypatch.setattr(waits, "SCHEDULER_S", 3600.0)     # (a read's end would wake it as well)
+    session, bound = _facilities("alpha")
+    _env, [job] = _jobs(session, "alpha")
+    app = session.app.on(bound["alpha"])
+    wait = _waiting(session.call().wait_for([job], 90))
+    await asyncio.sleep(2 * changes.ROUND_S)
+    assert not wait.done()
+    over = asyncio.get_running_loop().create_future()     # the facility's part of it
+    over.set_result(("rebuilt it", "another-eid"))
+    app.env_repair_tasks[app.state.endpoint_id] = over
+    async with app.turns.one("login"):
+        assert await warmth._repair_env(app, "login", "No module named 'jinja2'")
+    assert app.state.endpoint_id == "another-eid"
+    [item] = (await _done(wait)).items
+    assert item.error == "endpoint_changed", item
+
+
+async def test_a_status_whose_wait_ends_while_a_teardown_still_runs_says_that_the_endpoint_changed(rests, ticks):
+    """The teardown's own writes wake the wait before the teardown is over, so the read after it is held off."""
+    session, bound = _facilities("alpha")
+    _env, [job] = _jobs(session, "alpha")
+    app = session.app.on(bound["alpha"])
+    wait = _waiting(session.call().status(job, wait_s=90))
+    await rests()
+    with sched_channel.rebind_guard(app, "teardown_endpoint", ""):
+        app.state.endpoint_id = None
+        out = await _done(wait)
+    assert out.reason == "endpoint_changed" and "teardown_endpoint of alpha" in out.notice, out
 
 
 @needs_bash
@@ -377,8 +536,9 @@ async def test_a_read_cut_off_by_a_re_bind_is_not_taken_for_one(began, rests, ti
         go.set()
         await asyncio.wait_for(asyncio.gather(*session.app.reconciler.running(waits._READ)), LIMIT_S)
     after = _waiting(session.call().wait_for([job], 0))
-    await rests()
-    go.set()
+    if not go.is_set():
+        await rests()
+        go.set()
     out = await _done(after)
     assert out.timed_out and "not read" not in out.items[0].note and ticks.calls == [("alpha", (env,))] * 2, out
 
@@ -480,6 +640,33 @@ async def test_a_command_no_longer_held_here_is_never_said_to_be_complete(how, r
     else:
         assert item.error == "endpoint_changed", item
     assert (await session.call().poll_task(task)).phase == "failed"
+
+
+@pytest.mark.parametrize("how", ["found at the service", "its block was stopped", "its endpoint is gone",
+                                 "an install presumed lost"])
+async def test_what_ends_a_command_without_its_result_landing_wakes_the_wait_too(how, monkeypatch, ticks):
+    monkeypatch.setattr(waits, "POLL_S", 3600.0)
+    session, runner, task = await _long_command()
+    wait = _waiting(session.call().wait_for([task], 90))
+    await asyncio.sleep(2 * changes.ROUND_S)
+    assert not wait.done()
+    if how == "found at the service":                     # by another call's poll_task, which asked by the task's id
+        async def look_up(_fut, force=False):
+            return Look(state="success", result=_Res(0, "slept\n", ""))
+
+        runner.look_up = look_up
+        await session.call().poll_task(task, 0)
+    elif how == "its endpoint is gone":                   # found by another call's poll_task as well
+        session.app.facility.workers = 0
+        assert "ORPHANED" in (await session.call().poll_task(task, 0)).notice
+    elif how == "an install presumed lost":               # past its ceiling, when the next one is asked for
+        handle = session.app.tasks[task]
+        handle.session_id, handle.ceiling_s = "install", -1e6
+        assert (await swarm_sched.install(session.app, "https://exchange.example.invalid/v1", "install"))[0] == "failed"
+    else:
+        warmth._drain_shape_tasks(session.app, "compute")
+    [item] = (await _done(wait)).items
+    assert item.done, item
 
 
 @pytest.mark.parametrize("by", ["guard", "env"])
@@ -1668,3 +1855,17 @@ async def test_a_named_agents_own_login_command_and_no_others(rests):
     assert [own.has(app, led, i) for i in ids] == [True, False], ids
     assert own.has(app, led, "swm-0123456789ab") and not own.has(app, led, "swm-ffffffffffff")
     assert not waits._Own(Agent(), frozenset()).has(app, led, ids[0])
+
+
+async def test_a_wait_cancelled_as_something_changes_ends():
+    """Python 3.11's asyncio.wait_for loses a cancel that comes in the moment its event is set: the wait ran on."""
+    for turns in range(5):
+        news = asyncio.Event()
+        rest = asyncio.create_task(waits._rest(news, 60))
+        await asyncio.sleep(0.01)
+        news.set()
+        for _ in range(turns):
+            await asyncio.sleep(0)
+        if rest.cancel():
+            with pytest.raises(asyncio.CancelledError):
+                await rest

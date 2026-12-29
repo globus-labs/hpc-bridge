@@ -169,16 +169,19 @@ def own_figure(row: Mapping[str, Any], amount: float) -> tuple[float, str]:
     return amount, str(row.get("unit") or BILLING_UNITS)
 
 
-def _my_rows(app: AppCtx, led: Ledger) -> list[dict[str, Any]]:
+def _my_rows(app: AppCtx, led: Ledger, now: float) -> list[tuple[dict[str, Any], meter.Billed]]:
     """The rows this session's yeses made, on every facility, and those of the swarms this server runs (the user
     confirmed each in their own terminal, under the swarm's own id): each its opener's, and one that no client opened
-    here (its server restarted) the first client's."""
+    here (its server restarted) the first client's. Beside each row its billed figure (`governance.row_billed`'s; every
+    answer needs them all, so a swarm's job takes its swarm from the ones read here, not from a query of its own)."""
     unopened = "" if app.client_key else app.session_token
-    here = [s for s in led.swarms() if int(s.get("owner_pid") or 0) == os.getpid()   # (the rest asks the system)
-            and app.swarm_openers.get(str(s["id"]), unopened) == app.session_token]
-    mine = [str(s["id"]) for s in here
-            if ledger_session.owner_of(app).same_as(str(s.get("owner_host") or ""), os.getpid(), s.get("owner_start"))]
-    return led.session_rows(app.session_token, mine)
+    here = [s for s in led.swarms_of_pid(os.getpid())   # (the rest asks the system)
+            if app.swarm_openers.get(str(s["id"]), unopened) == app.session_token]
+    mine = [s for s in here
+            if ledger_session.owner_of(app).same_as(str(s["owner_host"] or ""), os.getpid(), s["owner_start"])]
+    swarm_of = {s["job_id"]: s for s in mine}
+    return [(r, governance.billed_of(r, swarm_of.get(r["id"]), now))
+            for r in led.session_rows(app.session_token, [str(s["id"]) for s in mine])]
 
 
 def _one_price(app: AppCtx, billed: list[dict[str, Any]]) -> bool:
@@ -198,10 +201,9 @@ def session_bill(app: AppCtx) -> Bill:
     mono, now = time.monotonic(), sched_channel._now()
     try:
         led = ledger_session.ledger_if_any(app)
-        rows = _my_rows(app, led) if led is not None else []
-        figures = [(r, governance.row_billed(led, r, now)) for r in rows] if led is not None else []
+        figures = _my_rows(app, led, now) if led is not None else []
     except _UNREADABLE:
-        rows, figures = [], []
+        figures = []
     factor = cost._factor(app) if _one_price(app, [r for r, b in figures if b.amount]) else None
     bill = Bill(NODE_HOURS if factor is None else BILLING_UNITS)
     here, newest = facility_key(app), None
@@ -214,11 +216,11 @@ def session_bill(app: AppCtx) -> Bill:
         if newest is None or r.get("facility") == here or newest[0] != here:
             newest = (r.get("facility"), unit)
     others = {rid for rid, clock in app.block_clocks.items() if clock.session != app.session_token}
-    counted = {str(r["id"]) for r in rows} | others   # (here, or in the bill of the client that said yes to it)
+    counted = {str(r["id"]) for r, _ in figures} | others   # (here, or in the bill of the client that said yes to it)
     left = cost.held_hours(app, mono) - sum(cost.clock_hours(app, rid, mono) for rid in app.block_clocks
                                             if rid in counted)
     seen = {clock.session for clock in app.block_clocks.values() if clock.seen}   # (whose blocks have billed)
-    if not rows and app.billed_block_seen and (not seen or app.session_token in seen):
+    if not figures and app.billed_block_seen and (not seen or app.session_token in seen):
         left = max(left, cost.node_hours(cost._MIN_BILLED_S, 1))
     if left * 3600 > 1e-3:   # blocks with no row, by the clock alone
         bill.add(*((NODE_HOURS, left) if factor is None else (BILLING_UNITS, left * factor)), "clock")

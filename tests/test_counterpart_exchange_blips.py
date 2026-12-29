@@ -611,8 +611,7 @@ async def test_a_refused_credential_never_ends_the_node_and_a_newer_one_brings_i
         if pid is not None and _alive(pid):
             os.kill(pid, signal.SIGKILL)
         await run.close()
-        if reader._client is not None:
-            await asyncio.gather(asyncio.wait_for(reader._client.close(), 5), return_exceptions=True)
+        await reader.close()
         await ex.stop()
 
 
@@ -656,8 +655,7 @@ async def test_a_refused_node_that_is_called_all_the_time_is_found_refused_all_t
             c.cancel()
         await asyncio.gather(*calls, return_exceptions=True)
         await run.close()
-        if reader._client is not None:
-            await asyncio.gather(asyncio.wait_for(reader._client.close(), 5), return_exceptions=True)
+        await reader.close()
         await ex.stop()
 
 
@@ -704,8 +702,7 @@ async def test_a_node_refused_as_it_registers_registers_once_a_newer_credential_
         assert (await reader.call(cp, "status", {}, timeout=20))["node"] == 0
     finally:
         await run.close()
-        if reader._client is not None:
-            await asyncio.gather(asyncio.wait_for(reader._client.close(), 5), return_exceptions=True)
+        await reader.close()
         await ex.stop()
 
 
@@ -744,8 +741,7 @@ async def test_a_refused_node_no_newer_credential_reaches_ends_on_time_its_comma
         if pid is not None and _alive(pid):
             os.kill(pid, signal.SIGKILL)
         await run.close()
-        if reader._client is not None:
-            await asyncio.gather(asyncio.wait_for(reader._client.close(), 5), return_exceptions=True)
+        await reader.close()
         await ex.stop()
 
 
@@ -798,8 +794,7 @@ async def test_a_credential_rewritten_under_a_running_node_is_used_with_no_new_r
         if pid is not None and _alive(pid):
             os.kill(pid, signal.SIGKILL)
         await run.close()
-        if reader._client is not None:
-            await asyncio.gather(asyncio.wait_for(reader._client.close(), 5), return_exceptions=True)
+        await reader.close()
         await ex.stop()
 
 
@@ -842,8 +837,7 @@ async def test_on_the_hosted_exchange_a_node_with_no_credential_waits_for_one_an
         assert (await reader.call(cp, "status", {}, timeout=20))["node"] == 0
     finally:
         await run.close()
-        if reader._client is not None:
-            await asyncio.gather(asyncio.wait_for(reader._client.close(), 5), return_exceptions=True)
+        await reader.close()
         await ex.stop()
 
 
@@ -1879,8 +1873,7 @@ async def test_the_first_call_to_an_agent_back_from_a_refusal_is_not_lost(tmp_pa
         for t in (over, *([unanswered] if unanswered is not None else [])):
             t.cancel()
             await asyncio.gather(t, return_exceptions=True)
-        if reader._client is not None:
-            await asyncio.gather(asyncio.wait_for(reader._client.close(), 5), return_exceptions=True)
+        await reader.close()
         await exchange.stop()
 
 
@@ -2270,6 +2263,5 @@ async def test_a_nodes_process_listens_for_each_of_its_stewards_at_once(tmp_path
         loop = asyncio.get_running_loop()
         loop.remove_signal_handler(signal.SIGTERM)
         loop.remove_signal_handler(signal.SIGUSR2)
-        if reader._client is not None:
-            await asyncio.gather(asyncio.wait_for(reader._client.close(), 5), return_exceptions=True)
+        await reader.close()
         await server.stop()

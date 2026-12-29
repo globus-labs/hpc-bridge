@@ -16,7 +16,7 @@ that is rebuilt (a new login, a host that slept) is built for the same block and
   when the caller stops waiting runs on, up to `walltime` seconds.
 - `canary(timeout)` is the check: is a node of this block there to take a command? `ok` with the job's id, the host,
   the user and the time it answered; `error="timeout"` while the block is still on its way; the scheduler's own refusal
-  as `submit`. It is called under app.lock.
+  as `submit`. One call at a time makes it: the one that has the shape's turn (`turns`).
 - `pending_check` … `read_check` let a caller that waits off the lock watch the check that is out, and read its answer
   once, under the lock.
 
@@ -28,8 +28,8 @@ under), and the end of one (`cancel`). The block's own end is the scheduler's ca
 
 `advance` is the one step that does anything for a block still on its way: it submits the job, reads what the scheduler
 and the node say, and keeps it for `canary`, `cold` and `gone`, which only read. It is a step of its own, and not the
-check's first act, because the check runs under app.lock, and every scheduler command goes over the login shape, which
-takes app.lock itself. Callers run it off the lock, before the check and again once the answer is made.
+check's first act, because the check runs in the shape's turn, and every scheduler command goes over the login shape,
+which has one of its own. Callers run it before the check, outside the turn, and again once the answer is made.
 """
 from __future__ import annotations
 

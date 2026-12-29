@@ -416,7 +416,7 @@ class SessionBlock(RowBackend):
         if rt is None or not rt.spend_confirmed or rec["state"] != "admitting":
             return None
         self.last_warm = _now()
-        async with app.lock:
+        async with app.turns.one("compute"):
             if app.shapes.get("compute") is rt:
                 await warmth._ensure_warm_runner(app, "compute")
         if app.shapes.get("compute") is rt:

@@ -11,7 +11,7 @@
 It decides nothing: the module that starts a task still decides when it is needed and what its end means ([[work_queue]], [[swarm_sched]], [[stewards]], [[governance]], [[warmth]], [[stopping]], [[waits]]). One session has one (`SessionState.reconciler`, [[context]]).
 
 > [!warning] No module starts a task of its own
-> `tests/test_reconciler.py` fails on an `asyncio.create_task` or `ensure_future` anywhere else in the package. Before, each loop kept its own reference, its own failure handling and its own place in the shutdown.
+> `tests/test_reconciler.py` fails on an `asyncio.create_task` or `ensure_future` anywhere else in the package, but for the few it lists with who ends them (the exchange client's among them: [[exchange]] `close`). Before, each loop kept its own reference, its own failure handling and its own place in the shutdown.
 
 ## See also
 [[core]] · [[work_queue]] · [[stewards]] · [[governance]] · [[warmth]]

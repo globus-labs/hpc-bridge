@@ -3,6 +3,7 @@ server.py, consolidation Stage 7)."""
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import dataclasses
 import re
 import sqlite3
@@ -67,6 +68,7 @@ from .notices.stop import (
     _yes_ended_notice,
 )
 from .sched_adapter import adapter_for
+from .turns import NotYet
 from .warmth import (
     _drop_all_shapes,
     _endpoint_gone,
@@ -99,7 +101,7 @@ async def _stop_mep(app: AppCtx, eid: str | None) -> EndpointStatus:
     steward, in place of the user's own command, and only that block. The answer stays `draining`, never `down` (§13
     Q4: what a steward says never closes anything). No steward, or no drain: the answer of today, word for word."""
     refs: list[str] = []
-    async with app.lock:  # look and drop in ONE step: no dispatch can be counted in between
+    async with app.turns.one(DEFAULT_SHAPE):  # look and drop in ONE step: no dispatch can be counted in between
         lost, current = "", None
         work_queue.pause_all(app, "stop_endpoint was called: admission stops before anything is released")
         if eid is not None:
@@ -568,8 +570,8 @@ def _beside_a_newer_block(app: AppCtx, st: EndpointStatus, stops: int, asked: in
     to be cleared, by a release that began after its yes and was confirmed (`AppCtx.blocks_open`). The next call begins
     after all of them, and clears them itself.
 
-    Nothing is awaited here, so nothing changes under it; nor is app.lock waited for: a bring-up can hold it for
-    minutes, and the yes it carries is in `block_yeses`."""
+    Nothing is awaited here, so nothing changes under it; nor is the block's turn waited for: a bring-up can have it
+    for minutes, and the yes it carries is in `block_yeses`."""
     if st.status not in ("down", "draining") or st.reason == "endpoint_changed":
         return st   # nothing was ended, or the session is on another endpoint now: this answer is not about its block
     if st.status == "draining" and app.compute_stops == stops:
@@ -733,12 +735,12 @@ def _unused_yes_ended(app: AppCtx, st: EndpointStatus, op: Literal["stop", "tear
     """The answer `st` of a stop or a teardown that found no endpoint up. It ends the user's yes to a block as well,
     whatever else it ended (an earlier server's blocks, one this session left): a yes still waiting
     (`AppCtx.compute_stops`), and one whose bring-up failed — the next block is a new question. A block confirmed all
-    the same (its bring-up holds app.lock now, or came through meanwhile) is out of this call's reach, and its answer
+    the same (its bring-up is under way now, or came through meanwhile) is out of this call's reach, and its answer
     says so (`_beside_a_newer_block`)."""
     if st.status not in ("down", "draining"):   # it asked, or was refused: nothing was ended
         return st
     app.compute_stops += 1
-    if not app.lock.locked():
+    if app.turns.free(DEFAULT_SHAPE):
         governance.withdraw_unasked(app, DEFAULT_SHAPE, f"its bring-up failed, and a {op} ended it")
     return st
 
@@ -948,16 +950,15 @@ async def _release_blocks(app: AppCtx, said: list[str], *, deadline: float | Non
     call_deadline = time.monotonic() + config.STOP_CALL_BUDGET_S
     call_deadline = call_deadline if deadline is None else min(call_deadline, deadline)
     # Our own work on the block refuses the stop at once: the job's end would end it part of the way.
-    if not await _acquire_within(app, call_deadline):
-        return _lock_busy_status(app, eid, released=None)
     try:
-        # admission stops FIRST, under the lock, before anything is looked at or released (batch phase 1, design §5)
-        work_queue.pause_all(app, "stop_endpoint was called: admission stops before anything is released")
-        if busy := calls._busy_block_refusal(app, eid):
-            return busy
-        live_work.retire_all(app, app.shapes.get(DEFAULT_SHAPE), "stop_endpoint released this block")
-    finally:
-        app.lock.release()
+        async with _block_turn(app, call_deadline):
+            # admission stops FIRST, under the lock, before anything is looked at or released (batch phase 1, design §5)
+            work_queue.pause_all(app, "stop_endpoint was called: admission stops before anything is released")
+            if busy := calls._busy_block_refusal(app, eid):
+                return busy
+            live_work.retire_all(app, app.shapes.get(DEFAULT_SHAPE), "stop_endpoint released this block")
+    except NotYet:
+        return _lock_busy_status(app, eid, released=None)
     ended = await _end_node_jobs(app, eid, call_deadline)
     said += [ended._released] if ended._released else []
     if ended.status == "down":   # a server that ended may have left a reservation beside them, never submitted
@@ -1076,12 +1077,11 @@ async def _end_node_jobs(app: AppCtx, eid: str, call_deadline: float) -> Endpoin
         detail = f"released {' '.join(natives) or 'none'}"
         before = earlier.released_note(app, eid, natives)
         earlier.end_rows(app, eid, freed.ended, "stop")
-        if not await _acquire_within(app, call_deadline):
-            return _lock_busy_status(app, eid, released=detail if not freed.left else None)
         try:
-            later = _let_node_block_go(app, eid, driver, freed)
-        finally:
-            app.lock.release()
+            async with _block_turn(app, call_deadline):
+                later = _let_node_block_go(app, eid, driver, freed)
+        except NotYet:
+            return _lock_busy_status(app, eid, released=detail if not freed.left else None)
     if freed.left:
         if await _gone_within(app, call_deadline):
             check, cancel = sched_jobs.by_hand(freed.left[0], scheduler_of(app))
@@ -1105,13 +1105,12 @@ async def _end_node_jobs(app: AppCtx, eid: str, call_deadline: float) -> Endpoin
 
 async def _nothing_there(app: AppCtx, eid: str, call_deadline: float) -> EndpointStatus:
     """The stop of an endpoint with no block of the session's on it, nor one a server that ended left: `down`."""
-    if not await _acquire_within(app, call_deadline):
-        return _lock_busy_status(app, eid, released=None)
-    asked = app.blocks_asked
     try:
-        later = _let_node_block_go(app, eid, None, Released())
-    finally:
-        app.lock.release()
+        async with _block_turn(app, call_deadline):
+            asked = app.blocks_asked
+            later = _let_node_block_go(app, eid, None, Released())
+    except NotYet:
+        return _lock_busy_status(app, eid, released=None)
     if later:
         return _draining(app, eid, _unconfirmed_notice("asked_since", detail="nothing of this session's was running"))
     cost.all_gone(app, eid, asked=asked)
@@ -1170,7 +1169,7 @@ async def _teardown_node_jobs(app: AppCtx, fac: Any, eid: str) -> EndpointStatus
             status="draining", block_state="warm" if driver is not None else "cold", endpoint_id=eid,
             block_job_id=next((job for job in freed.left if not job.startswith("hpcb-")), None), spend_stopped=False,
             notice=_TEARDOWN_KEPT.format(jobs=", ".join(freed.left), why=freed.why, check=check, cancel=cancel))
-    async with app.lock:
+    async with app.turns.one(DEFAULT_SHAPE):
         _let_node_block_go(app, eid, driver, freed)
     cost.all_gone(app, eid, asked=asked)
     return None
@@ -1221,18 +1220,11 @@ def _draining(app: AppCtx, eid: str, notice: str) -> EndpointStatus:
 
 # Kept back from the call's budget by the stop of the block's job: its bill read, and the answer.
 _NODE_JOB_RESERVE_S = 10.0
-async def _acquire_within(app: AppCtx, deadline: float) -> bool:
-    """Take app.lock, waiting no later than `deadline` (monotonic): another operation can hold it for long (a bring-up
-    over SSH, a provisioning call), and the stop must answer within its budget. A free lock is taken at once, even
-    with no time left (its final locked step must still run). True: the caller holds it now."""
-    if not app.lock.locked():
-        await app.lock.acquire()  # free: no suspension, so nothing can take it in between
-        return True
-    try:
-        await asyncio.wait_for(app.lock.acquire(), timeout=max(0.5, deadline - time.monotonic()))
-    except TimeoutError:
-        return False
-    return True
+def _block_turn(app: AppCtx, deadline: float) -> contextlib.AbstractAsyncContextManager[None]:
+    """The compute shape's turn (`turns.Turns.one`), waiting no later than `deadline` (monotonic), or half a second:
+    another operation can have it for long (a bring-up over SSH, a provisioning call), and the stop must answer within
+    its budget. A free one is taken at once, even with no time left (the stop's final locked step must still run)."""
+    return app.turns.one(DEFAULT_SHAPE, until=max(deadline, time.monotonic() + 0.5))
 
 
 def _lock_busy_status(app: AppCtx, eid: str, *, released: str | None) -> EndpointStatus:
@@ -1467,15 +1459,15 @@ async def _teardown_seeded_store(app: AppCtx, st: EndpointStatus) -> EndpointSta
     `remove_seeded_store`: never while any endpoint in that home has a pid file, never a store the record does not say
     is ours), and the answer says what was removed, or why not. Its SSH waits behind the bound teardown's gate
     (`_login_gate`): on a one-time-code facility with its sign-in closed, the user's own terminal first, and no login is
-    sent. Under the session's lock, as a bring-up runs: none can seed or reuse the store meanwhile. Nothing bills either
-    way, so the status is the teardown's."""
+    sent. In every shape's turn: no bring-up can seed or reuse the store meanwhile. Nothing bills either way, so the
+    status is the teardown's."""
     remove = facility_ssh(app).remove_seeded_store
     seeded = facility_ssh(app).seeded_store
     if remove is None or seeded is None or st.status not in ("down", "draining"):
         return st
     host = facility_meta(app).alias or "the login node"
     report: dict | None
-    async with app.lock:
+    async with app.turns.every():
         if app.state.endpoint_id is not None or app.teardown_task is not None:
             return st   # an endpoint came up meanwhile: the store is its own now, and its teardown removes it
         try:
@@ -1485,11 +1477,12 @@ async def _teardown_seeded_store(app: AppCtx, st: EndpointStatus) -> EndpointSta
         else:
             if not ours:
                 return st
-            gate = await _login_gate(app, app.facility)
-            try:
-                report = await remove() if gate is None else {"host": host, "gate": gate}
-            except OSError as exc:
-                report = {"unknown": str(exc)}
+            async with app.turns.aside("login"):
+                gate = await _login_gate(app, app.facility)
+                try:
+                    report = await remove() if gate is None else {"host": host, "gate": gate}
+                except OSError as exc:
+                    report = {"unknown": str(exc)}
     if report is None:
         return st
     host = report.get("host") or host
@@ -1829,7 +1822,7 @@ async def _teardown_endpoint_blocks(app: AppCtx) -> EndpointStatus:
     parallel connect_facility binds), and an endpoint that is not ours to delete is detached there outright. A teardown
     awaiting anything before claiming could be retargeted at the facility a parallel connect binds (review 2026-09-05
     #3)."""
-    async with app.lock:
+    async with app.turns.every():
         task = app.teardown_task
         eid = app.state.endpoint_id
         if task is not None and task.done() and not _replayable_teardown(app, task):
@@ -2032,7 +2025,7 @@ async def _finish_teardown(app: AppCtx, eid: str, *, asked: int | None = None, f
                 left = report.get("footprint")
                 if isinstance(left, LoginFootprint):
                     notice += f". Read after the teardown: {footprint.words(left, when='after the teardown')}"
-    async with app.lock:  # clear everything so a stray run_shell can't silently revive a stale endpoint
+    async with app.turns.every():  # clear everything so a stray run_shell can't silently revive a stale endpoint
         # — unless a connect meanwhile bound a NEW endpoint: that state is its, not this teardown's to clear
         if app.state.endpoint_id in (eid, None):   # its blocks' hours stay in the session's spend (the boundary's)
             _torn_down(app)

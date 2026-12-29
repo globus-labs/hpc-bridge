@@ -1318,6 +1318,13 @@ class GlobusRunner:
         self._canary_fut = None
         return _canary_result(fut.result(), answered)
 
+    async def look_first(self) -> None:
+        """The look `canary` begins with, taken before it (unless `stale_answer` just took it): `canary` then sends its
+        check, which may start a billed block, with no wait before it, so its caller asks whether it may right here."""
+        fut = self._canary_fut
+        if fut is not None and (self._looked_first is None or self._looked_first[0] is not fut):
+            self._looked_first = (fut, *await self._first_look(fut))
+
     @property
     def check_sent_at(self) -> float | None:
         """When the last check was sent (time.monotonic)."""
@@ -1356,8 +1363,8 @@ class GlobusRunner:
         stream lost renews the Executor. A check whose future the SDK failed on the client's side alone
         (`stream_broke`) is looked up the same way, never handed back as the check's failure; while no look can read
         it, whether it was answered is not known (`STREAM_UNKNOWN`), never a timeout."""
-        # Not re-entrant: the only caller (warmth._confirm_worker) runs under app.lock, so one coroutine at a time
-        # owns this runner's canary state.
+        # Not re-entrant: the only caller (warmth._confirm_worker) has the shape's turn, so one coroutine at a time owns
+        # this runner's canary state.
         from concurrent.futures import CancelledError
 
         now = time.monotonic()

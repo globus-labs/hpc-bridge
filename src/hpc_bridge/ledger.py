@@ -9,11 +9,12 @@ that makes one process the batch's only admitter and collector, and the configs 
 - **One admission point.** `reserve` checks the lease holder, the retired configs and the window in ONE
   `BEGIN IMMEDIATE` transaction, and moves the rows it takes to `in_flight` with their next attempt. The window is the
   block's, shared by every batch on it (fewest rows out first while another batch waits).
-- **One owner per batch.** A lease row (host, pid, the process's start time, heartbeat). A takeover needs a stale
-  heartbeat AND a holder that is gone: its pid dead, or alive but started at another time (the pid was handed on). An
-  orphaned server keeps its pid and its start time (`harness:server_orphaned`), so it is never taken over. The ledger is
-  on a local disk, so its holders are this machine's processes: the hostname is not trusted for it (macOS renames
-  itself on a new network; a container's name is its own).
+- **One owner per batch.** A lease row (host, pid, the process's start time, heartbeat). A takeover needs a holder that
+  is gone: its pid dead, or alive but started at another time (the pid was handed on). Under this server's own host name
+  (`this_host`) that is proof, and it is taken over at once; under any other name its heartbeat must be stale as well.
+  An orphaned server keeps its pid and its start time (`harness:server_orphaned`), so it is never taken over. The ledger
+  is on a local disk, so its holders are this machine's processes, but another name can still be one of them (macOS
+  renames itself on a new network) or one whose pid says nothing here (a container's).
 """
 from __future__ import annotations
 
@@ -27,8 +28,8 @@ import sqlite3
 import subprocess
 import sys
 import time
-from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, field
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -42,8 +43,12 @@ SCHEMA_VERSION = 1
 # the longest a swarm may run (hpc_bridge.swarm): inside the 48 h life of the exchange token minted at its submit (A7;
 # no rotation — stage B round 1). Aurora `capacity` takes 168 h; a swarm takes 47 at most, for now.
 SWARM_MAX_HOURS = 47.0
-# A lease whose heartbeat is this old is stale (a takeover also needs its holder gone); tests set Ledger.lease_stale_s.
+# A lease whose heartbeat is this old is stale: the wait before a holder whose pid proves nothing here is taken over
+# (`Ledger._free`). Tests set Ledger.lease_stale_s.
 LEASE_STALE_S = 30.0
+# How long another process's start, once read, is answered from memory (`proc_start`): every server looks at every live
+# holder on each tick, on its event loop, and on macOS each reading is a `ps` (6 ms, 40-400 ms on a loaded machine).
+START_KEPT_S = 2.0
 BUSY_TIMEOUT_MS = 10_000
 # How long a batch's last refused ask for a slot (`batch.want_at`) makes it a contender for the block's shared window:
 # past the 10 s of an idle batch loop's pass, so a waiting batch stays one; a batch that stopped asking (paused, its
@@ -348,9 +353,54 @@ def job_hold(j: dict[str, Any]) -> float:
 
 
 _PROC = Path("/proc")
+_FIRST_PIDNS = "pid:[4026531836]"   # the machine's own pid namespace: the same number on every Linux kernel
+
+
+def this_host() -> str:
+    """The host name a holder's pid is recorded under: this machine's, and in a container its pid namespace as well. A
+    pid proves who is gone only inside its own namespace: a container on the host's network can share the state
+    directory and the host name with this process, and each reads the other's pid as dead, or as its own. Under
+    different names neither is taken over on its pid alone (`Ledger._free`). The namespace is one more label of the
+    name, so what hides a host's name by its first label (`issue_report`) still does."""
+    name = socket.gethostname()
+    try:
+        ns = os.readlink(_PROC / "self" / "ns" / "pid")
+    except OSError:   # not Linux: no namespaces
+        return name
+    return name if ns == _FIRST_PIDNS else f"{name}.pidns-{ns.strip('pid:[]')}"
+
+
+# What `proc_start` keeps: this process's own start, with its pid (a forked child reads its own), and other processes',
+# by pid, with when each was read.
+_own_start: tuple[int, str] | None = None
+_starts: dict[int, tuple[float, str]] = {}
 
 
 def proc_start(pid: int) -> str | None:
+    """When process `pid` started (`_read_start`): this process's own read once, another's at most once in
+    `START_KEPT_S`. A pid handed on within that time still answers with the process before it, so a kept start only ever
+    says that a holder is still the same process: `Ledger.holder_alive` reads again before it calls one gone, and
+    forgets a pid it finds dead."""
+    global _own_start
+    if pid == os.getpid():
+        if _own_start is None or _own_start[0] != pid:
+            if (started := _read_start(pid)) is None:
+                return None
+            _own_start = (pid, started)
+        return _own_start[1]
+    now = time.monotonic()
+    kept = _starts.get(pid)
+    if kept is not None and now - kept[0] < START_KEPT_S:
+        return kept[1]
+    started = _read_start(pid)
+    if started is None:
+        _starts.pop(pid, None)
+    else:
+        _starts[pid] = (now, started)
+    return started
+
+
+def _read_start(pid: int) -> str | None:
     """When process `pid` started, as the kernel recorded it, or None when it cannot be told (no such process, or not
     ours to read). Two processes that share a pid over time differ here (`_started_otherwise`). Never a reading that a
     step of the wall clock (NTP, a VM resynced after its host slept, `date -s`) moves — psutil's create_time is one on
@@ -396,7 +446,7 @@ class Owner:
 
     @classmethod
     def here(cls) -> Owner:
-        return cls(socket.gethostname(), os.getpid(), proc_start(os.getpid()))
+        return cls(this_host(), os.getpid(), proc_start(os.getpid()))
 
     def same_as(self, host: str, pid: int, started: str | None) -> bool:
         """Whether the holder on record (`host`, `pid`, `started`) is this process: the same host and pid, and its
@@ -408,6 +458,11 @@ class Owner:
 
     def __str__(self) -> str:
         return f"pid {self.pid} on {self.host}"
+
+
+def _held(row: sqlite3.Row | Mapping[str, Any]) -> Owner:
+    """The holder that a batch's or a swarm's row names (pid 0: none on record)."""
+    return Owner(str(row["owner_host"] or ""), int(row["owner_pid"] or 0), row["owner_start"])
 
 
 @dataclass(frozen=True)
@@ -684,6 +739,8 @@ create table if not exists job (
   hand text
 );
 create index if not exists job_by_native on job (native_id);
+create index if not exists job_by_approver on job (approved_by);
+create index if not exists job_by_state on job (state);
 create table if not exists hand (
   token text primary key,
   envelope_id text not null,
@@ -827,6 +884,7 @@ create table if not exists swarm_handle (
   busy_s real default 0,
   held_s real default 0
 );
+create index if not exists swarm_handle_by_agent on swarm_handle (swarm_id, agent_id);
 create table if not exists swarm_request (
   request text primary key,
   handle text not null,
@@ -1118,10 +1176,11 @@ class Ledger:
     def __init__(self, path: Path, con: sqlite3.Connection) -> None:
         self.path = path
         self._con = con
+        self.on_write: Callable[[], None] = _nobody   # called after each write (ledger_session.ledger_of)
         self.lease_stale_s = LEASE_STALE_S
         self.pid_alive = _pid_alive          # a seam: the tests decide which pids are alive
         self.proc_start = proc_start         # a seam: when a pid's process started
-        self.host = socket.gethostname()
+        self.host = this_host()
 
     # -- opening ---------------------------------------------------------------------------------------------------
     @classmethod
@@ -1190,6 +1249,17 @@ class Ledger:
         con.execute("insert or ignore into meta values ('schema_version', ?)", (str(SCHEMA_VERSION),))
         return cls(path, con)
 
+    @contextlib.contextmanager
+    def snapshot(self) -> Iterator[Ledger]:
+        """The ledger as it is now, to read in another thread than this one's: on a connection of its own, which can
+        write nothing. All that is read through it is of one moment, whatever is written meanwhile. Opened, used and
+        closed in the one thread."""
+        with contextlib.closing(sqlite3.connect(f"{self.path.absolute().as_uri()}?mode=ro", uri=True,
+                                                timeout=BUSY_TIMEOUT_MS / 1000, isolation_level=None)) as con:
+            con.row_factory = sqlite3.Row
+            con.execute("begin")   # (its first read sets the moment)
+            yield Ledger(self.path, con)
+
     def close(self) -> None:
         try:
             self._con.close()
@@ -1200,7 +1270,7 @@ class Ledger:
         return str(self._con.execute("pragma journal_mode").fetchone()[0]).lower()
 
     def _tx(self, immediate: bool = False):
-        return _Tx(self._con, immediate)
+        return _Tx(self._con, immediate, self.on_write)
 
     # -- batches ---------------------------------------------------------------------------------------------------
     def add_batch(self, batch_id: str, *, command: str, rows: list[Any], task_walltime_s: float, capacity: int,
@@ -1276,21 +1346,28 @@ class Ledger:
     # -- the lease -------------------------------------------------------------------------------------------------
     def holder(self, batch_id: str) -> Lease:
         b = self.batch(batch_id)
-        return Lease(True, Owner(str(b["owner_host"] or ""), int(b["owner_pid"] or 0), b.get("owner_start")),
-                     float(b["heartbeat"] or 0.0))
+        return Lease(True, _held(b), float(b["heartbeat"] or 0.0))
 
     def holder_alive(self, holder: Owner) -> bool:
         """Whether the process that holds a lease still runs: its pid is alive and, when its start time is on the
         record, it is the same process (a pid handed on to another process is not the holder). The hostname is not
         consulted: the ledger is on this machine's local disk."""
         if not self.pid_alive(holder.pid):
+            _starts.pop(holder.pid, None)   # the pid's next process is read for itself
             return False
-        if holder.started:
-            now = self.proc_start(holder.pid)
+        recorded = holder.started
+        if not recorded:
+            return True
+
+        def another() -> bool:
             # a start unreadable now, or recorded in another form, is no evidence (`_started_otherwise`)
-            if now is not None and _started_otherwise(now, holder.started):
-                return False
-        return True
+            now = self.proc_start(holder.pid)
+            return now is not None and _started_otherwise(now, recorded)
+
+        if not another():
+            return True
+        _starts.pop(holder.pid, None)   # what was kept may be the pid's last process, and the holder its new one: read
+        return not another()            # again before it is called gone
 
     def _gone(self, held: Owner, owner: Owner) -> bool:
         """Whether a holder that is not `owner` (`Owner.same_as` failed) is gone, for a takeover. One recorded with
@@ -1300,33 +1377,43 @@ class Ledger:
         pid out for good.)"""
         return (held.host, held.pid) == (owner.host, owner.pid) or not self.holder_alive(held)
 
-    def _free(self, held: Owner, beat: float, owner: Owner, at: float) -> bool:
-        """Whether another process's lease, its last heartbeat at `beat`, may be taken over by `owner`."""
-        return at - beat > self.lease_stale_s and self._gone(held, owner)
+    def _free(self, held: Owner, beat: float, owner: Owner, at: float, stale_s: float) -> bool:
+        """Whether another process's batch or swarm, its last heartbeat at `beat`, may be taken over by `owner`: the
+        one rule of `lease_open`, `take_lease` and `take_swarm`. A holder recorded under the caller's own host name
+        (`this_host`) that is gone (`_gone`) is gone for certain: taken over at once, so a restarted server goes on
+        with its own work. Under another name its pid may say nothing here (another container's), and with no pid on
+        record there is none to ask: the heartbeat must be older than `stale_s` first. A holder that still runs is
+        never taken over."""
+        stale = at - beat > stale_s
+        if not held.pid:
+            return stale
+        return (stale or held.host == owner.host) and self._gone(held, owner)
 
     def lease_open(self, batch_id: str, owner: Owner, *, now: float | None = None) -> bool:
         """Whether `take_lease` would give `owner` the batch: only looked at."""
         lease = self.holder(batch_id)
         held = lease.holder
         return owner.same_as(held.host, held.pid, held.started) or self._free(
-            held, lease.heartbeat, owner, time.time() if now is None else now)
+            held, lease.heartbeat, owner, time.time() if now is None else now, self.lease_stale_s)
 
     def take_lease(self, batch_id: str, owner: Owner, *, now: float | None = None) -> Lease:
         """Take or refresh the batch's lease: refreshed by its holder (`Owner.same_as`: a process handed the holder's
-        pid is not it), the row then naming the holder's start; taken over only when the holder's heartbeat is stale
-        AND the holder is gone (`_gone`)."""
+        pid is not it), the row then naming the holder's start; taken over only from a holder that is gone (`_free`).
+        Looked at first with no write lock: a look at a holder that still runs may run `ps`, which under the lock held
+        up every other server's write (RV4 F3), and it ends here."""
         at = time.time() if now is None else now
+        if not self.lease_open(batch_id, owner, now=at):
+            return replace(self.holder(batch_id), ok=False)
         with self._tx(immediate=True) as c:
             r = c.execute("select owner_host, owner_pid, owner_start, heartbeat from batch where id = ?",
                           (batch_id,)).fetchone()
             if r is None:
                 raise UnknownBatch(batch_id)
-            held = Owner(str(r["owner_host"] or ""), int(r["owner_pid"] or 0), r["owner_start"])
-            beat = float(r["heartbeat"] or 0.0)
+            held, beat = _held(r), float(r["heartbeat"] or 0.0)
             if owner.same_as(held.host, held.pid, held.started):
                 c.execute("update batch set heartbeat = ?, owner_start = ? where id = ?", (at, owner.started, batch_id))
                 return Lease(True, owner, at)
-            if not self._free(held, beat, owner, at):
+            if not self._free(held, beat, owner, at, self.lease_stale_s):   # another server took it since the look
                 return Lease(False, held, beat)
             c.execute("update batch set owner_host = ?, owner_pid = ?, owner_start = ?, heartbeat = ? where id = ?",
                       (owner.host, owner.pid, owner.started, at, batch_id))
@@ -2333,14 +2420,28 @@ class Ledger:
             _refuse(c, was, reason)
             return True
 
+    # what `meter.billed` and the session's bill (hpc_bridge.spend_view) read of a job's row. The bill is read at every
+    # answer, and a job has 67 columns: a column either reads and this lacks would count as unset there.
+    # tests/test_spend_view.py bills a row of each kind and fails for such a column: a new kind of row goes there too.
+    _BILL_COLUMNS = ("id", "source", "state", "meter_source", "charged", "committed", "worst_case", "blocks_held",
+                     "metered_at", "ended_at", "released_at", "run_started_at", "run_counted_s", "array_counts",
+                     "native_id", "mailbox", "clock_h", "clock_at", "rate", "min_charge_h", "walltime_s", "limit_s",
+                     "tasks", "nodes", "own_unit", "own_rate")
+
     def session_rows(self, session: str, swarms: Iterable[str] = ()) -> list[dict[str, Any]]:
         """Every row the session's own yeses made (its compute blocks, jobs and campaigns) and those of the swarms
-        named, each with its envelope's unit and facility: what `session_spend` sums (hpc_bridge.spend_view)."""
+        named, oldest first: what `session_spend` sums of each (`_BILL_COLUMNS`), its envelope's unit and facility."""
         ids = [session, *swarms]
-        return [dict(r) for r in self._con.execute(
-            "select job.*, envelope.unit as unit, envelope.facility as facility from job join envelope on "
-            f"envelope.id = job.envelope_id where job.approved_by in ({','.join('?' * len(ids))}) and "
-            "job.state != 'refused' order by job.created_at", ids)]
+        return _dicts(self._con.execute(
+            f"select {', '.join(f'job.{c}' for c in self._BILL_COLUMNS)}, envelope.unit as unit, "
+            "envelope.facility as facility from job join envelope on envelope.id = job.envelope_id "
+            f"where job.approved_by in ({','.join('?' * len(ids))}) and job.state != 'refused' "
+            "order by job.created_at, job.rowid", ids))
+
+    def swarms_of_pid(self, pid: int) -> list[dict[str, Any]]:
+        """The swarms a process `pid` runs or ran, open or closed: whose each is, its job, and when that started."""
+        return _dicts(self._con.execute("select id, owner_host, owner_start, job_id, started_at from swarm "
+                                        "where owner_pid = ?", (pid,)))
 
     # a job's unit is its envelope's (billing units; node-hours on a PBS queue with no charge weights,
     # resources.node_hours)
@@ -2351,8 +2452,11 @@ class Ledger:
         return None if r is None else dict(r)
 
     def jobs(self, *, envelope_id: str | None = None, envelope_ids: Iterable[str] | None = None,
-             states: Iterable[str] | None = None) -> list[dict[str, Any]]:
+             states: Iterable[str] | None = None, led: bool = False) -> list[dict[str, Any]]:
+        """`led`: only those with a node program whose lead is known, with the mailbox it writes to."""
         q, args = f"{self._JOB} where 1=1", list[Any]()
+        if led:
+            q += " and mailbox is not null and lead_agent is not null"
         if envelope_id is not None:
             q += " and envelope_id = ?"
             args.append(envelope_id)
@@ -2364,7 +2468,7 @@ class Ledger:
             st = list(states)
             q += f" and state in ({','.join('?' * len(st))})"
             args += st
-        return [dict(r) for r in self._con.execute(q + " order by created_at", args)]
+        return _dicts(self._con.execute(q + " order by created_at", args))
 
     def update_job(self, job_id: str, **fields: Any) -> None:
         if not fields:
@@ -2808,20 +2912,33 @@ class Ledger:
         return n == 1
 
     def take_swarm(self, swarm_id: str, owner: Owner, *, now: float, stale_s: float) -> bool:
-        """Take a swarm over from an owner that is gone — its heartbeat older than `stale_s` AND its process gone
-        (`_gone`) — in ONE BEGIN IMMEDIATE transaction. True when this process owns it now (or already did). Its
-        envelopes move with it (`approved_by` the swarm, not closed): their owner is the swarm's server, and one left
-        with the gone owner read as an orphan (review of 2026-12-06)."""
+        """Take a swarm over from an owner that is gone (`_free`, as a batch's lease) in ONE BEGIN IMMEDIATE
+        transaction; looked at first with no write lock, as `take_lease` does. True when this process owns it now (or
+        already did). Its envelopes move with it (`approved_by` the swarm, not closed): their owner is the swarm's
+        server, and one left with the gone owner read as an orphan (review of 2026-12-06)."""
+        def is_mine(r: Any) -> bool:
+            held = _held(r)
+            return owner.same_as(held.host, held.pid, held.started)
+
+        def is_free(r: Any) -> bool:
+            beat = float(r["heartbeat"] or 0.0)
+            # a submit on its way waits out the heartbeat whatever became of its server: the qsub it sent last may not
+            # have reached the scheduler yet, and its taker looks for the job by name, closing the swarm if none is
+            # there (`swarm_sched.settle_claim`)
+            if r["job_id"] == "submitting" and now - beat <= stale_s:
+                return False
+            return self._free(_held(r), beat, owner, now, stale_s)
+
+        look = self.swarm(swarm_id)
+        if look is None or not (is_mine(look) or is_free(look)):
+            return False
         with self._tx(immediate=True) as c:
             r = c.execute("select * from swarm where id = ?", (swarm_id,)).fetchone()
             if r is None:
                 return False
-            mine = owner.same_as(str(r["owner_host"] or ""), int(r["owner_pid"] or 0), r["owner_start"])
-            if not mine:
-                held = Owner(str(r["owner_host"] or ""), int(r["owner_pid"] or 0), r["owner_start"])
-                beat = float(r["heartbeat"] or 0.0)
-                if now - beat <= stale_s or (held.pid and not self._gone(held, owner)):
-                    return False
+            mine = is_mine(r)
+            if not mine and not is_free(r):   # another server took it since the look
+                return False
             c.execute("update swarm set owner_host = ?, owner_pid = ?, owner_start = ?, heartbeat = ? where id = ?",
                       (owner.host, owner.pid, owner.started, now, swarm_id))
             c.execute("update envelope set owner_host = ?, owner_pid = ?, owner_start = ? where approved_by = ? and "
@@ -2918,11 +3035,36 @@ class Ledger:
         return [dict(r) for r in self._con.execute("select * from swarm_node where swarm_id = ? order by idx",
                                                    (swarm_id,))]
 
+    def swarm_node(self, swarm_id: str, idx: int) -> dict[str, Any] | None:
+        r = self._con.execute("select * from swarm_node where swarm_id = ? and idx = ?", (swarm_id, idx)).fetchone()
+        return None if r is None else dict(r)
+
+    def swarm_node_states(self, swarm_id: str, agent: str | None = None) -> dict[str, int]:
+        """How many of a swarm's nodes are in each state; with `agent`, of those it was given. (Every wait on the swarm
+        reads this at each look: not a row of its own for each of 200 nodes.)"""
+        q, of = "select state, count(*) from swarm_node where swarm_id = ?", [swarm_id]
+        if agent is not None:
+            q += " and handle in (select handle from swarm_handle where swarm_id = ? and agent_id = ?)"
+            of += [swarm_id, agent]
+        return dict(self._con.execute(q + " group by state", of).fetchall())
+
+    def swarm_unknown_nodes(self, swarm_id: str) -> set[int]:
+        """The nodes whose counterpart may still come up: none known, and not refused."""
+        return {int(i) for i, in self._con.execute("select idx from swarm_node where swarm_id = ? and "
+                                                   "coalesce(counterpart, '') = '' and state != 'refused'",
+                                                   (swarm_id,))}
+
     def update_swarm_node(self, swarm_id: str, idx: int, **fields: Any) -> None:
-        if fields:
+        self.update_swarm_nodes(swarm_id, {idx: fields})
+
+    def update_swarm_nodes(self, swarm_id: str, nodes: Mapping[int, Mapping[str, Any]]) -> None:
+        """The fields of several nodes, by index, in ONE transaction: a look at a swarm changes all 200 of them."""
+        if any(nodes.values()):
             with self._tx(immediate=True) as c:
-                c.execute(f"update swarm_node set {', '.join(f'{k} = ?' for k in fields)} where swarm_id = ? and "
-                          "idx = ?", (*fields.values(), swarm_id, idx))
+                for idx, fields in nodes.items():
+                    if fields:
+                        c.execute(f"update swarm_node set {', '.join(f'{k} = ?' for k in fields)} where swarm_id = ? "
+                                  "and idx = ?", (*fields.values(), swarm_id, idx))
 
     def say_swarm_node(self, swarm_id: str, idx: int, said: dict[str, Any]) -> None:
         """A counterpart id read for node `idx` (its "started" message), kept until it is confirmed or disowned —
@@ -2999,6 +3141,12 @@ class Ledger:
         q = "select * from swarm_handle where swarm_id = ?" + (" and released_at is null" if live else "")
         return [dict(r) for r in self._con.execute(q + " order by assigned_at", (swarm_id,))]
 
+    def was_given_a_node(self, swarm_id: str, agent: str, *, live: bool = False) -> bool:
+        """Whether `agent` ever held a node of the swarm; `live`: whether it holds one now."""
+        q = "select 1 from swarm_handle where swarm_id = ? and agent_id = ?"
+        return bool(agent) and self._con.execute(q + (" and released_at is null" if live else "") + " limit 1",
+                                                 (swarm_id, agent)).fetchone() is not None
+
     def update_swarm_handle(self, handle: str, **fields: Any) -> None:
         if fields:
             with self._tx(immediate=True) as c:
@@ -3039,6 +3187,26 @@ class Ledger:
         with self._tx(immediate=True) as c:
             c.execute("update swarm_node set running = ? where swarm_id = ? and idx = ? and state != 'ended'",
                       (running, swarm_id, idx))
+
+    def accrue_swarm(self, swarm_id: str, now: float) -> None:
+        """The swarm's node-seconds since the last look, each into one bucket of its node by the node's state (and into
+        its handle's, for a node an agent holds): `swarm_nodes.accrue`. ONE transaction for all the nodes, which it
+        reads itself: each tick does this on the event loop, and one transaction a node took 400 for 200 nodes. A node
+        whose job has not started (no `acct_at`) or that has ended is left as it is. Where the clock was set back,
+        `acct_at` goes back with it: what passes from then on is counted, not only what passes the old time."""
+        buckets = {"free": "free_s", "starting": "starting_s", "lost": "lost_s", "refused": "lost_s"}
+        with self._tx(immediate=True) as c:
+            for n in c.execute("select idx, state, running, handle, acct_at from swarm_node where swarm_id = ? and "
+                               "acct_at is not null and state != 'ended'", (swarm_id,)).fetchall():
+                dt = max(0.0, now - float(n["acct_at"]))
+                if n["state"] in ("assigned", "draining"):
+                    bucket = "busy_s" if int(n["running"] or 0) > 0 else "held_s"
+                    c.execute(f"update swarm_handle set {bucket} = coalesce({bucket}, 0) + ? where handle = ?",
+                              (dt, n["handle"]))
+                else:
+                    bucket = buckets[n["state"]]
+                c.execute(f"update swarm_node set acct_at = ?, {bucket} = coalesce({bucket}, 0) + ? where swarm_id = ? "
+                          "and idx = ?", (now, dt, swarm_id, n["idx"]))
 
     def pending_request(self, handle: str, session: str, command: str) -> dict[str, Any] | None:
         """The command's request still waiting for its outcome to reach the agent (the dedup window)."""
@@ -3200,6 +3368,28 @@ class Ledger:
         r = self._con.execute("select * from block where endpoint_id || '/' || request = ?", (ref,)).fetchone()
         return None if r is None else dict(r)
 
+    def rows_among(self, table: str, column: str, values: Iterable[Any], *,
+                   order: str = "rowid") -> list[dict[str, Any]]:
+        """The rows of `table` whose `column` is one of `values`, read together: for a page of many records, where a
+        query for each would hold everything else up. Rows with the same value are in `order`. (A job's has its unit,
+        as `job` gives it. 500 values a statement: an older SQLite takes 999.)"""
+        read = self._JOB if table == "job" else f"select * from {table}"
+        wanted = sorted({str(v) for v in values if v})
+        out: list[dict[str, Any]] = []
+        for i in range(0, len(wanted), 500):
+            some = wanted[i:i + 500]
+            out += _dicts(self._con.execute(
+                f"{read} where {column} in ({','.join('?' * len(some))}) order by {order}", some))
+        return out
+
+    def envelopes_held(self, envelope_ids: Iterable[str]) -> dict[str, float]:
+        """`envelope_held` of each of these envelopes, read together."""
+        held = {str(e["id"]): float(e["unledgered_hold"] or 0.0)
+                for e in self.rows_among("envelope", "id", envelope_ids)}
+        for j in self.rows_among("job", "envelope_id", held):
+            held[j["envelope_id"]] += job_hold(j)
+        return {i: h if math.isfinite(h) else math.inf for i, h in held.items()}
+
     def add_samples(self, kind: str, ref: str, samples: Iterable[tuple[Mapping[str, Any], float]]) -> int:
         """Many samples of record (`kind`, `ref`) at once — each (telemetry.clean_sample's sample, our clock at its
         read) — in ONE transaction, as `add_sample` keeps them one by one (a copy dropped; each steward's oldest past
@@ -3268,10 +3458,11 @@ class Ledger:
         the order they were read."""
         if only is None:
             return self._samples(self._con.execute("select * from node_service order by at, rowid"))
-        rows: list[sqlite3.Row] = []
+        rows: list[dict[str, Any]] = []
         for kind, ref in dict.fromkeys(only):
-            rows += self._con.execute("select * from node_service where kind = ? and ref = ?", (kind, ref))
-        return self._samples(sorted(rows, key=lambda r: float(r["at"])))
+            rows += self._samples(self._con.execute("select * from node_service where kind = ? and ref = ?",
+                                                    (kind, ref)))
+        return sorted(rows, key=lambda r: float(r["at"]))
 
     def last_sample(self, agent: str) -> dict[str, Any] | None:
         """The newest sample a node program sent (one indexed row), its body parsed; None: none is kept."""
@@ -3320,16 +3511,14 @@ class Ledger:
             "union all select 'campaign', id from campaign where state != 'closed'", JOB_ENDED)]
 
     @staticmethod
-    def _samples(rows: Iterable[sqlite3.Row]) -> list[dict[str, Any]]:
+    def _samples(rows: sqlite3.Cursor) -> list[dict[str, Any]]:
         """`node_sample` or `node_service` rows, each body parsed."""
-        out = []
-        for r in rows:
-            d = dict(r)
+        out = _dicts(rows)
+        for d in out:
             try:
                 d["body"] = json.loads(d["body"])
             except (TypeError, ValueError):
                 d["body"] = {}
-            out.append(d)
         return out
 
     def samples_since(self, since: float) -> list[dict[str, Any]]:
@@ -3385,6 +3574,13 @@ class Ledger:
                           ((error or "the read failed")[:300], kind, ref))
 
 
+def _dicts(rows: sqlite3.Cursor) -> list[dict[str, Any]]:
+    """The rows of a select, each a dict. `dict(row)` looks every column up by its name again: on a job's 67 columns
+    that was most of a read of a few hundred rows. (No two columns of the select may share a name.)"""
+    names = [d[0] for d in rows.description]
+    return [dict(zip(names, r, strict=True)) for r in rows]
+
+
 def _busy(exc: BaseException) -> LedgerBusy | None:
     """The `LedgerBusy` for a wait for the ledger's lock given up — SQLITE_BUSY, any of its extended codes ("database is
     locked"), in a transaction or a read (`live_work.read`) — else None: every other error goes on as it is."""
@@ -3396,14 +3592,20 @@ def _busy(exc: BaseException) -> LedgerBusy | None:
                       "written; call it again.")
 
 
+def _nobody() -> None:
+    """`Ledger.on_write` of a ledger whose writes nobody waits for."""
+
+
 class _Tx:
     """A transaction on an autocommit connection: BEGIN (IMMEDIATE when asked) … COMMIT, ROLLBACK on error — and when
     the COMMIT itself fails (a full disk, an I/O error), so the connection is never left inside a transaction that
     holds the write lock. A wait for the write lock given up — at BEGIN IMMEDIATE, at a deferred transaction's first
-    write, at COMMIT — is rolled back and raised as `LedgerBusy` (`_busy`)."""
+    write, at COMMIT — is rolled back and raised as `LedgerBusy` (`_busy`). `on_write` is called once a row it changed
+    is committed."""
 
-    def __init__(self, con: sqlite3.Connection, immediate: bool) -> None:
-        self._con, self._immediate = con, immediate
+    def __init__(self, con: sqlite3.Connection, immediate: bool, on_write: Callable[[], None]) -> None:
+        self._con, self._immediate, self._on_write = con, immediate, on_write
+        self._changes = con.total_changes
 
     def __enter__(self) -> sqlite3.Connection:
         try:
@@ -3427,6 +3629,8 @@ class _Tx:
             if (busy := _busy(err)) is not None:
                 raise busy from err
             raise
+        if self._con.total_changes != self._changes:
+            self._on_write()
 
     def _rollback(self) -> None:
         """Roll back what is still open — after some errors (a full disk, an I/O error) SQLite has rolled back itself —

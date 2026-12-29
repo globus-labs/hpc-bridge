@@ -1846,7 +1846,9 @@ def test_exchange_of_takes_the_login_token_when_the_client_needs_one(on):
     assert on.exchange.adopted == [TOKEN]
     exchange.exchange_of(on.app)                                       # it holds a good one now: not again
     assert on.exchange.adopted == [TOKEN]
-    on.app.exchange.adopt_token("a-swarms-token", time.time() + 600)   # one that expires within the hour
+    on.app.exchange.adopt_token("a-swarms-token", time.time() + 600)   # one that expires sooner: the longer one stays
+    assert on.exchange.adopted == [TOKEN]
+    on.app.exchange.adopt_token("a-swarms-token", time.time() + 600, force=True)   # one that expires within the hour
     exchange.exchange_of(on.app)
     assert on.exchange.adopted[-1] == TOKEN
 

@@ -231,7 +231,8 @@ async def test_a_pool_with_no_task_groups_is_asked_for_the_rows_the_record_names
     assert len(rows) == 2, rows
     for t in rows:
         world.app.ledger.set_task_id(b.batch_id, t["idx"], t["attempt"], "")
-    del site.given[rows[1]["chunk"]]                                     # it never arrived
+    del site.given[rows[1]["chunk"]]                                     # it never arrived, and was sent a while ago
+    world.app.ledger._con.execute("update task set admitted_at = admitted_at - 31")
     w2 = _new_app(world)
     site.w = w2
     site.run()

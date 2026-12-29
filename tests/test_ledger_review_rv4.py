@@ -1,10 +1,12 @@
 """The ledger review of 2026-12-20 (RV4): F1 and F3, test-first.
 
 - F1: a process the OS handed a dead lease holder's pid (a restarted container replays its pids, under the same
-  hostname) is ANOTHER owner. It takes the lease over as any new server does (the heartbeat stale, the holder gone),
-  and the row then carries its own start. Before: the refresh branch matched host and pid only and kept the dead
-  process's start, so a third server read the live holder as gone and took its lease; `heartbeat` and `reserve`
-  matched host and pid only too.
+  hostname) is ANOTHER owner. It takes the lease over as any new server does (the holder gone), and the row then
+  carries its own start. Before: the refresh branch matched host and pid only and kept the dead process's start, so a
+  third server read the live holder as gone and took its lease; `heartbeat` and `reserve` matched host and pid only
+  too.
+- A holder proved gone under this host's own name is taken over at once, its batch and its swarm alike; one that may
+  still run, or whose pid proves nothing here, never is before its heartbeat is stale.
 - F3: `reserve` reads its holders' liveness BEFORE its write transaction (`holder_alive` may run `ps`, 0.04-0.4 s each
   on macOS; inside BEGIN IMMEDIATE it held every other server's write past its busy timeout), and a write that waits
   out the busy timeout is a `LedgerBusy`, a `LedgerError` the callers' handlers know — never a bare
@@ -52,6 +54,13 @@ def _add(led: Ledger, bid: str, owner: Owner, *, n: int = 4, capacity: int = 4, 
     return bid
 
 
+def _swarm(led: Ledger, sid: str, owner: Owner) -> str:
+    led.ask_swarm(sid, facility="fac-x", endpoint_id=EID, root_id=None, coordinator="agent-1", identity="ident-1",
+                  terms={"deadline_hours": 2}, digest="d1", owner=owner, now=T0)
+    led.update_swarm(sid, heartbeat=T0)
+    return sid
+
+
 def _events(led: Ledger, kind: str) -> list[dict]:
     return [json.loads(r[0]) for r in led._con.execute("select data from event where kind = ?", (kind,))]
 
@@ -61,10 +70,8 @@ def _events(led: Ledger, kind: str) -> list[dict]:
 def test_f1_a_process_handed_the_holders_pid_takes_the_lease_over_and_records_its_own_start(tmp_path):
     led = _ledger(tmp_path)
     bid = _add(led, "batch-rv4f1-0001", A)
-    # A's heartbeat is fresh: B is not its holder, so B waits as any new server does
-    assert not led.take_lease(bid, B, now=T0 + 10).ok
-    # stale, and A provably gone (its pid runs another start): B takes the lease over, recorded as a takeover
-    lease = led.take_lease(bid, B, now=T0 + L.LEASE_STALE_S + 1)
+    # A is provably gone (its pid runs another start): B takes the lease over at once, recorded as a takeover
+    lease = led.take_lease(bid, B, now=T0 + 10)
     assert lease.ok
     assert led.batch(bid)["owner_start"] == B.started, "the row kept the dead process's start"
     assert _events(led, "batch.lease") == [{"from": str(A), "to": str(B)}]
@@ -93,14 +100,74 @@ def test_f1_heartbeat_and_reserve_match_the_holders_start(tmp_path):
 
 def test_f1_a_swarm_is_taken_over_not_refreshed_by_a_process_handed_its_owners_pid(tmp_path):
     led = _ledger(tmp_path)
-    sid = "swm-rv4f1000001"
-    led.ask_swarm(sid, facility="fac-x", endpoint_id=EID, root_id=None, coordinator="agent-1", identity="ident-1",
-                  terms={"deadline_hours": 2}, digest="d1", owner=A, now=T0)
-    led.update_swarm(sid, heartbeat=T0)
-    assert not led.take_swarm(sid, B, now=T0 + 10, stale_s=60.0), "a fresh owner's swarm was taken as B's own"
-    assert led.take_swarm(sid, B, now=T0 + 61, stale_s=60.0)
+    sid = _swarm(led, "swm-rv4f1000001", A)
+    assert led.take_swarm(sid, B, now=T0 + 10, stale_s=60.0)
     assert led.swarm(sid)["owner_start"] == B.started
     assert _events(led, "swarm.takeover") == [{"pid": 4242}]
+
+
+# ---- a holder proved gone is taken over at once; any other keeps the wait ------------------------------------------
+
+STALE = L.LEASE_STALE_S   # the period both are asked with here
+DEAD = Owner("host-1", 6161, "linux:400")          # its pid is no process now
+HANDED_ON = Owner("host-1", 5151, "linux:250")     # its pid is C's process now
+
+
+@pytest.mark.parametrize("held", [DEAD, HANDED_ON, A], ids=["dead", "pid-handed-on", "callers-own-pid"])
+def test_a_holder_proved_gone_on_this_host_is_taken_over_at_once(tmp_path, held):
+    """A restarted server had waited 30 s for its batches and 180 s for its swarms, though the process before it was
+    known to be gone. `lease_open` says what `take_lease` then does."""
+    led = _ledger(tmp_path)
+    bid, sid = _add(led, "batch-gone-0001", held), _swarm(led, "swm-gone00000001", held)
+    assert led.lease_open(bid, B, now=T0 + 1)
+    assert led.take_lease(bid, B, now=T0 + 1).ok
+    assert led.take_swarm(sid, B, now=T0 + 1, stale_s=STALE)
+    assert led.holder(bid).holder.same_as(B.host, B.pid, B.started)
+    # and of two servers that start at once the second finds the first alive
+    assert not led.take_lease(bid, C, now=T0 + 1).ok and not led.take_swarm(sid, C, now=T0 + 1, stale_s=STALE)
+
+
+@pytest.mark.parametrize(("held", "taken_when_stale"), [
+    (C, False),                                            # it runs: never
+    (Owner("host-1", 5151), False),                        # its pid runs, and no start is on record to tell it by
+    (Owner("host-2", DEAD.pid, DEAD.started), True),       # no such process here — but it ran under another name
+    (Owner("host-1.pidns-4026532345", DEAD.pid, DEAD.started), True),   # a container on this host's network
+    (Owner("host-1", 0), True),                            # no pid on record
+], ids=["live", "live-no-start", "another-host", "another-pid-namespace", "no-pid"])
+def test_a_holder_not_proved_gone_keeps_its_whole_period(tmp_path, held, taken_when_stale):
+    led = _ledger(tmp_path)
+    bid, sid = _add(led, "batch-wait-0001", held), _swarm(led, "swm-wait00000001", held)
+    for at in (T0 + 1, T0 + STALE):
+        assert not led.lease_open(bid, B, now=at)
+        got = led.take_lease(bid, B, now=at)
+        assert (got.ok, got.holder, got.heartbeat) == (False, held, T0)
+        assert not led.take_swarm(sid, B, now=at, stale_s=STALE)
+    at = T0 + STALE + 1
+    assert led.lease_open(bid, B, now=at) is taken_when_stale
+    assert led.take_lease(bid, B, now=at).ok is taken_when_stale
+    assert led.take_swarm(sid, B, now=at, stale_s=STALE) is taken_when_stale
+
+
+def test_a_dead_servers_swarm_with_its_submit_on_the_way_keeps_its_whole_period(tmp_path):
+    """The qsub a server sent last may reach the scheduler after the server died: whoever takes the swarm over looks for
+    the job by its name and closes the swarm when none is listed (`swarm_sched.settle_claim`)."""
+    led = _ledger(tmp_path)
+    sid = _swarm(led, "swm-submit000001", DEAD)
+    led.update_swarm(sid, job_id="submitting")
+    assert not led.take_swarm(sid, B, now=T0 + STALE, stale_s=STALE)
+    assert led.take_swarm(sid, B, now=T0 + STALE + 1, stale_s=STALE)
+
+
+def test_a_look_at_a_live_holder_takes_no_write_lock(tmp_path):
+    """Every server looks at every live holder on each tick, and the look may run `ps`: under the write lock it held up
+    every other server's write (F3)."""
+    led = _ledger(tmp_path)
+    bid, sid = _add(led, "batch-look-0001", C), _swarm(led, "swm-look00000001", C)
+    said: list[str] = []
+    led._con.set_trace_callback(said.append)
+    assert not led.take_lease(bid, B, now=T0 + 1).ok and not led.take_swarm(sid, B, now=T0 + 1, stale_s=STALE)
+    led._con.set_trace_callback(None)
+    assert said and not [s for s in said if s.startswith("begin")], said
 
 
 def test_f1_the_swarm_code_judges_its_owner_by_the_same_rule():

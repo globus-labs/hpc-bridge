@@ -36,7 +36,7 @@ from pathlib import Path
 
 import pytest
 
-from hpc_bridge import config, counterpart, node_install, server, stewards, telemetry
+from hpc_bridge import config, counterpart, governance, node_install, server, stewards, telemetry
 from hpc_bridge.core import Core
 from hpc_bridge.ledger import Ledger, Owner
 from hpc_bridge.profile import Profile
@@ -1218,6 +1218,168 @@ def test_a_look_at_some_records_is_the_page_s_of_them(tmp_path):
     [ended] = telemetry.by_holder(led, now, hours=3.0, start=now - 3 * HOUR, only={("job", "job-eeeeeeeeeeee")})
     assert ended["holdings"] == [] and not ended["live"]
     assert telemetry.by_holder(led, now, hours=3.0, start=now - 3 * HOUR, only=set()) == []
+    led.close()
+
+
+# ---- the page's and the tool's one read: many records, few statements --------------------------------------------------
+
+def _fleet(led: Ledger, now: float, n: int, nodes: int) -> None:
+    """`n` records of each kind a look tells apart, and a swarm of `nodes` nodes: an array of two tasks whose GPUs could
+    not be read, a job with no steward, one its walltime bound ended, one that was killed for memory and failed, a block
+    with a steward, a block that is a job of its own with a program on each node, a campaign whose blocks are such jobs,
+    and a closed swarm."""
+    led._con.execute("pragma synchronous = off")
+    owner, began, over = Owner.here(), now - 4 * HOUR, now - 90
+    for unit in ("node-hours", "GPU-hours"):
+        led.add_envelope(f"env-{unit}", facility="alpha", account=None, unit=unit, cap=1e6, deadline=now + HOUR,
+                         approved_by="s1", owner=owner, now=began)
+
+    def job(ref: str, unit: str = "node-hours", *, up: dict | None = None, **given) -> str:
+        led.reserve_job(f"env-{unit}", ref, now=began, **{
+            "session": "s1", "worst_case": 8.0, "state": "running", "scheduler": "slurm", "partition": "cpu",
+            "walltime_s": 8 * HOUR, "native_id": ref[-3:], "rate": 1.0, **given})
+        led.update_job(ref, **{"meter_source": "sacct", "charged": 2.0, "committed": 6.0, "metered_at": now - 60,
+                               "sched_state": "RUNNING", **(up or {})})
+        return ref
+
+    def sampled(kind: str, ref: str, host: str, *, steward: bool = True, task: int | None = None, **body) -> str:
+        agent = str(uuid.uuid5(uuid.NAMESPACE_DNS, ref + host))
+        if steward:
+            led.add_steward_box(kind, ref, mailbox=agent, why_none=None, exchange="x", now=began)
+            led.hear(kind, ref, {"v": 1, "kind": "started", "agent": agent, "seq": 1, "t": began, "host": host,
+                                 "job": ref[-3:], "task": task, "scheduler": "slurm"}, began)
+            led.read_result(kind, ref, ok=True, now=now - 5)
+        led.add_samples(kind, ref, [({
+            "agent": agent, "seq": 2 + m, "t": now - 330 + 60 * m, "host": host, "period_s": 60.0, "job_cpus": 64,
+            "job_cpu_used": 32.0, "job_mem_mb": 8000.0, "job_mem_limit_mb": 16000.0, "unknown": [], **body},
+            now - 329 + 60 * m) for m in range(6)])
+        return agent
+
+    def swarm(sid: str, count: int, *, up: dict | None = None, **row) -> None:
+        led.ask_swarm(sid, facility="alpha", endpoint_id="ep", root_id=None, coordinator="c", identity="i", terms={},
+                      digest=sid, owner=owner, now=began)
+        led.open_swarm(sid, now=began)
+        ref = job(f"job-{sid}", source="swarm", nodes=count, rate=float(count), up=up)
+        led.add_swarm_nodes(sid, ref, count)
+        for i in range(count):
+            agent = sampled("job", ref, f"{sid}-n{i}", steward=False)
+            led.update_swarm_node(sid, i, counterpart=agent, host=f"{sid}-n{i}", state="free")
+        led.update_swarm(sid, job_id=ref, started_at=began + HOUR, read_at=now - 5, **row)
+
+    swarm("open", nodes)
+    for i in range(n):
+        swarm(f"shut{i}", 1, up={"state": "done", "ended_at": over, "committed": 0.0}, state="closed", closed_at=over)
+        array = job(f"job-array{i}", "GPU-hours", tasks=2, array_spec="0-1", gpus=2, partition="gpu",
+                    up={"array_counts": '{"RUNNING": 1, "PENDING": 1}'})
+        for task in (0, 1):
+            sampled("job", array, f"g{task}", task=task, unknown=["gpu"])
+        led.add_steward_box("job", job(f"job-alone{i}", nodes=2), mailbox=None, why_none="small", exchange=None,
+                            now=began)
+        job(f"job-bound{i}", up={"state": "ended", "meter_source": governance.RAN_OUT, "ended_at": over})
+        sampled("job", job(f"job-failed{i}", nodes=2, up={"state": "failed", "ended_at": over, "committed": 0.0}), "c",
+                job_oom_kills=1)
+        for request in (f"shell{i}", f"own{i}"):
+            led.record_block("ep", request, facility="alpha", entry=None, mep=False, scheduler="slurm", uec_hash="h",
+                             partition="cpu", account=None, walltime_s=8 * HOUR, session="s1", owner_host="h",
+                             owner_pid=1, owner_start=None, nodes=2, now=began)
+            led.block_up("ep", request, f"9{i}", at=began)
+        sampled("block", f"ep/shell{i}", "b0", job_cpu_used=0.0)
+        own = job(f"job-own{i}", source="pool_block", nodes=2, up={"box_read_at": now - 5})
+        led._con.execute("update block set row = ? where request = ?", (own, f"own{i}"))
+        for k in (0, 1):
+            sampled("job", own, f"o{k}", steward=False, node=k)
+        pool = job(f"job-pool{i}", source="campaign", up={"meter_source": "none", "charged": 0.0, "committed": 0.0})
+        led.add_campaign(f"camp-{i}", facility="alpha", endpoint_id="ep", scheduler="slurm", session="s1", owner=owner,
+                         uec={}, uec_hash="h", pool={}, terms={}, task_walltime_s=60.0, walltime_s=HOUR, max_blocks=2,
+                         nodes=1, workers_per_node=None, drain_period_s=60.0, max_idletime_s=60.0, deadline=now + HOUR,
+                         at_deadline="drain", envelope_id="env-node-hours", job_id=pool, block_request=1, now=began)
+        led._con.execute("update campaign set untied = 1 where id = ?", (f"camp-{i}",))
+        block = job(f"job-block{i}", source="campaign_block", campaign_job=pool, up={"box_read_at": now - 5})
+        sampled("job", block, "p", steward=False, node=0)
+
+
+def _look(led: Ledger, now: float) -> list[dict]:
+    """The tool's read of the last hour (hpc_bridge.telemetry_view): each node's newest samples, by what holds it."""
+    since = now - HOUR
+    return telemetry.by_holder(led, now, hours=1.0, start=since, samples=led.newest_samples(since, telemetry.IDLE_N))
+
+
+def test_a_look_is_as_many_statements_for_two_hundred_nodes_as_for_three(tmp_path):
+    """The server reads this on behalf of one client while it serves every other: a query for each record, or for each
+    node, grows with the fleet (913 of them here, once)."""
+    now, asked = 1_800_000_000.0, []
+    for n, nodes in ((2, 3), (30, 200)):
+        led = Ledger.open(tmp_path / str(nodes))
+        _fleet(led, now, n, nodes)
+        ran: list[str] = []
+        led._con.set_trace_callback(ran.append)
+        holders = _look(led, now)
+        led._con.set_trace_callback(None)
+        led.close()
+        assert len(holders) == 1 + 8 * n and sum(len(h["holdings"]) for h in holders) == nodes + 8 * n
+        asked.append(len(ran))
+    assert asked[0] == asked[1] < 40, asked
+
+
+def test_a_look_says_the_same_of_each_kind_of_record_read_together(tmp_path):
+    """Each record's facts are its own, whichever others were read with it."""
+    now = 1_800_000_000.0
+    led = Ledger.open(tmp_path)
+    _fleet(led, now, 2, 3)
+
+    def told(h: dict) -> tuple:
+        return (h["phase"], h["outcome"], h["unit"], h["rate"], h["billed"], h["held"], h["nodesHeld"], h["heard"],
+                h["notSampled"], sorted({f.key for x in h["holdings"] for f in x.flags}))
+
+    each = {
+        "ep/own": ("running", "", "node-hours", 2.0, None, None, 2, 2, 0, []),
+        "ep/shell": ("running", "", "node-hours", 2.0, None, None, 2, 1, 1, ["cpu_idle_billed"]),
+        "camp-": ("running", "", "node-hours", None, None, None, 1, 1, 0, []),
+        "job-array": ("running", "", "GPU-hours", 2.0, pytest.approx(2 + 1 / 60), 8.0, 2, 2, 0, []),
+        "job-shut": ("ended", "done", "node-hours", 1.0, 2.0, 2.0, 1, 1, 0, []),
+        "job-failed": ("ended", "failed", "node-hours", 1.0, 2.0, 2.0, 2, 1, 1, ["oom_kill"]),
+        "job-alone": ("running", "", "node-hours", 1.0, pytest.approx(2 + 1 / 60), 8.0, 2, 0, 2, []),
+        "job-bound": ("unconfirmed", "ended", "node-hours", 1.0, 2.0, 8.0, 1, 0, 0, [])}
+    holders = _look(led, now)
+    assert {h["ref"]: told(h) for h in holders} == {
+        "job-open": ("running", "", "node-hours", 3.0, 8.0, 8.0, 3, 3, 0, []),
+        **{f"{ref}{i}": said for ref, said in each.items() for i in (0, 1)}}
+    assert [h["ref"] for h in holders][:3] == ["job-failed0", "job-failed1", "ep/shell0"]        # the worst first
+    of = {h["ref"]: h for h in holders}
+    assert [(n["idx"], n["host"], n["sampled"]) for n in of["job-open"]["swarm"]["nodes"]] == [
+        (i, f"open-n{i}", True) for i in range(3)]
+    assert (of["job-alone1"]["why"], of["job-bound1"]["held"]) == (telemetry.no_steward({"why_none": "small"}), 8.0)
+    led.close()
+
+
+def test_rows_read_together_are_those_read_one_by_one(tmp_path):
+    led = Ledger.open(tmp_path)
+    _fleet(led, 1_800_000_000.0, 2, 3)
+    refs = ["job-alone1", "job-array0", "job-none", "job-alone1"]
+    assert led.rows_among("job", "id", refs) == [led.job("job-array0"), led.job("job-alone1")]
+    held = led.envelopes_held(["env-node-hours", "env-GPU-hours", "env-none"])
+    assert held == {e: led.envelope_held(e) for e in ("env-node-hours", "env-GPU-hours")} and min(held.values()) > 0
+    ran: list[str] = []
+    led._con.set_trace_callback(ran.append)
+    assert len(led.rows_among("job", "id", [*refs, *map(str, range(1200))])) == 2 and len(ran) == 3   # an older SQLite
+    assert led.rows_among("job", "id", []) == [] and len(ran) == 3                          # takes 999 values, no more
+    led.close()
+
+
+@pytest.mark.parametrize(("index", "read"), [("job_by_state", lambda led: led.live_records()),
+                                             ("job_by_approver", lambda led: led.session_rows("s1", ["swm-1"]))],
+                         ids=["live_records", "session_rows"])
+def test_a_ledger_made_before_an_index_has_it_once_it_is_opened(tmp_path, index, read):
+    led = Ledger.open(tmp_path)
+    led._con.execute(f"drop index if exists {index}")
+    led.close()
+    led, ran = Ledger.open(tmp_path), []
+    led._con.set_trace_callback(ran.append)
+    read(led)
+    led._con.set_trace_callback(None)
+    plan = " ".join(str(r["detail"]) for sql in ran for r in led._con.execute(f"explain query plan {sql}"))
+    plan = plan.replace(" TABLE ", " ")                                                          # (an older SQLite's)
+    assert f"SEARCH job USING INDEX {index}" in plan and "SCAN job" not in plan, plan    # not every job there ever was
     led.close()
 
 

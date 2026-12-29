@@ -20,7 +20,7 @@ What each tool takes and answers: [[The MCP tools]].
 
 ## One server, two ways to own the session
 
-`build_server(shared=None)` makes the FastMCP server, and `mcp = build_server()` is the console script's.
+`build_server(shared=None)` makes the FastMCP server, and `mcp = build_server()` is the console script's. `main` first takes all that is loaded by then out of the garbage collector's sight (`_spare_the_collector`: `gc.freeze`). A full collection stops every thread while it walks the heap, and the imports alone are 120,000 objects, 20 to 30 ms on a laptop. With 100 clients on one event loop, and a telemetry read of 200 nodes that sets off several a second, those pauses were most of the loop's lag (CI, Python 3.11: 345 ms late at the 99th percentile).
 - **Alone** (stdio, the default): a connection starts a session (`lifespan`: `Core.start`), and its end closes it.
 - **On a shared session** (`build_server(core, reach=, envelope_max=)`): the caller starts and closes the `Core`. A connection only makes a client of it, and lets go of that client when the host goes (`_connection_to`; [[core]] `new_client`, `release_client`). The SDK enters a server's lifespan once per connection, so one server serves several clients. `reach` and `envelope_max` without a shared session are refused: a session of its own takes them from the environment. Nothing starts one this way yet: it is the seam for a local daemon (Wave 3C-3).
 

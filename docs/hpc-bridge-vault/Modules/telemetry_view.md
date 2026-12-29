@@ -12,8 +12,8 @@ The samples were on the user's page only ([[dashboard]]). An agent whose job run
 1. **The arguments** (`_asked`): `hours` above 0 (else refused, `bad_hours`), 0.1 at least (the flags read a node's last 5 samples, one a minute) and 168 at most (the days samples are kept); `limit` 1–50; `offset` 0 or more. What was cut is said in the notice.
 2. **What the call may see** (`_Look.scope`), below.
 3. **A refresh** of only the mailboxes that bring what was asked for ([[telemetry]] `refresh`: 2.5 s at most, never under `app.lock`, one read of a mailbox at a time in the process, and none read less than 12 s ago). Whatever it does, the answer comes from the ledger: a read that fails or is late is a sentence in the notice, and `newest_sample_age_s` says how old the newest sample is. With the stewards or the telemetry off nothing is read, and the notice says which setting turns it on ([[config]] `TELEMETRY_IS_OFF_WORDS`).
-4. **What it may see, decided again**: while the refresh waited, a worker's node may have gone to another worker.
-5. **The answer** (`_view` → [[models]] `TelemetryView`).
+4. **The answer** (`_view` → [[models]] `TelemetryView`), read beside the event loop (`_read`): in one thread of the module's own (`_READER`), from a connection that can only read and sees the ledger as it was at one moment ([[ledger]] `snapshot`). With 200 nodes reporting this takes tens of milliseconds, most of it Python over their samples, and the loop serves every other client meanwhile. One thread, not one a call: threads that run Python take turns with the loop, so several would keep it waiting. The ledger's own connection stays the loop's.
+5. **What it may see, decided again**: while it waited, a worker's node may have gone to another worker. If so, the answer is read again.
 
 ### What a call may see
 
@@ -48,7 +48,7 @@ An answer gives each block the first of those names that shows that block and no
 - Empty fields are not sent ([[models]] `_OmitsEmpty`).
 
 > [!note] What is left as it is
-> Which of the job and the node a CPU or memory figure speaks of is judged from a node's newest 5 samples (the page judges the whole window). A worker's OOM count starts at its node's last sample before it was given, so where that sample is no longer kept (1440 a node, about a day) it counts from the job's start, and the notice says that the kills may be the last holder's. The two clocks are compared as they are: a node whose clock runs ahead dates its last sample before a hand-over after it, and that one sample then passes for the new holder's. The ledger is read on the event loop: about 0.3 s for 2,000 nodes' samples of an hour.
+> Which of the job and the node a CPU or memory figure speaks of is judged from a node's newest 5 samples (the page judges the whole window). A worker's OOM count starts at its node's last sample before it was given, so where that sample is no longer kept (1440 a node, about a day) it counts from the job's start, and the notice says that the kills may be the last holder's. The two clocks are compared as they are: a node whose clock runs ahead dates its last sample before a hand-over after it, and that one sample then passes for the new holder's.
 
 ## See also
 [[telemetry]] · [[services]] · [[dashboard]] · [[models]] · [[ledger]] · [[swarm_nodes]] · [[agents]] · [[The MCP tools]] · [[Node telemetry]]

@@ -8,12 +8,12 @@ transient-conflict count, and drop shapes (`_drop_compute_shape`, `_drop_all_sha
 still running past the sync-wait — are registered, resolved and drained here too, because the runner
 rebuild and the canary consult them (a live task IS warmth), which is why steps 7 and 8 ship together.
 
-Every function here runs under `app.lock` held by the caller in `server` — except `_drop_compute_shape`, which
-takes the lock itself, `_endpoint_gone`, a web call deliberately made OFF the lock (don't add one inside
-either), and `_register_task` when a cancelled call registers its still-running command in one synchronous step
-without the lock (nothing can interleave without an await). Tests patch
-`warmth._provision` / `warmth._drop_compute_shape`; `server` calls those two through the module and
-re-exports every name for imports.
+Every function here runs under `app.lock` held by the caller in `server`, and one that waits for the network, a login
+node or a worker (`_provision` and its steps) also in the shape's turn, so that it can let go of the lock meanwhile
+(`turns.Turns`: `aside`). The exceptions: `_drop_compute_shape`, which takes both itself; `_endpoint_gone`, a web call
+made off the lock; and `_register_task` when a cancelled call registers its still-running command in one synchronous
+step without the lock (nothing can interleave without an await). Tests patch `warmth._provision` /
+`warmth._drop_compute_shape`; `server` calls those two through the module and re-exports every name for imports.
 """
 from __future__ import annotations
 
@@ -53,6 +53,7 @@ from .context import (
     LeftBlock,
     LetGoRow,
     LoginLearning,
+    Looked,
     Presumed,
     Reap,
     Rejection,
@@ -454,7 +455,14 @@ def _drain_shape_tasks(app: AppCtx, shape: str, *, driven: bool = True) -> None:
     stays too (only the runner goes, not the block)."""
     for tid in [tid for tid, h in app.tasks.items() if h.shape == shape and not h.future.done()
                 and (driven or h.block is None or h.block.driver is None)]:
-        app.tasks.pop(tid, None)
+        _let_go(app, tid)
+
+
+def _let_go(app: AppCtx, task_id: str) -> TaskHandle | None:
+    """The handle of a command still running, given up. Its future ends nothing, so the waits for it are told here."""
+    handle = app.tasks.pop(task_id, None)
+    app.changes.poke()
+    return handle
 
 # ---- a wait's look (ensure_endpoint_up's `wait_s`: bring_up._wait_for_block)
 # -------------------------------------------
@@ -634,10 +642,11 @@ async def _prove_handles(app: AppCtx, shape: str, runner: Any) -> bool:
         look_up = getattr(getattr(h.runtime, "runner", None) or runner, "look_up", None)
         if not callable(look_up):
             return False
-        look = await look_up(h.future, force=True)
+        async with app.turns.aside(shape):
+            look = await look_up(h.future, force=True)
         if look is None:
             return False
-        if look.state in ("success", "failed"):
+        if look.state in ("success", "failed") and not h.future.done():   # (its result may have come meanwhile)
             _settle_handle(app, h, look)
     return True
 
@@ -659,6 +668,7 @@ def _settle_handle(app: AppCtx, h: TaskHandle, look: Look) -> None:
         own.set_exception(service_failure(look))
     h.future = own
     h.done_at = answered_at(look, time.monotonic())
+    app.changes.poke()
 
 
 def take_wake_note(app: AppCtx) -> str | None:
@@ -737,11 +747,11 @@ def _runner_for(app: AppCtx, shape: str) -> BlockRunner:
 def _void_warm(rt: ShapeRuntime) -> None:
     """Force a check on the next call without saying the block is gone: void the warm confirmation, and keep it as the
     block's last proof of life (`block.last_proof_at`), which the idle presumption and the billing bound still count
-    from."""
+    from. That call may have waited for its turn meanwhile: a look from before is no answer for it either."""
     block = rt.block
     if block.warm_confirmed_at is not None:  # the latest wins: a late poll can set an older one over a newer one
         block.last_proof_at = max(block.warm_confirmed_at, block.last_proof_at or block.warm_confirmed_at)
-    block.warm_confirmed_at = None
+    block.warm_confirmed_at = rt.looked = None
 
 def _single_block(rt: ShapeRuntime) -> bool:
     """One block at most (max_blocks 1: every template and registry entry we know, and a facility template's own
@@ -811,6 +821,8 @@ async def _confirm_worker(app: AppCtx, shape: str, *, force: bool) -> BlockState
     if not force and rt.block.warm_confirmed_at is not None and now - rt.block.warm_confirmed_at < CANARY_TTL_S:
         rt.block.cold_since = None
         return "warm"
+    if not _may_bill(rt):
+        return "provisioning"   # its block was found gone while this call waited above: nothing is sent, spend is asked
     timeout = canary_timeout_s()
     if watch is not None:
         # a wait's look reads the check it watched — that check's own answer, never another — and sends none
@@ -820,10 +832,21 @@ async def _confirm_worker(app: AppCtx, shape: str, *, force: bool) -> BlockState
             # another call read it first, under this lock: its answer is recorded (`last_canary`, the block's dates
             # and clock), so this look answers from the state that call left — nothing read, sent or overwritten, never
             # a reap (review round 2: a look that found nothing out had read as a warm block's check timing out)
-            return "warm" if rt.block.warm_confirmed_at is not None else "provisioning"
+            return _as_left(rt)
         result = landed
     else:
-        result = await runner.canary(timeout=timeout)
+        block, bound = rt.block, app.state.endpoint_id
+
+        def moved() -> bool:
+            """Its block was found gone, its runner rebuilt or its endpoint replaced: a check is no news of this one."""
+            return rt.runner is not runner or rt.block is not block or app.state.endpoint_id != bound
+
+        async with app.turns.aside(shape):
+            if callable(look := getattr(runner, "look_first", None)):
+                await look()   # `canary` waits for nothing more before it sends: the yes is read right here
+            result = await runner.canary(timeout=timeout) if _may_bill(rt) and not moved() else None
+        if result is None or moved():
+            return _as_left(rt) if _may_bill(rt) else "provisioning"
     rt.last_canary = result  # keep failures too: the error text is the diagnosis the caller needs
     if result.ok:
         _heard_from(app, result, now)
@@ -902,6 +925,18 @@ async def _confirm_worker(app: AppCtx, shape: str, *, force: bool) -> BlockState
         # progress, not a streak: c08, 2026-10-31, read "NO LONGER transient" twelve seconds after the repair)
     return "provisioning"
 
+
+def _may_bill(rt: ShapeRuntime) -> bool:
+    """The user's yes to this shape's block stands, or it bills nothing. Read again after each wait and before a check
+    is sent, which may start a block: a call that reads a result needs no turn, and may have found the block gone."""
+    return rt.spend_confirmed or not _billable(rt)
+
+
+def _as_left(rt: ShapeRuntime) -> BlockState:
+    """The shape's state as the last call that looked at it left it."""
+    return "warm" if rt.block.warm_confirmed_at is not None else "provisioning"
+
+
 def _ours_on_block(app: AppCtx, shape: str, rt: ShapeRuntime) -> bool:
     """Work of ours is on this very block: a command still running, a call inside its sync-wait, a batch row."""
     return bool(rt.block.waiting or rt.block.rows
@@ -941,8 +976,10 @@ async def _settle_unread(app: AppCtx, shape: str, rt: ShapeRuntime, *, force: bo
             or (not force and not rt.runner_stale and rt.block.warm_confirmed_at is not None
                 and time.monotonic() - rt.block.warm_confirmed_at < CANARY_TTL_S)):
         return False   # nothing of a billed block to read, or no check would be sent now
-    answer = await read(any_age=rt.runner_stale and not _on_runner(app, shape, rt))   # (that one is about to be closed)
-    if answer is None or answer.answered_at is None:
+    block = rt.block
+    async with app.turns.aside(shape):
+        answer = await read(any_age=rt.runner_stale and not _on_runner(app, shape, rt))   # (that one: closed next)
+    if answer is None or answer.answered_at is None or rt.block is not block:   # (…or its block found gone meanwhile)
         return False
     job, at = answer.worker_job, answer.answered_at
     _heard_from(app, answer, time.monotonic())
@@ -1103,6 +1140,7 @@ def _drop_all_shapes(app: AppCtx, *, bank: bool) -> float:
     app.charge_unit = None  # the binding's allocation listing said it
     app.allocations_unread = False
     app.state = EndpointState()
+    app.changes.poke()   # a wait for something of this binding ends
     return _total_session_spend(app)
 
 def _note_dispatch(rt: ShapeRuntime, out: ShellOutcome, *, at: float | None = None) -> None:
@@ -1590,6 +1628,11 @@ async def _provision(
              and rt.block.reservation is not None and never_asked(rt))
     if again and DRIVERS.get() is None:
         return "needs_confirmation"
+    if (not again and (rt.spend_confirmed or not _billable(rt))
+            and (looked := _looked_while_waiting(app, shape, rt)) is not None):
+        if looked.failed is not None:
+            raise looked.failed
+        return _as_left(rt) if looked.state == "warm" else looked.state
     # Every answer above only states terms: nothing reached Globus and nothing started, so none needs a login (the
     # price comes first). Below, the call reaches the Globus Compute service — a status read, a bootstrap's reuse
     # check, a check — and records a yes: a login must be stored first, or the SDK runs its own login on stdin.
@@ -1602,7 +1645,7 @@ async def _provision(
         rt.spend_confirmed = True  # ack persists for this block (cleared when it is reaped, rejected or switched)
         start_clock(rt, app, reservation)
         rt.reap, rt.switch = Reap(), Switch()
-        rt.unstarted = None
+        rt.unstarted = rt.looked = None   # (a look from before this yes was at another block)
         new_request = not kicked_up  # this confirmation asks for a block (not one already answering)
         if new_request:  # its cold-start grace (#32) starts now, never on an earlier request's clock
             rt.block.cold_since = None
@@ -1618,38 +1661,14 @@ async def _provision(
     asked_size = rt.question_size or size_key(app, rt.user_endpoint_config) if new_request else None
     if app.state.endpoint_id is None and WATCH.get() is not None:
         raise WatchMoved   # a wait's look never bootstraps (bring_up._ensure_up_steps checked it under this lock)
-    unbound = app.state.endpoint_id is None   # this call finds or starts the endpoint (below)
-    stamped = False   # a bootstrap below stamps its own fresh start at once
-    if app.state.endpoint_id is None:
-        bootstrap = facility_ssh(app).bootstrap
-        if bootstrap is not None:
-            # A bootstrap may copy the stored login to the login node: never one Globus refuses to renew (a startup
-            # pin or a call after a teardown reaches here without connect's gate). Forced, so a refresh token revoked
-            # while its access token is still valid is caught too; a check that cannot reach Globus carries on. (A
-            # MISSING one, which this check reads as "unchecked", was stopped above: `_require_login`.)
-            if app.login_flow is not None:
-                verdict, why = await asyncio.to_thread(app.login_flow.check_stored_login, force_refresh=True)
-                if verdict == "expired":
-                    raise LoginExpiredError(why)  # no SSH: the caller reports it (notices.phrases._hpc_bridge_error)
-            handle = await bootstrap(app.profile)
-            app.state = EndpointState(endpoint_id=handle.endpoint_id, reused=handle.reused)
-            if not handle.reused and handle.endpoint_id:
-                # started afresh: what its login node's checks taught was about a worker that is gone (#379) — said
-                # before anything below can raise (review round 1 of #391, P1)
-                _workers_started(app, handle.endpoint_id)
-                app.check_learning.pop(handle.endpoint_id, None)
-                stamped = True
     try:
-        block, app.state = await ensure_warm(app.facility, app.profile, app.state)
-        if unbound and app.state.endpoint_id and not app.state.reused and not stamped:
-            # started afresh by this call through the facility's own provision (no bootstrap step): the same (#379)
-            _workers_started(app, app.state.endpoint_id)
-            app.check_learning.pop(app.state.endpoint_id, None)
-        # Before the first runner for this endpoint exists: learn the worker_init the endpoint was configured with, so
-        # its tasks carry that one (an SSH facility; once per endpoint id). Every path to an endpoint id passes here.
-        adopt = facility_uep(app).adopt_endpoint
-        if app.state.endpoint_id and inspect.iscoroutinefunction(adopt):
-            await adopt(app.state.endpoint_id)
+        if app.state.endpoint_id is None or app.turns.endpoint_taken:   # (…or another shape's call repairs it now)
+            async with app.turns.endpoint(shape):
+                block = await _endpoint_up(app, shape)
+        else:
+            block = await _endpoint_up(app, shape)
+        if not _may_bill(rt):
+            return "needs_confirmation"   # another call found the block gone meanwhile, and said so
         if new_request and earlier.unread(app, app.state.endpoint_id):
             # THE one check before a billed block starts: other servers' records of the endpoint this bring-up knows
             # now (by its id, whatever path led here) are read first — off the lock, by the caller, which then decides
@@ -1702,9 +1721,11 @@ async def _provision(
                 # (a repair a cancelled call left running is read here even when the check now passes: its outcome is
                 # said, and the done-mark set, only once it is read)
                 block = await _repair_broken_env(app, shape, rt, block)
-    except Exception:
+        _note_looked(app, rt, block)
+    except Exception as exc:
         # nothing could be checked: the caller reports `down` / an error — clock stopped (but D9's)
         _bank_unless_behind(app, shape, rt)
+        _note_looked(app, rt, "cold", exc)
         raise
     if block == "warm" and _billable(rt) and not rt.spend_confirmed:
         # Defensive invariant: a billed block is dated and billed only once spend is confirmed for it. Today every
@@ -1760,10 +1781,77 @@ async def _provision(
         rt.block.may_be_queued = rt.last_canary
     elif checked and block != "warm" and _rejected_now(rt):  # this call's check: the scheduler refused the submission
         _void_rejected(app, rt)
-    if rt.reap.why is not None and not rt.reap.told:  # the check just found the block gone (_confirm_worker)
+    if rt.reap.why is not None and not _may_bill(rt):   # found gone by this check, or by another call meanwhile
         rt.reap.told = True
         return "needs_confirmation"
     return block
+
+
+async def _endpoint_up(app: AppCtx, shape: str) -> BlockState:
+    """The bound endpoint's status, read — found or started first where none is bound. For the call that has `shape`'s
+    turn; it has the endpoint's as well where it may start one."""
+    turns = app.turns
+    started = False   # afresh, by this call
+    if app.state.endpoint_id is None and (bootstrap := facility_ssh(app).bootstrap) is not None:
+        # A bootstrap may copy the stored login to the login node: never one Globus refuses to renew (a startup
+        # pin or a call after a teardown reaches here without connect's gate). Forced, so a refresh token revoked
+        # while its access token is still valid is caught too; a check that cannot reach Globus carries on. (A
+        # MISSING one, which this check reads as "unchecked", was stopped before: `_require_login`.)
+        if app.login_flow is not None:
+            async with turns.aside(shape):
+                verdict, why = await asyncio.to_thread(app.login_flow.check_stored_login, force_refresh=True)
+            if verdict == "expired":
+                raise LoginExpiredError(why)  # no SSH: the caller reports it (notices.phrases._hpc_bridge_error)
+        async with turns.aside(shape):
+            handle = await bootstrap(app.profile)
+        app.state = EndpointState(endpoint_id=handle.endpoint_id, reused=handle.reused)
+        started = not handle.reused
+        _forget_checks(app, started)   # (before anything below can raise: review round 1 of #391, P1)
+    unbound = app.state.endpoint_id is None   # the facility's own provision, no bootstrap step, starts it
+    while True:
+        read = app.state.endpoint_id
+        async with turns.aside(shape):
+            block, state = await ensure_warm(app.facility, app.profile, app.state)
+        if app.state.endpoint_id == read:
+            break   # (else another shape's call bound the one a repair started, and that one's status is read)
+    app.state = state
+    _forget_checks(app, unbound and not state.reused)
+    # Before the first runner for this endpoint exists: learn the worker_init the endpoint was configured with, so
+    # its tasks carry that one (an SSH facility; once per endpoint id). Every path to an endpoint id passes here.
+    adopt = facility_uep(app).adopt_endpoint
+    if app.state.endpoint_id and inspect.iscoroutinefunction(adopt):
+        async with turns.aside(shape):
+            await adopt(app.state.endpoint_id)
+    return block
+
+
+def _forget_checks(app: AppCtx, started: bool) -> None:
+    """Where the bound endpoint was `started` afresh: what its login node's checks taught was about a worker that is
+    gone (#379)."""
+    if started and app.state.endpoint_id:
+        _workers_started(app, app.state.endpoint_id)
+        app.check_learning.pop(app.state.endpoint_id, None)
+
+
+def _note_looked(app: AppCtx, rt: ShapeRuntime, state: BlockState, failed: Exception | None = None) -> None:
+    """Keep how this call's look at the shape came out, for the calls that wait for its turn (`_looked_while_waiting`).
+    """
+    rt.looked = Looked(time.monotonic(), app.state.endpoint_id, state, failed, watched=WATCH.get() is not None)
+
+
+def _looked_while_waiting(app: AppCtx, shape: str, rt: ShapeRuntime) -> Looked | None:
+    """The look at this shape that ended while this call waited for its turn, which is then this call's too: no second
+    status read and no second check, a forced one or not. So many calls on a block that is starting send one check, and
+    wait for it once. None: there was none; or it was a wait's (warmth.WATCH), which sends no check, and this call may
+    send one; or it found the shape up through a runner that is to be rebuilt since (a new Globus login), and this
+    call's work goes out on the new one."""
+    looked = rt.looked
+    if looked is None or looked.ended <= app.turns.asked_at(shape) or looked.endpoint_id != app.state.endpoint_id:
+        return None
+    if looked.state == "warm" and rt.runner_stale:
+        return None
+    return looked if not looked.watched or WATCH.get() is not None else None
+
 
 async def _repair_broken_env(app: AppCtx, shape: str, rt: ShapeRuntime, block: BlockState) -> BlockState:
     """A check whose user endpoint could not start because its Python could not import (`broken_endpoint_env`): the
@@ -1781,15 +1869,25 @@ async def _repair_broken_env(app: AppCtx, shape: str, rt: ShapeRuntime, block: B
         # a repair waiting on the user's login is tried again whatever this check met (c08: the call after the user
         # opened the connection met a TRANSIENT conflict, and the repair, keyed on the import failure alone, waited on)
         cause = app.env_repair_handoff[eid][2]
-    repair = facility_ssh(app).repair_endpoint_env
-    if eid is None:
+    if eid is None or (cause is None and eid not in app.env_repair_tasks):
         return block
+    async with app.turns.endpoint(shape):
+        repaired = await _repair_env(app, shape, cause)
+    return await _confirm_worker(app, shape, force=True) if repaired else block
+
+
+async def _repair_env(app: AppCtx, shape: str, cause: str | None) -> bool:
+    """`_repair_broken_env`'s step at the endpoint, for the call that has its turn: whether it was repaired."""
+    eid = app.state.endpoint_id
+    if eid is None:
+        return False
+    repair = facility_ssh(app).repair_endpoint_env
     task = app.env_repair_tasks.get(eid)   # one a cancelled call left running: read here
     if task is None:
         if (cause is None or not inspect.iscoroutinefunction(repair) or eid in app.env_repaired
                 or app.env_repair_tries.get(eid, 0) >= _REPAIR_TRIES):
-            return block
-        held = _work_on_the_endpoint(app)
+            return False
+        held = _work_on_the_endpoint(app, shape)
         if held:
             # a repair that restarts the manager ends every user endpoint it runs — a task on the compute block with
             # them (review round 1, 2026-10-31: a login-shape check met the broken venv while a compute task ran)
@@ -1797,7 +1895,7 @@ async def _repair_broken_env(app: AppCtx, shape: str, rt: ShapeRuntime, block: B
                 f"the endpoint could not start a user endpoint ({cause}): its environment is broken. Repairing it "
                 f"restarts the endpoint's manager, which would end {held}: the repair waits until that work is done "
                 "(poll_task), and runs at the next check after it. ")
-            return block
+            return False
         app.env_repair_deferred.pop(eid, None)
         app.env_repair_tries[eid] = app.env_repair_tries.get(eid, 0) + 1
         # its own task, so a call cancelled between the manager's stop and its start does not cancel the repair with
@@ -1814,26 +1912,27 @@ async def _repair_broken_env(app: AppCtx, shape: str, rt: ShapeRuntime, block: B
     cause = cause or app.env_repair_causes.get(eid, "")
     app.env_repair_causes[eid] = cause
     try:
-        done, new_eid = await asyncio.shield(task)
+        async with app.turns.aside(shape):
+            done, new_eid = await asyncio.shield(task)
     except asyncio.CancelledError:
         if task.cancelled():
             app.env_repair_tasks.pop(eid, None)
             me = asyncio.current_task()
             if me is not None and not me.cancelling():
-                return block   # the repair was abandoned (a teardown, a re-bind) — not this call: its check stands
+                return False   # the repair was abandoned (a teardown, a re-bind) — not this call: its check stands
         raise   # this call is cancelled; the repair runs on, and the next check reads it
     except Exception as exc:  # noqa: BLE001 - said in the answer; the check's own failure stays the state
         app.env_repair_tasks.pop(eid, None)
         if _repair_handoff(app, shape, eid, cause, str(exc)):
             app.env_repair_tries[eid] -= 1   # not an attempt: the next check tries, over the connection the user opens
-            return block
+            return False
         why = " ".join(str(exc).split())[:300]
         app.env_repair_handoff.pop(eid, None)
         again = (" hpc-bridge tries it once more at the next check." if app.env_repair_tries[eid] < _REPAIR_TRIES
                  else "")
         app.env_repairs[eid] = (f"the endpoint could not start a user endpoint ({cause}): its environment is broken, "
                                 f"and hpc-bridge's repair failed: {type(exc).__name__}: {why}.{again} ")
-        return block
+        return False
     app.env_repair_tasks.pop(eid, None)
     app.env_repair_handoff.pop(eid, None)
     app.env_repaired.add(eid)   # done only once the facility verified it (a restart it claims is one that happened)
@@ -1845,12 +1944,13 @@ async def _repair_broken_env(app: AppCtx, shape: str, rt: ShapeRuntime, block: B
         app.env_repairs[new_eid] = app.env_repairs[eid]
         app.env_repaired.add(new_eid)
         app.state = replace(app.state, endpoint_id=new_eid)
+        app.changes.poke()   # a wait for something on the old one ends
         _workers_started(app, new_eid)
     grace = time.monotonic() + _REPAIR_CONFLICT_GRACE_S
     for other in app.shapes.values():
         other.runner_stale = True
         other.transient_conflicts, other.conflict_grace_until = 0, grace
-    return await _confirm_worker(app, shape, force=True)
+    return True
 
 
 _REPAIR_CONFLICT_GRACE_S = 120.0   # after a repair, the service's "already in use" is the user endpoints starting again
@@ -1905,10 +2005,10 @@ def _released_waiting(app: AppCtx) -> list[ShapeRuntime]:
             if r.inflight and r.runner is not None and r.runner.endpoint_id == eid]
 
 
-def _work_on_the_endpoint(app: AppCtx) -> str:
+def _work_on_the_endpoint(app: AppCtx, shape: str) -> str:
     """What of the session's work runs on the bound endpoint's user endpoints right now — a task behind a poll handle, a
-    command inside its sync-wait (on a shape's runtime, or on one a release retired under it) — in words, or "" when
-    none does."""
+    command inside its sync-wait (on a shape's runtime, or on one a release retired under it), a bring-up of a shape
+    other than `shape` — in words, or "" when none does."""
     live = [tid for tid, h in app.tasks.items() if not h.future.done()]   # any shape: all run under that manager
     waiting = sum(rt.inflight for rt in app.shapes.values()) + sum(r.inflight for r in _released_waiting(app))
     held = []
@@ -1916,6 +2016,7 @@ def _work_on_the_endpoint(app: AppCtx) -> str:
         held.append(f"task(s) {', '.join(live[:4])}{' …' if len(live) > 4 else ''} still running")
     if waiting:
         held.append(f"{waiting} command(s) still waiting for their result")
+    held += [f"the bring-up of the {other} shape" for other in app.turns.at_work_beside(shape)]
     return " and ".join(held)
 
 
@@ -2226,8 +2327,9 @@ def _repoint(app: AppCtx, shape: str, rt: ShapeRuntime, updates: dict[str, Any])
     _settle_refusals(app, shape, rt)
     _check_reaped(app, shape, rt)  # a reap that already happened must not hide behind the switch
     # a re-ask's "the size was read again … the block would hold X" names a block this change replaces: the terms
-    # after it are the new ones, said as such (review round 2: it was still said after cores=4)
-    rt.unstarted = None
+    # after it are the new ones, said as such (review round 2: it was still said after cores=4). And a look at the old
+    # block is no answer for a call that waited (one that needs no yes would take it: `_looked_while_waiting`)
+    rt.unstarted = rt.looked = None
     # every derived block a batch's answer quoted was quoted on the terms this change replaces: a yes to one is asked
     # again (review round 3: 65 CPUs quoted on one partition started on another after ensure_endpoint_up moved it)
     app.batch_quoted.clear()
@@ -2532,7 +2634,7 @@ async def _drop_compute_shape(app: AppCtx, *, released: bool = True) -> float:
     (`released` False: a teardown's), banked to the block's latest end, not to now.
     Returns the spend the dropped shape had accrued; it is ALSO folded into `app.released_spend`, which
     _total_session_spend() counts — so callers must not add the return value again (0.1.18)."""
-    async with app.lock:
+    async with app.turns.one(DEFAULT_SHAPE):
         app.compute_stops += 1
         return _drop_compute_shape_locked(app, released=released)
 
@@ -2641,9 +2743,12 @@ def _register_task(app: AppCtx, shape: str, session_id: str, command: str, fut, 
         reads=reads,
     )
 
+    ended = app.changes.poke
+
     def _stamp(_f: object) -> None:  # runs on the SDK's thread when the task resolves; one float assignment
         if handle.done_at is None and not fut.cancelled():  # a cancel (teardown) is not activity on the block
             handle.done_at = time.monotonic()
+        ended()   # a wait for it looks
 
     fut.add_done_callback(_stamp)  # an already-done future calls it at once
     app.tasks[task_id] = handle

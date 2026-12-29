@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import inspect
 import itertools
 import json
@@ -1475,6 +1476,14 @@ def build_server(shared: Core | None = None, *, reach: bool | None = None, envel
 mcp = build_server()
 
 
+def _spare_the_collector() -> None:
+    """What is loaded by now stays for good, so Python's garbage collector never looks at it again. A full collection
+    stops every thread for as long as it takes to walk the heap, whichever thread set it off: the event loop, and every
+    client with it, waited out each one that a telemetry read's own thread caused."""
+    gc.collect()   # (garbage frozen would stay as well)
+    gc.freeze()
+
+
 def main() -> None:
     """The console script `hpc-bridge`: the MCP server; `hpc-bridge confirm <swarm_id>` (the user's own yes to a swarm)
     and `hpc-bridge close <swarm_id>` (the user ends one) run in the user's terminal (hpc_bridge.confirm);
@@ -1487,4 +1496,5 @@ def main() -> None:
         from . import confirm
 
         sys.exit((confirm.main if sys.argv[1] == "confirm" else confirm.close_main)(sys.argv[2:]))
+    _spare_the_collector()
     mcp.run()

@@ -367,7 +367,9 @@ async def _status(app: AppCtx, id: str | None = None, detail: str = "summary", o
     else:
         out = await work_queue.status(app, id, detail=detail, offset=offset, limit=limit, busy=ended.busy)
     if ended.moved is not None:
-        out.reason = out.reason or "endpoint_changed"
+        # (the wait hears of a teardown before that is over: the read after it is then held off)
+        if not out.reason or out.reason == sched_channel.CALL_IN_FLIGHT:
+            out.reason = "endpoint_changed"
         out.notice = f"{ended.moved}. {out.notice or ''}".strip()
     return out
 
@@ -991,3 +993,5 @@ class Core:
                 q.backend.close()
         if app.ledger is not None:
             app.ledger.close()
+        if app.exchange is not None:   # last: one that does not answer takes its bound, and holds up nothing above
+            await app.exchange.close()

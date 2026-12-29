@@ -498,6 +498,7 @@ async def test_c4_a_campaign_chunk_absent_from_every_recorded_group(tmp_path, id
     first = _pool_runners(world, c.token)[0]
     first.run_queued(world)                                  # both ran; the server died before it saw their ids
     first.group_tasks.remove(first.futures[1].task_id)       # the second's task is in a group no record names
+    world.app.ledger._con.execute("update task set admitted_at = admitted_at - 31")   # (sent a while ago: it is no news)
     w2 = _late(_new_app(world))
     sent = _sent(world)
     yes = await server._open_campaign(w2.app, campaign_id=c.campaign_id, confirm_spend=True)

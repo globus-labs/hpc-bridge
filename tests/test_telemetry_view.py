@@ -14,11 +14,13 @@ straight into the ledger; the read of the exchange (`telemetry.refresh`, tests/t
 """
 from __future__ import annotations
 
+import asyncio
 import inspect
 import json
 import math
 import re
 import sqlite3
+import threading
 import uuid
 from types import SimpleNamespace
 
@@ -194,7 +196,7 @@ async def test_a_ledger_that_cannot_be_read_is_said_never_shown_as_nothing(s, mo
     def broken(*_a, **_k):
         raise fails
 
-    monkeypatch.setattr(s.led, "newest_samples", broken)
+    monkeypatch.setattr(Ledger, "newest_samples", broken)
     _job(s)
     out = await _ask(s)
     assert (out.phase, out.reason) == ("refused", "ledger_unreadable") and str(fails) in out.notice
@@ -228,6 +230,36 @@ async def test_a_look_changes_nothing_in_the_ledger(s):
     for args in ({}, {"id": JOB, "detail": "series"}, {"id": CAMP}, {"id": "block"}, {"id": "swm-0123456789ab"}):
         await _ask(s, **args)
     assert s.led._con.total_changes == before
+
+
+async def test_an_answer_is_read_beside_the_loop_never_on_it(s, monkeypatch):
+    """With 200 nodes a read takes tens of ms, and the loop has every other client to serve meanwhile. The ledger's own
+    connection stays the loop's: the read has one of its own, of this moment, that can write nothing."""
+    _sampled(s, _job(s), [BUSY])
+    served, read = threading.Event(), telemetry.by_holder
+
+    def slow(led, *args, **kw):
+        assert served.wait(5), "the loop stood still for the read"
+        assert led._con is not s.led._con and led.job(JOB)["state"] == "running"
+        with pytest.raises(sqlite3.OperationalError, match="readonly"):
+            led._con.execute("update job set state = 'done'")
+        return read(led, *args, **kw)
+
+    monkeypatch.setattr(telemetry, "by_holder", slow)
+    asyncio.get_running_loop().call_later(0.01, served.set)
+    assert (await _ask(s, id=JOB)).nodes_shown == 1
+
+
+async def test_a_snapshot_is_the_ledger_of_one_moment(s):
+    """The loop writes on while an answer is read: rows read one after another still fit together."""
+    _job(s)
+    with s.led.snapshot() as was:
+        assert was.job(JOB)["state"] == "running"
+        s.led.update_job(JOB, state="done")
+        _job(s, "job-aaaaaaaaaaaa")
+        assert was.job(JOB)["state"] == "running" and was.job("job-aaaaaaaaaaaa") is None
+    with s.led.snapshot() as now:
+        assert now.job(JOB)["state"] == "done" and now.job("job-aaaaaaaaaaaa") is not None
 
 
 # ---- what a call shows -----------------------------------------------------------------------------------------------

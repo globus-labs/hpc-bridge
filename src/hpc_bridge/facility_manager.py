@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Any
 
 from .facility.base import Facility, meta_of
 from .lifecycle import EndpointState
+from .turns import Turns
 
 if TYPE_CHECKING:
     from .block_runner import BlockDriver
@@ -227,9 +228,11 @@ class FacilityContext:
     # one asked for since it began to be cleared (stopping._beside_a_newer_block).
     blocks_asked: int = 0
     blocks_open: dict[int, str | None] = field(default_factory=dict)
-    # Serializes this facility's provision / runner-swap / teardown, so concurrent tool calls can't race its state.
-    # One lock per facility: a call on one never waits for another's bring-up.
+    # Guards this facility's state, so concurrent tool calls can't race it: held for moments, never while something
+    # outside is waited for. One lock per facility: a call on one never waits for another's.
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    # Whose turn it is to bring a shape up, stop, tear down or re-bind, which may take minutes (`turns.Turns`).
+    turns: Turns = field(init=False)
     # The drivers of the blocks that a switch of terms, or a batch's next block, let go of, whose jobs hpc-bridge ends
     # itself: until the scheduler lists them no more (counterpart_driver.end_switched). `ending`: held by the one that
     # is at it, never under `lock`.
@@ -273,6 +276,9 @@ class FacilityContext:
     # is given knowing.
     earlier: dict[str, EarlierView] = field(default_factory=dict)
     earlier_told: set[tuple[str, str, str]] = field(default_factory=set)
+
+    def __post_init__(self) -> None:
+        self.turns = Turns(self.lock)
 
     @property
     def key(self) -> str:

@@ -28,6 +28,7 @@ _UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{1
 def ledger_of(app: AppCtx) -> Ledger:
     if app.ledger is None:
         app.ledger = Ledger.open()
+        app.ledger.on_write = app.changes.poke   # (what waits on it looks again)
     led: Ledger = app.ledger
     return led
 

@@ -13,11 +13,12 @@
 - **An envelope** is over when none of its jobs is live and no campaign of it has anything left to do. What it holds back for a campaign's pool or a compute block ([[governance]] `RESERVATIONS`) is no job: it stays live as long as the campaign is open, and is neither waited for nor counted.
 - **A command** has `poll_task`'s words. `complete` is one that ran, whatever its exit code, which the `note` says. `failed` is one that no result came back of, that was cancelled, or that its node refused to run (`warmth._refused_on_its_node`: the wrong block, or an environment that is gone); `poll_task` says what to do about it, and may answer that one with a phase of its own (`needs_confirmation`, `env_building`). One that is no longer held here is `failed` too, and its `note` says that how it ended is not known here.
 - **A batch or a campaign that no hpc-bridge server runs any more** (its own is gone: a restart) ends a wait at once: nothing happens to it until its status takes it over, and its `note` says to call that. It is looked for every `SERVER_S` (5 s) while another server's is waited for (`_Queued`, [[work_queue]] `left_behind`).
-- **`endpoint_changed`:** the facility's endpoint is not the one the wait began on (a `connect_facility`, a `teardown_endpoint`). It ends the wait at once.
+- **`endpoint_changed`:** the facility's endpoint is not the one the wait began on (a `connect_facility`, a `teardown_endpoint`). It ends the wait at once, which may be before the teardown is over: `status` then keeps this reason, though its own read is held off (`call_in_flight`), and its notice says both.
+- **A cancelled wait ends**, also when something changes in that moment: `_rest` uses `asyncio.timeout`, because Python 3.11's `asyncio.wait_for` loses such a cancel, and the wait then ran on to its end.
 
 ## How it waits
 
-- What this process and its ledger hold is read every `POLL_S` (0.5 s), which costs nothing.
+- What this process and its ledger hold is read at once when this process changed any of it ([[changes]]), and every `POLL_S` (3 s) for what another process wrote. It was read twice a second by every wait before, whatever happened. A look reads counts, not rows ([[ledger]] `swarm_node_states`): `tests/test_many_clients.py` has 100 clients wait beside a swarm of 200 nodes, and holds how late the event loop may run.
 - What must be asked elsewhere is asked beside the wait by a reader, one for each thing asked, so a slow or failed read on one facility never holds up the news of another:
   - one [[governance]] `tick` a facility every `SCHEDULER_S` (8 s), however many of its jobs and envelopes are waited for, and by however many waits (below), and none while a command holds that facility's login channel;
   - the passes of a batch's or a campaign's queue that this server runs ([[work_queue]] `_call_pass`, `runs_here`), left to the queue's own loop once that runs. Another server's is read from the ledger, which is the same;
@@ -47,4 +48,4 @@ A swarm's worker (`_Own`) waits for its swarm, the commands on its nodes and its
 `wait_for` takes no Globus task UUID (`poll_task` does). A `job-` id that is a block of a campaign's pool is answered with the campaign to wait for (`no_job`).
 
 ## See also
-[[work_queue]] · [[governance]] · [[reconciler]] · [[bring_up]] (`ensure_endpoint_up(wait_s)`: a block coming up) · [[Event-driven waits]] (what is not built: the steward's mailbox, a longer bound) · [[The MCP tools]]
+[[changes]] · [[work_queue]] · [[governance]] · [[reconciler]] · [[bring_up]] (`ensure_endpoint_up(wait_s)`: a block coming up) · [[Event-driven waits]] (what is not built: the steward's mailbox, a longer bound) · [[The MCP tools]]

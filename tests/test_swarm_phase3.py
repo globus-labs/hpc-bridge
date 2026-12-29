@@ -104,7 +104,8 @@ The surface these tests are written against (the stage-A checkpoint and the user
   `pbsdsh` has no `-u` there: not used), chosen by the facility's `swarm_launch`, else the scheduler's default;
   its `launch_line(how)`; `end_job(app, swarm_id, why)`, `async tick(app)` (any process's: the owner's renewals,
   accounting, the coordinator-gone rule, the deadline; a
-  process that is not the owner takes over when the owner's heartbeat is stale (3 × RENEW_S) AND its pid is gone),
+  process that is not the owner takes over when the owner's pid is gone — under another host name, or with the
+  submit still on its way, once the owner's heartbeat is stale (3 × RENEW_S) as well),
   `async reconcile(app)`, `_now()`, RENEW_S, CALL_TIMEOUT_S, COORDINATOR_LAPSE_S, ACTIVE_GRACE_S, ROTATE_S,
   NODE_WAIT_S. `app.exchange`: the exchange (hpc_bridge.exchange.Exchange: url, token(), call(…, timeout=)).
 - The ledger: `swarm` gains job_id ('submitting' while claimed: the claim is the owner's, with its pid and
@@ -1635,11 +1636,11 @@ async def _asked_for(w, g, monkeypatch, *, agents: int = 2, loop: bool = False) 
 async def test_the_loop_hears_a_starting_node_within_5_s_and_renews_and_reads_the_scheduler_as_before(
         tmp_path, monkeypatch):
     """At the product's own times. A node that came up just after a tick was found by the next one, 60 s later."""
-    from hpc_bridge import swarm_nodes, waits
+    from hpc_bridge import swarm_nodes
 
     n = swarm_nodes
     assert (n.RENEW_S, n.LOOP_S, n.SILENT_S, n.STALE_S, n.CONFIRM_GRACE_S) == (60, 60, 180, 180, 120)
-    assert n.HEAR_AGAIN_S < n.START_HEAR_S <= 3 and waits.POLL_S <= 0.5
+    assert n.HEAR_AGAIN_S < n.START_HEAR_S <= 3                               # (a wait hears of it at once: `changes`)
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
     sid = await _asked_for(w, g, monkeypatch, loop=True)
@@ -1874,6 +1875,8 @@ async def test_a_second_processs_open_leaves_the_counterparts_to_the_swarms_owne
     out = await _as(w2.app, COORD, "open_swarm", swarm_id=sid)                 # …collected (and owned) in server B
     assert out.phase == "open", out
     w.exchange.start(w)
+    w.app.ledger = _ledger()
+    w.app.ledger.pid_alive = lambda pid: True                                  # B runs (its pid in this test is no one's)
     await swarm_nodes.tick(w.app)                                              # A is not the owner: it takes nothing
     assert not [n for n in _ledger().swarm_nodes(sid) if n.get("counterpart")]
     await swarm_nodes.tick(w2.app)
@@ -2325,6 +2328,65 @@ async def test_every_billed_node_hour_is_busy_held_or_free_per_node_and_per_work
     assert workers["w2"].held_node_hours == pytest.approx(0.5, abs=0.02)
     for n in w.exchange.nodes.values():
         n.act("reset", {})
+
+
+def test_a_clock_set_back_costs_a_node_none_of_its_seconds(tmp_path):
+    from hpc_bridge.ledger import Ledger
+
+    led, sid = Ledger.open(tmp_path / "state"), "swm-0000000000aa"
+    led.add_swarm_nodes(sid, "4242", 1)
+    led.update_swarm_node(sid, 0, state="free", acct_at=1_000.0)
+    for now in (1_050.0, 1_100.0, 1_040.0, 1_090.0, 1_140.0):                 # 100 s, set back by 60 s, 100 s more
+        led.accrue_swarm(sid, now)
+    assert led.swarm_nodes(sid)[0]["free_s"] == 200.0
+
+
+def test_a_swarms_accounting_is_one_transaction_whatever_its_size(tmp_path):
+    """Each tick accounts every node on the event loop: with a transaction a node, and one more for a held node's
+    handle, 200 nodes took 400. The buckets are those of a node at a time."""
+    from hpc_bridge import swarm_nodes
+    from hpc_bridge.ledger import Ledger
+
+    kinds = [(s, r, at) for s in ("starting", "free", "assigned", "draining", "lost", "refused", "ended")
+             for r in (0, 2) for at in (1_000.0, 1_030.5, None)]
+    bucket = {"free": "free_s", "starting": "starting_s", "lost": "lost_s", "refused": "lost_s"}
+    led, sid = Ledger.open(tmp_path / "state"), "swm-000000000200"
+    led.add_swarm_nodes(sid, "4242", 200)
+    led.add_swarm_nodes("swm-other", "4243", 1)
+    led.update_swarm_node("swm-other", 0, state="free", acct_at=1_000.0)
+    for i in range(200):
+        state, running, at = kinds[i % len(kinds)]
+        # five nodes in a row share a handle, so each handle holds busy nodes and idle ones; one node names none
+        handle = f"hnd-{i // 5:012x}" if state in ("assigned", "draining") and i != 6 else None
+        led.update_swarm_node(sid, i, state=state, running=running, acct_at=at, handle=handle, busy_s=float(i),
+                              held_s=None if i % 2 else 1.5)
+        led._con.execute("insert or ignore into swarm_handle (handle, swarm_id, idx, worker, assigned_at, busy_s) "
+                         "values (?,?,?,'w',0,7)", (f"hnd-{i // 5:012x}", sid, i))
+    nodes = {n["idx"]: n for n in led.swarm_nodes(sid)}
+    handles = {h["handle"]: h for h in led.swarm_handles(sid)}
+    now = 1_060.0
+    for n in nodes.values():
+        if n["acct_at"] is None or n["state"] == "ended":
+            continue
+        dt = now - n["acct_at"]
+        key = bucket.get(n["state"]) or ("busy_s" if n["running"] else "held_s")
+        n.update({"acct_at": now, key: (n[key] or 0.0) + dt})
+        if n["handle"]:
+            handles[n["handle"]][key] = (handles[n["handle"]][key] or 0.0) + dt
+    said: list[str] = []
+    led._con.set_trace_callback(said.append)
+    swarm_nodes.accrue(led, sid, now)
+    led._con.set_trace_callback(None)
+    assert [s for s in said if s.startswith(("begin", "commit"))] == ["begin immediate", "commit"]
+    assert {n["idx"]: n for n in led.swarm_nodes(sid)} == nodes
+    assert {h["handle"]: h for h in led.swarm_handles(sid)} == handles
+    assert len({n["handle"] for n in nodes.values()}) > 10 and led.swarm_nodes("swm-other")[0]["free_s"] == 0
+    # nothing to account: nothing written
+    led.add_swarm_nodes("swm-queued", "4244", 4)
+    led.update_swarm_node("swm-queued", 0, state="ended", acct_at=1_000.0)
+    before = led._con.total_changes
+    swarm_nodes.accrue(led, "swm-queued", now)
+    assert led._con.total_changes == before
 
 
 @pytest.mark.slow

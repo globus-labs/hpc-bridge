@@ -612,10 +612,10 @@ def hold_new_calls(app: AppCtx, tool: str, target: str) -> None:
 
 @contextlib.asynccontextmanager
 async def rebind_lock(app: AppCtx) -> AsyncIterator[None]:
-    """app.lock, taken for a re-bind (connect's re-bind and bring-up). Its entry is marked before it waits for the lock
-    — kept while it waits, behind a long uncounted holder such as run_shell's bootstrap (round 2, F2) — and bounded by
-    REBIND_AT_LOCK_MAX_S from the moment it holds it (round 3, E), not IN_FLIGHT_MAX_S: no call could send meanwhile
-    anyway. Outside a re-bind's own call it is app.lock alone."""
+    """Every shape's turn and app.lock (`turns.Turns.every`), taken for a re-bind (connect's re-bind and bring-up). Its
+    entry is marked before it waits for them — kept while it waits, behind a long uncounted holder such as run_shell's
+    bootstrap (round 2, F2) — and bounded by REBIND_AT_LOCK_MAX_S from the moment it has them (round 3, E), not
+    IN_FLIGHT_MAX_S: no call could send meanwhile anyway. Outside a re-bind's own call it is the turns alone."""
     key = REBINDING.get()
 
     def mark(**kw: Any) -> None:
@@ -624,7 +624,7 @@ async def rebind_lock(app: AppCtx) -> AsyncIterator[None]:
 
     mark(at_lock=True, lock_since=None)
     try:
-        async with app.lock:
+        async with app.turns.every():
             mark(lock_since=time.monotonic())
             yield
     finally:
