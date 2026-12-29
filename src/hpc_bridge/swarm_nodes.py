@@ -914,6 +914,7 @@ def _unheard_words(row: dict[str, Any], nodes: list[dict[str, Any]], t: SwarmTer
 
 REBUILT: set[str] = set()   # swarms unheard for their dead-man time whose exchange client was rebuilt once (`_renew`)
 CONFIRM_GRACE_S = 2 * RENEW_S   # a job run this long with no counterpart confirmed: this process may be deaf
+RENEW_AT_ONCE = 32   # renewals in flight at once: 200 nodes, all silent, take 7 x CALL_TIMEOUT_S, well inside STALE_S
 
 
 def _none_confirmed(row: dict[str, Any], nodes: list[dict[str, Any]], now: float) -> bool:
@@ -946,9 +947,12 @@ async def _renew(app: AppCtx, row: dict[str, Any], now: float) -> None:
         if (rebuild := getattr(ex, "reconnect", None)) is not None:
             await _maybe(rebuild(now))   # `now`: this look's time — k unheard swarms in one look rebuild once
 
+    at_once = asyncio.Semaphore(RENEW_AT_ONCE)
+
     async def one(n: dict[str, Any]) -> tuple[dict[str, Any], Any]:
         try:
-            return n, await ex.call(str(n["counterpart"]), "renew", {}, timeout=CALL_TIMEOUT_S)
+            async with at_once:
+                return n, await ex.call(str(n["counterpart"]), "renew", {}, timeout=CALL_TIMEOUT_S)
         except Exception as exc:  # noqa: BLE001 - no answer, whatever the reason
             return n, exc
 

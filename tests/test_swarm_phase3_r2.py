@@ -16,6 +16,7 @@ import json
 import sys
 import time
 import types
+import uuid
 from pathlib import Path
 
 from tests.swarm_world import new_server, pbs_world, swarm_job
@@ -140,6 +141,39 @@ async def test_a_token_that_would_not_outlive_the_swarm_is_refused_at_its_submit
     assert w.sched.calls("qsub") == [] and _ledger().swarm(sid)["state"] == "closed"
 
 
+async def test_a_big_swarms_renewals_go_a_bounded_number_at_a_time(tmp_path, monkeypatch):
+    """Every client of the server shares the one exchange: 200 nodes renewed all at once would be 200 requests at it."""
+    from hpc_bridge import swarm_nodes
+
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    _clocked(w, monkeypatch)
+    _node_env(w, monkeypatch)
+    sid = (await _open(w, g)).swarm.swarm_id
+    led, now = _ledger(), w.clock()
+    n = 3 * swarm_nodes.RENEW_AT_ONCE + 1
+    led.add_swarm_nodes(sid, led.swarm(sid)["job_id"], n)
+    for i in range(n):
+        led.update_swarm_node(sid, i, counterpart=str(uuid.uuid4()), state="free", last_seen=now)
+    flight: list[int] = []
+
+    class Counting:
+        now = 0
+
+        async def call(self, counterpart, action, args, *, timeout):
+            self.now += 1
+            flight.append(self.now)
+            await asyncio.sleep(0.01)
+            self.now -= 1
+            return {"lease_until": now + 900}
+
+    ex = Counting()
+    monkeypatch.setattr(swarm_nodes, "exchange_of", lambda app: ex)
+    await swarm_nodes._renew(w.app, led.swarm(sid), now + 60)
+    assert len(flight) == n and max(flight) == swarm_nodes.RENEW_AT_ONCE
+    assert [r["last_seen"] for r in led.swarm_nodes(sid)] == [now + 60] * n    # and every one of them renewed
+
+
 async def test_a_new_tokens_client_closes_the_old_ones_listener(monkeypatch):
     from hpc_bridge import exchange
 
@@ -175,6 +209,7 @@ async def test_a_new_tokens_client_closes_the_old_ones_listener(monkeypatch):
     first = await ex._user()
     ex.adopt_token("tok-2", time.time() + 48 * 3600)                           # another swarm's token
     second = await ex._user()
+    await asyncio.gather(*ex._tasks)                                           # (it is closed behind the caller)
     assert second is not first and first.closed and not second.closed
 
 

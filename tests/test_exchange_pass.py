@@ -1,20 +1,21 @@
-"""A telemetry read pass shares ONE HTTP session (the telemetry default's review, L2: one TLS handshake a pass, not one
-a mailbox).
+"""Every mailbox read shares ONE HTTP session (the telemetry default's review, L2: one TLS handshake a pass, not one a
+mailbox; then one for all of them, in a server of 200 nodes and 100 clients).
 
 Against REAL Academy — hpc_bridge.exchange.AcademyExchange, Academy's own transport and its exchange server on
-127.0.0.1 (tests/test_exchange_cut.py's) —: a pass's reads (`exchange.one_session`) open one session between them, read
-every mailbox, never close the shared session under a read, and close it at the end; a read outside a pass opens its
-own as before. And `telemetry.read_once` end to end: five live records' mailboxes, their events and samples kept, over
-one session.
+127.0.0.1 (tests/test_exchange_cut.py's) —: reads in a pass (`exchange.one_session`) and outside one open one session
+between them and leave it open; the exchange's `close`, which the server's calls, closes it. And `telemetry.read_once`
+end to end: five live records' mailboxes, their events and samples kept, over one session.
 """
 from __future__ import annotations
 
+import asyncio
 import time
 import uuid
 
 import pytest
 
 from hpc_bridge import exchange, login, stewards, telemetry
+from hpc_bridge.core import Core
 from hpc_bridge.ledger import Ledger, Owner
 from hpc_bridge.profile import Profile
 from hpc_bridge.server import AppCtx
@@ -68,27 +69,26 @@ async def _post(url: str, box: str, events: list[dict]) -> None:
 
 
 @pytest.mark.slow
-async def test_a_pass_s_reads_share_one_session_and_close_it_at_the_end(local, sessions, monkeypatch):
+async def test_every_read_shares_one_session_which_the_server_s_close_closes(local, sessions, monkeypatch):
     monkeypatch.delenv("HPC_BRIDGE_EXCHANGE_SCOPE", raising=False)
     _server, url = local
     ex = exchange.AcademyExchange(url, None)           # an exchange of the user's own, with no auth: no token needed
+    app = AppCtx(facility=FakeFacility(), profile=Profile())
+    app.exchange = ex
     boxes = [await ex.new_mailbox("job") for _ in range(5)]
     for i, b in enumerate(boxes):
         await _post(url, b, [{"v": 1, "kind": "heartbeat", "n": i}])
     before = len(sessions)
     got: list[dict] = []
     async with exchange.one_session(ex):
-        for b in boxes:
-            await ex.read_events(b, got.append, budget_s=3.0)
-        shared = sessions[before]
-        assert not shared.closed                        # never closed under a read
+        await asyncio.gather(*(ex.read_events(b, got.append, budget_s=3.0) for b in boxes[:3]))
+    for b in boxes[3:]:                                 # outside a pass, and by the other read
+        await ex.read_events(b, got.append, budget_s=3.0)
+    await ex.read_started(boxes[0], got.append)
     assert sorted(e["n"] for e in got) == list(range(5))
-    assert len(sessions) - before == 1 and shared.closed   # one session for five mailboxes, closed at the end
-    await _post(url, boxes[0], [{"v": 1, "kind": "heartbeat", "n": 9}])
-    before = len(sessions)
-    await ex.read_events(boxes[0], got.append, budget_s=3.0)   # outside a pass: its own, as before
-    assert len(sessions) - before == 1 and sessions[-1].closed and got[-1]["n"] == 9
-    await exchange._close_client(ex._client)
+    assert len(sessions) - before == 1 and not sessions[before].closed   # one, still open for the next read
+    await Core(app).close()                             # the server goes
+    assert all(s.closed for s in sessions)              # none left to "Unclosed client session": the client's, the reads'
 
 
 async def test_read_once_reads_every_live_mailbox_over_one_session(local, sessions, tmp_path, monkeypatch):
@@ -124,20 +124,19 @@ async def test_read_once_reads_every_live_mailbox_over_one_session(local, sessio
     assert all(led.steward_box("job", r)["read_at"] is not None for r in refs)
     assert len(led.samples_since(0)) == 5 and all(len(led.stewards_of("job", r)) == 1 for r in refs)
     assert stewards.local(app).read_backoff == {}
-    await exchange._close_client(ex._client)
+    await ex.close()
 
 
 async def test_opening_a_pass_s_session_is_bounded():
-    """Review round 2: opening the pass's session builds the client, under its lock; against an exchange that does
-    not answer it held that lock ~30 s a pass. It is bounded (`open_s`: read_once passes its pass budget), and a pass
-    whose session did not open reads as before, each read deciding for itself."""
-    import asyncio
-
+    """Review round 2: against an exchange that did not answer, opening the pass's session held the pass ~30 s. It is
+    bounded (`open_s`: read_once passes its pass budget), and a pass whose session did not open still runs, each read
+    deciding for itself."""
     class Unanswering:
         async def open_session(self):
             await asyncio.sleep(3600)
 
     t0 = time.monotonic()
+    ran = False
     async with exchange.one_session(Unanswering(), open_s=0.3):
-        assert exchange._PASS_SESSION.get() is None
-    assert time.monotonic() - t0 < 2.0
+        ran = True
+    assert ran and time.monotonic() - t0 < 2.0

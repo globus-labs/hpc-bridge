@@ -991,3 +991,5 @@ class Core:
                 q.backend.close()
         if app.ledger is not None:
             app.ledger.close()
+        if app.exchange is not None:   # last: one that does not answer takes its bound, and holds up nothing above
+            await app.exchange.close()

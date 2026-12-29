@@ -341,9 +341,12 @@ class FakeExchange:
         if self.heals_on_reconnect:
             self.deaf = False
 
-    def adopt_token(self, tok: str, expires_at: float | None = None) -> None:
+    def adopt_token(self, tok: str, expires_at: float | None = None, *, force: bool = False) -> None:
         """hpc-bridge's own calls switch to `tok` (a swarm's, from the user's confirmation): recorded."""
         self.adopted.append(tok)
+
+    async def close(self) -> None:
+        """hpc-bridge's server is going: the exchange itself stays."""
 
     def view(self) -> _ProcessClient:
         """One server process's client of this exchange."""
@@ -483,9 +486,16 @@ class _ProcessClient:
         self.url = hub.url
         self._held: tuple[bool, float | None] = (False, None)
 
-    def adopt_token(self, tok: str, expires_at: float | None = None) -> None:
+    def adopt_token(self, tok: str, expires_at: float | None = None, *, force: bool = False) -> None:
+        held, until = self._held
+        if held and until is not None and expires_at is not None and not force \
+                and until > time.time() and until >= expires_at:
+            return   # the longer one stays, as the real one's does
         self._held = (bool(tok), expires_at)
         self.hub.adopt_token(tok, expires_at)
+
+    async def close(self) -> None:
+        pass
 
     def token_held(self) -> tuple[bool, float | None]:
         return self._held

@@ -25,6 +25,12 @@ ANOTHER hpc-bridge client — a restart, a takeover — reads it there (`read_st
 (8) that read listens on a transport of its own, so it takes the message even while the client's own listen stream
 is stalled, and the confirming call then gets no answer: what the read took must be kept (swarm_nodes._hear_started),
 and tests/swarm_world.py's `deaf` read takes it too.
+And the one client every swarm of a server shares, replaced while a call is in flight on it:
+(9) with a new token, or by a `reconnect`, new calls go out by a new client, and the old one is closed only once the
+call it carries is answered;
+(10) a new client that cannot be made leaves the old one answering, and the calls after it try again;
+(11) a mailbox read that stops early closes its connection, though the reads share one session: left open, the exchange
+goes on putting the mailbox's messages into it, unread, and they never reach the next read.
 """
 from __future__ import annotations
 
@@ -37,6 +43,7 @@ import sys
 import time
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from aiohttp import web
@@ -465,9 +472,7 @@ async def test_a_counterparts_started_message_waits_in_the_swarms_mailbox_for_an
             proc.wait(timeout=10)
         if log is not None:
             log.close()
-        for c in (maker._client, later._client):
-            if c is not None:
-                await asyncio.gather(c.close(), return_exceptions=True)
+        await asyncio.gather(maker.close(), later.close())
         await ex.stop()
 
 
@@ -516,7 +521,153 @@ async def test_a_mailbox_read_takes_the_message_while_the_clients_listener_is_st
             proc.wait(timeout=10)
         if log is not None:
             log.close()
-        for c in (maker._client, later._client):
-            if c is not None:
-                await asyncio.gather(asyncio.wait_for(c.close(), 5), return_exceptions=True)
+        await asyncio.gather(maker.close(), later.close())
         await ex.stop()
+
+
+# ---- (9)-(11) the one client, shared: replaced under a call, and a read that stops early ------------------------------
+
+class NoNewMailbox(CuttingExchange):
+    """Academy's exchange, which makes no mailbox while `refusing` is set (so no new client), and counts the asks. A
+    400: Academy's client does not try it again."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.refusing = False
+        self.refused = 0
+
+    def middlewares(self) -> tuple[list, list]:
+        @web.middleware
+        async def refuse(request: web.Request, handler):
+            if self.refusing and request.method == "POST" and request.path == "/mailbox":
+                self.refused += 1
+                return web.Response(status=400, text="made-up refusal")
+            return await handler(request)
+
+        return [refuse], []
+
+
+@pytest.fixture
+async def shared():
+    """A counterpart's stand-in at work on a `NoNewMailbox` exchange, and hpc-bridge's client of it: a "slow" call says
+    it has `begun`, and is answered at `go`."""
+    from academy.agent import Agent, action
+    from academy.exchange.cloud.client import HttpExchangeFactory
+    from academy.runtime import Runtime, RuntimeConfig
+    from academy.serialize import SerializationStrategy
+
+    from hpc_bridge.exchange import AcademyExchange
+
+    JSON = SerializationStrategy.JSON
+    begun, go = asyncio.Event(), asyncio.Event()
+
+    class Node(Agent):
+        @action
+        async def call(self, name: str, args: dict) -> dict:
+            if name == "slow":
+                begun.set()
+                await go.wait()
+            return {"answered": name}
+
+    server = NoNewMailbox()
+    url = await server.start()
+    factory = HttpExchangeFactory(url)
+    other = await factory.create_user_client(start_listener=False)
+    reg = await other.register_agent(Node)
+    node = asyncio.ensure_future(Runtime(Node(), exchange_factory=factory, registration=reg, config=RuntimeConfig(
+        allowed_deserializers={JSON}, default_serializer=JSON)).run_until_complete())
+    hb = AcademyExchange(url, "tok-1")            # (this exchange checks no token)
+
+    async def ask(name: str) -> dict:
+        return await hb.call(str(reg.agent_id.uid), name, {}, timeout=20)
+
+    try:
+        yield SimpleNamespace(server=server, hb=hb, ask=ask, begun=begun, go=go)
+    finally:
+        go.set()
+        await hb.close()
+        node.cancel()
+        await asyncio.gather(node, return_exceptions=True)
+        await asyncio.gather(other.close(), return_exceptions=True)
+        await server.stop()
+
+
+@pytest.mark.parametrize("by", ["a new token", "a reconnect"])
+async def test_a_client_replaced_under_a_call_is_closed_once_that_call_is_answered(shared, by):
+    hb, server = shared.hb, shared.server
+    slow = asyncio.ensure_future(shared.ask("slow"))
+    await asyncio.wait_for(shared.begun.wait(), 20)
+    old = hb._client
+    its_stream = str(old.client_id.uid)
+    if by == "a new token":
+        hb.adopt_token("tok-2")
+    else:
+        await hb.reconnect(1000.0)
+    assert await shared.ask("status") == {"answered": "status"}
+    assert hb._client is not old                                   # a new client's call, answered…
+    assert server.streams(its_stream) == 1 and not slow.done()     # …while the old one still listens for its own
+    shared.go.set()
+    assert await slow == {"answered": "slow"}
+    await _until(lambda: server.streams(its_stream) == 0, what="the old client was never closed")
+    assert old._transport._session.closed and await shared.ask("status") == {"answered": "status"}
+
+
+async def test_a_new_client_that_cannot_be_made_leaves_the_old_one_at_work(shared):
+    hb, server = shared.hb, shared.server
+    slow = asyncio.ensure_future(shared.ask("slow"))
+    await asyncio.wait_for(shared.begun.wait(), 20)
+    old = hb._client
+    server.refusing = True
+    await hb.reconnect(1000.0)                                     # raises nothing: the swarm that asked goes on
+    assert server.refused == 1 and hb._client is old
+    for tries in (2, 3):                                           # a healthy swarm's calls: answered by the old one,
+        assert await shared.ask("status") == {"answered": "status"}
+        await _until(lambda n=tries: server.refused == n and hb._making.done(), what="no call tried again")
+    assert hb._client is old                                       # and each has tried for a new one
+    server.refusing = False
+    assert await shared.ask("status") == {"answered": "status"}
+    await _until(lambda: hb._client is not old, what="no new client once the exchange made mailboxes again")
+    assert await shared.ask("status") == {"answered": "status"} and server.refused == 3
+    shared.go.set()
+    assert await slow == {"answered": "slow"}
+
+
+async def test_a_read_that_stops_early_ends_its_stream_at_the_exchange(shared):
+    from academy.identifier import AgentId
+    from academy.message import ActionRequest, Message
+    from academy.serialize import SerializationStrategy
+
+    hb, server = shared.hb, shared.server
+    box = await hb.new_mailbox("job")
+
+    async def post(n: int) -> None:
+        body = ActionRequest(action="event", pargs=({"kind": "heartbeat", "n": n},), kind="action-request",
+                             serialization=SerializationStrategy.JSON)
+        dest = AgentId(uid=uuid.UUID(box), name=None, role="agent")
+        await hb._client.send(Message.create(hb._client.client_id, dest, body))
+
+    got: list = []
+    lines: set = set()                                             # the connections the reads' streams came by
+
+    def keep(event: dict) -> None:
+        got.append(event["n"])
+        lines.update(t for t, (b, _) in server.open.items() if b == box)
+
+    def full(event: dict) -> None:
+        keep(event)
+        raise OSError("disk full")
+
+    async def ended() -> None:
+        await _until(lambda: all(t.is_closing() for t in lines), s=5, what="a stopped read's connection is still open")
+        await _until(lambda: server.streams(box) == 0, s=5, what="the exchange still feeds a stopped read's stream")
+
+    await post(0)
+    await hb.read_events(box, keep, budget_s=0.0)                  # its budget is spent at the first message
+    await ended()
+    await post(1)
+    with pytest.raises(OSError) as failed:                         # held to the end, and with it the read's own frames
+        await hb.read_events(box, full, budget_s=5.0)
+    await ended()
+    await post(2)
+    await hb.read_events(box, keep, budget_s=5.0)
+    assert got == [0, 1, 2] and len(lines) == 3 and not hb._session.closed, failed

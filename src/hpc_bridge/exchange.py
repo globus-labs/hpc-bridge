@@ -39,13 +39,14 @@ takes. tests/test_exchange_auth.py pins all three against the real client.
 from __future__ import annotations
 
 import asyncio
+import collections
 import contextlib
-import contextvars
+import hashlib
 import logging
 import os
 import time
 import uuid
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Coroutine, Iterator
 from typing import Any, Protocol
 
 from . import ledger_session
@@ -161,32 +162,16 @@ def needs_token(url: str) -> bool:
     return url.rstrip("/") in hosted or bool(os.environ.get("HPC_BRIDGE_EXCHANGE_SCOPE", "").strip())
 
 
-# A read pass's one HTTP session (`one_session`): the reads it gathers share its connections (one TLS handshake, not
-# one a mailbox). Set only inside the pass's own task, so a read made elsewhere never uses (or closes) it.
-_PASS_SESSION: contextvars.ContextVar[Any] = contextvars.ContextVar("hpcb_exchange_pass", default=None)
-
-
 @contextlib.asynccontextmanager
 async def one_session(ex: Any, *, open_s: float = 10.0) -> AsyncIterator[None]:
-    """The reads made inside share one HTTP session of `ex`'s (`open_session`; one that has none, a test's, reads as
-    before), closed at the end. Opening it — which may build the client, under its lock, against an exchange that does
-    not answer — is bounded by `open_s` (the review's round 2: unbounded, it held the lock ~30 s a pass). A session that
-    cannot be opened (no token: `NoExchangeToken`; out of time) is no session: each read then decides for itself."""
-    opener = getattr(ex, "open_session", None)
-    session = None
-    if callable(opener):
-        try:
-            session = await asyncio.wait_for(opener(), max(0.1, open_s))
-        except Exception:  # noqa: BLE001 - no shared session: each read goes its own way, as before
-            session = None
-    tok = _PASS_SESSION.set(session)
-    try:
-        yield
-    finally:
-        _PASS_SESSION.reset(tok)
-        if session is not None:
-            with contextlib.suppress(Exception):
-                await session.close()
+    """A read pass: the HTTP session `ex`'s mailbox reads share (`open_session`; a test's exchange may have none) is
+    opened before its reads are. An exchange that does not open it within `open_s` holds the pass no longer (review
+    round 2: unbounded, it was ~30 s a pass), and what fails here (no token: `NoExchangeToken`) is left for each read to
+    say. The session stays open for the next pass."""
+    if callable(opener := getattr(ex, "open_session", None)):
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(opener(), max(0.1, open_s))
+    yield
 
 
 def exchange_scope() -> tuple[str, str] | None:
@@ -208,8 +193,18 @@ def exchange_scope() -> tuple[str, str] | None:
 class Exchange(Protocol):
     url: str
 
-    def adopt_token(self, tok: str, expires_at: float | None = None) -> None:
-        """This client's calls use `tok` from now on (a swarm's, from the user's confirmation)."""
+    def adopt_token(self, tok: str, expires_at: float | None = None, *, force: bool = False) -> None:
+        """This client's calls use `tok` from now on (a swarm's, from the user's confirmation), unless the one it holds
+        is good for longer. `force`: `tok` whatever is held."""
+        ...
+
+    async def reconnect(self, at: float | None = None) -> None:
+        """A new client in the place of one that may hear nothing any more; the calls on the old one go on. `at`: the
+        time of the caller's look, one new client a look."""
+        ...
+
+    async def close(self) -> None:
+        """The server is going: every client and connection closed."""
         ...
 
     async def call(self, counterpart: str, action: str, args: dict[str, Any], *, timeout: float) -> dict[str, Any]:
@@ -281,27 +276,41 @@ def exchange_of(app: AppCtx) -> Any:
 
 class AcademyExchange:   # pragma: no cover - the live client: exercised by the pilot, never by the hermetic tiers
     """Academy's HTTP exchange: a counterpart's action is called through a handle to its mailbox, by this process's
-    one user client (its listener brings the answers back); a swarm's mailbox is read by a short listen
-    (`read_started`)."""
+    one user client (its listener brings the answers back); a mailbox is read by a short listen of its own
+    (`read_started`, `read_events`), all of them on one HTTP session.
+
+    Every swarm and every client of this server shares the two, so neither is closed under another's call: one that is
+    replaced (a new token's: `_follow_token`; a `reconnect`'s) takes no new calls, and is closed once its last one has
+    ended (`_let_go`)."""
 
     def __init__(self, url: str, token: str | None) -> None:
         self.url = url
         self._token = token
-        self._factory: Any = None
-        self._client: Any = None
-        self._client_token: str | None = None
         self._expires_at: float | None = None
-        self._building = asyncio.Lock()   # one client at a time: concurrent calls share the one being built
+        self._key: tuple[str, str] | None = None   # the exchange and token (its fingerprint) the next three are for
+        self._factory: Any = None
+        self._client: Any = None                   # the user client, made by the first call that needs one (`_user`)
+        self._session: Any = None                  # the HTTP session the mailbox reads share (`_shared_session`)
+        self._making: asyncio.Task[None] | None = None   # the newest try to make a client
+        self._stale = False                        # `reconnect` asked for a new client, and none has been made yet
         self._rebuilt_at: float | None = None
+        self._uses: collections.Counter[Any] = collections.Counter()   # calls and reads on each client and session now
+        self._replaced: set[Any] = set()           # clients and sessions replaced under a call or a read
+        self._tasks: set[asyncio.Task[None]] = set()   # clients being made or closed
 
     @classmethod
     def connect(cls) -> AcademyExchange:
         """The client, with no token yet (a swarm's comes with its confirmation: `adopt_token`). No network."""
         return cls(os.environ.get("HPC_BRIDGE_EXCHANGE_URL", "").strip() or DEFAULT_URL, None)
 
-    def adopt_token(self, tok: str, expires_at: float | None = None) -> None:
+    def adopt_token(self, tok: str, expires_at: float | None = None, *, force: bool = False) -> None:
         """This client's calls use `tok` from now on (a swarm's, from the user's confirmation; or the login's, for the
-        stewards)."""
+        stewards), unless the one held expires later: every token here is one identity's, so the longer one serves them
+        all, and each change of token is a change of client. `force`: `tok` whatever is held."""
+        held = self._expires_at
+        if self._token and held is not None and expires_at is not None and not force \
+                and held > time.time() and held >= expires_at:
+            return
         self._token, self._expires_at = tok, expires_at
 
     def token_held(self) -> tuple[bool, float | None]:
@@ -315,76 +324,144 @@ class AcademyExchange:   # pragma: no cover - the live client: exercised by the 
         """A factory for this client's exchange and token — never one that would log in: no token where one is needed
         raises NoExchangeToken before anything is built or sent (Academy's constructor would run its own login), and
         its `_auth_method` is None, so a 403's retry asks Globus for nothing and fails as the 403 it is (`guard_login`
-        refuses any login all the same)."""
+        refuses any login all the same). What it makes listens through `guard_listen`: a cut or stalled stream must not
+        silence the client's listener (#421)."""
         from academy.exchange.cloud.client import HttpExchangeFactory
 
         guard_login()
+        guard_listen()
         if not self._token and needs_token(self.url):
             raise NoExchangeToken("no exchange token is held here: nothing was sent to the exchange")
         factory = HttpExchangeFactory(self.url, additional_headers=self._headers(), client_timeout=client_timeout())
         factory._auth_method = None
         return factory
 
+    def _key_now(self) -> tuple[str, str]:
+        """This exchange and the token held now, by a short hash: a key never holds the token."""
+        return self.url, hashlib.sha256((self._token or "").encode()).hexdigest()[:12]
+
+    def _follow_token(self) -> None:
+        """The factory, client and reads' session in use are the held token's: with a new token the old ones are let go,
+        and new ones made as they are needed. NoExchangeToken where a token is needed and none is held."""
+        if (key := self._key_now()) == self._key:
+            return
+        factory = self._new_factory()
+        self._let_go(self._client)
+        self._let_go(self._session)
+        self._key, self._factory, self._client, self._session, self._making = key, factory, None, None, None
+
     async def _user(self) -> Any:
-        guard_listen()   # a cut or stalled listen stream must not silence this client's listener (#421)
-        async with self._building:   # a renew round's gathered calls share ONE new client, never one each
-            if self._client is None or self._client_token != self._token:   # a new token: a client that sends it
-                old = self._client
-                self._factory = self._new_factory()
-                self._client = await self._factory.create_user_client(start_listener=True)
-                self._client_token = self._token
-                if old is not None:     # the old client's listener closed, never left running on the old token
-                    await _close_client(old)
-            return self._client
+        """The user client of the token held now, made if there is none."""
+        self._follow_token()
+        while self._client is None:
+            making = self._make()
+            await asyncio.wait({making})   # (never cancels it: a call out of time leaves it to the others)
+            making.result()
+            self._follow_token()           # a token adopted meanwhile: a client of its own
+        if self._stale:
+            self._make()   # behind this call, which goes out by the client in use
+        return self._client
 
-    async def open_session(self) -> Any:
-        """One HTTP session for a read pass (`one_session`): with this client's headers and timeout, as each read's own
-        transport would make. NoExchangeToken where a token is needed and none is held."""
-        from academy.exchange.cloud.client import HttpExchangeTransport
+    def _make(self) -> asyncio.Task[None]:
+        """The making of a user client, one at a time: the calls that wait for it share the one try, and its failure —
+        one after another, each would wait out an exchange that does not answer."""
+        if self._making is None or self._making.done():
+            self._making = self._start(self._new_client())
+        return self._making
 
-        await self._user()   # the factory, with this client's token (or NoExchangeToken)
-        return HttpExchangeTransport.create_session(self._factory._info)
+    async def _new_client(self) -> None:
+        """A user client made, then put in the place of the one in use. If it cannot be made, that one stays."""
+        key = self._key
+        try:
+            client = await self._factory.create_user_client(start_listener=True)
+        except Exception as exc:
+            from academy.exception import ForbiddenError
 
-    async def _box_transport(self, box: Any) -> tuple[Any, Any]:
-        """A transport bound to mailbox `box`, and the session it was given: the read pass's shared one (`one_session`)
-        when there is one, else a session of its own (Academy's own `_create_transport`)."""
-        from academy.exchange.cloud.client import HttpExchangeTransport
+            from .counterpart import why
 
-        await self._user()   # the factory, with this client's token (or NoExchangeToken)
-        shared = _PASS_SESSION.get()
-        if shared is not None and not shared.closed:
-            return HttpExchangeTransport(box, shared, self._factory._info, None), shared
-        return await self._factory._create_transport(mailbox_id=box), None
+            log.warning("hpc-bridge: no new client of the exchange could be made (%s)", why(exc))
+            if isinstance(exc, ForbiddenError) and key == self._key_now():
+                self._expires_at = 0.0   # a mailbox of its own refused is the token refused: any other replaces it
+            raise
+        if key != self._key:   # a token was adopted meanwhile: its calls make their own
+            self._let_go(client)
+            return
+        self._let_go(self._client)
+        self._client, self._stale = client, False
 
-    @staticmethod
-    async def _close_transport(transport: Any, shared: Any) -> None:
-        """A read's transport closed — its own session; never the pass's shared one, which the pass closes (a 403's
-        retry may have given the transport a session of its own: that one is closed)."""
-        if shared is None or transport._session is not shared:
-            await transport.close()
+    def _start(self, work: Coroutine[Any, Any, None]) -> asyncio.Task[None]:
+        """`work` as a task of its own, held until it ends (asyncio holds a task only weakly)."""
+        def ended(task: asyncio.Task[None]) -> None:
+            self._tasks.discard(task)
+            if not task.cancelled():
+                task.exception()   # read here, so asyncio does not log it as never retrieved
+
+        task = asyncio.create_task(work)
+        self._tasks.add(task)
+        task.add_done_callback(ended)
+        return task
+
+    @contextlib.contextmanager
+    def _using(self, it: Any) -> Iterator[None]:
+        """A call or a read on client or session `it`, which stays open until this ends (`_let_go`)."""
+        self._uses[it] += 1
+        try:
+            yield
+        finally:
+            self._uses[it] -= 1
+            if it in self._replaced and not self._uses[it]:
+                self._replaced.discard(it)
+                self._let_go(it)
+
+    def _let_go(self, it: Any) -> None:
+        """A client or session replaced: closed behind the caller, now or when the last call on it ends. A client's
+        answers come back through its own listener, so the calls in flight on one closed earlier would lose theirs."""
+        if self._uses[it]:
+            self._replaced.add(it)
+            return
+        del self._uses[it]
+        if it is not None:
+            self._start(_close_client(it))
 
     async def reconnect(self, at: float | None = None) -> None:
-        """A new client (and listener) on the next call: one whose listener died of a refused reopen, or hangs on a
-        half-open stream after a sleep, is otherwise rebuilt only for a new token (swarm_nodes._renew asks once per
-        unheard swarm). `at`: the swarm loop's time of this look — a second ask in the same look is the same rebuild,
-        so k unheard swarms rebuild once. The old client is closed with a bound (`_close_client`)."""
+        """A new client (and listener) in the place of the one in use, whose listener may have died of a refused reopen,
+        or hang on a half-open stream after a sleep: it is otherwise replaced only for a new token (swarm_nodes._renew
+        asks once per unheard swarm). Nothing is torn down for it: the calls in flight end on the old client, which
+        stays in use while no new one can be made, and each later call tries again (`_user`). `at`: the swarm loop's
+        time of this look — a second ask in the same look is the same rebuild, so k unheard swarms rebuild once. Waits
+        for the new client as long as for a counterpart's answer, no longer."""
+        from .swarm_sched import CALL_TIMEOUT_S
+
         if at is not None and at == self._rebuilt_at:
             return
         self._rebuilt_at = at
-        async with self._building:
-            old, self._client = self._client, None
-        if old is not None:
-            await _close_client(old)
+        if self._client is None or self._key != self._key_now():
+            return   # the next call makes one as it is
+        self._stale = True
+        await asyncio.wait({self._make()}, timeout=CALL_TIMEOUT_S)
+
+    async def close(self) -> None:
+        """The server is going: the client and the reads' session closed, and those replaced, whatever still uses them;
+        each with a bound (`_close_client`)."""
+        if self._making is not None:
+            self._making.cancel()
+        for it in {self._client, self._session, *self._replaced} - {None}:
+            self._start(_close_client(it))
+        self._replaced.clear()
+        self._key = self._factory = self._client = self._session = self._making = None
+        await asyncio.gather(*self._tasks, return_exceptions=True)
 
     async def call(self, counterpart: str, action: str, args: dict[str, Any], *, timeout: float) -> dict[str, Any]:
         from academy.handle import Handle
         from academy.identifier import AgentId
         from academy.serialize import SerializationStrategy
 
-        client = await self._user()
-        h: Any = Handle(AgentId(uid=uuid.UUID(counterpart), name=None, role="agent"), exchange=client,
-                        request_serializer=SerializationStrategy.JSON)
-        got = await asyncio.wait_for(h.action("call", action, args), timeout)
+        async with asyncio.timeout(timeout):   # the wait for a client, when one is being made, is part of it
+            client = await self._user()
+            with self._using(client):
+                h: Any = Handle(AgentId(uid=uuid.UUID(counterpart), name=None, role="agent"), exchange=client,
+                                request_serializer=SerializationStrategy.JSON)
+                got = await h.action("call", action, args)
         return got if isinstance(got, dict) else {"refused": f"unexpected answer {got!r}"[:200]}
 
     async def new_mailbox(self, kind: str = "swarm") -> str:
@@ -402,58 +479,85 @@ class AcademyExchange:   # pragma: no cover - the live client: exercised by the 
         if kind not in ("swarm", "job", "block", "campaign"):
             raise ValueError(f"no mailbox kind {kind!r}")
         cls: Any = SwarmMailbox if kind == "swarm" else StewardMailbox
-        reg = await (await self._user()).register_agent(cls, name=f"hpcb-{kind}-{uuid.uuid4().hex[:8]}")
+        client = await self._user()
+        with self._using(client):
+            reg = await client.register_agent(cls, name=f"hpcb-{kind}-{uuid.uuid4().hex[:8]}")
         return str(reg.agent_id.uid)
+
+    def _shared_session(self) -> Any:
+        """The one HTTP session every mailbox read shares, for the token held now: a TLS handshake for them all, not one
+        a mailbox. It needs no user client, and opening it sends nothing. NoExchangeToken as `_follow_token`."""
+        from academy.exchange.cloud.client import HttpExchangeTransport
+
+        self._follow_token()
+        if self._session is None:
+            self._session = HttpExchangeTransport.create_session(self._factory._info)
+        return self._session
+
+    async def open_session(self) -> Any:
+        """`_shared_session`, for a read pass to open it once before its reads (`one_session`)."""
+        return self._shared_session()
+
+    @contextlib.asynccontextmanager
+    async def _listen(self, mailbox: str) -> AsyncIterator[AsyncIterator[Any]]:
+        """A short listen on `mailbox`, by a transport of its own on the shared session: its messages, then TimeoutError
+        once it has been empty for 1 s. One that stops earlier closes its stream here, and the connection with it: left
+        open on the shared session, the exchange would go on putting the mailbox's messages into it, unread."""
+        from academy.exchange.cloud.client import HttpExchangeTransport
+        from academy.identifier import AgentId
+
+        class Reading(HttpExchangeTransport):
+            @contextlib.asynccontextmanager
+            async def _request_with_retry_and_refresh(self, method: str, url: str, **kw: Any) -> AsyncIterator[Any]:
+                async with super()._request_with_retry_and_refresh(method, url, **kw) as response:
+                    with contextlib.closing(response):   # Academy never closes one whose reader stopped
+                        yield response
+
+        session = self._shared_session()
+        box: Any = AgentId(uid=uuid.UUID(mailbox), name=None, role="agent")
+        transport = Reading(box, session, self._factory._info, None)
+        with self._using(session):
+            try:
+                async with contextlib.aclosing(transport.listen(timeout=1.0)) as stream:
+                    yield stream
+            finally:
+                if transport._session is not session:   # its retry after a 403 opened one of its own
+                    await transport.close()
 
     async def read_started(self, mailbox: str, keep: Callable[[dict[str, Any]], None]) -> None:
         """The counterparts' "started" messages waiting in `mailbox`, and their `sample`s and `services` (which share
-        the mailbox): a short listen on it (a transport of its own, bound to it, through the guarded listen), each
-        message read once and handed to `keep` at once — the ledger then holds it (swarm_nodes._hear_started,
-        `_box_keep`: what is taken here is kept, never lost to this read)."""
-        from academy.identifier import AgentId
-
-        await self._user()   # the factory, with the swarm's token
-        box: Any = AgentId(uid=uuid.UUID(mailbox), name=None, role="agent")
-        transport = await self._factory._create_transport(mailbox_id=box)
-        try:
-            async for m in transport.listen(timeout=1.0):
-                for a in _events(m):
-                    if a.get("kind") in ("started", "sample", "services"):
-                        keep(a)
-        except TimeoutError:
-            pass
-        finally:
-            await transport.close()
+        the mailbox): a short listen on it (`_listen`), each message read once and handed to `keep` at once — the ledger
+        then holds it (swarm_nodes._hear_started, `_box_keep`: what is taken here is kept, never lost to this read)."""
+        with contextlib.suppress(TimeoutError):   # idle for 1 s: the mailbox is empty
+            async with self._listen(mailbox) as messages:
+                async for m in messages:
+                    for a in _events(m):
+                        if a.get("kind") in ("started", "sample", "services"):
+                            keep(a)
 
     async def read_events(self, mailbox: str, keep: Callable[[dict[str, Any]], None], *, budget_s: float) -> None:
         """Every event waiting in a record's mailbox (the stewards'), handed to `keep` the moment it is read: a short
-        listen on a transport of its own, as `read_started`, which ends when the mailbox is empty (idle 1 s) or the
-        budget is spent between two messages. A listen that hangs is cut 2 s past the budget, and that read FAILED
-        (TimeoutError): no evidence of silence."""
-        from academy.identifier import AgentId
-
-        box: Any = AgentId(uid=uuid.UUID(mailbox), name=None, role="agent")
-        transport, shared = await self._box_transport(box)   # the pass's session, else its own
+        listen, as `read_started`, which ends when the mailbox is empty (idle 1 s) or the budget is spent between two
+        messages. A listen that hangs is cut 2 s past the budget, and that read FAILED (TimeoutError): no evidence of
+        silence."""
         end = time.monotonic() + budget_s
-        try:
-            async with asyncio.timeout(budget_s + 2.0):   # its expiry raises TimeoutError out of this block: failed
-                try:
-                    async for m in transport.listen(timeout=1.0):
+        async with asyncio.timeout(budget_s + 2.0):   # its expiry raises TimeoutError out of this block: failed
+            with contextlib.suppress(TimeoutError):   # idle for 1 s: the mailbox is empty
+                async with self._listen(mailbox) as messages:
+                    async for m in messages:
                         for a in _events(m):
                             keep(a)
                         if time.monotonic() >= end:
                             break
-                except TimeoutError:
-                    pass   # idle for 1 s: the mailbox is empty
-        finally:
-            await self._close_transport(transport, shared)
 
     async def end_mailbox(self, mailbox: str) -> None:
         """A closed swarm's mailbox terminated, by the user's client (Academy's terminate: nothing if it is gone)."""
         from academy.identifier import AgentId
 
         box: Any = AgentId(uid=uuid.UUID(mailbox), name=None, role="agent")
-        await (await self._user()).terminate(box)
+        client = await self._user()
+        with self._using(client):
+            await client.terminate(box)
 
 
 def _events(m: Any) -> list[dict[str, Any]]:   # pragma: no cover - the live client's: tests/test_exchange_cut.py
@@ -470,10 +574,10 @@ def _events(m: Any) -> list[dict[str, Any]]:   # pragma: no cover - the live cli
 
 
 async def _close_client(client: Any) -> None:
-    """A replaced client, closed without holding up the caller (the swarm loop's look): bounded like every call to a
-    counterpart (swarm_sched.CALL_TIMEOUT_S) — the exchange is likely unreachable when its client is replaced — and its
-    aiohttp session closed even when Academy's close raises or runs out of time (it terminates the client's mailbox
-    first; one left on the exchange is harmless)."""
+    """A client closed (or a session of the reads'), with a bound, like every call to a counterpart
+    (swarm_sched.CALL_TIMEOUT_S) — the exchange is likely unreachable when its client is replaced — and its aiohttp
+    session closed even when Academy's close raises or runs out of time (it terminates the client's mailbox first; one
+    left on the exchange is harmless)."""
     from .swarm_sched import CALL_TIMEOUT_S
 
     try:

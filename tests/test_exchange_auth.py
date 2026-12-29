@@ -19,7 +19,10 @@ test (`no_academy_login`):
 (5) the server's reads through the real client — `stewards.read`, `stewards.ask`, `telemetry.read_once`,
     `stewards.close_ended` — with no token: none is tried, the read says "no exchange token", no login;
 (6) the same reads with a token the exchange refuses: the 403 is said, no login.
-Nothing reaches a network: (1), (2), (3) and (5) send nothing; (4) and (6) reach 127.0.0.1 only.
+And which token the one client holds, when every swarm and every client of the server brings its own:
+(7) the one that expires later stays (each change is a new client), unless it is gone, unknown, or the caller's to force;
+(8) one the exchange refused gives way to any other.
+Nothing reaches a network: (1), (2), (3), (5) and (7) send nothing; (4), (6) and (8) reach 127.0.0.1 only.
 """
 from __future__ import annotations
 
@@ -244,3 +247,53 @@ async def test_with_a_token_the_exchange_refuses_the_reads_say_its_403_and_never
     assert box["read_at"] is None and ("403" in box["read_error"] or "Forbidden" in box["read_error"]), box
     assert await telemetry.read_once(app) == 0
     assert server.refused >= 2 and no_academy_login == []
+
+
+# ---- (7) and (8) which token the client holds ---------------------------------------------------------------------------
+
+def test_the_token_that_expires_later_is_kept():
+    now = time.time()
+    ex = exchange.AcademyExchange(exchange.DEFAULT_URL, None)
+    ex.adopt_token("tok-a", now + 40 * HOUR)
+    held = ex._key_now()
+    ex.adopt_token("tok-b", now + 10 * HOUR)            # an older swarm's, or a login's near its end
+    assert ex.token_held() == (True, now + 40 * HOUR) and ex._key_now() == held   # the same key: the same client
+    ex.adopt_token("tok-c", now + 48 * HOUR)            # a longer one
+    assert ex.token_held() == (True, now + 48 * HOUR) and ex._headers() == {"Authorization": "Bearer tok-c"}
+    assert ex._key_now() != held and "tok" not in str(ex._key_now())   # another key, which never holds the token
+
+
+@pytest.mark.parametrize("held, new_h, force", [
+    (None, 10, False),                 # none held
+    (("tok-a", -1), 10, False),        # the one held has expired…
+    (("tok-a", -1), -2, False),        # …and the new one too: the exchange will say
+    (("tok-a", None), 10, False),      # no one knows when the one held expires…
+    (("tok-a", 40), None, False),      # …or the new one
+    (("tok-a", 40), 10, True),         # the caller says so
+])
+def test_a_token_is_adopted_unless_the_one_held_is_known_to_last_longer(held, new_h, force):
+    now = time.time()
+
+    def at(h):
+        return None if h is None else now + h * HOUR
+
+    ex = exchange.AcademyExchange(exchange.DEFAULT_URL, None)
+    if held is not None:
+        ex.adopt_token(held[0], at(held[1]))
+    ex.adopt_token("tok-b", at(new_h), force=force)
+    assert ex._headers() == {"Authorization": "Bearer tok-b"} and ex.token_held() == (True, at(new_h))
+
+
+async def test_a_token_the_exchange_refused_gives_way_to_any_other(no_academy_login, hosted_403):
+    from academy.exception import ForbiddenError
+
+    _server, url = hosted_403
+    ex = exchange.AcademyExchange(url, None)
+    ex.adopt_token("tok-revoked", time.time() + 48 * HOUR)
+    assert not exchange.wants_token(ex, time.time())
+    with pytest.raises(ForbiddenError):
+        await ex.new_mailbox("job")                     # no client can be made with it
+    assert exchange.wants_token(ex, time.time())        # so `exchange_of` offers it the login's
+    ex.adopt_token("tok-b", time.time() + 2 * HOUR)     # though it expires sooner than the one refused
+    assert ex._headers() == {"Authorization": "Bearer tok-b"} and not exchange.wants_token(ex, time.time())
+    assert no_academy_login == []

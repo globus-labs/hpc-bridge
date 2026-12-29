@@ -154,6 +154,7 @@ async def test_a_reconnect_then_a_renew_round_builds_one_client(monkeypatch):
     await ex.reconnect(1000.0)
     got = await asyncio.gather(*(ex._user() for _ in range(4)))     # a renew round's calls, gathered
     assert len(made) == 2 and all(c is made[1] for c in got), [c.i for c in got]
+    await asyncio.gather(*ex._tasks)                                # (it is closed behind the callers)
     assert first.closed and first._transport._session.closed
 
 
@@ -176,6 +177,7 @@ async def test_a_replaced_clients_close_is_bounded_and_its_session_closed_when_c
     ex = AcademyExchange("http://127.0.0.1:1", None)
     first = await ex._user()
     await asyncio.wait_for(ex.reconnect(1000.0), 5)
+    await asyncio.gather(*ex._tasks)
     assert first._transport._session.closed                    # never left open, though close() raised
 
 
