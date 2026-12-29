@@ -8,13 +8,15 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import gc
 import statistics
+import sys
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 
 import pytest
 
-from hpc_bridge import ledger_session, spend_view, swarm_nodes, waits
+from hpc_bridge import ledger_session, server, spend_view, swarm_nodes, waits
 from hpc_bridge.agents import Agent
 from hpc_bridge.context import AppCtx
 from hpc_bridge.core import Core
@@ -108,7 +110,7 @@ def _job(app: AppCtx, i: int) -> str:
 
 
 @pytest.fixture
-def world(monkeypatch):
+def world(monkeypatch) -> Iterator[Core]:
     async def tick(app, *, envelope_ids=None, **_kw):
         await asyncio.sleep(0.005)
         return Tick(True)
@@ -116,7 +118,9 @@ def world(monkeypatch):
     monkeypatch.setattr(waits, "tick", tick)
     session, _bound = _facilities("alpha", "beta")
     _swarm(session.app)
-    return session
+    server._spare_the_collector()   # as the server does as it starts. (A test process holds what other tests left, too)
+    yield session
+    gc.unfreeze()
 
 
 async def _tick(app: AppCtx) -> None:
@@ -131,6 +135,18 @@ async def _watch(world: Core, client, told: list[TelemetryView]) -> None:
     while True:
         told.append(await world.call(Agent("coord"), client=client).node_telemetry(SID))
         spend_view.session_bill(world.app.for_client(client))
+
+
+def test_a_server_begins_with_what_it_loaded_out_of_the_collectors_way(monkeypatch):
+    """A full garbage collection stops the loop for as long as it walks the heap: tens of ms for the imports alone."""
+    frozen: list[int] = []
+    monkeypatch.setattr(sys, "argv", ["hpc-bridge"])
+    monkeypatch.setattr(server.mcp, "run", lambda: frozen.append(gc.get_freeze_count()))
+    try:
+        server.main()
+    finally:
+        gc.unfreeze()
+    assert frozen and frozen[0] > 50_000
 
 
 @pytest.mark.slow

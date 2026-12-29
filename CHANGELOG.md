@@ -64,7 +64,7 @@ installed plugin only when that version changes); git tags mark releases.
   well as batches. The session's other calls go on while it waits.
 - **A wait ends as soon as hpc-bridge knows**: a command's result or a change that this server records ends it at once.
   Every wait looked twice a second before, whether or not anything had changed. What another hpc-bridge process records is
-  found within 3 s.
+  found within 3 s. A cancelled wait always ends: on Python 3.11 one could run on for its whole time.
 - **A restarted server goes on with its own batches and swarms at once.** After a crash it waited 30 s for a batch and 180 s
   for a swarm, although the old process was gone. A server that still runs is never taken over, and one whose process
   cannot be checked from here (another host name, a container) still has that time.
@@ -245,7 +245,8 @@ installed plugin only when that version changes); git tags mark releases.
   time. That read has a thread of its own now, and the session's bill is two short queries. A facility's lock is held for
   moments now, and who brings a shape up goes by turns (`turns.py`). A swarm's tick writes the ledger twice, not hundreds
   of times. The waits are woken by a change (`changes.py`). A new exchange token, or a reconnect for one swarm, no longer
-  cuts off the calls of the others.
+  cuts off the calls of the others. Python's garbage collector no longer walks what the server loaded at its start: those
+  pauses were most of what was left.
 - **`counterpart.py` imports the standard library alone**, and a test holds it to that. It speaks to Academy's exchange with its
   own client (`http.client`), through a facility's proxy where there is one, with one thread for each agent's listen stream, so
   a wait ends at once when it is told to. The five workarounds for academy-py on the nodes (#343, #345, #347, #353 and

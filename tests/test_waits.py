@@ -301,6 +301,19 @@ async def test_a_teardown_goes_through_at_once_during_a_wait_and_ends_it(tool, r
     assert (theirs.id, theirs.error, theirs.state, theirs.changed) == (other, None, "queued", False), theirs
 
 
+async def test_a_status_whose_wait_ends_while_a_teardown_still_runs_says_that_the_endpoint_changed(rests, ticks):
+    """The teardown's own writes wake the wait before the teardown is over, so the read after it is held off."""
+    session, bound = _facilities("alpha")
+    _env, [job] = _jobs(session, "alpha")
+    app = session.app.on(bound["alpha"])
+    wait = _waiting(session.call().status(job, wait_s=90))
+    await rests()
+    with sched_channel.rebind_guard(app, "teardown_endpoint", ""):
+        app.state.endpoint_id = None
+        out = await _done(wait)
+    assert out.reason == "endpoint_changed" and "teardown_endpoint of alpha" in out.notice, out
+
+
 @needs_bash
 @pytest.mark.usefixtures("node_jobs")
 @pytest.mark.parametrize("tool", ["wait_for", "status"])
@@ -1800,3 +1813,17 @@ async def test_a_named_agents_own_login_command_and_no_others(rests):
     assert [own.has(app, led, i) for i in ids] == [True, False], ids
     assert own.has(app, led, "swm-0123456789ab") and not own.has(app, led, "swm-ffffffffffff")
     assert not waits._Own(Agent(), frozenset()).has(app, led, ids[0])
+
+
+async def test_a_wait_cancelled_as_something_changes_ends():
+    """Python 3.11's asyncio.wait_for loses a cancel that comes in the moment its event is set: the wait ran on."""
+    for turns in range(5):
+        news = asyncio.Event()
+        rest = asyncio.create_task(waits._rest(news, 60))
+        await asyncio.sleep(0.01)
+        news.set()
+        for _ in range(turns):
+            await asyncio.sleep(0)
+        if rest.cancel():
+            with pytest.raises(asyncio.CancelledError):
+                await rest

@@ -696,7 +696,8 @@ class _SchedulerReads:
             if (rest := due - time.monotonic()) > 0:
                 self._joined.clear()
                 with contextlib.suppress(TimeoutError):
-                    await asyncio.wait_for(self._joined.wait(), rest)
+                    async with asyncio.timeout(rest):
+                        await self._joined.wait()
             else:
                 await self._read()
 
@@ -786,7 +787,8 @@ def _queue_pass(on: AppCtx, qid: str) -> Callable[[], Awaitable[str | None]]:
 async def _rest(news: asyncio.Event, s: float) -> None:
     """`s` seconds, or until a read came back or something changed. (By name: a test acts once a wait rests.)"""
     with contextlib.suppress(TimeoutError):
-        await asyncio.wait_for(news.wait(), s)
+        async with asyncio.timeout(s):   # (3.11's wait_for loses a cancel that comes as `news` is set)
+            await news.wait()
     news.clear()
 
 

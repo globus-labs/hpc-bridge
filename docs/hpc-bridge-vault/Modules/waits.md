@@ -13,7 +13,8 @@
 - **An envelope** is over when none of its jobs is live and no campaign of it has anything left to do. What it holds back for a campaign's pool or a compute block ([[governance]] `RESERVATIONS`) is no job: it stays live as long as the campaign is open, and is neither waited for nor counted.
 - **A command** has `poll_task`'s words. `complete` is one that ran, whatever its exit code, which the `note` says. `failed` is one that no result came back of, that was cancelled, or that its node refused to run (`warmth._refused_on_its_node`: the wrong block, or an environment that is gone); `poll_task` says what to do about it, and may answer that one with a phase of its own (`needs_confirmation`, `env_building`). One that is no longer held here is `failed` too, and its `note` says that how it ended is not known here.
 - **A batch or a campaign that no hpc-bridge server runs any more** (its own is gone: a restart) ends a wait at once: nothing happens to it until its status takes it over, and its `note` says to call that. It is looked for every `SERVER_S` (5 s) while another server's is waited for (`_Queued`, [[work_queue]] `left_behind`).
-- **`endpoint_changed`:** the facility's endpoint is not the one the wait began on (a `connect_facility`, a `teardown_endpoint`). It ends the wait at once.
+- **`endpoint_changed`:** the facility's endpoint is not the one the wait began on (a `connect_facility`, a `teardown_endpoint`). It ends the wait at once, which may be before the teardown is over: `status` then keeps this reason, though its own read is held off (`call_in_flight`), and its notice says both.
+- **A cancelled wait ends**, also when something changes in that moment: `_rest` uses `asyncio.timeout`, because Python 3.11's `asyncio.wait_for` loses such a cancel, and the wait then ran on to its end.
 
 ## How it waits
 
