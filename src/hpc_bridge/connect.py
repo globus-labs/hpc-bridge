@@ -756,14 +756,14 @@ async def _bind(
     app: AppCtx, facility: str, resolved: _Resolved, entry: CatalogEntry, fac, *, offer: str | None, new: bool,
     step: _Route, login_note: str, presets_note: str, run_login: LoginRunner,
 ) -> ConnectFacilityResult | _Again:
-    """The connect's last steps, on the facility it binds (`app` is on it) and under its lock: the re-bind, the attach
-    or the bring-up, and the answer. `new`: the session was not bound to it before. The session's other facilities stay
-    as they are; the answer names them (`elsewhere.kept_words`)."""
-    # the lock is taken for the re-bind (sched_channel.rebind_lock: its guard entry kept while it waits, bounded by its
-    # bring-up from when it holds the lock)
+    """The connect's last steps, on the facility it binds (`app` is on it) and in every shape's turn: the re-bind, the
+    attach or the bring-up, and the answer. `new`: the session was not bound to it before. The session's other
+    facilities stay as they are; the answer names them (`elsewhere.kept_words`)."""
+    # the turns are taken for the re-bind (sched_channel.rebind_lock: its guard entry kept while it waits, bounded by
+    # its bring-up from when it has them); what it waits for outside, it waits for without the lock (turns.Turns.aside)
     async with sched_channel.rebind_lock(app):
         if resolved.session_scoped and app.session_facilities.get(facility) is not entry:
-            # another connect changed this session's config for the facility while this one waited for the lock (it
+            # another connect changed this session's config for the facility while this one waited for its turn (it
             # dropped a failed one, or a details= replaced it): nothing is touched, and the connect resolves again
             return _Again(login_note, step)
         if app.teardown_task is not None and not app.teardown_task.done():
@@ -1085,7 +1085,7 @@ async def _rebind(app: AppCtx, facility: str, entry: CatalogEntry, fac, *, offer
     session-shell root and personal route on offer (`offer`: `binding.offer_of`) are bound. From here on it is the
     facility of a call that names none: this agent's, and one's that has made no call yet. The session's other
     facilities are left as they are. `new`: the session was not bound to this one, so nothing is let go of. Callers
-    hold app.lock, once no teardown is running."""
+    have every shape's turn (`_bind`), once no teardown is running."""
     app.teardown_task = None  # a FINISHED teardown's result belongs to the endpoint this connect replaces
     # this connect got past the one-time login it was asked for, if any, however the facility was spelled then
     forget_preauth(app, facility, entry.id, entry.subject, *entry.facility_names())
@@ -1114,7 +1114,8 @@ async def _rebind(app: AppCtx, facility: str, entry: CatalogEntry, fac, *, offer
     bill = spend_view.session_bill(app)
     spent = None if not app.call.tells_spend else bill.words() if any(bill.amounts.values()) else ""
     # …and a repair of it, cancelled there: unwound before this binding brings anything up (review round 2)
-    await warmth._settle_env_repairs(app)
+    async with app.turns.aside("login"):
+        await warmth._settle_env_repairs(app)
     # Blocks a facility stop, detach or switch left belong to THAT endpoint: a reconnect to it keeps them (the next
     # stop still names them); a bind to any other endpoint drops them, and the account its identity was mapped to.
     here = meta_of(fac).endpoint_id if capabilities_of(fac).facility_endpoint else None
@@ -1153,17 +1154,19 @@ async def _bring_up_login(
     """Bring up the bound SSH facility's free login shape (`warmth._provision`, its canary forced): its state ("warm"
     once a worker answered, else still coming up), or the answer when it cannot come up — a one-time-code handoff, or
     a failure said in the facility's words (a dead pin dropped, a config the login node refused dropped). A warm login
-    shape PROVES this connect's config (`_commit_proven_facility`). Callers hold app.lock, after `_rebind`."""
+    shape PROVES this connect's config (`_commit_proven_facility`). Callers have every shape's turn, after `_rebind`."""
     # An MFA facility (curated `auth_method: mfa-otp`) with no shared connection yet: don't burn a failing
     # SSH attempt (and a fail2ban strike) to learn what the entry already says — hand off first. But ONLY
     # a bootstrap needs SSH: reuse asks the web service whether our endpoint is online and the login shape
     # runs over AMQP. So the reuse check comes first — live 2026-09-04 the code was requested, typed, and
     # then never used, because the very next step found the endpoint online (zero-SSH reconnect).
     target = ssh_of(fac).target
-    if getattr(entry, "auth_method", None) == "mfa-otp" and target is not None \
-            and not await asyncio.to_thread(_master_alive, target):
-        online = await _online_endpoint(fac)
-        if online is None and not await _ride_pinned_master(app, fac, target):
+    if getattr(entry, "auth_method", None) == "mfa-otp" and target is not None:
+        async with app.turns.aside("login"):
+            closed = not await asyncio.to_thread(_master_alive, target)
+            online = await _online_endpoint(fac) if closed else None
+            closed = closed and online is None and not await _ride_pinned_master(app, fac, target)
+        if closed:
             ask_preauth(app, facility_key(app), target, resume=f"connect_facility({facility!r})")
             return _needs_preauth_result(facility, target, otp_ok=True)
         if online is not None:
@@ -1189,7 +1192,11 @@ async def _bring_up_login(
         if (target is not None and notice.startswith("NO SSH ACCESS") and is_interactive_auth_failure(255, str(exc))
                 and _access_proven(entry)):
             return _preauth_handoff(app, facility, target, entry, otp_ok=offers_one_time_code(str(exc)))
-        if notice.startswith(("CANNOT REACH", "UNKNOWN HOST KEY")) and await asyncio.to_thread(_drop_dead_pin, fac):
+        dropped = False
+        if notice.startswith(("CANNOT REACH", "UNKNOWN HOST KEY")):
+            async with app.turns.aside("login"):
+                dropped = await asyncio.to_thread(_drop_dead_pin, fac)
+        if dropped:
             notice += " (The remembered login-node pin was dropped: the next connect resolves the facility's host afresh.)"  # noqa: E501
         if _failure_of_the_config(exc):  # the login node ran the config and refused it: not run again unasked
             notice += _drop_failed_details(app, facility, notice, entry)
@@ -1381,7 +1388,7 @@ def _prior_note(spent: str | None, left: LeftBlock | None, scheduler: str | None
 
 
 async def _connect_mep(app: AppCtx, facility: str, fac, *, left: bool = False) -> ConnectFacilityResult:
-    """Bind a facility-run multi-user endpoint (MEP). Called under app.lock, after the bind. `left`: the caller's
+    """Bind a facility-run multi-user endpoint (MEP). Called in every shape's turn, after the bind. `left`: the caller's
     notice says what an earlier binding left billing or queued, so the terms never say nothing is billed.
 
     There is nothing to stand up: the facility runs the manager and its identity mapping makes our
@@ -1394,7 +1401,9 @@ async def _connect_mep(app: AppCtx, facility: str, fac, *, left: bool = False) -
     shapes it serves — a stop that never cancels; with the reach tools on, campaigns drain-only and no Jobs or swarms),
     with the pointer to where they are lifted (`personal_route_pointer`)."""
     try:
-        block, app.state = await ensure_warm(app.facility, app.profile, app.state)
+        async with app.turns.aside(DEFAULT_SHAPE):
+            block, state = await ensure_warm(app.facility, app.profile, app.state)
+        app.state = state
     except Exception as exc:  # noqa: BLE001 - e.g. the SDK can't reach the status API
         return ConnectFacilityResult(phase="failed", facility=facility, notice=_hpc_bridge_error(exc))
     if block != "warm":
@@ -1419,7 +1428,8 @@ async def _connect_mep(app: AppCtx, facility: str, fac, *, left: bool = False) -
     # Read the terms first: fitting the config to the facility's schema notes what it drops (a key the schema has no
     # place for) and how the worker is pinned — said here, before any spend, with the facility's other notes. Off the
     # loop: the block's size is read from the facility's template, rendered (template_render; kept for later reads).
-    terms = await asyncio.to_thread(_next_block_terms, app)
+    async with app.turns.aside(DEFAULT_SHAPE):
+        terms = await asyncio.to_thread(_next_block_terms, app)
     notes = list(uep.template_notes)
     if notes:
         tmpl += "; ".join(notes) + ". "

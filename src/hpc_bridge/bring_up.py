@@ -579,7 +579,7 @@ async def _ensure_up_steps(app: AppCtx, shape: str, asked: _Asked, reserved: Any
                               app.login_channel.runner(app) if facility_caps(app).has_login_channel else None)
     if warmth.WATCH.get() is None and not _replaces_unsent(app, shape, asked):
         await warmth.advance(app, shape, force=recheck)
-    async with app.lock:  # serialize provisioning/state mutation across concurrent tool calls
+    async with app.turns.one(shape):  # one call at a time brings the shape up
         if (watch := warmth.WATCH.get()) is not None and not watch.holds(app, shape):
             # a wait's look, after a stop, a teardown, a connect or a rebuild: nothing is created, bootstrapped or sent
             raise warmth.WatchMoved

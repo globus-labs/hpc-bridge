@@ -964,7 +964,7 @@ async def run_batch(app: AppCtx, *, ensure_up: EnsureUp, command: str | None = N
                   blocks_seen=[known.job] if known.job else [])
     q = app.batches[bid] = Queue(bid, block)
     try:
-        async with app.lock:
+        async with _admitting(app, q):
             admitted = _admit(app, q)
         out = _status_of(app, bid, detail="summary", offset=0, limit=50)
     except Exception as exc:  # noqa: BLE001 - its rows are on the record: said, whatever failed after
@@ -1341,7 +1341,7 @@ async def _resume_steps(app: AppCtx, bid: str, *, ensure_up: EnsureUp, confirm_s
             receipt = await _maybe_switch(app, q)
             if receipt is not None:
                 st = receipt
-        async with app.lock:
+        async with _admitting(app, q):
             admitted = _admit(app, q)
     finally:   # however this ends, a dropped call too: the batch goes on by itself
         _start_loop(app, q)
@@ -2081,7 +2081,7 @@ async def _pass(app: AppCtx, q: Queue, deadline: float | None) -> None:
     if deadline is None:
         await _make_ready(app, q)
     if _may_admit(app, q, _record(app, q)):
-        async with app.lock:
+        async with _admitting(app, q):
             if _ours(app, q):
                 _admit(app, q)
     if not _ours(app, q):
@@ -2167,9 +2167,15 @@ def _may_admit(app: AppCtx, q: Queue, rec: dict[str, Any]) -> bool:
     return bool(rec["state"] == "admitting")
 
 
+def _admitting(app: AppCtx, q: Queue) -> contextlib.AbstractAsyncContextManager[None]:
+    """What `_admit` is called in. A batch's rows go to the session's block, so it has that block's turn: no bring-up,
+    stop or switch is at it meanwhile. A campaign's go to a pool of its own, which none of these touch: the lock."""
+    return app.lock if _is_campaign(q) else app.turns.one("compute")
+
+
 def _admit(app: AppCtx, q: Queue) -> int:
-    """Admit what may go now (callers hold app.lock: a stop, a switch, a teardown cannot interleave): what the record
-    allows, then what the slice has room for, then the rows. Returns how many tasks went out."""
+    """Admit what may go now (callers are in `_admitting`: a stop, a switch, a teardown cannot interleave): what the
+    record allows, then what the slice has room for, then the rows. Returns how many tasks went out."""
     rec = _record(app, q)
     if _is_campaign(q):   # its deadline or its envelope's end may have come since the pass, or while a call had none
         rec = _refresh_campaign(app, rec)

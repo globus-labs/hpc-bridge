@@ -2676,7 +2676,7 @@ async def block_admission(app: AppCtx, shape: str, *, partition: str | None, acc
         # its deadline passed while it was read: the same yes, in an envelope that still admits or one of its own
         return await block_admission(app, shape, partition=partition, account=account, sizing=sizing,
                                      walltime=walltime, agent_id=agent_id)
-    if (out is not None and out.reason == "envelope_ceiling" and not app.lock.locked()
+    if (out is not None and out.reason == "envelope_ceiling" and app.turns.free(shape)
             and rt is not None and rt.block.reservation is not None   # (it holds what the ceiling lacks)
             and withdraw_unasked(app, shape, "its bring-up failed, and the user chose other terms")
             and (b := block_budget(app, uec, agent_id)) is not None
@@ -2690,8 +2690,8 @@ def withdraw_unasked(app: AppCtx, shape: str, why: str) -> bool:
     """The user's yes went to a block whose bring-up failed before anything was sent: that yes is given up, and what it
     held with it, if a ledger holds it (its terms are asked about again). Done where they choose other terms the
     operator's ceiling has no room for beside it, and at a stop or teardown that finds no endpoint. False: there is no
-    such block. Never raises. Nobody else may hold the shape: the caller has app.lock, or saw it free with no await
-    since."""
+    such block. Never raises. Nobody else may be at the shape: the caller has its turn, or saw it free with no await
+    since (`turns.Turns.free`)."""
     from . import cost, warmth
 
     rt = app.shapes.get(shape)

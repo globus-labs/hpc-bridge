@@ -1356,8 +1356,8 @@ class GlobusRunner:
         stream lost renews the Executor. A check whose future the SDK failed on the client's side alone
         (`stream_broke`) is looked up the same way, never handed back as the check's failure; while no look can read
         it, whether it was answered is not known (`STREAM_UNKNOWN`), never a timeout."""
-        # Not re-entrant: the only caller (warmth._confirm_worker) runs under app.lock, so one coroutine at a time
-        # owns this runner's canary state.
+        # Not re-entrant: the only caller (warmth._confirm_worker) has the shape's turn, so one coroutine at a time owns
+        # this runner's canary state.
         from concurrent.futures import CancelledError
 
         now = time.monotonic()

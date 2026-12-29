@@ -35,6 +35,7 @@ from .facility.base import (
 )
 from .facility_manager import FacilityContext, FacilityManager
 from .issue_report import RECENT_KEPT, RecentCall
+from .lifecycle import BlockState
 from .login import LoginFlow
 from .models import FacilityDetails, ShellOutcome, Submission
 from .profile import Profile
@@ -267,6 +268,8 @@ class ShapeRuntime:
     # them when the session's spend is read (cost._total_session_spend).
     spend_accrued: float = 0.0
     last_canary: CanaryResult | None = None
+    # How the last bring-up's look at this shape came out, for the calls that waited for its turn (warmth._provision).
+    looked: Looked | None = None
     # A host sleep was found since this shape's open poll handles last proved anything (warmth.note_wake): until each
     # is looked up by task id (warmth._prove_handles), an open handle is no proof the block is up — its future may be
     # pending on a result stream the sleep ended, for a block that ended during it (review round 2, S3).
@@ -344,6 +347,18 @@ class ShapeRuntime:
     # Why this confirmation's block request could not be recorded for later sessions (hpc_bridge.earlier: the state dir
     # on a network filesystem, a write that failed): the answer that confirmed it says so, once (`earlier.receipt`).
     unrecorded: str | None = None
+
+
+@dataclass(frozen=True)
+class Looked:
+    """How a bring-up's look at a shape came out: the endpoint's status and, where it is online, the check that a worker
+    answers (warmth._provision)."""
+
+    ended: float                 # time.monotonic()
+    endpoint_id: str | None
+    state: BlockState
+    failed: Exception | None     # nothing could be looked at: why
+    watched: bool                # a wait's look, which sends no check (warmth.WATCH)
 
 
 @dataclass(frozen=True)

@@ -63,6 +63,7 @@ from hpc_bridge.ledger import HOLDING, JOB_LIVE, Ledger, LedgerBusy, NetworkFile
 from hpc_bridge.ledger_session import ledger_of, owner_of
 from hpc_bridge.lifecycle import EndpointState
 from hpc_bridge.models import EndpointStatus, PartitionShape, ShellOutcome
+from hpc_bridge.turns import NotYet
 from tests.fakes import fake_entry
 from tests.support import node_block
 from tests.support.node_pool import READS, _under, kill
@@ -690,12 +691,16 @@ async def test_a_stop_before_the_submit_bills_nothing(pbs, monkeypatch):
 
 def _held_after_the_release(m, w):
     """Another operation has the endpoint once a stop's release is done, for longer than the stop waits."""
-    acquire = stopping._acquire_within
+    turn = stopping._block_turn
 
+    @contextlib.asynccontextmanager
     async def not_again(app, deadline):
-        return _row(w)["state"] in JOB_LIVE and await acquire(app, deadline)
+        if _row(w)["state"] not in JOB_LIVE:
+            raise NotYet
+        async with turn(app, deadline):
+            yield
 
-    m.setattr(stopping, "_acquire_within", not_again)
+    m.setattr(stopping, "_block_turn", not_again)
 
 
 @pytest.mark.parametrize("asks", [{}, {"confirm_spend": True}])

@@ -140,7 +140,8 @@ def _not_up_for_read(app: AppCtx, shape: str, read: _Read) -> str | None:
     rt = app.shapes.get(shape)
     if read.on is None or app.state.endpoint_id != read.on:
         return "not read: the endpoint it was asked of is no longer bound"
-    if rt is None or rt.runner is None or rt.runner_stale or rt.block.warm_confirmed_at is None:
+    if (rt is None or rt.runner is None or rt.runner_stale or rt.block.warm_confirmed_at is None
+            or app.turns.endpoint_taken):   # (…or its endpoint is being repaired: restarted)
         return "not read: the login shape is not up, and a read never brings it up"
     if read.idle_only and (rt.inflight > 0 or _live_task_handles(app, shape)):
         return "not read: the login worker is busy"
@@ -264,7 +265,9 @@ async def _ready_locked(
     busy_cancelled = False
     busy_stop: str | None = None
     guard: session_shell.Guard | None = None
-    async with app.lock:  # provision + bind the runner atomically (no race with a concurrent stop)
+    # provision + bind the runner, with no stop in between: in the shape's turn; a read brings nothing up, so it waits
+    # for no bring-up
+    async with app.lock if read is not None else app.turns.one(shape):
         # a jobs or pool tool call's command goes to the endpoint the call started on, or nowhere: checked here, in the
         # step a connect_facility (which holds this lock) cannot slip past (sched_channel.CALL_ENDPOINT, review round 2)
         if (was := sched_channel.CALL_ENDPOINT.get()) is not None and app.state.endpoint_id != was.endpoint:

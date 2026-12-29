@@ -537,7 +537,8 @@ class CounterpartSessionBlock(RowBackend):
         led, yes = ledger_session.ledger_of(app), q.next_block
         if yes is None or not block_terms.next_block_due(q, rec, led.counts(q.id), self._left()):
             return None
-        async with app.lock:   # what this session has on the block is asked here: nothing is sent to it meanwhile
+        # what this session has on the block is asked here: nothing is sent to it meanwhile
+        async with app.turns.one("compute"):
             rt, driver = app.shapes.get("compute"), self._driver()
             left = driver.remaining_s() if driver is not None else None
             if (rt is None or rt is not self.rt or driver is None or left is None
@@ -581,7 +582,7 @@ class CounterpartSessionBlock(RowBackend):
             return None
         self.last_ready = time.monotonic()
         await warmth.advance(app, "compute", force=driver.agent is not None)   # off the lock: it asks the scheduler
-        async with app.lock:
+        async with app.turns.one("compute"):
             if app.shapes.get("compute") is rt:
                 await warmth._ensure_warm_runner(app, "compute")
         return None

@@ -602,9 +602,9 @@ async def test_a_config_equal_to_the_one_proven_for_the_host_is_kept_when_it_fai
 # ---- item 4: a connect without details that waited behind the failing bring-up resolves again -------------------------
 
 def _held(monkeypatch, w, app):
-    """The first bring-up holds the lock until a second call WAITS on it — deterministic, never a race of sleeps (a
-    thread hop before the lock can outlast any sleep under load). Returns the event set once that bring-up holds the
-    lock: start the second call on it."""
+    """The first bring-up has its turn until a second call WAITS for it — deterministic, never a race of sleeps (a
+    thread hop before the turn can outlast any sleep under load). Returns the event set once that bring-up has its
+    turn: start the second call on it."""
     import asyncio
 
     inside, waiting = asyncio.Event(), asyncio.Event()
@@ -615,7 +615,7 @@ def _held(monkeypatch, w, app):
                 waiting.set()
             return await super().acquire()
 
-    app.lock = SpyLock()
+    app.turns._shapes["login"] = SpyLock()
     orig = w._provision
 
     async def held(app_, shape, **kw):

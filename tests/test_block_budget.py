@@ -679,8 +679,8 @@ async def test_no_block_is_up_after_a_stop_that_answered_down(world, monkeypatch
     app.state.endpoint_id = None
 
     async def reached(step):
-        # (the job is submitted off the session's lock)
-        if step == at and (step == "submit" or app.lock.locked()) and not held.is_set():
+        # (the job is submitted outside the shape's turn)
+        if step == at and (step == "submit" or app.turns.taken("compute")) and not held.is_set():
             held.set()
             await go.wait()
 

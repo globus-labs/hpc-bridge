@@ -315,7 +315,7 @@ async def test_nit_a_record_of_another_machine_is_never_taken_for_gone(monkeypat
     assert "another-host.example" in st.notice and f"job {job}" in st.notice
 
 
-async def test_nit_the_cold_stop_holds_the_sessions_lock():
+async def test_nit_the_cold_stop_keeps_a_connect_and_a_bring_up_out():
     app = AppCtx(facility=binding._default_local_facility(unbound=True), profile=Profile())
     app.ledger = Ledger.open()
     app.ledger.pid_alive = lambda pid: False
@@ -324,7 +324,7 @@ async def test_nit_the_cold_stop_holds_the_sessions_lock():
     held = []
 
     async def stopper(s, _t0):
-        held.append((app.lock.locked(), s.state.endpoint_id))
+        held.append((app.turns.taken("login") and app.turns.taken("compute"), s.state.endpoint_id))
         return EndpointStatus(status="down", block_state="cold", spend_stopped=True, notice="released 40")
 
     orig = binding._facility_from_entry
