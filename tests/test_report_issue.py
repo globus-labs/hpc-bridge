@@ -328,6 +328,27 @@ async def test_the_recent_calls_are_named_by_their_summaries_and_a_raised_call_t
     assert "include_log_excerpt=true" not in again["notice"]   # no notice recorded: no excerpt to offer
 
 
+async def test_a_report_carries_no_call_of_another_client_of_the_same_session(fake_machine, monkeypatch):
+    """Two connections to one shared session: each call is kept by the client it came from, so neither one's draft names
+    the other's, nor its words in the excerpt."""
+    async def no_facilities(query: str = ""):
+        return []
+
+    monkeypatch.setattr("hpc_bridge.core._list_facilities", no_facilities)
+    shared = Core(_app())
+    served = server.build_server(shared, reach=False)
+    async with create_connected_server_and_client_session(served._mcp_server) as one, \
+            create_connected_server_and_client_session(served._mcp_server) as two:
+        await one.call_tool("list_facilities", {})
+        assert (await two.call_tool("run_batch", {"command": "true"})).isError
+        said = [(await c.call_tool("report_issue", {**FIELDS, "include_log_excerpt": True})).structuredContent["body"]
+                for c in (one, two)]
+        kept = [[c.tool for c in client.recent_calls] for client in shared.app.clients]
+    assert kept == [[], ["list_facilities"], ["run_batch"]], "the default client's, then each connection's"
+    assert ["`list_facilities`" in body for body in said] == [True, False]
+    assert ["`run_batch`" in body for body in said] == [False, True]
+
+
 def _noisy_app(n: int = 20, size: int = 2000) -> AppCtx:
     app = _app()
     for i in range(n):

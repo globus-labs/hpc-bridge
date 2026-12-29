@@ -534,13 +534,13 @@ def ceiling_refusal(app: AppCtx, terms: SwarmTerms) -> str | None:
     if not math.isfinite(float(terms.cap)) or float(terms.cap) > governance.MAX_CAP:
         return (f"the swarm's cap {terms.cap!r} is not what a swarm's cap must be — a finite number of {terms.unit}, "
                 f"at most {sched_channel.fig(governance.MAX_CAP)}: ask for the swarm again with one")
-    if (why := governance.ceiling_unreadable()) is not None:
+    if (why := governance.ceiling_unreadable(app)) is not None:
         return why
     top, open_caps, clash = governance._ceiling_room(app, [terms.account or ""], terms.unit)
     if top is None:
         return None
     ceiling = ("HPC_BRIDGE_ENVELOPE_MAX, the operator's ceiling on open budgets, is "
-               f"{_limit(top, governance.ceiling_unit())}")
+               f"{_limit(top, governance.ceiling_unit(app))}")
     if clash is not None:
         return f"{ceiling}; the swarm's budget is its envelope: {clash}"
     if not math.isfinite(open_caps):   # a leftover envelope at cap inf (main's cap-raise yes)
@@ -741,8 +741,8 @@ async def _submit(app: AppCtx, led: Ledger, row: dict[str, Any], deadline_at: fl
     try:   # the swarm's own facility and endpoint, never whatever is bound
         led.add_envelope(env_id, facility=t.facility or row.get("facility"), account=t.account, unit=t.unit,
                          cap=float(t.cap), deadline=deadline_at, approved_by=sid, owner=ledger_session.owner_of(app),
-                         endpoint_id=row.get("endpoint_id"), ceiling=governance.ceiling(),
-                         ceiling_unit=governance.ceiling_unit())
+                         endpoint_id=row.get("endpoint_id"), ceiling=governance.ceiling(app),
+                         ceiling_unit=governance.ceiling_unit(app))
     # unreadable: `swarm._settle` refuses before the claim
     except (EnvelopeCeiling, governance.CeilingUnreadable) as exc:
         ceiling = ("HPC_BRIDGE_ENVELOPE_MAX must be made readable and the server restarted"

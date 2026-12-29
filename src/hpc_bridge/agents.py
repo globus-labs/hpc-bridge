@@ -16,8 +16,8 @@ argument for this.
    call's arguments (`hooks/agent_stamp.py`; in Claude Code on every call of the plugin's tools, in every permission
    mode). The server takes them off in its outermost tool-call wrapper (`take_stamp`), before the arguments are
    validated, journalled or put in a headline, and carries them here for the call (`stamped`, a context variable); no
-   tool ever receives them. A `_meta` root wins over a stamped one, and a stamped agent named `main:…` or `root:…` is
-   refused (the server derives main names and consent keys);
+   tool ever receives them. A `_meta` root wins over a stamped one, and a stamped agent named `main:…`, `root:…` or
+   `client:…` is refused (the server derives main names and consent keys);
 3. else the implicit agent. Nothing is remembered between calls: each call names its agent, or none.
 
 The harnesses' key names live here and in `hooks/agent_stamp.py`, and nowhere else.
@@ -29,6 +29,10 @@ stamp, so a one-agent session is unchanged. Its yes is its conversation's, which
 its coordinator, a node handle's holder — are keyed on `name`; an agent's shell on `id`; a spend yes on `consent`. A
 call whose stamp was missed (the hook failed) is the implicit agent: it has no name, so it is never a coordinator nor a
 node's holder — it fails closed.
+
+One session can serve several clients (core.Core.new_client), and each has implicit agents of its own: `Agent.client`,
+which `Core.call` fills in, keeps their shells and their yeses apart. It is "" at the client the server started with,
+the stdio server's only one.
 """
 from __future__ import annotations
 
@@ -55,6 +59,7 @@ STAMP_AGENT, STAMP_ROOT = "_hpcb_agent", "_hpcb_root"
 STAMP_KEYS: tuple[str, ...] = (STAMP_AGENT, STAMP_ROOT)
 MAIN_PREFIX = "main:"   # the main agent's name: this, then its root
 ROOT_PREFIX = "root:"   # a spend yes given in a conversation: held under this, then its root (Agent.consent)
+CLIENT_PREFIX = "client:"   # …or, where the call names neither, under its client's key (ClientCtx.client_key)
 _MAX_ID = 256           # a longer id is not one a harness gives
 _MAX_SESSION = 64   # session_shell's limit on a session id
 NAMED_SESSION = re.compile(r"^ag-[0-9a-f]{10}-")   # a named agent's own session (Agent.session)
@@ -64,11 +69,13 @@ _STAMP: ContextVar[dict[str, Any] | None] = ContextVar("hpc_bridge_agent_stamp",
 @dataclass(frozen=True)
 class Agent:
     """One caller. `id` "" is the implicit agent (no per-agent id); `root` is the conversation its harness named (it
-    names no agent by itself); `main`: a hook's stamp said this is its root's own main agent."""
+    names no agent by itself); `main`: a hook's stamp said this is its root's own main agent; `client`: the client it
+    calls from (`ClientCtx.client_key`), which stands for an implicit agent where a server has several."""
 
     id: str = ""
     root: str | None = None
     main: bool = False
+    client: str = ""
 
     @property
     def implicit(self) -> bool:
@@ -77,9 +84,9 @@ class Agent:
     @property
     def consent(self) -> str:
         """The key a spend yes of this agent is held under (a block's, a budget envelope's): its conversation's,
-        `root:` and its root, so one yes covers every agent of that conversation; with no root, its own id — "" for
-        the implicit agent."""
-        return f"{ROOT_PREFIX}{self.root}" if self.root else self.id
+        `root:` and its root, so one yes covers every agent of that conversation; with no root, its own id — for the
+        implicit agent its client's key, "" at the client the server started with."""
+        return f"{ROOT_PREFIX}{self.root}" if self.root else self.id or self.client
 
     @property
     def name(self) -> str:
@@ -91,19 +98,21 @@ class Agent:
 
     def session(self, session_id: str) -> str:
         """The session a call of this agent runs in: the implicit agent's is `session_id` as given (unchanged); a named
-        agent's is its own — prefixed with a hash of its id, so no other agent's call can reach it."""
-        if self.implicit:
+        agent's is its own — prefixed with a hash of its id, so no other agent's call can reach it —, and so is that of
+        another client's implicit agent, by its client's key."""
+        whose = self.id or self.client
+        if not whose:
             return session_id
-        tag = hashlib.sha256(self.id.encode()).hexdigest()[:10]
+        tag = hashlib.sha256(whose.encode()).hexdigest()[:10]
         own = f"ag-{tag}-{session_id}"
         if len(own) > _MAX_SESSION:   # a long session id: still its own, still a valid one
             own = f"ag-{tag}-h{hashlib.sha256(session_id.encode()).hexdigest()[:24]}"
         return own
 
     def foreign(self, session_id: str) -> bool:
-        """Is `session_id` a named agent's own session, which this call must not reach? Only the implicit agent's ids
-        are taken as given; a named agent's ids are always prefixed with its own tag, so they never reach another's."""
-        return self.implicit and bool(NAMED_SESSION.match(session_id))
+        """Is `session_id` a named agent's own session, which this call must not reach? Only ids taken as given can be:
+        those `session` prefixes with a tag never reach another's."""
+        return not (self.id or self.client) and bool(NAMED_SESSION.match(session_id))
 
 
 IMPLICIT = Agent()
@@ -156,8 +165,8 @@ def _from_stamp(stamp: dict[str, Any] | None) -> Agent | None:
     if not stamp:
         return None
     agent, root = _text(stamp.get(STAMP_AGENT)), _text(stamp.get(STAMP_ROOT))
-    if agent is not None and agent.startswith((MAIN_PREFIX, ROOT_PREFIX)):   # reserved: the server derives main
-        # names and conversation consent keys, never a hook (an id `root:S` would ride conversation S's yes)
+    if agent is not None and agent.startswith((MAIN_PREFIX, ROOT_PREFIX, CLIENT_PREFIX)):   # reserved: the server
+        # derives main names and consent keys, never a hook (an id `root:S` would ride conversation S's yes)
         return None
     if agent is not None:
         return Agent(id=agent, root=root)

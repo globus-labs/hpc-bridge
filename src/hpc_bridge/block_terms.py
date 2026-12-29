@@ -103,11 +103,12 @@ def _derived_key(d: sz.DerivedBlock) -> tuple[Any, ...]:
 def quote_key(app: AppCtx, d: sz.DerivedBlock) -> tuple[Any, ...]:
     """The terms a yes to a derived block would start it on, comparable: the facility and the endpoint bound, the
     partition and account the block goes out with, and its size — what an answer quoted is what a yes starts
-    (`AppCtx.batch_quoted`). Review round 3: keyed by the size alone, a quote outlived its facility, account and
-    partition (a yes after a re-bind started 65 CPUs on another account that no answer of that binding had named)."""
+    (`AppCtx.batch_quoted`) —, and the client it was quoted to. Review round 3: keyed by the size alone, a quote
+    outlived its facility, account and partition (a yes after a re-bind started 65 CPUs on another account that no
+    answer of that binding had named)."""
     rt = app.shapes.get("compute")
     uec = rt.user_endpoint_config if rt is not None else warmth._seed_uec(app, "compute")
-    return (app.machine or facility_meta(app).name, app.state.endpoint_id, uec.get("partition"),
+    return (app.client_key, app.machine or facility_meta(app).name, app.state.endpoint_id, uec.get("partition"),
             uec.get("account"), *_derived_key(d))
 
 

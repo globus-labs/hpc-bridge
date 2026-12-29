@@ -259,6 +259,36 @@ async def test_two_first_connects_at_once_each_bind_their_own_facility(monkeypat
     assert [out.stdout for out in ran] == ["ep-anvil\n", "ep-delta\n"]
 
 
+async def test_two_clients_of_one_server_each_connect_their_own_facility(monkeypatch):
+    """…over the real connect, each naming no agent, at once: each one's calls, sign-ins and proposals are its own, a
+    third client has nothing connected, and one that connects the other's facility shares it and moves nothing there."""
+    session = _registry(monkeypatch, meet=asyncio.Barrier(2))
+    manager, unconnected = session.app.facility_manager, session.app.here
+    a, b, c = (session.new_client() for _ in range(3))
+    assert len(manager.contexts) == 4                             # each its own place, as the server's first client
+    first, second = await asyncio.gather(session.call(client=a).connect_facility("anvil"),
+                                         session.call(client=b).connect_facility("delta"))
+    assert (first.phase, second.phase) == ("needs_account", "needs_account"), (first.notice, second.notice)
+
+    async def ran(client) -> str:
+        return (await session.call(client=client).run_shell("hostname", shape="login")).stdout.strip()
+
+    assert (await ran(a), await ran(b)) == ("ep-anvil", "ep-delta")
+    for client in (c, session.app.client):
+        assert session.call(client=client).app.here.implicit
+        assert "No facility connected" in (await session.call(client=client).run_shell("hostname")).notice
+    assert manager.default is unconnected, "the first client's default is its own"
+
+    monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, **_kw: _Machine(entry.id))
+    assert (await session.call(client=a).connect_facility("delta")).phase == "needs_account"
+    assert (await ran(a), await ran(b)) == ("ep-delta", "ep-delta")
+    assert session.call(client=a).app.here is session.call(client=b).app.here
+    for client in (a, b, c):
+        session.release_client(client)
+    assert [x.key for x in manager.contexts if not x.implicit] == ["anvil", "delta"]
+    assert [x for x in manager.contexts if x.implicit] == [unconnected]
+
+
 async def test_a_first_connect_still_on_its_way_holds_up_no_call_on_the_facility_another_bound(monkeypatch):
     """Two first connects, one held at its login: the other takes the place nothing had chosen, and the first one's
     re-bind entry was left on it, so every call there was refused as busy."""

@@ -586,7 +586,8 @@ def test_on_macos_a_moved_boot_time_never_makes_a_live_session_read_as_earlier(m
 
     other = subprocess.Popen(["sleep", "60"])                           # session A's live server
     try:
-        app = SimpleNamespace(session_token="session-B", ledger=Ledger.open(tmp_path / "s"))
+        app = SimpleNamespace(clients=[SimpleNamespace(session_token="session-B")], left_tokens=set(),
+                              ledger=Ledger.open(tmp_path / "s"))
         me = earlier._me()
         r = {"session": "session-A", "owner_machine": earlier._machine_id(), "owner_host": me.host,
              "owner_ns": earlier._me_ns(), "owner_pid": other.pid, "owner_start": ledger.proc_start(other.pid)}

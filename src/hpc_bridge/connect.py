@@ -578,11 +578,10 @@ def renews(app: AppCtx, facility: str, route: str | None) -> FacilityContext | N
 def _home(app: AppCtx, entry: CatalogEntry, fac) -> FacilityContext | None:
     """The facility of the session this connect renews, now that `entry` and the facility built from it say which one:
     the one bound under its key, else one bound to the very same endpoint under another name (one endpoint has one lock
-    and one guard), else the local default nothing chose. None: new to the session."""
-    manager = app.facility_manager
-    chosen = [c for c in manager.contexts if not c.implicit]
+    and one guard), else the local default nothing chose that its client started on. None: new to the session."""
+    chosen = [c for c in app.facility_manager.contexts if not c.implicit]
     same = [c for c in chosen if c.key == entry.id] or [c for c in chosen if _one_endpoint(c.facility, fac)]
-    return same[0] if same else manager.default if manager.default.implicit else None
+    return same[0] if same else app.last if app.last.implicit else None
 
 
 def _one_endpoint(a, b) -> bool:
@@ -1137,7 +1136,6 @@ async def _rebind(app: AppCtx, facility: str, entry: CatalogEntry, fac, *, offer
     # what a block billed here does to its figure
     factor_ends = (app.call.tells_spend and spend_unit(app) == "billing units" and bool(app.billed_on)
                    and facility_key(app) not in app.billed_on)
-    app.facility_manager.bind(app.here)
     connected(app)
     # (the spend: said by `prior_note` for a facility the session was bound to)
     others, others_up = elsewhere.kept_words(app, spent if new and spent else "")

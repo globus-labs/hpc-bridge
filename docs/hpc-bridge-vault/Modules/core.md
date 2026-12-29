@@ -7,7 +7,12 @@
 
 - **`Core`** — one session. `Core.start(reach=, stewards=, telemetry=)` binds what the environment pins, or nothing (a config error never stops the server: it starts unbound and says why on stderr). `Core.call(agent, facility)` is the entry of every tool call. `Core.close()` writes down what may still be queued, ends the background tasks ([[reconciler]]) and closes the runners (the env builds' and the swarms' login runners too); what was sent runs on, and the next server collects it from the [[ledger]].
 - **`ToolCall`** — one tool call: who makes it (`agent`), and the session as the call sees it (`app`, a view fixed to one facility). One method per tool, each answering the tool's result model from [[models]]. A failure is an answer too.
-- **`SessionState` / `FacilityContext`** — the state both work on ([[context]], [[facility_manager]]).
+- **`SessionState` / `ClientCtx` / `FacilityContext`** — the state both work on: the session's, one client's, one facility's ([[context]], [[facility_manager]]).
+
+**Several clients of one session (Wave 3C-1a).** A `Core` outlives its MCP connections where its owner starts and closes it ([[server]] `build_server(shared)`).
+- `Core.new_client(reach=, envelope_max=)` → a `ClientCtx`, starting on the facility the server started on (its pin), or on an empty local default of its own. What the others have connected since is there by name (`facility=`).
+- `Core.call(agent, facility, client=)` is that client's call, and `Core.for_client(client)` the whole session as that client calls it. Without either, a call is the first client's, `core.app.client`: a server with one connection, and the tests.
+- `Core.release_client(client)` forgets it. Its blocks, jobs, batches and swarms run on, and this server still looks after them. Its yeses end with it, as they do when a server stops: its open campaigns are paused (`restart`), a batch of its goes on only on the block it has ([[work_queue]] `_maybe_switch`), and the envelope of its jobs is offered again to whoever asks next.
 
 A test, or another front end, drives hpc-bridge with no MCP at all: `Core.start(…)`, then `core.call().run_shell("hostname")`.
 

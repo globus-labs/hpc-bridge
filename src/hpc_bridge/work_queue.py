@@ -71,6 +71,7 @@ from .context import (
     facility_caps,
     facility_key,
     fixed_workers,
+    is_ours,
     scheduler_of,
 )
 from .ledger import (
@@ -305,7 +306,18 @@ def _owner_row(camp: dict[str, Any]) -> Owner:
 
 
 def _mine(app: AppCtx, camp: dict[str, Any]) -> bool:
+    """This client's user said yes to the campaign: it may send rows to it and resume it."""
     return camp.get("session") == app.session_token
+
+
+def _runs_it(app: AppCtx, camp: dict[str, Any]) -> bool:
+    """This server makes the campaign's passes, whichever of its clients it belongs to."""
+    return is_ours(app, camp.get("session"))
+
+
+def _who_runs_it(app: AppCtx, camp: dict[str, Any]) -> str:
+    return ("another session of this hpc-bridge server" if _runs_it(app, camp) else
+            f"another hpc-bridge server ({_owner_row(camp)})")
 
 
 def _elsewhere(app: AppCtx, camp: dict[str, Any]) -> str | None:
@@ -395,12 +407,13 @@ def _adopt(app: AppCtx, bid: str) -> Queue | None:
 
 
 def runs_here(app: AppCtx, qid: str) -> bool:
-    """Whether this process makes the queue's passes: it holds the queue, or the campaign is its session's (one it
+    """Whether this process makes the queue's passes: it holds the queue, or the campaign is one of its clients' (one it
     took over, and holds, is another's again once that has resumed it)."""
     if _kind(qid) == "batch":
         return _queue(app, qid) is not None
     camp = _led(app).campaign(qid)
-    return camp is not None and (_mine(app, camp) or (camp["state"] != "open" and _held_anywhere(app, qid) is not None))
+    return camp is not None and (_runs_it(app, camp)
+                                 or (camp["state"] != "open" and _held_anywhere(app, qid) is not None))
 
 
 def left_behind(app: AppCtx, qid: str) -> bool:
@@ -621,11 +634,13 @@ def _spent_words(app: AppCtx, camp: dict[str, Any]) -> str:
 
 
 def _refresh_campaign(app: AppCtx, camp: dict[str, Any]) -> dict[str, Any]:
-    """The campaign as this server finds it: another session's whose server is gone is paused (its yes lived in that
-    session); one past its deadline is drained or aborted, as its envelope says."""
+    """The campaign as this server finds it: another session's whose server is gone, or that was a client of this one
+    and left, is paused (its yes lived in that session); one past its deadline is drained or aborted, as its envelope
+    says."""
     led = _led(app)
     _finish_close(app, camp)
-    if camp["state"] in ("open",) and not _mine(app, camp) and not led.holder_alive(_owner_row(camp)):
+    if camp["state"] in ("open",) and (camp.get("session") in app.left_tokens or (
+            not _mine(app, camp) and not led.holder_alive(_owner_row(camp)))):
         camp = _set_campaign_state(app, camp, "restart", reason="restart")
     e = led.envelope(camp.get("envelope_id") or "")
     if camp["state"] == "open" and e is not None and e["state"] not in ("open", "exhausted"):
@@ -1309,7 +1324,7 @@ async def _resume_steps(app: AppCtx, bid: str, *, ensure_up: block_terms.EnsureU
         wall = float(led.batch(bid)["task_walltime_s"])
         left = q.backend.facts().left_s
         if confirm_spend and left is not None and not row_engine.admit_ok(left, wall):
-            q.next_block = True   # the block in front cannot take a row: the yes is for the next one
+            q.next_block, q.next_by = True, app.client   # this one cannot take a row: the yes is for the next one
             receipt = await _maybe_switch(app, q)
             if receipt is not None:
                 st = receipt
@@ -1798,7 +1813,7 @@ async def _resume_campaign(app: AppCtx, cid: str, *, confirm_spend: bool, agent_
                               notice=f"{cid} is open: nothing to resume.")
     if camp["state"] == "open" and led.holder_alive(_owner_row(camp)):
         return _refused_campaign("invalid",
-                                 f"{cid} is run by another hpc-bridge server ({_owner_row(camp)}): only that server "
+                                 f"{cid} is run by {_who_runs_it(app, camp)}: only that one "
                                  f"admits for it. status('{cid}') reads it from here.",
                                  campaign=campaign_info(app, camp))
     if _now() >= float(camp["deadline"]):
@@ -1946,7 +1961,7 @@ def _pace(q: Queue, *, due: bool = False) -> float:
 
 def _rest_s(app: AppCtx, qid: str) -> float | None:
     """How long the loop rests after a pass that went well, or None where it ends. A campaign's goes on until it is
-    closed or another session's (its deadline is the loop's to act on). A batch's ends once it admits nothing and
+    closed or another server's (its deadline is the loop's to act on). A batch's ends once it admits nothing and
     nothing of it can still settle; one that is over needs its runner no more."""
     q = _queue(app, qid)
     if q is None:
@@ -1954,7 +1969,7 @@ def _rest_s(app: AppCtx, qid: str) -> float | None:
     led = _led(app)
     if _is_campaign(q):
         camp = led.campaign(qid)
-        if camp is None or camp["state"] == "closed" or not _mine(app, camp):
+        if camp is None or camp["state"] == "closed" or not _runs_it(app, camp):
             return None
         return _pace(q, due=camp["state"] == "aborting" or (camp["state"] == "open" and _backlog(led, qid) > 0))
     state = led.batch(qid)["state"]
@@ -2078,7 +2093,7 @@ async def _keep_campaign(app: AppCtx, q: Queue) -> None:
     """What this server finds of a campaign (a restart, its envelope, its deadline), and an abort's next step: one at
     the deadline acts with no tool call."""
     camp = _refresh_campaign(app, _record(app, q))
-    if camp["state"] == "aborting" and _mine(app, camp) and _now() - q.last_end >= REST_EVERY_S:
+    if camp["state"] == "aborting" and _runs_it(app, camp) and _now() - q.last_end >= REST_EVERY_S:
         q.last_end = _now()
         await _abort_step(app, camp)
 
@@ -2111,12 +2126,12 @@ async def _make_ready(app: AppCtx, q: Queue) -> None:
 
 
 def _reads(app: AppCtx, camp: dict[str, Any]) -> bool:
-    """Whether this server reconciles the campaign's chunks: not closed, and its own — or its server is gone (a paused
-    or aborting campaign a restart left: its finished chunks are collected, so a drain or an abort can end). Never a
-    live server's: its own sends may still be on their way."""
+    """Whether this server reconciles the campaign's chunks: not closed, and one it runs — or its server is gone (a
+    paused or aborting campaign a restart left: its finished chunks are collected, so a drain or an abort can end).
+    Never a live server's: its own sends may still be on their way."""
     if camp["state"] == "closed":
         return False
-    return _mine(app, camp) or not _led(app).holder_alive(_owner_row(camp))
+    return _runs_it(app, camp) or not _led(app).holder_alive(_owner_row(camp))
 
 
 # ---- admission -------------------------------------------------------------------------------------------------------
@@ -2131,10 +2146,10 @@ HOLD_MARGIN_S = row_engine.WRAPPER_TAIL_S + DELIVERY_S
 
 
 def _may_admit(app: AppCtx, q: Queue, rec: dict[str, Any]) -> bool:
-    """The record lets rows out: a batch that is admitting; a campaign that is open, this session's, and on the
-    endpoint this server is bound to."""
+    """The record lets rows out: a batch that is admitting; a campaign that is open, one this server runs, and on the
+    endpoint it is bound to."""
     if _is_campaign(q):
-        return rec["state"] == "open" and _mine(app, rec) and _elsewhere(app, rec) is None
+        return rec["state"] == "open" and _runs_it(app, rec) and _elsewhere(app, rec) is None
     return bool(rec["state"] == "admitting")
 
 
@@ -2268,7 +2283,7 @@ def _why_it_waits(app: AppCtx, camp: dict[str, Any], bid: str, out: int) -> str:
     if out:
         return ""   # its own rows hold what it has of the window
     q = _held_anywhere(app, cid)
-    if _mine(app, camp) and (why := _elsewhere(app, camp) or (q.waiting if q is not None else None)):
+    if _runs_it(app, camp) and (why := _elsewhere(app, camp) or (q.waiting if q is not None else None)):
         return f" Its rows wait: {why.rstrip('.')}."
     if bid not in led.due(cid):   # none may go out yet: each waits out the time after a failed try
         for row in led.tasks(bid, states=("backlog",), limit=1):
@@ -2333,9 +2348,12 @@ def _env_nonce(bid: str, rec: dict[str, Any], index: int, attempt: int) -> str:
 
 async def _maybe_switch(app: AppCtx, q: Queue) -> EndpointStatus | None:
     """The next block the user's yes covers (`RowBackend.next_block`), and what asking for it means for the batch.
-    Returns the confirming answer (its receipt), or None when nothing was asked for."""
-    led = _led(app)
-    nxt = await q.backend.next_block(app, q, led.batch(q.id))
+    It is asked for as the client that gave the yes; once that one has left, not at all: the pass then pauses the batch,
+    as with no yes. Returns the confirming answer (its receipt), or None when nothing was asked for."""
+    led, by = _led(app), q.next_by or app.client
+    if by not in app.clients:
+        q.next_block = False
+    nxt = await q.backend.next_block(app.for_client(by), q, led.batch(q.id))
     if nxt is None:
         return None
     if nxt.pause is not None:
@@ -2357,8 +2375,8 @@ PASS_MAX_BYTES = 2 * 1024 * 1024
 
 def _fill_campaign(app: AppCtx, q: Queue, camp: dict[str, Any], room: Room) -> int:
     """A campaign's window: each free task takes the next chunk of the batch with the fewest tasks out (round robin),
-    reserved in the ledger (BEGIN IMMEDIATE: open, this session's, not retired, a free slot) and sent to the pool — at
-    most PASS_MAX_BYTES of scripts a pass."""
+    reserved in the ledger (BEGIN IMMEDIATE: open, the same session's still, not retired, a free slot) and sent to the
+    pool — at most PASS_MAX_BYTES of scripts a pass."""
     led = _led(app)
     cid = camp["id"]
     win = room.window
@@ -2379,7 +2397,7 @@ def _fill_campaign(app: AppCtx, q: Queue, camp: dict[str, Any], room: Room) -> i
         try:
             rows = led.reserve_chunk(cid, b["id"], ledger_session.owner_of(app), k, window=win, chunk=chunk,
                                      uec_hash=q.backend.config_hash(), endpoint_id=str(camp.get("endpoint_id") or ""),
-                                     session=app.session_token)
+                                     session=str(camp["session"]))
         except (CampaignNotOpen, RetiredConfig):
             break
         if not rows:
@@ -3506,7 +3524,8 @@ def _campaign_status(app: AppCtx, camp: dict[str, Any], lst: Listing | None) -> 
               f"{held} out, {c.get('backlog', 0)} in the backlog; window {info.window} task(s) of {info.chunk} row(s); "
               f"blocks seen {info.blocks_seen or 'none'}.")
     if not _mine(app, camp) and camp["state"] == "open":
-        text += f" Another hpc-bridge server runs it ({_owner_row(camp)}): this is a read of the ledger."
+        who = _who_runs_it(app, camp)
+        text += f" {who[0].upper()}{who[1:]} runs it: this is a read of the ledger."
     if camp["state"] == "paused" and backends.why_not_driven(camp) is None:
         text += (f" It admits nothing until the user says yes again: open_campaign(campaign_id='{cid}', "
                  "confirm_spend=True).")

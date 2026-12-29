@@ -174,6 +174,13 @@ async def _as(app, caller: str | None, tool: str, **args):
     return await server.mcp._tool_manager.call_tool(tool, args, context=_Ctx(app, _meta(caller) if caller else None))
 
 
+async def _as_agent(app, agent, tool: str, **args):
+    """…from an agent of a conversation of its own, not the swarm's."""
+    from hpc_bridge import server
+
+    return await server.mcp._tool_manager.call_tool(tool, args, context=_Ctx(app, _meta(agent.id, agent.root)))
+
+
 def _clocked(w, monkeypatch) -> None:
     """The core reads the world's clock (the counterparts already do); its waits are short for the tests. `_now` and
     CALL_TIMEOUT_S are swarm_sched's, and swarm_nodes imports them: each is patched in both."""
@@ -1996,6 +2003,87 @@ async def test_roles_are_read_from_the_ledger_in_another_process(tmp_path, monke
     assert coord.phase == "assigned", coord                                    # the coordinator, by its id
     outsider = await _as(w2.app, None, "ensure_endpoint_up", shape="compute", confirm_spend=True)
     assert getattr(outsider, "reason", None) not in ("swarm_worker", "swarm_open"), outsider   # not a member
+
+
+def _two_clients(w):
+    """Two clients of the server `w.app` is on, beside the one it started with: the view each one's calls get."""
+    from hpc_bridge.core import Core
+
+    core = Core(w.app)
+    return core, *(w.app.for_client(core.new_client()) for _ in range(2))
+
+
+async def test_a_swarm_makes_workers_of_its_own_clients_agents_and_no_other_clients(tmp_path, monkeypatch):
+    """One server, two clients, one swarm. At the client that opened it every other agent is a worker, a conversation
+    begun since (`/clear`) and a call that names no agent too, as before. Another client's agents are not — unless the
+    ledger has them in the swarm: by its conversation, or by a node one of them ever held."""
+    from hpc_bridge import swarm
+    from hpc_bridge.agents import Agent
+
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    _core, ours, theirs = _two_clients(w)
+    w.app = ours
+    sid = (await _running(w, g, monkeypatch)).swarm.swarm_id
+    assert set(ours.swarms) == {sid} and theirs.swarms == {}
+
+    def roles(app, agent):
+        refused = swarm.spend_refusal(app, agent)
+        return set(swarm.worker_in(app, agent)), None if refused is None else refused[0]
+
+    cleared, unnamed, member = Agent(root="the-new-conversation", main=True), Agent(), Agent("conv-x", "root-7f3e2a10-swarm")
+    for agent in (cleared, unnamed, member):
+        assert roles(ours, agent) == ({sid}, "swarm_worker"), agent
+    for agent in (cleared, unnamed):
+        assert roles(theirs, agent) == (set(), None), agent
+    assert roles(theirs, member) == ({sid}, "swarm_worker"), "of the swarm's own conversation"
+    assert roles(theirs, Agent(COORD, "root-7f3e2a10-swarm")) == (set(), "swarm_open"), "its coordinator, by its id"
+
+    guest = Agent("conv-guest", "another-conversation")
+    assert roles(theirs, guest) == (set(), None)
+    handle = (await _assign(w, sid, "guest")).handle
+    ran = await _as_agent(theirs, guest, "run_shell", command="echo hi", node=handle)
+    assert ran.phase == "complete", ran
+    assert roles(theirs, guest) == ({sid}, "swarm_worker"), "it holds a node of it"
+    assert (await _as(ours, COORD, "cancel", id=handle)).status == "down"
+    assert roles(theirs, guest) == ({sid}, "swarm_worker"), "…or held one, until the swarm has closed"
+
+
+async def test_the_background_tick_sweeps_a_swarm_whichever_client_opened_it(tmp_path, monkeypatch):
+    """The loop runs on the view of the call that started it. It goes by the ledger: the swarm of another client is
+    renewed and ended as its own is, also once that client has left; and its end lifts the roles where it was opened."""
+    from hpc_bridge import counterpart, swarm, swarm_nodes
+    from hpc_bridge.agents import Agent
+
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    first = w.app
+    core, ours, gone = _two_clients(w)
+    stranger = Agent(root="another-conversation", main=True)
+    w.app = ours
+    sids = [(await _running(w, g, monkeypatch)).swarm.swarm_id]
+    w.app = gone
+    sids.append((await _open(w, g, agents=2)).swarm.swarm_id)
+    for app in (ours, gone):
+        assert swarm.spend_refusal(app, stranger) is not None and swarm.spend_refusal(first, stranger) is None
+    core.release_client(gone.client)
+
+    w.clock.advance(swarm_nodes.RENEW_S)
+    await swarm_nodes.tick(first)
+    assert {c[0] for c in w.exchange.calls if c[1] == "renew"} == set(w.exchange.nodes) != set()
+    beats = {_ledger().swarm(sid)["heartbeat"] for sid in sids}
+    assert beats == {w.clock.t}, "both are looked after"
+
+    w.clock.advance(4 * 3600 + 1)                                              # past both deadlines
+    await swarm_nodes.tick(first)
+    w.clock.advance(counterpart.GRACE_S + 1)
+    await swarm_nodes.tick(first)
+    w.exchange.tick()
+    ended = lambda: all(j["state"] in ENDED for j in w.sched.jobs().values())  # noqa: E731
+    assert _settle(ended), w.sched.jobs()
+    await swarm_nodes.tick(first)
+    assert [_ledger().swarm(sid)["state"] for sid in sids] == ["closed", "closed"]
+    assert swarm.spend_refusal(ours, stranger) is None and ours.swarms == {}
 
 
 # (stage B round 1: the token's rotation is gone — a swarm lasts at most 47 h, inside the 48 h life of the token minted

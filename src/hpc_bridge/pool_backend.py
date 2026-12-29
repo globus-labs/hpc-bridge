@@ -31,7 +31,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, NamedTuple, Protocol
 
-from .context import AppCtx, ShapeRuntime
+from .context import AppCtx, ClientCtx, ShapeRuntime
 from .models import BlockLeft, CampaignTerms, CancelResult, EndpointStatus
 from .row_engine import Slot, TaskReport
 from .sizing import BlockMeasure, Proposal
@@ -100,8 +100,10 @@ class Queue:
     waiting: str | None = None                                 # why nothing is admitted now, for the answer
     held_by: str | None = None      # the other queues whose tasks fill the slice while this one is refused slots
     busy_streak: int = 0            # how many rows in a row found no free slot on their node (`slot_busy`)
-    # the user's yes covers the slice's NEXT block while the one in front cannot take a row (`RowBackend.next_block`)
+    # the user's yes covers the slice's NEXT block while the one in front cannot take a row (`RowBackend.next_block`),
+    # and the client it was given at: the block is that one's, and the yes goes when it leaves
     next_block: bool = False
+    next_by: ClientCtx | None = None
     last_recover: float = 0.0
     last_unsent: float = 0.0
     last_end: float = 0.0

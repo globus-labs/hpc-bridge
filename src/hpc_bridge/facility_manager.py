@@ -238,9 +238,9 @@ class FacilityContext:
     # Held by the one transfer_file that is under way here (transfer._there), never under `lock`.
     transferring: asyncio.Lock = field(default_factory=asyncio.Lock)
     # every block derived from a batch's rows whose terms an answer of THIS process quoted (`block_terms.quote_key`:
-    # the facility, endpoint, partition, account and size): a yes starts a derived block only when it is one of them — a
-    # new sized batch's (review round 2) and a resumed one's (round 1): one call had started a block no answer had
-    # shown.
+    # the client told, the facility, endpoint, partition, account and size): a yes starts a derived block only when it
+    # is one of them — a new sized batch's (review round 2) and a resumed one's (round 1): one call had started a block
+    # no answer had shown.
     # Cleared by a re-bind or a teardown (`warmth._drop_all_shapes`) and by any switch of the terms (`warmth._repoint`):
     # a quote is for the terms it showed (round 3); a stop keeps them, as it keeps `compute_choice`
     batch_quoted: set[Any] = field(default_factory=set)
@@ -268,9 +268,10 @@ class FacilityContext:
     # Billed blocks EARLIER server processes of this hpc-bridge left (hpc_bridge.earlier): what this process last read
     # of them per endpoint, from the ledger's `block` records checked against the scheduler — to name them (connect, the
     # spend question), reuse one on the same terms, and never add a second block unasked. `earlier_told`: the blocks a
-    # spend question of this process named, as (endpoint, job or "req:<request>"): a yes after that is given knowing.
+    # spend question of this process named, as (the client told, the endpoint, job or "req:<request>"): a yes after that
+    # is given knowing.
     earlier: dict[str, EarlierView] = field(default_factory=dict)
-    earlier_told: set[tuple[str, str]] = field(default_factory=set)
+    earlier_told: set[tuple[str, str, str]] = field(default_factory=set)
 
     @property
     def key(self) -> str:
@@ -334,12 +335,15 @@ class OtherFacility(ValueError):
 
 
 class FacilityManager:
-    """The facilities one session is bound to, in the order they were bound."""
+    """The facilities one session is bound to, in the order they were bound. Its clients share them."""
 
     def __init__(self) -> None:
         self.pin: Pin | None = None   # the startup pin, once its facility was built; None: no pin, or one that failed
         self._bound: list[FacilityContext] = []
         self._default: FacilityContext | None = None
+        # The local default the server started on and its scratch root, where nothing chose a facility (`start`). Kept,
+        # for the first connect takes the context they were in.
+        self._unchosen: tuple[Facility, str] | None = None
 
     @property
     def contexts(self) -> tuple[FacilityContext, ...]:
@@ -353,18 +357,34 @@ class FacilityManager:
 
     @property
     def default(self) -> FacilityContext:
-        """The facility of a call that names none: the last one connect_facility bound, else the startup's."""
+        """The facility of a call that names none, of the client the server started with: the last one it connected,
+        else the startup's. (Another client's: `context.AppCtx.last`.)"""
         if self._default is None:
             raise RuntimeError("no facility context: the session was not started")
         return self._default
 
     def bind(self, context: FacilityContext, *, default: bool = True) -> FacilityContext:
         """Add `context` to the session's facilities (once), and make it the default unless told not to."""
+        if not self._bound and context.implicit:
+            self._unchosen = context.facility, context.scratch_root
         if not any(c is context for c in self._bound):
             self._bound.append(context)
         if default or self._default is None:
             self._default = context
         return context
+
+    def start(self) -> FacilityContext:
+        """Where another client starts, whatever the first one has connected since: the facility the server started on,
+        or, where nothing chose one, a local default of its own, which its first connect takes."""
+        if self._unchosen is None:
+            return self._bound[0]
+        facility, scratch_root = self._unchosen
+        return self.bind(FacilityContext(facility=facility, scratch_root=scratch_root), default=False)
+
+    def leave(self, context: FacilityContext) -> None:
+        """A client is on `context` no more: a local default nothing chose, with nothing running on it, goes with it."""
+        if context.implicit and not (context.batches or context.campaigns or context.calls_in_flight):
+            self.drop(context)
 
     def find(self, name: str) -> FacilityContext:
         """The bound facility a call names: by its key, else by any other name it answers to when only one does (a

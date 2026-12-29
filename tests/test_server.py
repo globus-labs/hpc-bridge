@@ -1,15 +1,18 @@
+import asyncio
 import time
 from pathlib import Path
 
 import pytest
+from mcp.shared.memory import create_connected_server_and_client_session
 
 from hpc_bridge import binding
-from hpc_bridge.context import Block, PendingPreauth
+from hpc_bridge.context import Block, PendingPreauth, connected
+from hpc_bridge.core import Core
 from hpc_bridge.facility_manager import FacilityManager
 from hpc_bridge.lifecycle import EndpointState
 from hpc_bridge.profile import Profile
 from hpc_bridge.runner import CanaryResult
-from hpc_bridge.server import AppCtx, _ensure_endpoint_up, _run_shell, _shape_runtime, mcp
+from hpc_bridge.server import AppCtx, _ensure_endpoint_up, _run_shell, _shape_runtime, build_server, mcp
 from tests.fakes import FakeFacility
 from tests.support import node_block
 from tests.support.runners import _DoneFuture, _FakeRunner, _PendingFuture, _Res
@@ -17,6 +20,7 @@ from tests.support.sessions import (
     _SBATCH_REFUSED,
     _confirm_slurm,
     _Ctx,
+    _facilities,
     _queued_app,
     _unbound_app,
     _wait_for_the_ops,
@@ -2321,3 +2325,70 @@ def test_long_work_advice_puts_the_spend_on_a_batch_job():
         notice = _running_outcome(AppCtx(facility=fac, profile=Profile()), "compute-1", 1780).notice
         assert "checkpoint and resume" in notice and "only with the user's spend confirmation" in notice
     assert "spend confirmation" in failure_outcome(TimeoutError(), "warm").notice
+
+
+# ---- one session, several connections (build_server(shared)) -----------------------------------------------------------
+
+async def test_a_connection_to_a_shared_session_ends_as_its_client_and_the_session_goes_on():
+    """The session is its owner's: a connection makes a client of it and lets go of it, and neither the session, its
+    background work nor the other connection notices."""
+    shared, bound = _facilities("anvil", "delta")
+    for name in bound:   # the server's own client says yes to both blocks
+        await shared.call(facility=name).ensure_endpoint_up(confirm_spend=True)
+    kept = shared.app.reconciler.start("batch", asyncio.sleep(3600))
+    served = build_server(shared)
+
+    async def ran(connection) -> str:
+        out = (await connection.call_tool("run_shell", {"command": "hostname"})).structuredContent
+        assert out["phase"] == "complete", out
+        return out["stdout"].strip()
+
+    async with create_connected_server_and_client_session(served._mcp_server) as two:
+        async with create_connected_server_and_client_session(served._mcp_server) as one:
+            default, b, a = shared.app.clients
+            assert default is shared.app.client and len({c.session_token for c in (default, a, b)}) == 3
+            connected(shared.app.for_client(a).on(bound["delta"]))
+            for connection in (one, two):   # …which is no yes of theirs
+                asked = await connection.call_tool("run_shell", {"command": "hostname"})
+                assert asked.structuredContent["phase"] == "needs_confirmation", asked
+                await connection.call_tool("ensure_endpoint_up", {"confirm_spend": True})
+            assert (await ran(one), await ran(two)) == ("delta", "anvil")
+        assert shared.app.clients == [default, b] and shared.app.left_tokens == {a.session_token}
+        assert await ran(two) == "anvil" and not kept.done()
+    assert shared.app.clients == [default] and not kept.done()
+    assert shared.app.facility_manager.contexts == (bound["anvil"], bound["delta"])
+    assert (await shared.call().run_shell("hostname")).stdout.strip() == "delta"
+    await shared.close()
+    assert kept.cancelled()
+
+
+async def test_servers_on_one_shared_session_give_their_clients_their_own_tools_and_ceiling():
+    shared, _bound = _facilities("anvil")
+    plain, capped = build_server(shared), build_server(shared, reach=True, envelope_max="5")
+    async with create_connected_server_and_client_session(plain._mcp_server) as one, \
+            create_connected_server_and_client_session(capped._mcp_server) as two:
+        tools = [{t.name for t in (await c.list_tools()).tools} for c in (one, two)]
+        _default, a, b = shared.app.clients
+        assert (a.reach, a.envelope_max) == (False, None) and (b.reach, b.envelope_max) == (True, "5")
+    assert "submit_job" not in tools[0] and "submit_job" in tools[1]
+
+
+async def test_a_server_of_its_own_starts_a_session_per_connection_and_closes_it(monkeypatch):
+    """The stdio server's way, as before: what it starts, it closes."""
+    closed = []
+    real = Core.close
+
+    async def close(self):
+        closed.append(self)
+        await real(self)
+
+    monkeypatch.setattr(Core, "close", close)
+    for v in ("HPC_BRIDGE_ENDPOINT_ID", "HPC_BRIDGE_MACHINE", "HPC_BRIDGE_FACILITY"):
+        monkeypatch.delenv(v, raising=False)
+    served = build_server()
+    for n in (1, 2):
+        async with create_connected_server_and_client_session(served._mcp_server) as connection:
+            await connection.list_tools()
+            assert len(closed) == n - 1
+        assert len(closed) == n
+    assert closed[0].app.session is not closed[1].app.session

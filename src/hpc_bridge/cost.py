@@ -114,7 +114,7 @@ def start_clock(rt: ShapeRuntime, app: AppCtx, reservation: str | None) -> None:
     rt.block.number = app.blocks_asked
     app.blocks_open[rt.block.number] = app.state.endpoint_id
     if reservation is not None:
-        app.block_clocks[reservation] = BlockClock(nodes=_block_nodes(rt, app),
+        app.block_clocks[reservation] = BlockClock(nodes=_block_nodes(rt, app), session=app.session_token,
                                                    metered=serves(app),
                                                    endpoint_id=app.state.endpoint_id)
 

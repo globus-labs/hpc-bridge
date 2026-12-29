@@ -948,7 +948,7 @@ class CounterpartPoolBackend(PoolBackend):
                 refusal = "this server is done with it" if self.closed else str(moved or NOT_BOUND)
             else:
                 try:
-                    led.reserve_block(cid, job_id, session=app.session_token, worst_case=spec.worst_case,
+                    led.reserve_block(cid, job_id, session=str(rec["session"]), worst_case=spec.worst_case,
                                       mailbox=ready.mailbox, walltime_s=wall, deadline=float(rec["deadline"]),
                                       no_requeue=int(sched_jobs.asks_no_requeue(sched_jobs.scheduler_of(app), spec)))
                 except (CampaignNotOpen, RetiredConfig, EnvelopeClosed) as exc:   # the queue sees the same and pauses

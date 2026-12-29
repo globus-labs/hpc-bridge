@@ -171,8 +171,11 @@ def own_figure(row: Mapping[str, Any], amount: float) -> tuple[float, str]:
 
 def _my_rows(app: AppCtx, led: Ledger) -> list[dict[str, Any]]:
     """The rows this session's yeses made, on every facility, and those of the swarms this server runs (the user
-    confirmed each in their own terminal, under the swarm's own id)."""
-    here = [s for s in led.swarms() if int(s.get("owner_pid") or 0) == os.getpid()]   # (the rest asks the system)
+    confirmed each in their own terminal, under the swarm's own id): each its opener's, and one that no client opened
+    here (its server restarted) the first client's."""
+    unopened = "" if app.client_key else app.session_token
+    here = [s for s in led.swarms() if int(s.get("owner_pid") or 0) == os.getpid()   # (the rest asks the system)
+            and app.swarm_openers.get(str(s["id"]), unopened) == app.session_token]
     mine = [str(s["id"]) for s in here
             if ledger_session.owner_of(app).same_as(str(s.get("owner_host") or ""), os.getpid(), s.get("owner_start"))]
     return led.session_rows(app.session_token, mine)
@@ -210,7 +213,8 @@ def session_bill(app: AppCtx) -> Bill:
         bill.add(unit, amount, b.basis)  # type: ignore[arg-type]
         if newest is None or r.get("facility") == here or newest[0] != here:
             newest = (r.get("facility"), unit)
-    counted = {str(r["id"]) for r in rows}
+    others = {rid for rid, clock in app.block_clocks.items() if clock.session != app.session_token}
+    counted = {str(r["id"]) for r in rows} | others   # (here, or in the bill of the client that said yes to it)
     left = cost.held_hours(app, mono) - sum(cost.clock_hours(app, rid, mono) for rid in app.block_clocks
                                             if rid in counted)
     if not counted and app.billed_block_seen:

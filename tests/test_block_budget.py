@@ -37,6 +37,7 @@ from hpc_bridge import (
     warmth,
 )
 from hpc_bridge.agents import Agent
+from hpc_bridge.core import Core
 from hpc_bridge.facility.base import EndpointHandle
 from hpc_bridge.ledger import EnvelopeCeiling, Ledger, NetworkFilesystemError, Owner
 from hpc_bridge.models import EndpointStatus
@@ -1489,6 +1490,39 @@ async def test_a_gone_servers_block_in_a_jobs_budget_is_not_held_for_good_on_a_f
     monkeypatch.setattr(sched_channel, "_now", lambda: now + 5 * 3600)
     governance.retire_block_budgets(app)
     assert led.envelope("env-0000000090ne")["state"] == "closed", led.jobs(envelope_id="env-0000000090ne")
+
+
+@pytest.mark.parametrize("left", [True, False], ids=["left", "connected"])
+async def test_a_block_of_another_client_is_the_servers_still(left, world):  # noqa: F811
+    """Its budget stays open while the block is up, for the other clients work on it, and nothing calls it an earlier
+    server's, or another live one's: not the budget sweep, the next question, nor the stop, which ends it as it always
+    did. So too once the client that said yes to it has left."""
+    core = Core(world.app)
+    a, b = (world.app.for_client(core.new_client()) for _ in range(2))
+    a.test_world = b.test_world = world
+    st = await _block(a)
+    assert st.status == "up", st
+    [row] = _rows(b)
+    if left:
+        core.release_client(a.client)
+    governance.retire_block_budgets(b)
+    led = ledger_session.ledger_of(b)
+    assert led.envelope(row["envelope_id"])["state"] == "open" and led.job(row["id"])["released_at"] is None
+    assert governance.earlier_blocks(b) == set() and earlier._whose(b, {"session": a.session_token}) == "mine"
+    stopped = await server._stop_endpoint(b)
+    assert stopped.status == "down" and world.sched.job(row["native_id"])["state"] == "CANCELLED", stopped
+
+
+def test_an_earlier_block_is_named_to_each_client(world, monkeypatch):  # noqa: F811
+    """A yes is given knowing of a gone server's block once a question has named it to that client, not to another."""
+    app = world.app
+    core = Core(app)
+    a, b = (app.for_client(core.new_client()) for _ in range(2))
+    left = SimpleNamespace(endpoint_id="ep-1", job_ids=["4242"], request=None)
+    monkeypatch.setattr(earlier, "_billing", lambda *_a: [left])
+    monkeypatch.setattr(earlier, "_note", lambda *_a, **_k: "Job 4242 still bills.")
+    earlier.name_blocks(a, {})
+    assert earlier._told(a, left) and not earlier._told(b, left) and not earlier._told(app, left)
 
 
 @pytest.mark.parametrize("kind", ["ssh", "mep"])

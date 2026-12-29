@@ -33,6 +33,7 @@ from hpc_bridge import (
     stewards,
     swarm_nodes,
 )
+from hpc_bridge.core import Core
 from hpc_bridge.ledger import JOB_LIVE
 from hpc_bridge.models import ConnectFacilityResult, PartitionShape
 from tests.fake_sched import FakeSched
@@ -860,6 +861,9 @@ async def test_decision_2_a_background_abort_cancels_only_the_job_the_reading_li
     assert jb not in note and "cancelled" not in note, note           # what was seen, never the exit code's word
     again = await sched_jobs.status(app, env)
     assert "set to abort" not in (again.notice or ""), again.notice   # said once
+    other = app.for_client(Core(app).new_client())                    # …and once to another client of the server
+    assert "set to abort" in ((await sched_jobs.status(other, ja)).notice or "")
+    assert "set to abort" not in ((await sched_jobs.status(other, env)).notice or "")
 
 
 async def test_decision_2_with_the_live_listing_unread_nothing_is_cancelled_and_the_abort_waits(pbs, binds):
@@ -954,6 +958,8 @@ async def test_r2_c1_on_slurm_with_squeue_timed_out_and_sacct_ok_the_abort_waits
     assert "its abort waits for a reading" in (first.notice or ""), first.notice
     second = await sched_jobs.status(app, env)
     assert "its abort waits for a reading" not in (second.notice or ""), second.notice    # said once
+    other = app.for_client(Core(app).new_client())                                        # …to each client
+    assert "its abort waits for a reading" in ((await sched_jobs.status(other, env)).notice or "")
     monkeypatch.setattr(sched_channel, "_login", real)
     st = await sched_jobs.status(app, env)
     assert any(a.job.native_id in " ".join(c) for c in w.sched.calls("scancel"))

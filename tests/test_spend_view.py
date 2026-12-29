@@ -28,6 +28,7 @@ from hpc_bridge import (
     warmth,
 )
 from hpc_bridge.context import FacilityContext
+from hpc_bridge.core import Core
 from hpc_bridge.facility import remote
 from hpc_bridge.ledger import JOB_LIVE, Ledger, LedgerBusy, LedgerError, Owner, envelope_hold, job_hold
 from hpc_bridge.models import AllocationUnits, EndpointStatus, PartitionShape, ShellOutcome
@@ -810,6 +811,28 @@ def test_a_ledger_reopened_by_the_next_server_is_not_this_sessions(world):  # no
     assert Ledger.open().job("job-000000000003") is not None and _said(world.app)["session_spend"] == 0.0
 
 
+async def test_each_client_of_a_server_is_told_its_own_spend(world, monkeypatch):  # noqa: F811
+    """Two clients of one server: a block one of them said yes to is that one's bill, though the other may work on it,
+    also while the ledger cannot be read; a client that left takes its bill with it."""
+    core = Core(world.app)
+    a, b = (world.app.for_client(core.new_client()) for _ in range(2))
+    st = await node_block.came_up(world, await _block(a))
+    assert st.status == "up", st
+    _held(a, 3600)
+    _row(b, unit="billing units", charged=9.0, n=7)
+    mine, theirs, none = _said(a), _said(b), _said(world.app)
+    assert mine["session_spend"] == pytest.approx(4.0, abs=0.3) and mine["session_spend_unit"] == "billing units", mine
+    assert theirs["session_spend"] == 9.0 and none["session_spend"] == 0.0, (theirs, none)
+    with monkeypatch.context() as m:
+        def held(*_a, **_k):
+            raise LedgerError("another hpc-bridge process holds the ledger")
+
+        m.setattr(ledger_session, "ledger_if_any", held)
+        assert [_said(app)["session_spend"] for app in (a, b, world.app)] == [pytest.approx(1.0, abs=0.1), 0.0, 0.0]
+    core.release_client(a.client)
+    assert (_said(b)["session_spend"], _said(world.app)["session_spend"]) == (9.0, 0.0)
+
+
 async def test_a_swarm_its_user_confirmed_here_is_in_the_sessions_spend(tmp_path, monkeypatch):
     """A swarm's row stands under the swarm's own id, not the session's: it is the session's all the same while this
     server runs it — by its job's clock (nothing of the swarm reads the accounting while its nodes answer)."""
@@ -824,3 +847,7 @@ async def test_a_swarm_its_user_confirmed_here_is_in_the_sessions_spend(tmp_path
     ledger_session.ledger_of(w.app).update_job(row["id"], state="done", charged=1.5, committed=0.0, meter_source="qstat")
     said = _said(w.app)
     assert (said["session_spend"], said["session_spend_unit"]) == (pytest.approx(1.5), "billing units"), (said, row)
+    other = w.app.for_client(Core(w.app).new_client())
+    assert _said(other)["session_spend"] == 0.0, "the client's that opened it, not another's of this server"
+    w.app.swarm_openers.clear()                      # the server restarted: its loop goes on with it, no client opened it
+    assert (_said(w.app)["session_spend"], _said(other)["session_spend"]) == (pytest.approx(1.5), 0.0), "said once"
