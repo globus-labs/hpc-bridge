@@ -26,9 +26,9 @@ answer says so. These are guard rails against a relayed or forged consent, not a
 the user's own shell (D13).
 
 The identity of a caller is hpc_bridge.agents' (roles go by its `name`). The swarm's rows are the ledger's (`swarm`,
-`swarm_confirm`). Roles (`spend_refusal`): in the process that opened a swarm (`AppCtx.swarms`) every agent but its
-coordinator is a worker; in any process, an agent whose root is an open swarm's, or bound to one of its handles, is a
-member — read from the ledger, so a restarted server enforces them too.
+`swarm_confirm`). Roles (`spend_refusal`): of the client that opened a swarm (`ClientCtx.swarms`) every agent but its
+coordinator is a worker; of any client, in any process, an agent whose root is an open swarm's, or bound to one of its
+handles, is a member — read from the ledger, so a restarted server enforces them too.
 """
 from __future__ import annotations
 
@@ -386,8 +386,9 @@ def _deadline(claims: dict[str, Any], terms: dict[str, Any]) -> float:
 # ---- roles ----------------------------------------------------------------------------------------------------------
 
 def _held(app: AppCtx) -> dict[str, dict[str, Any]]:
-    """The swarms this process opened that are still open: each read again from the ledger (one closed elsewhere — the
-    user's `hpc-bridge close` — lifts its roles) and its deadline the one verified when it was opened here."""
+    """The swarms this client opened that are still open: each read again from the ledger (one closed elsewhere — the
+    user's `hpc-bridge close`, the background loop — lifts its roles) and its deadline the one verified when it was
+    opened here."""
     if not app.swarms:
         return {}
     led, now, live = ledger_session.ledger_of(app), time.time(), {}
@@ -480,8 +481,8 @@ def _role(app: AppCtx, agent: Agent) -> tuple[str, str] | None:
     main-thread call whose stamp the hook missed. A safety net for spend refusals only (`spend_refusal`,
     `submit_refusal`: such a call is held to the coordinator's rule); it never makes the call a coordinator or member
     (roles and swarm_sched.callers go by name; a stop on the swarm's own endpoint lists the swarm by endpoint, as
-    before) —), ("swarm_worker", the swarm it is a worker of — in
-    this process every agent but its coordinator (phase 2), in any process an agent of its conversation or bound to one
+    before) —), ("swarm_worker", the swarm it is a worker of — at the client that opened it every agent but its
+    coordinator (phase 2), at any client, in this process or another, an agent of its conversation or bound to one
     of its nodes; and one that ever held a node of it stays its worker until it has closed, as `worker_in` and
     node_telemetry have it (`_was_given`): what the coordinator and the others left running is no more its to end while
     the swarm's job ends —), or None: the coordinator's own rule lifts as the swarm begins to close. Read from the
@@ -779,13 +780,14 @@ async def _settle(app: AppCtx, led: Ledger, row: dict[str, Any], *, collect: boo
             return SwarmResult(phase="refused", reason="envelope_ceiling", swarm=_info(row, as_requested=True),
                                notice=f"Not opened, nothing was submitted: {over}.")
         row = led.open_swarm(sid)
-    elif not row.get("job_id") and (unread := governance.ceiling_unreadable()) is not None:
+    elif not row.get("job_id") and (unread := governance.ceiling_unreadable(app)) is not None:
         # open, its submit not begun: the submit opens its budget, so an unreadable ceiling refuses it here — before its
         # claim and its lay_down — and the swarm stays open (the user's confirmation is not used up)
         return SwarmResult(phase="refused", reason="envelope_ceiling", swarm=_info(row), notice=(
             f"Nothing was laid down or submitted: {unread}. Swarm {sid} stays open, its submit not begun: once the "
             f"server has restarted, collect it again with open_swarm(swarm_id=\"{sid}\"). {_ends(sid)}"))
     app.swarms[sid] = {"coordinator": _coordinator(row), "deadline_at": deadline}
+    app.swarm_openers[sid] = app.session_token
     got = await swarm_sched.ensure_job(app, row, deadline)
     swarm_nodes.ensure_loop(app)
     row = led.swarm(sid) or row

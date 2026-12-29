@@ -25,8 +25,8 @@ route the entry does not offer fails the pin, naming the routes it has. `Pin.ent
 its id is the route's (`anvil-personal` for a personal pin) and `context.facility_key` follows it.
 `offer_of(full, route)` is the facility id a facility route points at for its personal route; the pin keeps it in
 `Pin.offer`, which `Core.start` hands to the facility's context (`FacilityContext.personal_route`). For a facility with two
-routes the pin also keeps (registry id, route) in `Pin.choice`: `Core.start` takes it as the
-session's choice (`SessionState.route_chosen`), so a connect of that facility naming no route takes the pinned one, never
+routes the pin also keeps (registry id, route) in `Pin.choice`: every client starts with it as its
+choice (`ClientCtx.route_chosen`), so a connect of that facility naming no route takes the pinned one, never
 `choose_route` (review round 1). The presets (`_names_machine`) belong to the pinned route ALONE: with `Pin.choice`
 set, only the subject `Pin.entry` holds is named — under a personal pin the facility route is not, though its id is
 the machine's. With no pin recorded (it failed at boot, the registry down) and `HPC_BRIDGE_ROUTE` set, the presets

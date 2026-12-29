@@ -38,6 +38,7 @@ from hpc_bridge import (
     work_queue,
 )
 from hpc_bridge.context import AppCtx
+from hpc_bridge.core import Core
 from hpc_bridge.ledger import EnvelopeError, Ledger
 from hpc_bridge.profile import Profile
 from tests.fakes import FakeFacility
@@ -583,6 +584,9 @@ async def test_a_campaigns_stewards_are_read_by_its_own_server_at_most_every_ten
     w.app.stewards = True
     await live._read_stewards(w.app, {**camp, "session": "another"})
     assert hub.reads == [m, m]                                        # another session's campaign: not read here
+    other = w.app.for_client(Core(w.app).new_client())
+    await live._read_stewards(other, camp)
+    assert hub.reads == [m, m, m]                                     # a pass that another client's call makes: read
 
 
 class _RealTimingRead:

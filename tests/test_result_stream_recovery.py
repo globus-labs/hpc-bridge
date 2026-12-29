@@ -27,6 +27,7 @@ from types import SimpleNamespace
 import pytest
 
 from hpc_bridge import server, warmth
+from hpc_bridge.core import Core
 from hpc_bridge.models import EndpointStatus
 from hpc_bridge.notices.block import LOGIN_SLOW_S, STREAM_LOST_NOTE, _login_check_notice
 from hpc_bridge.profile import Profile
@@ -403,6 +404,24 @@ def test_a_sleep_renews_every_shape_runner_and_the_env_runner_and_is_said_once(m
     note = warmth.take_wake_note(app)
     assert note and "asleep for about 10 min" in note and warmth.take_wake_note(app) is None
     assert warmth.note_wake(app) is None and len(login.renewed) == 1
+
+
+def test_a_sleep_is_said_once_to_each_client_of_the_server(monkeypatch):
+    """Whichever client's call finds it: the renewed connections are every client's. One that connects later is told
+    nothing of it."""
+    app = AppCtx(facility=FakeFacility(), profile=Profile())
+    server._shape_runtime(app, "login").runner = _Renewing()
+    core = Core(app)
+    a, b = (app.for_client(core.new_client()) for _ in range(2))
+    clock = iter([0.0, 900.0])
+    monkeypatch.setattr(warmth, "sleep_counter", lambda: next(clock))
+    warmth.note_wake(a)
+    assert warmth.note_wake(a) == pytest.approx(900.0)
+    later = app.for_client(core.new_client())
+    for told in (a, b, app):
+        assert "asleep for about 15 min" in (warmth.take_wake_note(told) or "")
+        assert warmth.take_wake_note(told) is None
+    assert warmth.take_wake_note(later) is None
 
 
 async def test_the_tool_boundary_checks_for_a_sleep_first_and_says_it_in_the_answer(monkeypatch):

@@ -8,7 +8,7 @@ import os
 import sys
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from pathlib import Path
 from typing import Annotated, Any, Literal, TypeVar
 
@@ -261,8 +261,24 @@ async def lifespan(server: FastMCP) -> AsyncIterator[Core]:
         await session.close()
 
 
+def _connection_to(shared: Core, *, reach: bool, envelope_max: str | None
+                   ) -> Callable[[FastMCP], AbstractAsyncContextManager[Core]]:
+    """The lifespan of a server whose session is `shared`, which others own: each connection is a client of it
+    (`Core.new_client`), let go of when the host goes. The session is neither started nor closed here."""
+    @asynccontextmanager
+    async def connection(server: FastMCP) -> AsyncIterator[Core]:
+        client = shared.new_client(reach=reach, envelope_max=envelope_max)
+        try:
+            yield shared.for_client(client)
+        finally:
+            shared.release_client(client)
+
+    return connection
+
+
 def _core(ctx: Any) -> Core | None:
-    """The session an MCP request belongs to; None for a Context outside a request."""
+    """The session an MCP request belongs to, as its connection's client calls it; None for a Context outside a
+    request."""
     try:
         found = ctx.request_context.lifespan_context
     except (AttributeError, ValueError):
@@ -345,11 +361,6 @@ def _server_instructions() -> str | None:
     """The pointer, unless the host opts out (Claude Code, which loads the skill itself)."""
     return None if config.omit_instructions() else _INSTRUCTIONS_POINTER
 
-
-# Named "endpoint", not "hpc-bridge" (the plugin/CLI name): Claude Code namespaces a plugin's MCP
-# tools as plugin:<plugin>:<server>, so matching names would read the doubled plugin:hpc-bridge:hpc-bridge.
-# Keep in sync with the mcpServers key in .mcp.json — CC namespaces by that key, this name just mirrors it.
-mcp = FastMCP("endpoint", lifespan=lifespan, instructions=_server_instructions())
 
 # The tools that START reach work (batches, jobs and their envelope, campaigns and swarms) are
 # opt-in, read ONCE here as the server starts (HPC_BRIDGE_REACH, config.reach): a change needs a restart. Off, the
@@ -478,10 +489,10 @@ def _install_headlines(server: FastMCP) -> None:
 
 
 def _install_recent(server: FastMCP) -> None:
-    """Every call's outcome is kept on its session for a bug report (issue_report.remember, `AppCtx.recent_calls`): the
-    tool (one of ours, else `<unknown tool>`), the answer's summary and its notice; for a call that raised, its error's
-    type only (its words can quote the call's arguments). A record only: the answer, or the error, goes on
-    unchanged."""
+    """Every call's outcome is kept for a bug report by the client that made it, never another's of the same session
+    (issue_report.remember, `ClientCtx.recent_calls`; `_core`): the tool (one of ours, else `<unknown tool>`), the
+    answer's summary and its notice; for a call that raised, its error's type only (its words can quote the call's
+    arguments). A record only: the answer, or the error, goes on unchanged."""
     tm = server._tool_manager
     inner = tm.call_tool
 
@@ -529,7 +540,6 @@ def _call_of(name: str, tool: Any, arguments: dict, context: Any, elapsed_s: flo
     return display.Call(tool=name, facility=facility, shape=shape, elapsed_s=elapsed_s)
 
 
-@mcp.resource(_GUIDANCE_URI, name="driving-hpc operational guidance", mime_type="text/markdown")
 def _operations_guidance() -> str:
     """The full hpc-bridge operating guidance (the driving-hpc skill) — how to select → discover → gate → provision →
     wait, compute-only facilities, stop semantics, and the long-job rule. Read it before consequential actions."""
@@ -1434,9 +1444,35 @@ def _register_tools(server: FastMCP, *, reach: bool) -> None:
     _install_recent(server)      # after the headlines: it keeps each answer's summary
 
 
-_register_tools(mcp, reach=REACH)
-_install_journal(mcp)   # after the refusals: a refused call is journalled too
-_install_agent_stamp(mcp)   # outermost: the stamp is off before the journal, a headline or a tool sees the arguments
+def build_server(shared: Core | None = None, *, reach: bool | None = None, envelope_max: str | None = None) -> FastMCP:
+    """hpc-bridge's MCP server. Alone (`shared` None), it has a session of its own per connection, started from the
+    environment and closed with it (`lifespan`): the stdio server's one. On `shared`, a session its caller starts and
+    closes, each connection is a client of that session (`_connection_to`), with the tools `reach` gives it (default: as
+    the session started) and the ceiling `envelope_max` (`Core.new_client`). Both are refused without `shared`: a
+    session of its own takes them from the environment."""
+    life: Callable[[FastMCP], AbstractAsyncContextManager[Core]] = lifespan
+    if shared is None:
+        if reach is not None or envelope_max is not None:
+            raise ValueError("reach and envelope_max are for a client of a shared session; without one, set "
+                             "HPC_BRIDGE_REACH and HPC_BRIDGE_ENVELOPE_MAX")
+        reach = REACH
+    else:
+        reach = shared.app.reach if reach is None else reach
+        life = _connection_to(shared, reach=reach, envelope_max=envelope_max)
+    # Named "endpoint", not "hpc-bridge" (the plugin/CLI name): Claude Code namespaces a plugin's MCP
+    # tools as plugin:<plugin>:<server>, so matching names would read the doubled plugin:hpc-bridge:hpc-bridge.
+    # Keep in sync with the mcpServers key in .mcp.json — CC namespaces by that key, this name just mirrors it.
+    server = FastMCP("endpoint", lifespan=life, instructions=_server_instructions())
+    server.resource(_GUIDANCE_URI, name="driving-hpc operational guidance", mime_type="text/markdown")(
+        _operations_guidance)
+    _register_tools(server, reach=reach)
+    _install_journal(server)   # after the refusals: a refused call is journalled too
+    # outermost: the stamp is off before the journal, a headline or a tool sees the arguments
+    _install_agent_stamp(server)
+    return server
+
+
+mcp = build_server()
 
 
 def main() -> None:

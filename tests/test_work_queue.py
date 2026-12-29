@@ -14,7 +14,7 @@ from globus_compute_sdk.errors import TaskExecutionFailed
 
 from hpc_bridge import governance, meter, row_engine
 from hpc_bridge.models import CampaignPool, EnvelopeRequest
-from hpc_bridge.pool_backend import Wait
+from hpc_bridge.pool_backend import NextYes, Wait
 from tests.support.clocks import batch_clock
 from tests.support.facility_pool import (  # noqa: F401 - `world` is a fixture
     POOL,
@@ -1973,7 +1973,7 @@ async def test_what_was_said_of_a_last_try_is_not_said_once_the_block_itself_adm
     assert app.ledger.task(a, 0)["last_try"]
     b = (await _start(app, n=3, idempotent=True, walltime=60.0)).batch_id
     assert "by itself" in (await server._status(app, b)).reason
-    app.batches[b].next_block = True
+    app.batches[b].next_block = NextYes(app.client, None)
     for bid in (a, b):
         app.batches[bid].backend.block_end_at = work_queue._now() + 30
     await _on_one_block(app, {}, a, b, blocks=1)

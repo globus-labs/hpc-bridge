@@ -61,6 +61,7 @@ from .context import (
     AppCtx,
     facility_meta,
     facility_ssh,
+    is_ours,
     scheduler_of,
 )
 from .context import serves as serves
@@ -1381,8 +1382,8 @@ class NodeRunner:
 class Standing(NamedTuple):
     """The session blocks on an endpoint that are node jobs and may still bill, as ledger rows."""
 
-    ours: list[dict[str, Any]]     # this session's, and those of servers that are gone
-    others: list[dict[str, Any]]   # another live session's: its own stop ends it
+    ours: list[dict[str, Any]]     # this server's, whichever client's, and those of servers that are gone
+    others: list[dict[str, Any]]   # another live server's: its own stop ends it
 
 
 def standing(app: AppCtx, eid: str, drivers: Iterable[BlockDriver | None] = ()) -> Standing:
@@ -1394,7 +1395,7 @@ def standing(app: AppCtx, eid: str, drivers: Iterable[BlockDriver | None] = ()) 
         e = led.envelope(j["envelope_id"]) if led is not None and (is_node_job(j) or j["id"] in own) else None
         if e is None or (j.get("endpoint_id") or e.get("endpoint_id")) != eid:
             continue
-        theirs = e.get("approved_by") != app.session_token and governance._owner_alive(app, e)
+        theirs = not is_ours(app, e.get("approved_by")) and governance._owner_alive(app, e)
         (got.others if theirs else got.ours).append(j)
     return got
 

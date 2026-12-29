@@ -9,7 +9,8 @@ Until consolidation Stage 7 a server had one binding, shared by every agent, and
 
 ## What a session holds
 
-- **The session's own** ([[context]] `SessionState`): the Globus login, the ledger, the spend already released, the background tasks ([[reconciler]]), the configs and routes chosen, the one-time logins waited for.
+- **The session's own** ([[context]] `SessionState`): the Globus login, the ledger, the spend already released, the background tasks ([[reconciler]]), the configs and routes chosen.
+- **Each client's own** ([[context]] `ClientCtx`; the stdio server has one client): which facility each of its agents is on, what it was proposed and said yes to, the one-time logins it was asked for.
 - **Each facility's own** ([[facility_manager]] `FacilityContext`): its endpoint, shapes and blocks, commands, batches, choices, lock and call guard.
 - **A call's view** (`AppCtx`): the session seen from one facility. `Core.call` makes it at the entry and the call keeps it to its end, so nothing switches the facility under a running call.
 
@@ -19,7 +20,9 @@ Until consolidation Stage 7 a server had one binding, shared by every agent, and
 2. Else the one its id is on (`poll_task`, by our task id or Globus's; `status`, `cancel`; a batch, campaign, swarm or swarm node id). A call that names one facility with an id of another's is refused, and nothing runs: a batch is one facility's, and two loops on it would send its rows twice.
 3. Else the one its agent connected last, or the one its first call ran on (signing in, or a connect that bound nothing, is no such call). Each agent has its own ([[agents]]: a sub-agent and the main agent are two), and another agent's `connect_facility` never moves it: two sub-agents of one conversation can work on two machines. An agent that has made no call yet starts on the one its conversation connected last.
 
-Where nothing says which agent calls (a harness that names none, or whose hook failed for that one call), the call is for the facility connected last, whoever connected it, and a connect moves everyone's default: it may be any agent's, and with one agent it is that one's.
+Where nothing says which agent calls (a harness that names none, or whose hook failed for that one call), the call is for the facility its client connected last, whichever agent did. A connect by such a call moves the calls that name no agent, and those of an agent with no facility of its own yet. It leaves every other agent where it is (until Wave 3C-1a it moved them all). So an agent whose hook failed for its own connect stays on its earlier facility: its answers name the facility they are about, and `facility=` or another connect moves it.
+
+Another client of the same server ([[core]] `Core.new_client`) has defaults of its own, and no connect of one client's moves another's.
 
 An answer about a facility other than the agent's default says so ("This is about polaris: give each call it suggests facility='polaris'."), because the calls a notice suggests are written without the name, and a `confirm_spend=True` must reach the machine its price was for.
 

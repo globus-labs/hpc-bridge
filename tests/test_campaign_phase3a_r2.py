@@ -21,7 +21,16 @@ import shutil
 
 import pytest
 
-from tests.support.facility_pool import _BlockRunner, _new_app, _opened, _pool_runners, _rows, _sent, facility_world
+from tests.support.facility_pool import (
+    POOL,
+    _BlockRunner,
+    _new_app,
+    _opened,
+    _pool_runners,
+    _rows,
+    _sent,
+    facility_world,
+)
 from tests.support.job_pool import job_site
 from tests.test_campaign_phase3a import _opened as own_opened
 from tests.test_campaign_phase3a import _world
@@ -100,6 +109,43 @@ async def test_a_drain_after_a_restart_collects(world):
     d = await server._cancel(w2.app, c.campaign_id, "drain")
     assert d.status == "draining" and d.in_flight == 0, d     # its blocks cannot be read: it closes at its deadline
     assert w2.app.ledger.campaign_counts(c.campaign_id).get("done") == 2
+
+
+async def test_a_campaign_is_its_clients_and_its_passes_are_the_servers(world):
+    """Two clients of one server. The other one's yes, rows and resume are not taken for the campaign, but its server's
+    passes, whichever client's call makes one, collect it and send its next rows. Once its client has left, it is paused
+    as after a restart: what is out is collected, and it admits again on a yes, now the other client's."""
+    from hpc_bridge import server, work_queue
+    from hpc_bridge.core import Core
+
+    rest = _service(world)
+    core = Core(world.app)
+    a, b = (world.app.for_client(core.new_client()) for _ in range(2))
+    c = (await _opened(a, {**POOL, "max_blocks": 1, "workers_per_node": 1})).campaign
+    cid = c.campaign_id
+    await _rows(a, cid, 400)
+    first = _sent(world)
+    assert first and a.campaign_proposals == b.campaign_proposals == {} and world.app.campaign_proposals == {}
+    assert (await _rows(b, cid, 1)).reason == "another session's"
+    resumed = await server._open_campaign(b, campaign_id=cid, confirm_spend=True)
+    assert resumed.phase == "refused" and "another session of this hpc-bridge server" in resumed.notice, resumed
+
+    _ran(world, _pool_runners(world, c.token)[0], rest)
+    st = await server._status(b, cid)
+    assert st.counts.done and st.campaign.state == "open" and _sent(world) > first, st
+    assert "Another session of this hpc-bridge server runs it" in st.notice, st.notice
+    assert {ch["session"] for ch in a.ledger.campaigns()} == {a.session_token} and work_queue.runs_here(b, cid)
+
+    core.release_client(a.client)
+    sent = _sent(world)
+    _ran(world, _pool_runners(world, c.token)[0], rest)
+    gone = await server._status(b, cid)
+    assert (gone.campaign.state, gone.reason) == ("paused", "restart"), gone
+    assert gone.counts.done > st.counts.done and _sent(world) == sent, "collected, and nothing more admitted"
+    asked = await server._open_campaign(b, campaign_id=cid)
+    assert asked.phase == "needs_confirmation", asked
+    again = await server._open_campaign(b, campaign_id=cid, confirm_spend=True)
+    assert again.phase == "open" and b.ledger.campaign(cid)["session"] == b.session_token, again
 
 
 class _NoClientYet(_BlockRunner):

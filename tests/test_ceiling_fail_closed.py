@@ -104,6 +104,32 @@ async def test_a_valid_ceiling_still_bounds_the_proposal(world, monkeypatch):
     assert over.phase == "refused" and over.reason == "envelope_ceiling" and "is 2 billing units" in over.notice
 
 
+async def test_each_client_of_a_server_has_its_own_ceiling(world, monkeypatch):
+    """A client given one is held to that, one given none to this process's variable as it stands at the call; "" is no
+    ceiling, whatever the variable says. All of them count the same open envelopes."""
+    from hpc_bridge import governance
+    from hpc_bridge.core import Core
+
+    core = Core(world.app)
+    given = {value: world.app.for_client(core.new_client(envelope_max=value))
+             for value in (None, "", "2", "10", "5 node-hours", "100 SU")}
+    monkeypatch.setenv(VAR, "3")                      # set after they connected: read when it is asked for
+    assert {v: governance.ceiling(app) for v, app in given.items() if v != "100 SU"} == {
+        None: 3.0, "": None, "2": 2.0, "10": 10.0, "5 node-hours": 5.0}
+    assert governance.ceiling() == governance.ceiling(world.app) == 3.0
+    assert governance.ceiling_unit(given["5 node-hours"]) == "node-hours" != governance.ceiling_unit(given["2"])
+    assert governance.ceiling_unreadable(given["100 SU"]) and governance.ceiling_unreadable(given["2"]) is None
+
+    _refused_for(await _submit(given["100 SU"], command="sleep 60"), "100 SU")
+    for value, held_to in (("2", "2 billing units"), (None, "3 billing units")):
+        over = await _submit(given[value], command="sleep 60")
+        assert (over.phase, over.reason) == ("refused", "envelope_ceiling") and f"is {held_to}" in over.notice, over
+    await _confirmed(given[""], command="sleep 60", envelope={"cap": 8})
+    full = await _submit(given["10"], command="sleep 61", envelope={"cap": 6}, confirm_spend=True)    # 8 of 10 is open
+    assert (full.phase, full.reason) == ("refused", "envelope_ceiling") and "is 10 billing units" in full.notice, full
+    assert len(world.sched.calls("sbatch")) == 1
+
+
 # ---- Jobs mode ---------------------------------------------------------------------------------------------------------
 
 @pytest.mark.parametrize("value", UNREADABLE)

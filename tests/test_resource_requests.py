@@ -13,7 +13,7 @@ from hpc_bridge import connect, warmth
 from hpc_bridge.agents import Agent
 from hpc_bridge.catalog.entry import CatalogEntry
 from hpc_bridge.context import Rejection
-from hpc_bridge.core import ToolCall
+from hpc_bridge.core import Core, ToolCall
 from hpc_bridge.facility import remote
 from hpc_bridge.facility.mep import MEPFacility
 from hpc_bridge.facility.remote import SlurmFacility
@@ -564,6 +564,30 @@ async def test_a_yes_that_set_nothing_covers_no_block_and_says_its_env_was_not_l
     assert (await other.run_shell("hostname")).phase == "needs_confirmation"
     await other.ensure_endpoint_up(confirm_spend=True)   # …and their own yes to the block that is up does
     assert rt.confirmed_by == {one.agent.consent, other.agent.consent} and len(submitted(w)) == 1
+
+
+async def test_a_yes_at_one_client_of_a_server_covers_no_block_at_another(tmp_path):
+    """…where the calls of neither name an agent: the terms its user saw, and its yes, are one client's. An agent
+    nobody names had been the same one at every client, so a block bigger than its user was told of started on their
+    yes, and another client's commands ran on it unasked."""
+    w = on_node(_app(), tmp_path)
+    session = Core(w.app)
+    a, b, c = (session.new_client() for _ in range(3))
+    asked = await session.call(client=a).ensure_endpoint_up()
+    bigger = await session.call(client=b).ensure_endpoint_up(walltime="02:00:00")
+    assert (asked.block.walltime, bigger.block.walltime) == ("00:30:00", "02:00:00")
+    again = await session.call(client=a).ensure_endpoint_up(confirm_spend=True)
+    assert again.status == "needs_confirmation" and "02:00:00 (was 00:30:00)" in again.notice, again
+    assert submitted(w) == []
+    started = await session.call(client=a).ensure_endpoint_up(confirm_spend=True)      # told of it now
+    assert started.status == "provisioning" and len(submitted(w)) == 1, started
+    # the block is up for all of them, and each user is asked before a command of theirs runs on it
+    for client in (b, session.app.client):
+        assert (await session.call(client=client).run_shell("hostname")).phase == "needs_confirmation"
+    session.release_client(a)
+    assert (await session.call(client=c).ensure_endpoint_up()).status == "needs_confirmation"
+    await session.call(client=b).ensure_endpoint_up(confirm_spend=True)
+    assert w.app.shapes["compute"].confirmed_by == {a.client_key, b.client_key} and len(submitted(w)) == 1
 
 
 async def test_a_new_binding_and_a_teardown_forget_the_stated_terms_and_a_stop_keeps_them(monkeypatch):

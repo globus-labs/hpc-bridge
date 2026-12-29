@@ -131,8 +131,8 @@ one; everything after the pick sees one route's plain entry (`CatalogEntry.route
   route (`facility` | `personal`) is refused; details= is a cluster of your own (one route, `personal`), so
   `route="facility"` is refused there; a configuration this session already holds is settled on as it stands; else
   the registry is read, anonymously as `list_facilities` reads it (`binding._make_search_client` never prompts), and
-  `_settle_route` decides: the route named, else the one this session chose for the facility (`AppCtx.route_chosen`,
-  by registry id; a startup pin's route is seeded there by `Core.start` from `Pin.choice`), else its
+  `_settle_route` decides: the route named, else the one this client chose for the facility (`ClientCtx.route_chosen`,
+  by registry id; every client starts with a startup pin's, `FacilityManager.pinned_route`), else its
   one route. Two routes and none of those: `phase="choose_route"` (`notices.connect._choose_route_result`: each
   route's `can`, `needs` and `proven`, the rule — free login-node commands or a stop that cancels, and with the reach
   tools on (`AppCtx.reach`) campaigns, Jobs or swarms → personal; quick compute → facility; say why in one line, ask

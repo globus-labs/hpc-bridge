@@ -28,7 +28,7 @@ from typing import Any, ClassVar
 
 from . import globus_tasks, ledger_session, pool_terms, resources, row_engine, sched_channel, stewards, warmth
 from .config import _parse_hhmmss
-from .context import AppCtx, facility_caps, facility_key, facility_meta, facility_uep, scheduler_of
+from .context import AppCtx, facility_caps, facility_key, facility_meta, facility_uep, is_ours, scheduler_of
 from .models import BlockLeft, CampaignTerms, CancelResult, EndpointStatus
 from .notices.phrases import _skipped_end, more_cpus_clause, personal_route_pointer
 from .pool_backend import (
@@ -658,9 +658,9 @@ class MepPool(PoolBackend):
         """The campaign's stewards' mailbox, read by its own server at most every STEWARD_READ_EVERY_S, within
         STEWARD_READ_S (hpc_bridge.stewards: what they say is kept in the steward table, never in a campaign, batch or
         row record — it settles nothing). So a pass spends at most STEWARD_READ_S (3 s) more, one pass in ten seconds
-        at most, only in the campaign's own session, never under app.lock. Stewards off, no mailbox, or closed:
+        at most, only on the server that runs the campaign, never under app.lock. Stewards off, no mailbox, or closed:
         nothing."""
-        if not (app.stewards and rec.get("session") == app.session_token and rec["state"] != "closed"):
+        if not (app.stewards and is_ours(app, rec.get("session")) and rec["state"] != "closed"):
             return
         if pool_terms._now() - self.steward_read < STEWARD_READ_EVERY_S:
             return

@@ -37,7 +37,8 @@ from pathlib import Path
 import pytest
 
 from hpc_bridge import config, counterpart, node_install, server, stewards, telemetry
-from hpc_bridge.ledger import Ledger
+from hpc_bridge.core import Core
+from hpc_bridge.ledger import Ledger, Owner
 from hpc_bridge.profile import Profile
 from hpc_bridge.server import AppCtx
 from hpc_bridge.telemetry import Flag, Holding, Point
@@ -581,6 +582,22 @@ async def test_a_look_that_ends_leaves_its_read_the_time_of_any_other(w, monkeyp
     go.set()
     await _until(lambda: not stewards.local(w.app).reading)
     assert await telemetry.refresh(w.app, w.led, {A}) == 0 and len(given) == 1   # what it brought is there
+
+
+def test_a_pass_reads_the_node_jobs_of_every_client_of_its_server(tmp_path):
+    """…wherever they run: here at a facility nothing is bound to now. One client's view makes the pass for all of
+    them, those that left too; another server's job there is its own to read."""
+    app, led, now = AppCtx(facility=FakeFacility(), profile=Profile()), Ledger.open(tmp_path), time.time()
+    session = Core(app)
+    a, b, gone = (session.new_client() for _ in range(3))
+    session.release_client(gone)
+    for n, token in enumerate((a.session_token, b.session_token, gone.session_token, "another-server")):
+        led.add_envelope(f"env-{n:012d}", facility="elsewhere", account=None, unit="node-hours", cap=4.0,
+                         deadline=now + HOUR, approved_by=token, owner=Owner.here())
+        led.reserve_job(f"env-{n:012d}", f"job-{n:012d}", session=token, worst_case=1.0, source="pool_block")
+        led.update_job(f"job-{n:012d}", mailbox=f"box-{n}", lead_agent=f"agent-{n}")
+    for view in (app, app.for_client(b)):
+        assert {j["mailbox"] for j in telemetry._node_jobs_to_read(view, led, set())} == {"box-0", "box-1", "box-2"}
 
 
 @ONLY_ON

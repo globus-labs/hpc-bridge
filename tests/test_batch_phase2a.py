@@ -490,6 +490,34 @@ async def test_a_new_session_is_asked_again_naming_what_remains(world):
     assert len(world.sched.calls("sbatch")) == 2
 
 
+async def test_a_yes_at_one_client_of_a_server_is_none_at_another(world):
+    """Two clients of one server, one ledger: each proposes and opens its own envelope, whatever the other holds, and the
+    ledger admits neither's job into the other's. A client that left is asked for as an earlier session is."""
+    from hpc_bridge.core import Core
+    from hpc_bridge.ledger import EnvelopeNotOwned
+
+    core = Core(world.app)
+    a, b = (world.app.for_client(core.new_client()) for _ in range(2))
+    first = await _confirmed(a, command="sleep 60", envelope={"cap": 10})
+    asked = await _submit(b, command="sleep 61", confirm_spend=False)
+    assert (asked.phase, asked.reason) == ("needs_confirmation", "envelope_needed"), asked
+    assert b.jobs_proposals and not world.app.jobs_proposals and len(world.sched.calls("sbatch")) == 1
+    second = await _submit(b, command="sleep 61", confirm_spend=True)
+    assert second.phase in ("queued", "running"), second
+    assert second.envelope.envelope_id != first.envelope.envelope_id and second.envelope.owned is True
+    with pytest.raises(EnvelopeNotOwned):
+        a.ledger.reserve_job(first.envelope.envelope_id, "job-0123456789ab", session=b.session_token, worst_case=1.0)
+    assert {e["id"]: e["approved_by"] for e in a.ledger.envelopes()} == {
+        first.envelope.envelope_id: a.session_token, second.envelope.envelope_id: b.session_token}
+
+    core.release_client(a.client)
+    c = world.app.for_client(core.new_client())
+    again = await _submit(c, command="sleep 62")
+    assert (again.phase, again.reason) == ("needs_confirmation", "envelope_new_session"), again
+    assert again.envelope.envelope_id == first.envelope.envelope_id, "the live client's is not offered"
+    assert world.sched.job(first.job.native_id)["state"] in ("PENDING", "RUNNING"), "its job runs on"
+
+
 async def test_the_deadline_defaults_within_24_hours_and_every_job_carries_it(world):
     now = time.time()
     out = await _confirmed(world.app, command="sleep 60")

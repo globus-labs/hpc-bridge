@@ -37,7 +37,7 @@ When an agent meets what looks like a bug in hpc-bridge itself (a wrong answer, 
 - The scrub is a backstop, not a guarantee.
 
 ## How it works
-- **What a session keeps.** `server._install_recent` (installed by `_register_tools`, after the headlines) wraps the tool manager's `call_tool` and calls `remember` for every call. It keeps the tool, the answer's `summary` (the [[display]] headline, built only from structured fields) and its `notice`, in `AppCtx.recent_calls` ([[context]]): a ring of the newest `RECENT_KEPT` (20), in memory only.
+- **What a client keeps.** `server._install_recent` (installed by `_register_tools`, after the headlines) wraps the tool manager's `call_tool` and calls `remember` for every call. It keeps the tool, the answer's `summary` (the [[display]] headline, built only from structured fields) and its `notice`, in `AppCtx.recent_calls` ([[context]]): a ring of the newest `RECENT_KEPT` (20), in memory only.
   - A tool name is kept only when it is one of ours (`tool_titles.TOOL_TITLES`); any other is `<unknown tool>`.
   - A call that raised keeps its error's type only. FastMCP's validation error quotes the call's arguments (pydantic's `input_value=…`).
   - report_issue's own calls are not kept.
@@ -89,7 +89,7 @@ When an agent meets what looks like a bug in hpc-bridge itself (a wrong answer, 
 
 From review round 1:
 - The commands use `shlex.quote`, which is POSIX-only. Under cmd.exe or PowerShell a title with quotes can break `create_command`. Possible fix: also return argv in the structured answer.
-- In swarm or multi-agent mode `recent_calls` is per server process, so one agent's report can list another agent's calls. They are scrubbed.
+- In swarm or multi-agent mode `recent_calls` is per client ([[context]] `ClientCtx`: one MCP connection), so one agent's report can list the calls of another agent of the same client, never another client's. They are scrubbed.
 - A dotfiles bare repo with `--work-tree=$HOME` has no `.git` folder for `_in_work_tree` to see.
 - (review round 3) Known accounts, users and hosts are one alternation, whose time grows with their number: 2,000 accounts cost about 0.9 s on 100 KB (0.04 s on a field as the draft reads it, 4,000 characters). Digit job ids are a set look-up and cost nothing extra. If ledgers grow thousands of accounts, a prefix index would keep it flat.
 - (review round 5, accepted trades) `_` is part of a word for a whole-word value, so a short login written against `_` survives (`iris_lab`; `assign_node` is why). The hyphen join can merge an unrelated line (`0.1.35-` then `2`), which is rare. binding's env-user path now runs one local `ssh -G` per bind, as the other path already did (an empty answer is kept, so it is not asked again); the tool itself runs none.

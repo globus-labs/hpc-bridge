@@ -225,6 +225,11 @@ installed plugin only when that version changes); git tags mark releases.
 
 ### For people who work on hpc-bridge
 
+- **Several clients can share one session.** What belongs to one MCP connection (its default facilities, chosen routes,
+  proposals and yeses, ceiling, swarms, shells, recent calls) is now its own (`ClientCtx`), apart from the state the server
+  shares. `Core.new_client` makes one, and `server.build_server(core)` serves a session its caller owns, which a disconnect does not close. The
+  stdio server still has one session per connection. One change is visible there: a `connect_facility` whose call names no
+  agent no longer moves the agents that have connected a facility of their own.
 - **`counterpart.py` imports the standard library alone**, and a test holds it to that. It speaks to Academy's exchange with its
   own client (`http.client`), through a facility's proxy where there is one, with one thread for each agent's listen stream, so
   a wait ends at once when it is told to. The five workarounds for academy-py on the nodes (#343, #345, #347, #353 and

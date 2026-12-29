@@ -16,9 +16,11 @@ import asyncio
 import contextlib
 import contextvars
 import functools
+import secrets
 import sys
 import time
 from collections.abc import Awaitable, Callable
+from dataclasses import replace
 from typing import Any, Literal, TypeVar, cast
 
 from . import (
@@ -50,7 +52,7 @@ from . import (
     warmth,
     work_queue,
 )
-from .agents import IMPLICIT, Agent
+from .agents import CLIENT_PREFIX, IMPLICIT, Agent
 from .binding import (
     SESSION_KEY,
 )
@@ -58,6 +60,7 @@ from .catalog.entry import CatalogSummary
 from .context import (
     DEFAULT_SHAPE,
     AppCtx,
+    ClientCtx,
     _no_facility_bound,
     default_facility,
     facility_caps,
@@ -865,7 +868,9 @@ class ToolCall:
 
 class Core:
     """One hpc-bridge session from its start to its shutdown: its facilities, its ledger and its background tasks (all
-    on `app`), and the entry of every tool call (`call`). server.py puts it on MCP; nothing here knows of MCP."""
+    on `app`), and the entry of every tool call (`call`). It starts with one client (`app.client`) and may serve more at
+    once (`new_client`): they share all of that, and each keeps its own defaults, proposals and yeses
+    (`context.ClientCtx`). server.py puts it on MCP; nothing here knows of MCP."""
 
     def __init__(self, app: AppCtx) -> None:
         self.app = app
@@ -903,25 +908,67 @@ class Core:
             facility_manager=manager,
             # what a startup pin settled: its default terms (registry or preset), its facility key however
             # HPC_BRIDGE_MACHINE spelled it, a facility endpoint's personal route where it has one, and its route as the
-            # session's choice (a connect is not asked). None unpinned, or for a pin that failed.
+            # client's choice (a connect is not asked). None unpinned, or for a pin that failed.
             terms_origin=pin.origin if pin else None,
             pinned_machine=pin.entry.id if pin else None,
             personal_route=pin.offer if pin else None,
-            route_chosen={pin.choice[0]: pin.choice[1]} if pin and pin.choice else {},
+            route_chosen=manager.pinned_route,
             reach=reach,
             stewards=stewards,
             telemetry=telemetry,
         )
         return cls(app)
 
-    def call(self, agent: Agent = IMPLICIT, facility: str | None = None) -> ToolCall:
-        """A tool call's entry: on `facility` as the call named it — default: the facility of its agent's calls that
-        name none (`default_facility`), which another agent's connect_facility never moves. Raises UnknownFacility for
-        one that is not connected: nothing ran."""
-        chat, who = agent.consent, agent.name or agent.consent
-        context = (default_facility(self.app.for_call(chat, agent=who)) if facility is None
-                   else self.app.facility_manager.find(facility))
-        call = ToolCall(self.app.for_call(chat, context, agent=who), agent)
+    def new_client(self, *, reach: bool | None = None, envelope_max: str | None = None) -> ClientCtx:
+        """Another client of this session, until `release_client`. It starts on the facility the server started on, with
+        the route a pin of that one settled, and nothing connected, proposed or approved. `reach`: whether it has the
+        tools that start reach work (default: as `app.client`). `envelope_max`: its own HPC_BRIDGE_ENVELOPE_MAX, "" for
+        no ceiling (default: this process's)."""
+        app = self.app
+        client = ClientCtx(client_key=f"{CLIENT_PREFIX}{secrets.token_hex(4)}", envelope_max=envelope_max,
+                           last_connected=app.facility_manager.start(), route_chosen=app.facility_manager.pinned_route,
+                           reach=app.reach if reach is None else reach)
+        app.clients.append(client)
+        return client
+
+    def release_client(self, client: ClientCtx) -> None:
+        """`client` is gone; the session goes on. What it started runs on and is looked after as before: its blocks, its
+        jobs, its swarms, and its batches on the block they have. Its yeses end with it, as a session's do when its
+        server stops: its campaigns admit nothing more, its batches start no other block, and an envelope of its jobs is
+        offered again to who asks next. What the facilities keep of the terms and quotes it was shown goes too. Nothing
+        for a client released before."""
+        app, key = self.app, client.client_key
+        if client not in app.clients:
+            return
+        app.clients.remove(client)
+        app.left_tokens.add(client.session_token)
+        work_queue.withdraw_next_blocks(app, client)
+        if key:
+            # `ShapeRuntime.confirmed_by` keeps its key: a yes with nobody named there reads as the first client's own
+            # (`yes_covers`)
+            for context in app.facility_manager.contexts:
+                context.stated_terms.pop(key, None)
+                for told in (context.batch_quoted, context.earlier_told):
+                    told.difference_update([entry for entry in told if entry[0] == key])
+        if client.last_connected is not None:
+            app.facility_manager.leave(client.last_connected)
+
+    def for_client(self, client: ClientCtx) -> Core:
+        """This session as `client` calls it: `call` is that client's where it names none."""
+        return Core(self.app.for_client(client))
+
+    def call(self, agent: Agent = IMPLICIT, facility: str | None = None, *, client: ClientCtx | None = None
+             ) -> ToolCall:
+        """A tool call's entry, `client`'s (default: this view's own): on `facility` as the call named it — default: the
+        facility of its agent's calls that name none (`default_facility`), which another agent's connect_facility never
+        moves. Raises UnknownFacility for one that is not connected: nothing ran."""
+        app = self.app if client is None else self.app.for_client(client)
+        agent = replace(agent, client=app.client_key)
+        chat = agent.consent
+        who = agent.name or (chat if agent.root else "")   # ("": nothing says which agent it is)
+        context = (default_facility(app.for_call(chat, agent=who)) if facility is None
+                   else app.facility_manager.find(facility))
+        call = ToolCall(app.for_call(chat, context, agent=who), agent)
         call.app.call.named = context.key if facility is not None else None
         _CURRENT.set(call)
         return call

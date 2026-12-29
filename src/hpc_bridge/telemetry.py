@@ -46,7 +46,7 @@ from dataclasses import dataclass, field
 from typing import Any, TypeGuard
 
 from . import ledger_session
-from .context import AppCtx, facility_key
+from .context import AppCtx, facility_key, is_ours
 from .ledger import JOB_ENDED, JOB_LIVE, Ledger, job_hold
 from .meter import CLOCK, Billed
 from .node_install import TELEMETRY_S
@@ -307,8 +307,8 @@ def _swarms_to_read(app: AppCtx, led: Ledger, waiting: set[_Key]) -> list[dict[s
 def _node_jobs_to_read(app: AppCtx, led: Ledger, waiting: set[_Key]) -> list[dict[str, Any]]:
     """The node jobs (a session's compute block, a campaign's blocks: stewards.runs_node_program) whose mailboxes a pass
     reads: each that is live and whose lead is known — before that its first word is its owner's to read —, of this
-    session or at a facility it is bound to (a block outlives the server that started it, and its endpoint), less the
-    gone and the backed off, at most READ_BOXES_MAX, newest first, as `_to_read` (keyed ("job", its row))."""
+    server's clients or at a facility it is bound to (a block outlives the server that started it, and its endpoint),
+    less the gone and the backed off, at most READ_BOXES_MAX, newest first, as `_to_read` (keyed ("job", its row))."""
     from . import stewards
 
     here = {facility_key(on) for on in app.views() if on.state.endpoint_id}
@@ -317,7 +317,7 @@ def _node_jobs_to_read(app: AppCtx, led: Ledger, waiting: set[_Key]) -> list[dic
         if not (stewards.runs_node_program(j) and j.get("mailbox") and j.get("lead_agent")):
             continue
         e = led.envelope(str(j["envelope_id"])) or {}
-        if ((e.get("approved_by") == app.session_token or e.get("facility") in here)
+        if ((is_ours(app, e.get("approved_by")) or e.get("facility") in here)
                 and not _off(app, ("job", str(j["id"])), waiting)):
             out.append(j)
     return sorted(out, key=lambda j: float(j["created_at"] or 0.0), reverse=True)[:READ_BOXES_MAX]

@@ -57,6 +57,7 @@ from .context import (
     facility_key,
     facility_meta,
     facility_uep,
+    is_ours,
     serves,
 )
 from .ledger import JOB_LIVE, Ledger, NoLedgerHere, Owner
@@ -385,16 +386,16 @@ def left_by_older(app: AppCtx, eid: str) -> tuple[list[dict], str | None]:
 
 
 def _whose(app: AppCtx, r: dict) -> str:
-    """"mine" (this server's session), "earlier" (a server of THIS machine that is gone: named, reused, released here;
-    and a node job of this session's own that a stop or a re-connect let go of, `_let_go_here`), "live" (one of this
-    machine that still runs: its own stop releases it), or "elsewhere" (whether it runs cannot be told from here: read
-    through the scheduler where it can be — closed when gone, else named with the user's own cancel — never reused or
-    released here). This machine is: both machine ids known and equal, or — either unknown —
-    the same hostname; AND the same pid namespace, or none on either side. Anything else, one side's namespace alone
-    included, is elsewhere (review round 3: "unknown is this machine" released a live block across a Mac and a Linux
-    container sharing the state dir). The spec, as a table: tests/test_restart_block_record_r3.py,
+    """"mine" (this server's, whichever of its clients asked for it), "earlier" (a server of THIS machine that is gone:
+    named, reused, released here; and a node job of this server's own that a stop or a re-connect let go of,
+    `_let_go_here`), "live" (one of this machine that still runs: its own stop releases it), or "elsewhere" (whether it
+    runs cannot be told from here: read through the scheduler where it can be — closed when gone, else named with the
+    user's own cancel — never reused or released here). This machine is: both machine ids known and equal, or — either
+    unknown — the same hostname; AND the same pid namespace, or none on either side. Anything else, one side's namespace
+    alone included, is elsewhere (review round 3: "unknown is this machine" released a live block across a Mac and a
+    Linux container sharing the state dir). The spec, as a table: tests/test_restart_block_record_r3.py,
     `test_b_the_liveness_spec`."""
-    if r.get("session") == app.session_token:
+    if is_ours(app, r.get("session")):
         return "earlier" if _let_go_here(app, r) else "mine"
     theirs, ours = r.get("owner_machine"), _machine_id()
     here = theirs == ours if theirs and ours else str(r.get("owner_host") or "") == _me().host
@@ -408,10 +409,10 @@ def _whose(app: AppCtx, r: dict) -> str:
 
 
 def _let_go_here(app: AppCtx, r: dict) -> bool:
-    """A node job this session asked for that is the block of none of its shapes now, and that it is not ending either:
+    """A node job this server asked for that is the block of none of its shapes now, and that it is not ending either:
     a stop let go of it while the scheduler still listed it, or a re-connect did. The next question names it, and a
     yes on its terms takes it."""
-    row = r.get("row") if r.get("session") == app.session_token else None
+    row = r.get("row") if is_ours(app, r.get("session")) else None
     return bool(row) and not any(any(rt.block.reservation == row for rt in c.shapes.values())
                                  or any(d.row == row for d in c.leaving)
                                  for c in (app, *app.facility_manager.contexts))
@@ -723,7 +724,7 @@ def _keys(b: EarlierBlock) -> set[str]:
 
 
 def _told(app: AppCtx, b: EarlierBlock) -> bool:
-    return all((b.endpoint_id, k) in app.earlier_told for k in _keys(b))
+    return all((app.client_key, b.endpoint_id, k) in app.earlier_told for k in _keys(b))
 
 
 def _billing(app: AppCtx) -> list[EarlierBlock]:
@@ -789,7 +790,7 @@ def name_blocks(app: AppCtx, uec: dict, *, ask: bool = False) -> str:
     blocks, view = _billing(app), _view(app)
     note = _note(app, blocks, uec, unread=view.unread if view is not None else None, ask=ask)
     for b in blocks:
-        app.earlier_told.update((b.endpoint_id, k) for k in _keys(b))
+        app.earlier_told.update((app.client_key, b.endpoint_id, k) for k in _keys(b))
     return note
 
 
@@ -1340,14 +1341,17 @@ def _scratch(app: AppCtx, fac: Any, eid: str | None, facility: str | None, **kw:
     """A context bound to one recorded endpoint for this stop alone (the session stays as it was). Pass the recorded
     entry as `bound_entry`: the scratch is then keyed by its catalog id (`facility_key`), as the session's envelopes,
     hand submits and jobs are (review round 6, N3). The session's stewards flags go with it (AppCtx.stewards and
-    .telemetry; the default is on): a session started with stewards off gets no steward call from such a stop either."""
+    .telemetry; the default is on): a session started with stewards off gets no steward call from such a stop either.
+    So do the caller's client, by its session and its ceiling, and the server's other clients: whose a block there is
+    (`is_ours`) is as it is for the session."""
     from . import stewards
 
     return AppCtx(facility=stewards.bind_facility(fac, app.stewards), profile=app.profile, machine=facility,
                   state=EndpointState(endpoint_id=eid, reused=eid is not None),
                   scratch_root=binding._resolve_scratch_root(fac), charge_factor=app.charge_factor,
                   runner_factory=app.runner_factory, login_flow=app.login_flow, ledger=app.ledger,
-                  session_token=app.session_token, batch_owner=app.batch_owner, batch_autoloop=False,
+                  session_token=app.session_token, envelope_max=app.envelope_max, clients=[*app.clients],
+                  left_tokens=app.left_tokens, batch_owner=app.batch_owner, batch_autoloop=False,
                   stewards=app.stewards,
                   reconciler=app.reconciler,   # (a loop it starts ends with the server)
                   telemetry=app.telemetry, **kw)

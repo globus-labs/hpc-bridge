@@ -564,6 +564,21 @@ async def test_a_block_that_ran_out_unwatched_is_billed_for_its_walltime(w, monk
 
 
 @pytest.mark.slow
+async def test_the_stop_of_any_client_reads_what_a_block_that_ran_out_billed(pbs, monkeypatch):
+    """Its walltime bound alone had ended it, for the client that said yes to it: another client's stop closes its
+    budget, so that stop reads the bill first."""
+    _both_clocks(monkeypatch)
+    await _walltime_ran_out(pbs, monkeypatch)
+    ledger_of(pbs.app).update_job(_row(pbs)["id"], state="ended", sched_state="ENDED", meter_source=governance.RAN_OUT)
+    other = pbs.app.for_client(core.Core(pbs.app).new_client())
+    st = await stopping._stop_endpoint(other)
+    assert (st.status, "was not read yet" in st.notice) == ("down", False), st
+    assert _row(pbs)["meter_source"] != governance.RAN_OUT, _row(pbs)
+    got = await core._status(pbs.app)
+    assert (got.session_spend, got.session_spend_basis) == (pytest.approx(0.5, abs=0.02), "scheduler"), got
+
+
+@pytest.mark.slow
 async def test_the_spend_of_a_block_that_a_stop_ended_does_not_go_on(w, monkeypatch):
     """The accounting has not said what it billed: its clock ends with it."""
     _both_clocks(monkeypatch)
@@ -3942,9 +3957,56 @@ async def test_only_the_loop_submits_the_next_block(kind, tmp_path):
             break
         await asyncio.sleep(0.02)
     await core._status(w.app, bid, detail="page")
-    assert (got.counts.done, _jobs(w), w.app.batches[bid].next_block) == (2, 1, True), got
+    assert (got.counts.done, _jobs(w)) == (2, 1) and w.app.batches[bid].next_block is not None, got
     await work_queue.tick(w.app, bid)
     assert _jobs(w) == 2
+
+
+@pytest.mark.slow
+@rowed
+@pytest.mark.parametrize("left", [None, "before", "as it is asked for"], ids=["connected", "left", "leaving"])
+async def test_the_next_block_is_the_clients_whose_yes_it_is(left, tmp_path, monkeypatch):
+    """The batch's loop is another client's, which started it, and a third asks about the batch after the yes. The block
+    is asked for as the client that said yes to it, and as the agent; once that one has left, not at all, also when it
+    leaves on the way to the block: the batch waits for a yes."""
+    w = _shares("pbs", tmp_path)
+    bid, native = await _next_promised(w, tmp_path)
+    session = core.Core(w.app)
+    client, other = session.new_client(), session.new_client()
+
+    async def says(who, yes):
+        return await core._run_batch(w.app.for_client(who), batch_id=bid, confirm_spend=yes,
+                                     agent=core.Agent(client=who.client_key))
+
+    for who, yes in ((other, True), (client, True), (other, False)):
+        got = await says(who, yes)
+    q = w.app.batches[bid]
+    assert "resumed" in got.notice and q.next_block.by is client and _jobs(w) == 1, got
+    if left == "before":
+        session.release_client(client)
+        assert q.next_block is None
+        assert isinstance(q.backend.room(w.app, q, ledger_of(w.app).batch(bid)), pool_backend.Pause), "at once"
+    elif left:
+        real = bring_up._ensure_endpoint_up
+
+        async def leaves(*a, **kw):
+            session.release_client(client)
+            return await real(*a, **kw)
+        monkeypatch.setattr(bring_up, "_ensure_endpoint_up", leaves)
+    (tmp_path / "go.1").touch()
+    got = await _until(w, bid, lambda got: got.counts.done == 2 and (got.phase == "needs_confirmation" or not left))
+    await work_queue.tick(w.app, bid)
+    if left:
+        assert (got.phase, _jobs(w), len(_rows(w))) == ("needs_confirmation", 1, 1), got
+        assert ("needs the user's yes" if left == "before" else "has left") in str(got), got
+        if left == "before":
+            assert w.app.shapes["compute"].block.driver.native == native, "the block in front is left as it is"
+    else:
+        assert _jobs(w) == 2, got
+        led = ledger_of(w.app)
+        [row] = [j for j in led.jobs() if j["source"] == "pool_block" and j["native_id"] != native]
+        assert led.envelope(row["envelope_id"])["approved_by"] == client.session_token, row
+        assert w.app.shapes["compute"].confirmed_by == {client.client_key}
 
 
 @pytest.mark.slow

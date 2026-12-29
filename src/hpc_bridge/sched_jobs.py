@@ -62,8 +62,10 @@ from .context import (
     facility_caps,
     facility_key,
     facility_meta,
+    is_ours,
     sched_of,
     scheduler_of,
+    take_abort,
 )
 from .governance import (
     BINDS,
@@ -1082,9 +1084,9 @@ async def _submit_spec(app: AppCtx, spec: Spec, req: EnvelopeRequest, hours: flo
                          notice=f"{why}. Nothing was submitted.")
     if new_cap is not None:   # held to the ceiling above; again in the ledger's transaction (the race)
         try:
-            led.set_cap(mine["id"], new_cap, ceiling=ceiling(), ceiling_unit=ceiling_unit())
+            led.set_cap(mine["id"], new_cap, ceiling=ceiling(app), ceiling_unit=ceiling_unit(app))
         except EnvelopeCeiling as exc:
-            return _ceiling_refusal(exc.ceiling, exc.open_caps, new_cap, unit, exc.clash)
+            return _ceiling_refusal(app, exc.ceiling, exc.open_caps, new_cap, unit, exc.clash)
     if req.site_backstop and confirm_spend:
         led.update_envelope(mine["id"], site_backstop=req.site_backstop)
     return await _admit(app, led.envelope(mine["id"]) or mine, spec, confirm_spend=confirm_spend)
@@ -1143,12 +1145,12 @@ def rebind_on_yes(app: AppCtx, e: dict[str, Any], cap: float | None) -> JobStatu
     over = None if cap is None else _over_ceiling(app, envelope_accounts(e), unit, cap, except_id=e["id"])
     if over is not None:
         return over
-    top, top_unit = (ceiling(), ceiling_unit()) if cap is not None else (None, None)
+    top, top_unit = (ceiling(app), ceiling_unit(app)) if cap is not None else (None, None)
     try:
         _ledger(app).rebind_envelope(e["id"], session=app.session_token, owner=ledger_session.owner_of(app), cap=cap,
                                      ceiling=top, ceiling_unit=top_unit)
     except EnvelopeCeiling as exc:
-        return _ceiling_refusal(exc.ceiling, exc.open_caps, cap or 0.0, unit, exc.clash)
+        return _ceiling_refusal(app, exc.ceiling, exc.open_caps, cap or 0.0, unit, exc.clash)
     except EnvelopeClosed as exc:   # the ledger's backstop: a cap that is not a finite number is never taken over
         return JobStatus(phase="refused", reason="invalid", notice=f"Refused: {exc}.")
     return None
@@ -1599,7 +1601,7 @@ async def status(app: AppCtx, ident: str) -> BatchStatus:
             note += (f" {tool} did not list it: it is counted at {held} until {tool} does." if t.ok else
                      f" Until {tool} lists it, it is counted at {held}.")
         said = await _steward_words(app, row)
-        if aborted := app.deadline_aborts.pop(str(row["envelope_id"]), None):   # (said once: the tick's abort)
+        if aborted := take_abort(app, str(row["envelope_id"])):   # (said once: the tick's abort)
             note = f"{aborted} {note}"
         return BatchStatus(kind="job", phase=_PHASE.get(str(row["state"]), "queued"), job=info,  # type: ignore[arg-type]
                            envelope=envelope_info(app, e) if e else None, notice=note + said + env_said + extra)
@@ -1624,7 +1626,7 @@ async def status(app: AppCtx, ident: str) -> BatchStatus:
         # its metered_at: the last reading that worked (a failed one never writes it)
         note += (f" (Not read just now: {t.error}; this is the ledger's last view, "
                  f"{_last_read(e.get('metered_at'), sched_channel._now())}.)")
-    if aborted := app.deadline_aborts.pop(ident, None):   # (said once: the tick's abort at its deadline)
+    if aborted := take_abort(app, ident):   # (said once: the tick's abort at its deadline)
         note = f"{aborted} {note}"
     elif abort_waits(e, led.jobs(envelope_id=ident)) and ident not in app.abort_waits_said:   # (said once too)
         app.abort_waits_said.add(ident)
@@ -2659,8 +2661,8 @@ async def billing_jobs(app: AppCtx, *, reconcile: bool = True, fresh: bool = Tru
 
 
 def _ran_out_unread(app: AppCtx, e: dict[str, Any]) -> bool:
-    """Does budget `e` hold a block of this session's that its walltime bound alone ended, its bill yet to be read?"""
-    return e.get("approved_by") == app.session_token and any(
+    """Does budget `e` hold a block of this server's that its walltime bound alone ended, its bill yet to be read?"""
+    return is_ours(app, e.get("approved_by")) and any(
         awaits_reading(j) and j.get("meter_source") == RAN_OUT
         for j in _ledger(app).jobs(envelope_id=e["id"], states=("ended",)))
 

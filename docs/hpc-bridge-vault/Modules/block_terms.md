@@ -14,7 +14,6 @@
   - `env_gate`: a build under way waits; a failed one pauses (a yes tries it once more, and a second failure is final: `unbuildable`); what was learnt of a ready env goes on the record.
   - `time_gate`: rows go only while the block has `task_walltime_s` and the margin left ([[row_engine]] `admit_ok`); an unknown end waits; a near one (`until`: of the walltime, or the deadline of a block hpc-bridge submitted) pauses, or waits where the user's yes covers the next block (`next_block_due` says when to ask for that one).
   - `sized_room`: the window and the row's slot on the measured block ([[sizing]] `fit`). `sized_now` is the size itself: a row that cannot fit, a default size on a block with GPUs and a block of several nodes ask for one; a pilot's rows get the whole block, and their use the proposal ([[sizing]] `pilot_proposal`); a memory nobody named is the block's share. That share follows the block (`_share_here`): on a block, or after a server restart, that has a little less free it is cut by up to a tenth so that as many rows fit, and it is taken anew where not one row fits. A memory the user gave is never changed: it fits or the batch pauses. The batch's tasks are read for a pilot alone, and the slot's name ([[ledger]] `slot_token`) minted only once a row fits.
-- `EnsureUp`: the type of the spend floor's call ([[core]] `_batch_ensure_up`) that the queue and the session block are handed.
 
 > [!warning] A quote is the full terms
 > Anything that changes which account or size a block goes out with belongs in `quote_key`.

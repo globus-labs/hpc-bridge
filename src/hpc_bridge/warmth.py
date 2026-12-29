@@ -584,10 +584,11 @@ def note_wake(app: AppCtx) -> float | None:
     slept = now - last
     # (lists: every facility's, never only up to the first; then the login runners of the swarms elsewhere)
     if any([*[_wake(on) for on in app.views()], *[_renew_after_sleep(r) for r in app.swarm_logins.values()]]):
-        app.wake_note = (f"This machine was asleep for about {display.ago(slept)} since the last call: hpc-bridge "
-                         "renewed its result connections to Globus Compute (a sleep can end them without a word), "
-                         "looks up by task id any result they missed, and checks each billed block again before its "
-                         "next command.")
+        for client in app.clients:   # (each is told: the connections are every client's)
+            client.wake_note = (f"This machine was asleep for about {display.ago(slept)} since the last call: "
+                                "hpc-bridge renewed its result connections to Globus Compute (a sleep can end them "
+                                "without a word), looks up by task id any result they missed, and checks each billed "
+                                "block again before its next command.")
     return slept
 
 
@@ -661,7 +662,7 @@ def _settle_handle(app: AppCtx, h: TaskHandle, look: Look) -> None:
 
 
 def take_wake_note(app: AppCtx) -> str | None:
-    """What `note_wake` found, once: the next tool answer carries it, then it is said."""
+    """What `note_wake` found, once to each client: its next tool answer carries it, then it is said."""
     note, app.wake_note = app.wake_note, None
     return note
 
@@ -1092,7 +1093,8 @@ def _drop_all_shapes(app: AppCtx, *, bank: bool) -> float:
     app.batch_quoted.clear()  # so are the derived blocks its answers quoted (review round 3: a yes after a re-bind)
     app.stated_terms.clear()  # …and the terms they stated (connect_facility's own answer states the new binding's)
     key = facility_key(app)   # and a fresh proposal owed here (bring_up._ensure_endpoint_up): this binding's
-    app.session.ask_again_on = {who: owed for who, owed in app.ask_again_on.items() if owed != key}
+    for client in app.clients:
+        client.ask_again_on = {who: owed for who, owed in client.ask_again_on.items() if owed != key}
     # the session's env and what is known of its builds are the binding's too (block environments); a build still out
     # runs on to its end on the facility, and is found there by the next binding's own check (envs.ensure_built)
     app.env_spec = app.env_pending = app.env_note = None

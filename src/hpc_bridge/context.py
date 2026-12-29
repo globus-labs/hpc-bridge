@@ -2,11 +2,11 @@
 (`_supported_shapes`, `_no_facility_bound`, `_idle_release_s`) — and the bound facility read through its typed seams
 (`facility_caps`, `facility_meta`, `facility_uep`, `facility_ssh`, `sched_of`: facility.base, sched_adapter).
 
-`AppCtx` is what every tool call works on: a view of the session (`SessionState`) from one of the facilities it is
-bound to (`facility_manager.FacilityContext`). A `ShapeRuntime` per resource shape carries that shape's Executor,
-warmth/canary state and spend clock; a `TaskHandle` is a dispatched command still running past the sync-wait. The
-behaviour that mutates these lives in the modules above this one; `server` re-exports these names, so `from
-hpc_bridge.server import AppCtx` keeps working.
+`AppCtx` is what every tool call works on: a view of the session (`SessionState`) by one of its clients (`ClientCtx`),
+from one of the facilities it is bound to (`facility_manager.FacilityContext`). A `ShapeRuntime` per resource shape
+carries that shape's Executor, warmth/canary state and spend clock; a `TaskHandle` is a dispatched command still running
+past the sync-wait. The behaviour that mutates these lives in the modules above this one; `server` re-exports these
+names, so `from hpc_bridge.server import AppCtx` keeps working.
 """
 from __future__ import annotations
 
@@ -157,6 +157,7 @@ class BlockClock:
     one as well, under an id no row has (`cost.start_clock`): it is written nowhere."""
 
     nodes: int = 1
+    session: str = ""            # whose yes it is (`ClientCtx.session_token`), so whose spend
     metered: bool = False        # a job of hpc-bridge's own: the scheduler's accounting settles its row
     hours: float = 0.0           # node-hours counted so far, less the interval still running
     seen: bool = False           # its clock has started: it billed, and never reads 0 (cost._MIN_BILLED_S)
@@ -636,17 +637,6 @@ class SessionState:
     # stale NFS handle) must not cost a config that started. Cleared by the next details= for the id and when it comes
     # up.
     details_started: set[str] = field(default_factory=set)
-    # The route the user chose for a facility this session (registry id -> "facility" | "personal"): a later connect
-    # that names none takes it instead of asking again (connect._route_step); an explicit route replaces it.
-    route_chosen: dict[str, str] = field(default_factory=dict)
-    # The facility id the LAST connect_facility answered with proposed_facility_details (a draft config, nothing bound).
-    # While no facility is bound, the "No facility connected" notice tells the agent to FINISH that connect with
-    # details=… rather than start over. Every connect_facility clears it first; only a new proposal sets it again.
-    proposed_facility: str | None = None
-    # The LAST draft config each facility id was proposed (connect_facility's proposed_facility_details): a details=
-    # that omits env_setup takes the proposal's, so the agent never has to echo hpc-bridge's env_setup line back
-    # (gpt-oss corrupted a 3.8 KB one doing that, 2026-10-10).
-    proposed_drafts: dict[str, FacilityDetails] = field(default_factory=dict)
     # Every facility id a connect_facility named this session that the registry answered it does not know, with every
     # ssh_host a call for it gave ("" for none), whatever came of it (asked for the host, proposed a config, failed to
     # probe, handed off for a code): names the user gave, which a bug report never shows (issue_report._session_values).
@@ -682,10 +672,6 @@ class SessionState:
     # None ⇒ never asked (hermetic tests); lifespan installs the real one.
     exchange_flow: LoginFlow | None = None
     exchange_asked: bool = False
-    # The one-time logins the user was asked for, by (the conversation asked, `Call.agent_scope`; the facility): what
-    # complete_preauth(code) opens the shared connection for. Two conversations, or two facilities, never see each
-    # other's. Each cleared once opened, and by a connect that reaches that facility.
-    pending_preauth: dict[tuple[str, str], PendingPreauth] = field(default_factory=dict)
     # A shared connection (ControlMaster) this session went over to a PINNED login node, by the ssh alias it belongs to
     # (stopping._login_gate records the teardown's): a bring-up on that alias rides it while it is open, instead of
     # asking the user to sign in again for the alias itself — whose socket is another (`%C` hashes the HostName).
@@ -708,19 +694,13 @@ class SessionState:
     # session's figure is node-hours (cost.spend_unit). Never cleared, as `released_spend` is not.
     billed_on: set[str] = field(default_factory=set)
     # The host-sleep counter as the last tool call read it (warmth.sleep_counter: seconds this machine has slept since
-    # boot, as far as its clocks say), and what the next tool answer says of a sleep found since (warmth.note_wake):
-    # the result connections renewed. Said once.
+    # boot, as far as its clocks say). What is said of a sleep found since is each client's (`ClientCtx.wake_note`).
     sleep_mark: float | None = None
-    wake_note: str | None = None
     # Batch phase 1 (work_queue): the durable ledger (opened on first use), this process's lease identity, and
     # whether each batch gets a background admission/collection loop (tests drive `work_queue.tick` themselves).
     ledger: Any = None
     batch_owner: Any = None
     batch_autoloop: bool = True
-    # Whether this server started with the tools that start reach work (HPC_BRIDGE_REACH=1, server.REACH). Off, its
-    # agent may not know of reach work another session left open, so its connect and stop answers name that work, with
-    # the tools that see and end it (hpc_bridge.reach).
-    reach: bool = False
     # Whether the jobs this server writes start a steward (config.stewards, read once as server.STEWARDS): a small agent
     # beside the payload that reports to the exchange first-hand (hpc_bridge.stewards). An AppCtx built without it — a
     # test's, a tool's — reads the flag as the server would (config.stewards: unset is config.STEWARDS_DEFAULT, on), so
@@ -732,38 +712,9 @@ class SessionState:
     # server.TELEMETRY; hpc_bridge.telemetry): it rides the stewards, so with stewards off it does nothing. Built
     # without it, read as the server would (config.telemetry).
     telemetry: bool = field(default_factory=_config.telemetry)
-    # The last tool calls' outcomes (issue_report.RecentCall: the tool, its one-line summary, its notice), newest last,
-    # kept for a bug report (report_issue: the summaries always, the notices only in the user's opt-in excerpt). Filled
-    # at the tool boundary (server._install_recent); in memory only, never written.
-    recent_calls: deque[RecentCall] = field(default_factory=lambda: deque(maxlen=RECENT_KEPT), repr=False,
-                                            compare=False)
-    # Batch phase 2a (hpc_bridge.governance): this server's session — minted once per server lifespan, it is what an
-    # envelope belongs to (a later session, a restarted server included, asks again).
-    session_token: str = field(default_factory=lambda: secrets.token_hex(8))
     # job ids this process is admitting right now (reserved, not yet submitted): a stop or cancel meanwhile asks the
     # admission to give up (`cancel_requested`) and counts the job as one that can still bill (review B2)
     jobs_admitting: set[str] = field(default_factory=set)
-    # consent key (`Agent.consent`: a conversation's; else an agent's id) -> the facility (its key) whose next
-    # ensure_endpoint_up(confirm_spend=True) from that conversation on a billed
-    # shape states that facility's terms first: the agent's block admission met a re-bind to it, so the yes it carried
-    # was for another facility (bring_up._ensure_endpoint_up). Cleared once those terms are stated to that agent, and
-    # by a re-bind or a teardown of that facility (warmth._drop_all_shapes)
-    ask_again_on: dict[str, str] = field(default_factory=dict)
-    # The facility of the calls that name none (`default_facility`), by agent (`Call.agent`) and by conversation
-    # (`Call.agent_scope`): the one it connected last (`connected`), else the one its first such call found
-    # (core.Core.call). Another agent's connect_facility never moves an agent's own, so neither a command nor a yes of
-    # theirs lands on a facility they did not mean. An agent nobody named has none: its calls are the last connect's.
-    default_of: dict[str, FacilityContext] = field(default_factory=dict)
-    # the envelopes this session proposed and the user has not yet said yes to (sched_jobs._proposal_key -> the cap
-    # shown, what was held then): a yes opens at the cap the user saw, or is proposed again when what is held outgrew it
-    jobs_proposals: dict[tuple, dict] = field(default_factory=dict)
-    # Batch phase 3a (work_queue): the campaigns this session proposed and the user has not said yes to yet (the
-    # pool's key -> the cap shown and its deadline), as `jobs_proposals`.
-    campaign_proposals: dict[tuple, dict] = field(default_factory=dict)
-    # Swarm phase 2 (hpc_bridge.swarm): the swarms THIS process opened (collected the user's confirmation for), by id:
-    # {"coordinator": its agent id, "deadline_at": wall clock}. While one is before its deadline, every other agent is
-    # refused spend (swarm.worker_refusal). A restarted process enforces none until the coordinator collects again.
-    swarms: dict[str, dict[str, Any]] = field(default_factory=dict)
     # Swarm phase 3: the exchange the swarms' counterparts are reached through (hpc_bridge.exchange; connected on first
     # use, or set by the tests to their own) — and this process's background loop of the swarms' tick (when
     # `batch_autoloop`: started by any swarm call and at bind), how many ticks it has run, when each swarm's starting
@@ -778,38 +729,122 @@ class SessionState:
     # (`governance.CatchUp`: its task, when its read went out, what came of it) — one at a time per facility, and none
     # again within governance.CATCH_UP_EVERY_S of a read.
     catch_ups: dict[str, Any] = field(default_factory=dict)
-    # An `abort` at an envelope's deadline that a tick carried out (governance.abort_words), by envelope id: said ONCE,
-    # by the next status of the envelope or of a job of it — a catch-up's tick is no call the agent made.
+    # An `abort` at an envelope's deadline that a tick carried out (governance.abort_words), by envelope id: said ONCE
+    # to each client (`take_abort`), by its next status of the envelope or of a job of it — a catch-up's tick is no
+    # call the agent made.
     deadline_aborts: dict[str, str] = field(default_factory=dict)
-    # …and the envelopes whose abort waits for a reading whose live listing answers, said once by their status
-    abort_waits_said: set[str] = field(default_factory=set)
     # The facilities this session is bound to, each with its own state, and the one a call naming none is for
     facility_manager: FacilityManager = field(default_factory=FacilityManager)
     # The session's background tasks: every one is started through it, and it ends them with the server
     reconciler: Reconciler = field(default_factory=Reconciler, repr=False, compare=False)
+    # The clients connected now, the one the server started with among them (core.Core.new_client, release_client), and
+    # the session tokens of those that left: what they started is still this server's to look after (`is_ours`).
+    clients: list[ClientCtx] = field(default_factory=list, repr=False, compare=False)
+    left_tokens: set[str] = field(default_factory=set)
+    # The session token of the client that opened each swarm here, by the swarm's id: whose spend it is
+    # (spend_view._my_rows), also once it is over.
+    swarm_openers: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass(eq=False)
+class ClientCtx:
+    """What is one client's own: one MCP connection, whose conversations and sub-agents share it. The clients of one
+    server share its `SessionState` and its facilities, and none of this: a default facility, a proposal, a yes, a
+    ceiling or a swarm of one is never another's. The stdio server has one."""
+
+    # What this client's calls that name no agent go by in what a shared facility keeps by conversation or agent: a yes
+    # to its block, the terms and quotes shown, a shell (`Agent.client`). "": the client the server started with.
+    client_key: str = ""
+    # The facility of the calls that name none (`default_facility`), by agent (`Call.agent`; "" where nothing says which
+    # agent it is) and by conversation (`Call.agent_scope`): the one it connected last (`connected`), else the one its
+    # first such call found (core.ToolCall._on). Another agent's connect_facility never moves an agent's own, so neither
+    # a command nor a yes of theirs lands on a facility they did not mean.
+    default_of: dict[str, FacilityContext] = field(default_factory=dict)
+    # The facility this client connected last, whichever of its agents did; until it connects one, the one it started
+    # on. None for the client the server started with: the facility manager's default is its own (`AppCtx.last`).
+    last_connected: FacilityContext | None = None
+    # Batch phase 2a (hpc_bridge.governance): this client's session — minted once per client, it is what an envelope
+    # belongs to (another client, or a later session, a restarted server's included, asks again).
+    session_token: str = field(default_factory=lambda: secrets.token_hex(8))
+    # The facility id the LAST connect_facility answered with proposed_facility_details (a draft config, nothing bound).
+    # While no facility is bound, the "No facility connected" notice tells the agent to FINISH that connect with
+    # details=… rather than start over. Every connect_facility clears it first; only a new proposal sets it again.
+    proposed_facility: str | None = None
+    # The LAST draft config each facility id was proposed (connect_facility's proposed_facility_details): a details=
+    # that omits env_setup takes the proposal's, so the agent never has to echo hpc-bridge's env_setup line back
+    # (gpt-oss corrupted a 3.8 KB one doing that, 2026-10-10).
+    proposed_drafts: dict[str, FacilityDetails] = field(default_factory=dict)
+    # The route this client's user chose for a facility (registry id -> "facility" | "personal"): a later connect that
+    # names none takes it instead of asking again (connect._route_step); an explicit route replaces it. A startup pin's
+    # (HPC_BRIDGE_MACHINE) is every client's to start with (`FacilityManager.pinned_route`).
+    route_chosen: dict[str, str] = field(default_factory=dict)
+    # The one-time logins the user was asked for, by (the conversation asked, `Call.agent_scope`; the facility): what
+    # complete_preauth(code) opens the shared connection for. Two conversations, or two facilities, never see each
+    # other's. Each cleared once opened, and by a connect that reaches that facility.
+    pending_preauth: dict[tuple[str, str], PendingPreauth] = field(default_factory=dict)
+    # the envelopes this client proposed and the user has not yet said yes to (sched_jobs._proposal_key -> the cap
+    # shown, what was held then): a yes opens at the cap the user saw, or is proposed again when what is held outgrew it
+    jobs_proposals: dict[tuple, dict] = field(default_factory=dict)
+    # Batch phase 3a (work_queue): the campaigns this client proposed and the user has not said yes to yet (the
+    # pool's key -> the cap shown and its deadline), as `jobs_proposals`.
+    campaign_proposals: dict[tuple, dict] = field(default_factory=dict)
+    # consent key (`Agent.consent`: a conversation's; else an agent's id) -> the facility (its key) whose next
+    # ensure_endpoint_up(confirm_spend=True) from that conversation on a billed
+    # shape states that facility's terms first: the agent's block admission met a re-bind to it, so the yes it carried
+    # was for another facility (bring_up._ensure_endpoint_up). Cleared once those terms are stated to that agent, and,
+    # for every client, by a re-bind or a teardown of that facility (warmth._drop_all_shapes)
+    ask_again_on: dict[str, str] = field(default_factory=dict)
+    # Swarm phase 2 (hpc_bridge.swarm): the swarms THIS client opened (collected the user's confirmation for), by id:
+    # {"coordinator": its agent id, "deadline_at": wall clock}. While one is before its deadline, every other agent of
+    # the client is refused spend (swarm.worker_refusal). A new client enforces none until the coordinator collects
+    # again. The background loop goes by the ledger's swarms, whichever client opened them.
+    swarms: dict[str, dict[str, Any]] = field(default_factory=dict)
+    # This client's ceiling on open budgets (governance.ceiling), worded as HPC_BRIDGE_ENVELOPE_MAX is. None: that
+    # variable's, read when it is asked for; "": no ceiling, whatever the variable says.
+    envelope_max: str | None = None
+    # Whether this client has the tools that start reach work (HPC_BRIDGE_REACH=1, server.REACH). Without them, its
+    # agent may not know of reach work another session left open, so its connect and stop answers name that work, with
+    # the tools that see and end it (hpc_bridge.reach).
+    reach: bool = False
+    # The last tool calls' outcomes (issue_report.RecentCall: the tool, its one-line summary, its notice), newest last,
+    # kept for a bug report (report_issue: the summaries always, the notices only in the user's opt-in excerpt). Filled
+    # at the tool boundary (server._install_recent); in memory only, never written.
+    recent_calls: deque[RecentCall] = field(default_factory=lambda: deque(maxlen=RECENT_KEPT), repr=False)
+    # What the next tool answer says of a sleep of this machine (warmth.note_wake): the result connections renewed. Said
+    # once.
+    wake_note: str | None = None
+    # What this client was told of the aborts at an envelope's deadline (`SessionState.deadline_aborts`), by envelope
+    # id, and the envelopes whose abort waits for a reading whose live listing answers, said once by their status
+    aborts_said: dict[str, str] = field(default_factory=dict)
+    abort_waits_said: set[str] = field(default_factory=set)
 
 
 if TYPE_CHECKING:
-    class _Fields(SessionState, FacilityContext):
-        """The session's fields and one facility's, for the type checker: `AppCtx` reads and writes both."""
+    class _Fields(SessionState, ClientCtx, FacilityContext):
+        """The session's fields, one client's and one facility's, for the type checker: `AppCtx` reads and writes all
+        three."""
 else:
     _Fields = object
 
 
 class AppCtx(_Fields):
-    """What a tool call works on: the session, and ONE of the facilities it is bound to.
+    """What a tool call works on: the session, the client the call is from, and ONE of the facilities it is bound to.
 
-    A light view, not a copy: `app.ledger` is the session's (`session`, a SessionState), `app.shapes` is the
-    facility's (`here`, a FacilityContext), and writing either writes it where it lives. `on(context)` is the same
-    session seen from another facility; a tool call takes its view once, at its entry, and passes it down, so another
+    A light view, not a copy: `app.ledger` is the session's (`session`, a SessionState), `app.default_of` is the
+    client's (`client`, a ClientCtx), `app.shapes` is the facility's (`here`, a FacilityContext), and writing any of
+    them writes it where it lives. `on(context)` is the same session seen from another facility, `for_client(client)`
+    the same one seen by another client; a tool call takes its view once, at its entry, and passes it down, so another
     call that connects a facility meanwhile changes nothing under it. The view the server starts with is on no
-    facility in particular: it reads the session's default one, whichever that is now.
+    facility in particular: it reads its client's last one, whichever that is now.
 
-    `AppCtx(facility=…, profile=…, shapes=…, …)` starts a session bound to that one facility."""
+    `AppCtx(facility=…, profile=…, shapes=…, …)` starts a session with one client, bound to that one facility."""
 
     def __init__(self, facility: Facility, profile: Profile, **given: Any) -> None:
         of_facility = {name: given.pop(name) for name in list(given) if name in _FACILITY_FIELDS}
+        of_client = {name: given.pop(name) for name in list(given) if name in _CLIENT_FIELDS}
         self.session = SessionState(profile=profile, **given)
+        self.client = ClientCtx(**of_client)
+        self.session.clients.append(self.client)
         self.session.facility_manager.bind(FacilityContext(facility=facility, **of_facility))
         self._here: FacilityContext | None = None
         self.call = Call()
@@ -817,7 +852,12 @@ class AppCtx(_Fields):
     @property
     def here(self) -> FacilityContext:
         """The facility this view is on."""
-        return self._here if self._here is not None else self.session.facility_manager.default
+        return self._here if self._here is not None else self.last
+
+    @property
+    def last(self) -> FacilityContext:
+        """The facility this view's client connected last, else the one it started on."""
+        return self.client.last_connected or self.session.facility_manager.default
 
     def on(self, context: FacilityContext) -> AppCtx:
         """This session, seen from `context` and staying there."""
@@ -825,10 +865,16 @@ class AppCtx(_Fields):
         view._here = context
         return view
 
+    def for_client(self, client: ClientCtx) -> AppCtx:
+        """This session, seen by `client`."""
+        view = copy.copy(self)
+        view.client = client
+        return view
+
     def for_call(self, agent_scope: str = "", context: FacilityContext | None = None, *,
                  agent: str | None = None) -> AppCtx:
-        """The view of one tool call, made at its entry: on `context` (default: the session's default facility, as it
-        is now) to its end, for the conversation `agent_scope` and its `agent` (default: the conversation's one), with
+        """The view of one tool call, made at its entry: on `context` (default: the facility this view is on, as it is
+        now) to its end, for the conversation `agent_scope` and its `agent` (default: the conversation's one), with
         notes of its own (`Call`)."""
         view = self.on(context if context is not None else self.here)
         view.call = Call(agent_scope=agent_scope, agent=agent_scope if agent is None else agent)
@@ -844,10 +890,11 @@ class AppCtx(_Fields):
 
 
 _FACILITY_FIELDS = frozenset(f.name for f in fields(FacilityContext))
+_CLIENT_FIELDS = frozenset(f.name for f in fields(ClientCtx))
 
 
 def _kept_in(owner: str, name: str) -> property:
-    """An AppCtx attribute that lives on its `owner` ("session" or "here")."""
+    """An AppCtx attribute that lives on its `owner` ("session", "client" or "here")."""
     def read(app: AppCtx) -> Any:
         return getattr(getattr(app, owner), name)
 
@@ -859,6 +906,8 @@ def _kept_in(owner: str, name: str) -> property:
 
 for _f in fields(SessionState):
     setattr(AppCtx, _f.name, _kept_in("session", _f.name))
+for _f in fields(ClientCtx):
+    setattr(AppCtx, _f.name, _kept_in("client", _f.name))
 for _f in fields(FacilityContext):
     setattr(AppCtx, _f.name, _kept_in("here", _f.name))
 
@@ -945,21 +994,40 @@ def forget_preauth(app: AppCtx, *names: str) -> None:
         app.pending_preauth.pop((app.call.agent_scope, name), None)
 
 def default_facility(app: AppCtx) -> FacilityContext:
-    """The facility of this agent's calls that name none (`SessionState.default_of`): its own, else its
-    conversation's, else the session's, the last one connected — always that where nothing says which agent it is."""
+    """The facility of this agent's calls that name none (`ClientCtx.default_of`): its own, else its conversation's,
+    else its client's last one (`AppCtx.last`). Another client's connect_facility moves none of them."""
     own, chat = app.default_of.get(app.call.agent), app.default_of.get(app.call.agent_scope)
-    return own or chat or app.facility_manager.default
+    return own or chat or app.last
 
 def connected(app: AppCtx) -> None:
-    """This call connected the facility it is on: this agent's calls that name none are for it from here on, and those
-    of its conversation's agents that have made none yet. Where nothing says which agent it is (a harness that names
-    none, or whose hook failed for this one call), everyone's are: it may be any agent's, and with one agent it is
-    that one's."""
+    """This call connected the facility it is on: its agent's calls that name none are for it from here on, and those of
+    its client's agents that have none of their own yet. An agent that has its own keeps it, also where nothing says
+    which agent this one is (a harness that names none, or whose hook failed for this one call): that is agent "",
+    whose calls are for what its client connected last, whoever did."""
+    app.default_of.pop("", None)
+    app.default_of[app.call.agent] = app.here
     if app.call.agent:
-        app.default_of[app.call.agent] = app.default_of[app.call.agent_scope] = app.here
-    else:
-        app.default_of.clear()   # …the session's default, which the bind made this one
+        app.default_of[app.call.agent_scope] = app.here
+    left, first = app.last, app.client.last_connected is None   # (None: the client the server started with)
+    app.facility_manager.bind(app.here, default=first)
+    if not first:
+        app.client.last_connected = app.here
+    if left is not app.here:
+        app.facility_manager.leave(left)
     app.call.bound = app.here
+
+def is_ours(app: AppCtx, token: Any) -> bool:
+    """Whether a session token is this server's: a client's it has now, or one's that left. A shared facility's blocks
+    and the campaigns that run on it are looked after for all of them; a yes is one client's alone (`session_token`)."""
+    return token in app.left_tokens or any(token == c.session_token for c in app.clients)
+
+def take_abort(app: AppCtx, envelope_id: str) -> str | None:
+    """What a tick's abort at this envelope's deadline did, once to each client; None: nothing, or this one was told."""
+    words = app.deadline_aborts.get(envelope_id)
+    if words is None or app.aborts_said.get(envelope_id) == words:
+        return None
+    app.aborts_said[envelope_id] = words
+    return words
 
 def view_of(app: AppCtx, endpoint_id: str | None, facility: str | None) -> AppCtx | None:
     """The session seen from the facility something of ours is on, by the endpoint and the facility its record names:

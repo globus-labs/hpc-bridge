@@ -467,7 +467,7 @@ class _Again:
 
 @dataclass(frozen=True)
 class _Route:
-    """What `_route_step` settled before the login gate: the route asked for (None: the one this session chose for the
+    """What `_route_step` settled before the login gate: the route asked for (None: the one this client chose for the
     facility, or its one route — settled again on the resolved entry, `_settle_route`), and what the registry read to
     settle it gave — `read`: the registry answered, `entry` being its entry or None for no such facility; `error`: the
     read failed — which the ladder takes instead of reading the registry again: one read per connect, an outage
@@ -503,11 +503,11 @@ def _has_personal(entry: CatalogEntry | None, ssh_host: str | None) -> bool:
 
 
 def _settle_route(app: AppCtx, facility: str, entry: CatalogEntry, route: str | None) -> str | ConnectFacilityResult:
-    """Which route of `entry` this connect binds: the one named, else the one this session chose for the facility
-    (`AppCtx.route_chosen`), else its one route. Two routes and none of those: the question (choose_route). One it does
-    not offer: refused, naming the routes it has. A route chosen on a two-route facility is kept for the session, so the
-    user is asked once. A personal route asked of a facility the registry offers none for is told how to reach it over
-    SSH anyway: as a cluster of your own, under a name of your own (`notices.phrases.own_cluster`)."""
+    """Which route of `entry` this connect binds: the one named, else the one this client's user chose for the facility
+    (`ClientCtx.route_chosen`), else its one route. Two routes and none of those: the question (choose_route). One it
+    does not offer: refused, naming the routes it has. A route chosen on a two-route facility is kept for the client, so
+    its user is asked once. A personal route asked of a facility the registry offers none for is told how to reach it
+    over SSH anyway: as a cluster of your own, under a name of your own (`notices.phrases.own_cluster`)."""
     routes = entry.routes()
     kept = app.route_chosen.get(entry.id)
     chosen = route or (kept if kept in routes else None)
@@ -578,11 +578,10 @@ def renews(app: AppCtx, facility: str, route: str | None) -> FacilityContext | N
 def _home(app: AppCtx, entry: CatalogEntry, fac) -> FacilityContext | None:
     """The facility of the session this connect renews, now that `entry` and the facility built from it say which one:
     the one bound under its key, else one bound to the very same endpoint under another name (one endpoint has one lock
-    and one guard), else the local default nothing chose. None: new to the session."""
-    manager = app.facility_manager
-    chosen = [c for c in manager.contexts if not c.implicit]
+    and one guard), else the local default nothing chose that its client started on. None: new to the session."""
+    chosen = [c for c in app.facility_manager.contexts if not c.implicit]
     same = [c for c in chosen if c.key == entry.id] or [c for c in chosen if _one_endpoint(c.facility, fac)]
-    return same[0] if same else manager.default if manager.default.implicit else None
+    return same[0] if same else app.last if app.last.implicit else None
 
 
 def _one_endpoint(a, b) -> bool:
@@ -607,7 +606,7 @@ async def _route_step(
     app: AppCtx, facility: str, route: str | None, details: FacilityDetails | None, ssh_host: str | None = None,
 ) -> _Route | ConnectFacilityResult:
     """The facility's route, settled BEFORE anything is done, the Globus login gate included (Planned/Facility routes,
-    D3): a facility with two routes and no route named (nor one this session chose) answers choose_route; a route that
+    D3): a facility with two routes and no route named (nor one this client chose) answers choose_route; a route that
     is not there is refused, naming the ones that are. The registry is read here as list_facilities reads it —
     anonymously, no login and no SSH (`binding._make_search_client` never prompts) — and its answer, or its failure, is
     handed to the ladder (`_Route`). A read that fails leaves the route to `_settle_route` after the gate, where the
@@ -747,6 +746,8 @@ async def _connect(
         if app.call.bound is not context:   # it never got to bind it
             if placeholder is not None:
                 context.facility, context.machine, context.bound_entry = placeholder, None, None
+                if context is not app.last or app.client not in app.clients:   # its client moved on meanwhile, or left
+                    manager.leave(context)
             elif home is None and not context.calls_in_flight:   # (another connect to it may be waiting)
                 manager.drop(context)
 
@@ -1137,7 +1138,6 @@ async def _rebind(app: AppCtx, facility: str, entry: CatalogEntry, fac, *, offer
     # what a block billed here does to its figure
     factor_ends = (app.call.tells_spend and spend_unit(app) == "billing units" and bool(app.billed_on)
                    and facility_key(app) not in app.billed_on)
-    app.facility_manager.bind(app.here)
     connected(app)
     # (the spend: said by `prior_note` for a facility the session was bound to)
     others, others_up = elsewhere.kept_words(app, spent if new and spent else "")

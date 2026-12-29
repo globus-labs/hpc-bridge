@@ -46,6 +46,7 @@ from hpc_bridge import (
     work_queue,
 )
 from hpc_bridge.agents import IMPLICIT
+from hpc_bridge.core import Core
 from hpc_bridge.counterpart_pool import CounterpartPoolBackend
 from hpc_bridge.ledger import JOB_ENDED, JOB_LIVE
 from hpc_bridge.mep_pool import MepPool
@@ -1244,6 +1245,31 @@ def test_a_block_being_made_ready_is_not_submitted_after_the_campaign_was_paused
     assert out.status in ("down", "draining"), out
     assert site.camp()["state"] == "paused" and not site.sched.submitted() and not site.blocks(*JOB_LIVE)
     assert not torn and (what == "drain" or site.app.state.endpoint_id is None)
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("while_", ["look", "make_ready"])
+def test_no_block_goes_out_on_the_yes_of_a_client_that_left_meanwhile(site, scheduler, while_):
+    """The campaign's client leaves while a pass waits, on what its blocks did or on what a new one needs: none is
+    reserved or submitted, the new one's mailbox is ended, and the campaign pauses."""
+    session = Core(site.app)
+    site.app = site.app.for_client(session.new_client())
+    site.open({"max_blocks": 1})
+    site.rows(2)
+    client, site.app = site.app.client, session.app
+    owner = stewards if while_ == "make_ready" else CounterpartPoolBackend
+    real, made = getattr(owner, while_), []
+
+    async def leaves(*a, **kw):
+        made.append(await real(*a, **kw))
+        session.release_client(client)
+        return made[-1]
+    site.mp.setattr(owner, while_, leaves)
+    before = list(site.ex.ended)
+    site.tick(4)
+    assert made and client not in site.app.clients
+    assert site.camp()["state"] == "paused" and not site.sched.submitted() and not site.blocks()
+    assert site.ex.ended == before + ([made[0].mailbox] if while_ == "make_ready" else []), "none made for nothing"
 
 
 @pytest.mark.slow

@@ -37,8 +37,9 @@ from hpc_bridge import (
     warmth,
 )
 from hpc_bridge.agents import Agent
+from hpc_bridge.core import Core
 from hpc_bridge.facility.base import EndpointHandle
-from hpc_bridge.ledger import EnvelopeCeiling, Ledger, NetworkFilesystemError, Owner
+from hpc_bridge.ledger import JOB_LIVE, EnvelopeCeiling, Ledger, NetworkFilesystemError, Owner
 from hpc_bridge.models import EndpointStatus
 from tests.support import node_block
 from tests.test_batch_phase2a import _app, _confirmed, _submit, world  # noqa: F401 - the fixture
@@ -134,13 +135,15 @@ async def test_the_listing_tells_the_blocks_budget_from_the_jobs_envelope(world)
 
 async def test_no_ledger_no_budget_and_a_facility_endpoints_block_still_starts(monkeypatch):
     """The state dir cannot hold a ledger (a network filesystem) and no ceiling is set: the block's own yes is enough,
-    as it always was, and its hours are the in-memory clock's."""
+    as it always was, and its hours are the in-memory clock's, under the client whose yes it is."""
     monkeypatch.setattr(Ledger, "open", _no_ledger)
     app, _runner = await _attached(monkeypatch)
     asked = await _block(app, yes=False, partition=None, wall=None)
     assert asked.status == "needs_confirmation" and asked.envelope is None, asked
     up = await _block(app, partition=None, wall=None)
-    assert up.status == "up" and up.envelope is None and app.block_clocks == {}, up
+    [(rid, clock)] = app.block_clocks.items()
+    assert up.status == "up" and up.envelope is None, up
+    assert rid.startswith("no-row-") and clock.session == app.session_token
 
 
 async def test_without_a_ledger_no_node_job_is_submitted(world, monkeypatch):  # noqa: F811
@@ -1489,6 +1492,64 @@ async def test_a_gone_servers_block_in_a_jobs_budget_is_not_held_for_good_on_a_f
     monkeypatch.setattr(sched_channel, "_now", lambda: now + 5 * 3600)
     governance.retire_block_budgets(app)
     assert led.envelope("env-0000000090ne")["state"] == "closed", led.jobs(envelope_id="env-0000000090ne")
+
+
+@pytest.mark.parametrize("left", [True, False], ids=["left", "connected"])
+async def test_a_block_of_another_client_is_the_servers_still(left, world):  # noqa: F811
+    """Its budget stays open while the block is up, for the other clients work on it, and nothing calls it an earlier
+    server's, or another live one's: not the budget sweep, the next question, nor the stop, which ends it as it always
+    did. So too once the client that said yes to it has left."""
+    core = Core(world.app)
+    a, b = (world.app.for_client(core.new_client()) for _ in range(2))
+    a.test_world = b.test_world = world
+    st = await _block(a)
+    assert st.status == "up", st
+    [row] = _rows(b)
+    if left:
+        core.release_client(a.client)
+    governance.retire_block_budgets(b)
+    led = ledger_session.ledger_of(b)
+    assert led.envelope(row["envelope_id"])["state"] == "open" and led.job(row["id"])["released_at"] is None
+    assert governance.earlier_blocks(b) == set() and earlier._whose(b, {"session": a.session_token}) == "mine"
+    stopped = await server._stop_endpoint(b)
+    assert stopped.status == "down" and world.sched.job(row["native_id"])["state"] == "CANCELLED", stopped
+
+
+@pytest.mark.parametrize("over", ["ended", "let go of"])
+async def test_a_left_clients_budget_frees_the_ceiling_once_its_block_is_over(over, world, monkeypatch):  # noqa: F811
+    """No client can start another block in it: with its block over by itself, no stop asked, it is closed at the next
+    question, not at its deadline a day later. A block let go of keeps it no longer: what it may bill is still held."""
+    monkeypatch.setenv(CEILING, "5")
+    core = Core(world.app)
+    a, b = (world.app.for_client(core.new_client()) for _ in range(2))
+    a.test_world = b.test_world = world
+    assert (await _block(a)).status == "up"
+    [row], led = _rows(a), ledger_session.ledger_of(a)
+    core.release_client(a.client)
+    if over == "let go of":
+        led.update_job(row["id"], released_at=sched_channel._now())
+        governance.retire_block_budgets(b)
+        assert led.envelope(row["envelope_id"])["state"] == "draining" and led.job(row["id"])["state"] in JOB_LIVE
+        return
+    node_block.job_ended(world, row["native_id"], "TIMEOUT")
+    asked = await _block(b)
+    assert asked.status == "needs_confirmation" and row["native_id"] in asked.notice, asked   # the block before is gone
+    out = await _block(b)
+    assert out.status == "up", out
+    assert [(e["state"], e["approved_by"]) for e in _envelopes(b)] == [("closed", a.session_token),
+                                                                       ("open", b.session_token)], _envelopes(b)
+
+
+def test_an_earlier_block_is_named_to_each_client(world, monkeypatch):  # noqa: F811
+    """A yes is given knowing of a gone server's block once a question has named it to that client, not to another."""
+    app = world.app
+    core = Core(app)
+    a, b = (app.for_client(core.new_client()) for _ in range(2))
+    left = SimpleNamespace(endpoint_id="ep-1", job_ids=["4242"], request=None)
+    monkeypatch.setattr(earlier, "_billing", lambda *_a: [left])
+    monkeypatch.setattr(earlier, "_note", lambda *_a, **_k: "Job 4242 still bills.")
+    earlier.name_blocks(a, {})
+    assert earlier._told(a, left) and not earlier._told(b, left) and not earlier._told(app, left)
 
 
 @pytest.mark.parametrize("kind", ["ssh", "mep"])

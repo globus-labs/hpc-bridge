@@ -120,7 +120,6 @@ class SessionBlock(RowBackend):
 
     batch_id: str
     rt: ShapeRuntime | None
-    ensure_up: block_terms.EnsureUp | None = None
     runner: Any = None
     runner_hash: str | None = None     # the block config `runner` sends with (uec_hash at its build)
     old_runners: list[Any] = field(default_factory=list)   # earlier configs' runners, closed once nothing is out
@@ -268,7 +267,7 @@ class SessionBlock(RowBackend):
         if (held := block_terms.env_gate(app, rec, record)) is not None:
             return held
         if (held := block_terms.time_gate(rec, record, left_s=self.remaining(), job=self.block_job,
-                                          next_block=q.next_block, beside=False)) is not None:
+                                          next_block=q.next_block is not None, beside=False)) is not None:
             return held
         if rec.get("cores") is None:
             return Room(block_terms.capacity_for(self._workers()), record=record)
@@ -529,17 +528,15 @@ class SessionBlock(RowBackend):
             self.runner.close()
 
 
-def for_batch(app: AppCtx, bid: str, rt: ShapeRuntime | None, ensure_up: block_terms.EnsureUp | None,
-              old: RowBackend | None = None) -> SessionBlock:
+def for_batch(app: AppCtx, bid: str, rt: ShapeRuntime | None, old: RowBackend | None = None) -> SessionBlock:
     """The session's block `rt` for the batch `bid` (`backends.for_batch`). `old`: what ran it here before a resume —
     itself while it is on that same block; else what it knew of the blocks before `rt` goes on (their runners, whose
     tasks may still answer; the ones that can still bill)."""
     if rt is not None and isinstance(old, SessionBlock) and old.rt is rt:
-        old.ensure_up = ensure_up
         block = old
     else:
         block = (SessionBlock(bid, None) if rt is None else
-                 SessionBlock(bid, rt, ensure_up, runner=_batch_runner(app, rt), runner_hash=uec_hash(rt)))
+                 SessionBlock(bid, rt, runner=_batch_runner(app, rt), runner_hash=uec_hash(rt)))
         if isinstance(old, SessionBlock):
             block.old_runners = old.old_runners + ([old.runner] if old.runner is not None else [])
             block.relaunched = old.relaunched

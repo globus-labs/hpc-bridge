@@ -15,6 +15,7 @@ import dataclasses
 import pytest
 
 from hpc_bridge import pool_backend, server
+from hpc_bridge.core import Core
 from tests.support.node_block import (  # noqa: F401 - the fixture
     asks,
     came_up,
@@ -91,6 +92,18 @@ async def test_r3_1_a_quote_is_for_its_endpoint(tmp_path):
     app.state = dataclasses.replace(app.state, endpoint_id="fake-eid-repaired")
     said = await _run(app, confirm_spend=True, **_EIGHT)
     assert submitted(w) == [] and said.phase == "needs_confirmation", (said.phase, said.notice)
+
+
+async def test_r3_1_a_quote_is_for_the_client_it_was_said_to(tmp_path):
+    """Two clients of one server: what one's user was shown says nothing to the other's."""
+    w = on_node(_sized_app(), tmp_path)
+    session = Core(w.app)
+    a, b = (w.app.for_client(session.new_client()) for _ in range(2))
+    await _run(a, **_EIGHT)
+    said = await _run(b, confirm_spend=True, **_EIGHT)
+    assert submitted(w) == [] and said.phase == "needs_confirmation", (said.phase, said.notice)
+    await _run(a, confirm_spend=True, **_EIGHT)
+    assert len(submitted(w)) == 1 and "--cpus-per-task=65" in asks(w), asks(w)
 
 
 async def test_r3_1_a_quote_on_the_same_terms_still_starts_on_the_first_yes(tmp_path):
