@@ -103,25 +103,8 @@ TASK = re.compile(r"^(hnd-[0-9a-f]{12})\.(\d+)$")
 def accrue(led: Ledger, sid: str, now: float) -> None:
     """Every billed node-second since the last look into exactly one bucket, by the node's state then: busy (a command
     running), held (assigned, nothing running), free, starting, lost (a refused node's too). From the scheduler's start
-    time on."""
-    for n in led.swarm_nodes(sid):
-        at = n.get("acct_at")
-        if at is None or n["state"] == "ended":
-            continue
-        dt = max(0.0, now - float(at))
-        fields: dict[str, Any] = {"acct_at": now}
-        st = n["state"]
-        if st in ("assigned", "draining"):
-            key = "busy_s" if int(n.get("running") or 0) > 0 else "held_s"
-            fields[key] = float(n.get(key) or 0.0) + dt
-            if n.get("handle"):
-                h = led.swarm_handle(n["handle"]) or {}
-                led.update_swarm_handle(n["handle"], **{key: float(h.get(key) or 0.0) + dt})
-        else:
-            other = {"free": "free_s", "starting": "starting_s", "lost": "lost_s", "refused": "lost_s"}.get(st)
-            if other:
-                fields[other] = float(n.get(other) or 0.0) + dt
-        led.update_swarm_node(sid, int(n["idx"]), **fields)
+    time on. One transaction for the whole swarm (`Ledger.accrue_swarm`)."""
+    led.accrue_swarm(sid, now)
 
 
 def _hours(s: Any) -> float:
@@ -189,7 +172,7 @@ async def assign(app: AppCtx, agent: Agent, swarm_id: str, worker: str) -> NodeR
                                       agents=t.agents, now=_now())
     if got == "per_agent_max":   # every handle it holds, named (S2, 2026-12-18: with two a worker, it named one)
         held = list(data.get("held") or [data])
-        n = next((x for x in led.swarm_nodes(swarm_id) if x["idx"] == data["idx"]), None)
+        n = led.swarm_node(swarm_id, int(data["idx"]))
         return NodeResult(phase="refused", reason="per_agent_max", swarm_id=swarm_id, handle=data["handle"],
                           handles=[str(h["handle"]) for h in held], node=_node_info(n) if n else None,
                           notice=(f"{worker} already holds its {t.nodes_per_agent} node(s) (the per-agent max): "
@@ -245,7 +228,7 @@ def _check_handle(app: AppCtx, agent: Agent, handle: str
         return _retired(led.swarm_handle(handle) or h)
     led.update_swarm_handle(handle, last_call=_now())
     touch(app, agent, row)
-    node = next((n for n in led.swarm_nodes(h["swarm_id"]) if n["idx"] == h["idx"]), {})
+    node = led.swarm_node(h["swarm_id"], int(h["idx"])) or {}
     return h, row, node
 
 
@@ -292,7 +275,7 @@ def _no_answer(led: Ledger, row: dict[str, Any], node: dict[str, Any], handle: s
     has no text (asyncio's TimeoutError has none)."""
     sid, idx = row["id"], int(node["idx"])
     now_row = led.swarm(sid) or row
-    n = next((x for x in led.swarm_nodes(sid) if x["idx"] == idx), node)
+    n = led.swarm_node(sid, idx) or node
     said = f"No answer from node {idx}'s counterpart within {bound:g} s ({str(exc) or type(exc).__name__})."
     if now_row["state"] in ("closing", "closed"):
         return ShellOutcome(phase="no_answer", block_state="warm", notice=(
@@ -524,7 +507,7 @@ def _sent_while_closing(led: Ledger, agent: Agent, handle: str, ticket: str
     if (h is None or row is None or row["state"] != "closing" or req is None or req.get("returned")
             or not agent.name or h.get("agent_id") != agent.name):
         return None
-    return h, row, next((n for n in led.swarm_nodes(row["id"]) if n["idx"] == h["idx"]), {})
+    return h, row, led.swarm_node(row["id"], int(h["idx"])) or {}
 
 
 def _ended_with_its_job(led: Ledger, handle: str, ticket: str, task_id: str) -> ShellOutcome | None:
@@ -580,7 +563,7 @@ async def release(app: AppCtx, agent: Agent, handle: str, mode: str) -> CancelRe
         return _retired_answer(led, handle, m)
     touch(app, agent, row)
     accrue(led, h["swarm_id"], _now())
-    node = next((n for n in led.swarm_nodes(h["swarm_id"]) if n["idx"] == h["idx"]), {})
+    node = led.swarm_node(h["swarm_id"], int(h["idx"])) or {}
     how, unsent = await _end_its_commands(app, led, h, node, m)
     draining = bool(how)
     by = "the coordinator" if agent.name == _coordinator(row) and h.get("agent_id") != agent.name else "its worker"
@@ -641,7 +624,7 @@ _DRAINING_WHY = {
 
 def _holds(led: Ledger, h: dict[str, Any]) -> bool:
     """Whether handle `h`'s node still holds it (a give-back takes it off with the handle's retirement)."""
-    node = next((n for n in led.swarm_nodes(h["swarm_id"]) if n["idx"] == h["idx"]), {})
+    node = led.swarm_node(h["swarm_id"], int(h["idx"])) or {}
     return bool(node.get("handle") == h["handle"])
 
 
@@ -969,6 +952,7 @@ async def _renew(app: AppCtx, row: dict[str, Any], now: float) -> None:
         except Exception as exc:  # noqa: BLE001 - no answer, whatever the reason
             return n, exc
 
+    heard: dict[int, dict[str, Any]] = {}
     for n, got in await asyncio.gather(*(one(n) for n in nodes)):
         if isinstance(got, dict) and "lease_until" in got:
             fields: dict[str, Any] = {"last_seen": now, "running": _work(got)}   # what may run: never freed with it
@@ -976,14 +960,15 @@ async def _renew(app: AppCtx, row: dict[str, Any], now: float) -> None:
                 fields["state"] = "assigned" if n.get("handle") else ("draining" if fields["running"] else "free")
             if n["state"] == "draining" and not fields["running"]:
                 fields["state"] = "free"
-            led.update_swarm_node(row["id"], int(n["idx"]), **fields)
+            heard[int(n["idx"])] = fields
+    led.update_swarm_nodes(row["id"], heard)
 
 
 def _lost(led: Ledger, row: dict[str, Any], now: float) -> None:
-    for n in led.swarm_nodes(row["id"]):
-        if n.get("counterpart") and n["state"] in ("free", "assigned", "draining") and \
-                now - float(n.get("last_seen") or now) > SILENT_S:
-            led.update_swarm_node(row["id"], int(n["idx"]), state="lost")
+    led.update_swarm_nodes(row["id"], {
+        int(n["idx"]): {"state": "lost"} for n in led.swarm_nodes(row["id"])
+        if n.get("counterpart") and n["state"] in ("free", "assigned", "draining")
+        and now - float(n.get("last_seen") or now) > SILENT_S})
 
 
 def _active(led: Ledger, row: dict[str, Any], now: float) -> bool:
@@ -1098,11 +1083,6 @@ def _past_its_life(led: Ledger, row: dict[str, Any], now: float) -> bool:
     return dl is not None and now >= dl + float(_parse_hhmmss(_terms(row).walltime))
 
 
-def _missing(led: Ledger, sid: str) -> set[int]:
-    """The nodes whose counterpart may still come up: none known, and not refused."""
-    return {int(n["idx"]) for n in led.swarm_nodes(sid) if not n.get("counterpart") and n["state"] != "refused"}
-
-
 async def _hear_started(app: AppCtx, row: dict[str, Any], now: float, *, wait_s: float | None = None) -> None:
     """The counterparts this owner has no id for, from their one "started" message in the swarm's mailbox on the
     exchange — any process reads it, a restarted or a taking-over one too, and no login shape is needed: so renewals
@@ -1110,7 +1090,7 @@ async def _hear_started(app: AppCtx, row: dict[str, Any], now: float, *, wait_s:
     message off the exchange, so each is kept on its node's row the moment it is read (`said`) and confirmed from
     there, on this look and the later ones (`_adopt`): a lost answer, a read cut short, a restart lose nothing.
     `wait_s`: how long this look waits for the read, which may go on after it (`_read_mailbox`)."""
-    if not _missing(_led(app), row["id"]):
+    if not _led(app).swarm_unknown_nodes(row["id"]):
         return
     if row.get("mailbox") and (reading := _read_mailbox(app, row)) is not None:
         # (by default a little longer than a read that hangs lasts: the next look then makes a new one)
@@ -1158,7 +1138,7 @@ def _starting(app: AppCtx, led: Ledger, row: dict[str, Any] | None) -> bool:
     """Whether this process may hear of a node of swarm `row` soon: it owns the swarm, which is open with its job
     submitted, and a node's counterpart is not known yet. A look at the record: it takes nothing over (`tick` does)."""
     return (row is not None and row["state"] == "open" and row.get("job_id") not in (None, "", "submitting")
-            and _owner_is_me(app, row) and bool(_missing(led, str(row["id"]))))
+            and _owner_is_me(app, row) and bool(led.swarm_unknown_nodes(str(row["id"]))))
 
 
 async def hear_starting(app: AppCtx, sid: str, *, wait_s: float | None = None) -> None:
@@ -1263,7 +1243,9 @@ async def _discover(app: AppCtx, row: dict[str, Any], now: float) -> None:
     same read, the nodes whose launch refused (`_mark_refused`): no counterpart comes up there, so they are looked for
     no more."""
     led, sid = _led(app), row["id"]
-    if not _missing(led, sid) or not (said := await _job_records(app, row, "counterparts/node*.json", REFUSED)):
+    if not led.swarm_unknown_nodes(sid):
+        return
+    if not (said := await _job_records(app, row, "counterparts/node*.json", REFUSED)):
         return
     await _adopt(app, row, said, now)
     _mark_refused(app, sid, said)
@@ -1280,7 +1262,7 @@ def _mark_refused(app: AppCtx, sid: str, said: list[Any]) -> None:
     from . import stewards
 
     led = _led(app)
-    missing = _missing(led, sid)
+    missing = led.swarm_unknown_nodes(sid)
     for r in said:
         if (why := node_install.refusal(r)) and isinstance(r.get("node"), int) and r["node"] in missing:
             led.update_swarm_node(sid, r["node"], state="refused", refused=why, host=r["host"])
@@ -1362,7 +1344,7 @@ async def _adopt(app: AppCtx, row: dict[str, Any], said: list[Any], now: float) 
         if not (isinstance(st, dict) and st.get("node") == i and st.get("swarm") == sid):
             led.unsay_swarm_node(sid, i, cp)   # it answered: not this node of this swarm
             continue
-        n = next((x for x in led.swarm_nodes(sid) if x["idx"] == i), None)
+        n = led.swarm_node(sid, i)
         if n is None or n.get("counterpart"):
             continue
         cold = n["state"] in ("starting", "lost", "refused")

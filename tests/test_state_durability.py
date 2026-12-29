@@ -227,10 +227,114 @@ def test_liveness_and_start_time_come_from_psutil():
     done = subprocess.Popen([sys.executable, "-c", "pass"])
     done.wait()
     assert ledger._pid_alive(os.getpid()) and not ledger._pid_alive(done.pid)
-    start = ledger.proc_start(os.getpid())
+    start = ledger._read_start(os.getpid())
     assert start is not None and start.startswith(("linux:", "start:", "psutc:"))
-    assert start == ledger.proc_start(os.getpid())
+    assert start == ledger._read_start(os.getpid()) == ledger.proc_start(os.getpid())
     assert ledger.proc_start(done.pid) is None
+
+
+@pytest.fixture
+def reads(monkeypatch):
+    """What `proc_start` keeps, emptied for the test and put back after it; the clock it goes by, stopped; and the
+    kernel's word for each pid (`table`), its readings listed (`pids`)."""
+    from types import SimpleNamespace
+
+    r = SimpleNamespace(table={}, pids=[], now=100.0)
+
+    def read(pid: int) -> str | None:
+        r.pids.append(pid)
+        return r.table.get(pid)
+
+    monkeypatch.setattr(ledger, "_own_start", None)
+    monkeypatch.setattr(ledger, "_starts", {})
+    monkeypatch.setattr(ledger, "_read_start", read)
+    monkeypatch.setattr(ledger.time, "monotonic", lambda: r.now)
+    return r
+
+
+def test_this_processs_own_start_is_read_once_and_a_forked_child_reads_its_own(reads, monkeypatch):
+    """On macOS each reading is a `ps`, on the event loop: a process's own start never changes."""
+    me = os.getpid()
+    reads.table.update({me: "start:1", me + 1: "start:2"})
+    assert Owner.here().started == Owner.here().started == ledger.proc_start(me) == "start:1"
+    reads.now += 100 * ledger.START_KEPT_S
+    assert ledger.proc_start(me) == "start:1" and reads.pids == [me]
+    monkeypatch.setattr(ledger.os, "getpid", lambda: me + 1)     # what a forked child finds: its parent's kept start
+    assert Owner.here().started == "start:2" and reads.pids == [me, me + 1]
+
+
+def test_an_own_start_that_could_not_be_read_is_read_again(reads):
+    me = os.getpid()
+    assert ledger.proc_start(me) is None
+    reads.table[me] = "start:1"
+    assert ledger.proc_start(me) == "start:1" and reads.pids == [me, me]
+
+
+def test_a_live_holders_start_is_read_at_most_once_a_period(reads, tmp_path):
+    """Every server looks at every live holder on each tick."""
+    led = Ledger.open(tmp_path / "s")
+    led.pid_alive = lambda pid: True
+    reads.table[7] = "start:900"
+    held = Owner("h", 7, "start:900")
+    for _ in range(50):
+        assert led.holder_alive(held)
+    assert reads.pids == [7]
+    reads.now += ledger.START_KEPT_S
+    assert led.holder_alive(held) and led.holder_alive(held) and reads.pids == [7, 7]
+
+
+def test_a_dead_pids_start_is_forgotten(reads, tmp_path):
+    led = Ledger.open(tmp_path / "s")
+    led.pid_alive = lambda pid: pid in reads.table
+    reads.table[7] = "start:900"
+    assert led.holder_alive(Owner("h", 7, "start:900"))
+    del reads.table[7]
+    assert not led.holder_alive(Owner("h", 7, "start:900"))
+    reads.table[7] = "start:901"                                  # the pid handed on, within the period
+    assert ledger.proc_start(7) == "start:901" and reads.pids == [7, 7]
+
+
+def test_a_kept_start_never_makes_the_pids_new_holder_read_as_gone(reads, tmp_path):
+    """The pid was handed on within the period, unseen, and its new process wrote its own start in the lease: against
+    the start kept of the old one it read as another process, and its lease was taken over at once."""
+    led = Ledger.open(tmp_path / "s")
+    led.pid_alive = lambda pid: True
+    reads.table[7] = "start:900"
+    old, new = Owner("h", 7, "start:900"), Owner("h", 7, "start:901")
+    assert led.holder_alive(old)
+    reads.table[7] = "start:901"
+    assert led.holder_alive(new) and reads.pids == [7, 7]
+    assert led.holder_alive(new) and reads.pids == [7, 7]          # the second reading is the one kept now
+    assert not led.holder_alive(old) and reads.pids == [7, 7, 7]    # gone, and only ever on a fresh reading
+
+
+def test_the_seams_are_never_answered_from_what_was_kept(reads, tmp_path, monkeypatch):
+    led = Ledger.open(tmp_path / "s")
+    led.pid_alive = lambda pid: True
+    reads.table[7] = "start:900"
+    held = Owner("h", 7, "start:900")
+    assert led.holder_alive(held)                                 # kept
+    led.proc_start = lambda pid: "start:901"
+    assert not led.holder_alive(held)
+    monkeypatch.setattr("hpc_bridge.ledger.proc_start", lambda pid: "start:902")
+    assert Owner.here().started == Ledger.open(tmp_path / "s").proc_start(7) == "start:902"
+
+
+@pytest.mark.parametrize(("ns", "name"), [
+    ("pid:[4026531836]", "login-1.example"),                      # the machine's own
+    ("pid:[4026532345]", "login-1.example.pidns-4026532345"),     # a container's, on the host's network
+    (None, "login-1.example"),                                    # no such thing here (macOS)
+], ids=["machine", "container", "no-namespaces"])
+def test_a_holder_is_recorded_with_its_pid_namespace_in_its_host_name(monkeypatch, tmp_path, ns, name):
+    """Two processes can share the state dir and the host name and still each read the other's pid as dead: under one
+    name the live holder's lease would be taken over at once."""
+    (tmp_path / "proc" / "self" / "ns").mkdir(parents=True)
+    if ns is not None:
+        (tmp_path / "proc" / "self" / "ns" / "pid").symlink_to(ns)
+    monkeypatch.setattr(ledger, "_PROC", tmp_path / "proc")
+    monkeypatch.setattr(ledger.socket, "gethostname", lambda: "login-1.example")
+    monkeypatch.setattr(ledger, "_own_start", (os.getpid(), "start:1"))
+    assert Owner.here().host == Ledger.open(tmp_path / "s").host == name
 
 
 def test_a_start_in_another_form_is_no_evidence(tmp_path):
@@ -258,7 +362,8 @@ def test_a_clock_step_never_makes_a_live_holder_read_as_gone(monkeypatch, tmp_pa
     made a live server read as gone, and another server took its lease. Linux's start is the ticks themselves."""
     monkeypatch.setattr(ledger, "_PROC", _fake_proc(tmp_path / "proc", os.getpid(), 4242), raising=False)
     led = Ledger.open(tmp_path / "s")
-    me = Owner("h", os.getpid(), ledger.proc_start(os.getpid()))
+    led.proc_start = ledger._read_start                        # read at each look, as another server's first one is
+    me = Owner("h", os.getpid(), ledger._read_start(os.getpid()))
     led.add_batch("batch-0000000000c1", command="echo {x}", rows=[{"x": 1}], task_walltime_s=60, capacity=1,
                   results_dir="/tmp/x", idempotent=False, endpoint_id="e", uec_hash="u", session_id="default",
                   owner=me, now=1_000.0)                       # its heartbeat is stale: its loop is in a long call
@@ -558,9 +663,10 @@ def test_off_linux_a_start_does_not_move_with_psutils_create_time(monkeypatch, t
     monkeypatch.setattr(ledger, "_PROC", tmp_path / "no-proc")          # the branch a Mac takes, on any POSIX host
     holder = subprocess.Popen(["sleep", "60"])                          # the live server that holds the lease
     try:
-        rec = Owner("mac", holder.pid, ledger.proc_start(holder.pid))
+        rec = Owner("mac", holder.pid, ledger._read_start(holder.pid))
         assert rec.started is not None and rec.started.startswith("psutc:"), rec.started
         led = Ledger.open(tmp_path / "s")
+        led.proc_start = ledger._read_start                             # read at each look, never kept
         led.add_batch("batch-0000000000p1", command="echo {x}", rows=[{"x": 1}], task_walltime_s=60, capacity=1,
                       results_dir="/tmp/x", idempotent=False, endpoint_id="e", uec_hash="u", session_id="default",
                       owner=rec, now=1_000.0)                           # its heartbeat is stale
@@ -588,9 +694,10 @@ def test_on_macos_a_moved_boot_time_never_makes_a_live_session_read_as_earlier(m
     try:
         app = SimpleNamespace(clients=[SimpleNamespace(session_token="session-B")], left_tokens=set(),
                               ledger=Ledger.open(tmp_path / "s"))
+        app.ledger.proc_start = ledger._read_start                      # read at each look, never kept
         me = earlier._me()
         r = {"session": "session-A", "owner_machine": earlier._machine_id(), "owner_host": me.host,
-             "owner_ns": earlier._me_ns(), "owner_pid": other.pid, "owner_start": ledger.proc_start(other.pid)}
+             "owner_ns": earlier._me_ns(), "owner_pid": other.pid, "owner_start": ledger._read_start(other.pid)}
         assert earlier._whose(app, r) == "live"
         real_boot = _psosx.boot_time()
         for shift in (1.0, 1.6, -1.0):
@@ -609,8 +716,10 @@ def test_a_comm_cut_mid_character_still_reads_the_linux_start(monkeypatch, tmp_p
     (tmp_path / "proc" / str(pid) / "stat").write_bytes(
         f"{pid} (".encode() + ("abcdefghijklmn" + "é").encode()[:15] + b") S " + b"0 " * 18 + b"9999 0 0\n")
     monkeypatch.setattr(ledger, "_PROC", tmp_path / "proc")
-    assert ledger.proc_start(pid) == "linux:9999"
-    assert not Ledger.open(tmp_path / "s").holder_alive(Owner("h", pid, "linux:4242"))   # the pid was handed on
+    assert ledger._read_start(pid) == "linux:9999"
+    led = Ledger.open(tmp_path / "s")
+    led.proc_start = ledger._read_start                                 # (this process's own start is kept)
+    assert not led.holder_alive(Owner("h", pid, "linux:4242"))          # the pid was handed on
 
 
 @pytest.mark.skipif(sys.platform == "win32" or os.geteuid() == 0, reason="POSIX permissions, not root")

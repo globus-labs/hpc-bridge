@@ -199,8 +199,8 @@ def test_statfs_refuses_network_fs(tmp_path, monkeypatch):
 
 
 def test_lease_single_admitter(tmp_path):
-    """One owner per batch: only the lease holder admits. A takeover needs a stale heartbeat AND a dead pid on this
-    host (an orphaned server keeps its pid alive; `harness:server_orphaned`)."""
+    """One owner per batch: only the lease holder admits. A takeover needs a dead pid on this host (an orphaned server
+    keeps its pid alive; `harness:server_orphaned`), and then takes no wait."""
     from hpc_bridge.ledger import Ledger, NotLeaseHolder
 
     a, b = _ledger(tmp_path), Ledger.open(tmp_path / "state")
@@ -220,14 +220,13 @@ def test_lease_single_admitter(tmp_path):
     finally:
         live.kill()
         live.wait()
-    # stale AND dead: the takeover is allowed
+    # dead: the takeover is allowed at once
     dead = subprocess.Popen(["true"])
     dead.wait()
     c = Ledger.open(tmp_path / "state")
     bid2 = _add(c, "batch-000000000002", owner=_owner(pid=dead.pid))
     assert c.take_lease(bid2, _owner(pid=dead.pid)).ok
-    assert not c.take_lease(bid2, other).ok                          # fresh heartbeat
-    assert c.take_lease(bid2, other, now=time.time() + 3600).ok        # stale and dead
+    assert c.take_lease(bid2, other).ok
     assert len(c.reserve(bid2, other, 1, uec_hash="uec-1")) == 1
 
 
@@ -948,10 +947,12 @@ async def test_after_a_restart_a_non_idempotent_row_absent_from_the_task_group_i
     assert states[1] == "done" and states[2] == "lost", states
 
 
-async def test_a_batch_whose_server_died_reads_paused_before_its_lease_goes_stale():
+@pytest.mark.parametrize("renamed", [False, True], ids=["same-host-name", "another-host-name"])
+async def test_a_batch_whose_server_died_reads_paused_at_the_new_servers_first_status(renamed):
     """Live 2026-10-31 (batch_restart_resume): the new server's first status, seconds after the kill, read the ledger's
-    `admitting` — but nothing can admit for a batch whose server is dead. It answers needs_confirmation, saying the
-    lease is taken over once the heartbeat is stale."""
+    `admitting` — but nothing can admit for a batch whose server is dead. It answers needs_confirmation: it took the
+    batch over at once, or, where the dead server ran under another host name, says that it does once the heartbeat is
+    stale."""
     from hpc_bridge import server
     from hpc_bridge.ledger import Ledger, Owner
 
@@ -959,11 +960,13 @@ async def test_a_batch_whose_server_died_reads_paused_before_its_lease_goes_stal
     out = await _start(app, n=3)
     app.ledger.close()
     app2, _rt2, runner2 = await _batch_app()
-    app2.batch_owner = _owner(pid=os.getpid() + 100_000, host=Owner.here().host)
+    app2.batch_owner = _owner(pid=os.getpid() + 100_000, host="new-name" if renamed else Owner.here().host)
     app2.ledger = Ledger.open()
     app2.ledger.pid_alive = lambda pid: pid != os.getpid()            # dead, but its heartbeat is fresh
     st = await server._status(app2, out.batch_id)
-    assert st.owner and st.phase == "needs_confirmation" and "gone" in (st.reason or "") and not runner2.futures
+    assert st.phase == "needs_confirmation" and not runner2.futures
+    assert (out.batch_id in app2.batches, st.owner is None) == (not renamed, not renamed), st
+    assert ("gone" if renamed else "restart") in (st.reason or ""), st
 
 
 async def test_a_reap_the_batch_reported_is_answered_by_one_yes():
@@ -1930,25 +1933,26 @@ async def test_an_unknown_submit_is_never_presumed_away(monkeypatch):
 # 3. Lease liveness does not depend on the reader's TZ or locale.
 
 def test_a_live_holders_start_time_reads_the_same_whatever_the_readers_tz_or_locale(monkeypatch):
-    from hpc_bridge.ledger import proc_start
+    from hpc_bridge.ledger import _read_start
 
     if os.path.exists(f"/proc/{os.getpid()}/stat"):
         pytest.skip("Linux reads /proc, which is environment-independent")
     monkeypatch.setenv("TZ", "UTC")
-    a = proc_start(os.getpid())
+    a = _read_start(os.getpid())
     monkeypatch.setenv("TZ", "Pacific/Auckland")
-    b = proc_start(os.getpid())
+    b = _read_start(os.getpid())
     monkeypatch.setenv("LC_ALL", "de_DE.UTF-8")
-    c = proc_start(os.getpid())
+    c = _read_start(os.getpid())
     assert a is not None and a == b == c, (a, b, c)
 
 
 def test_a_live_holder_is_not_taken_over_by_a_server_in_another_tz(tmp_path, monkeypatch):
-    from hpc_bridge.ledger import Ledger, Owner, proc_start
+    from hpc_bridge.ledger import Ledger, Owner, _read_start
 
     led = Ledger.open(tmp_path / "state")
+    led.proc_start = _read_start                     # read under each TZ, as the other server does, never kept
     monkeypatch.setenv("TZ", "UTC")
-    holder = Owner("laptop", os.getpid(), proc_start(os.getpid()))
+    holder = Owner("laptop", os.getpid(), _read_start(os.getpid()))
     led.add_batch("batch-000000000001", command="echo {x}", rows=[{"x": 1}], task_walltime_s=60.0, capacity=1,
                   results_dir="/scratch/u/b", idempotent=False, endpoint_id="e", uec_hash="u", session_id="default",
                   owner=holder, now=time.time() - 120)

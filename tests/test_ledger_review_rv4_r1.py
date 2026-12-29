@@ -7,7 +7,7 @@
   names its task id only once the record is written (`swarm_sched._record_task_id`).
 - P2: a holder recorded with the caller's own host and pid but a start `same_as` cannot match (an earlier build's start
   form; a second `Owner` reading in one process, with no start) is no other live process — one pid is one process at a
-  time — so the caller takes it over (heartbeat stale), never locked out while it lives.
+  time — so the caller takes it over at once, never locked out while it lives.
 - The `LedgerBusy` text names any hpc-bridge process (the CLI and the dashboard write too), not only a server.
 
 A busy ledger here is a REAL SQLITE_BUSY: a second connection holds BEGIN IMMEDIATE while the ledger's busy wait is
@@ -149,22 +149,21 @@ STALE = T0 + L.LEASE_STALE_S + 1
 
 def test_p2_a_holder_recorded_in_an_earlier_start_form_is_taken_over_by_the_process_now_on_its_pid(tmp_path):
     """A holder recorded with an earlier build's `ps:` local-time start; its pid now runs B (`psutc:`). B takes the
-    lease over once the heartbeat is stale and records its own start; a third server then never takes it from B."""
+    lease over at once and records its own start; a third server then never takes it from B."""
     a = Owner("host-1", 4242, "ps:Mon Dec 21 01:02:03 2026")
     b = Owner("host-1", 4242, "psutc:Mon Dec 21 07:02:09 2026")
     c = Owner("host-1", 5151, "psutc:Mon Dec 21 07:03:00 2026")
     led = _led(tmp_path, {4242: b.started, 5151: c.started})
     bid = _add(led, "batch-rv416r1p2a1", a)
-    assert not led.take_lease(bid, b, now=T0 + 1).ok                 # a fresh heartbeat: as any takeover, it waits
-    assert led.take_lease(bid, b, now=STALE).ok
+    assert led.take_lease(bid, b, now=T0 + 1).ok
     assert led.batch(bid)["owner_start"] == b.started
     assert not led.take_lease(bid, c, now=T0 + 100 * L.LEASE_STALE_S).ok   # B is alive: never taken from it
 
 
 def test_p2_a_second_reading_of_this_process_with_no_start_takes_its_own_batch_back(tmp_path):
     """One process, two Owner readings: one where `ps` answered, one where it did not (no start). The second is not
-    the record's `same_as` (no heartbeat, no admission), but it is no other live process: it takes the batch over once
-    the heartbeat is stale, and admits."""
+    the record's `same_as` (no heartbeat, no admission), but it is no other live process: it takes the batch over, and
+    admits."""
     me = Owner("host-1", 4242, "psutc:Mon Dec 21 07:02:09 2026")
     me_none = Owner("host-1", 4242, None)
     led = _led(tmp_path, {4242: me.started})
@@ -183,8 +182,7 @@ def test_p2_a_swarm_recorded_in_an_earlier_start_form_is_taken_over_by_the_proce
     led.ask_swarm(sid, facility="fac-x", endpoint_id="fake-eid", root_id=None, coordinator="agent-1",
                   identity="ident-1", terms={"deadline_hours": 2}, digest="d1", owner=a, now=T0)
     led.update_swarm(sid, heartbeat=T0)
-    assert not led.take_swarm(sid, b, now=T0 + 10, stale_s=60.0)
-    assert led.take_swarm(sid, b, now=T0 + 61, stale_s=60.0)
+    assert led.take_swarm(sid, b, now=T0 + 10, stale_s=60.0)
     assert led.swarm(sid)["owner_start"] == b.started
 
 

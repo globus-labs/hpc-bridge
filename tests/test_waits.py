@@ -22,11 +22,14 @@ command out polled each in turn. The rules a wait keeps, each with its test here
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
+import contextlib
 import itertools
 import json
 import math
 import os
 import sqlite3
+import threading
 import time
 import uuid
 from types import SimpleNamespace
@@ -35,6 +38,7 @@ import pytest
 
 from hpc_bridge import (
     bring_up,
+    changes,
     envs,
     governance,
     ledger_session,
@@ -163,6 +167,84 @@ def _by_id(out: WaitResult) -> dict:
 async def _still_waits(rests, wait: asyncio.Task) -> None:
     await rests(4)
     assert not wait.done(), wait.result()
+
+
+# ---- it looks when something changed ---------------------------------------------------------------------------------
+
+async def _took(wait: asyncio.Task, change) -> float:
+    """How long after `change` the resting `wait` answered."""
+    await asyncio.sleep(2 * changes.ROUND_S)   # (it rests, and the last round of looks is over)
+    assert not wait.done(), wait.result()
+    at = time.monotonic()
+    change()
+    await _done(wait)
+    return time.monotonic() - at
+
+
+@pytest.mark.parametrize("what", ["a write to the ledger", "a command's result"])
+async def test_a_change_in_this_process_ends_a_wait_at_once(what, ticks, monkeypatch):
+    """…and not at its next look: there is none here. (The best of five: a busy machine is late now and then.)"""
+    monkeypatch.setattr(waits, "POLL_S", 3600.0)
+    session, _bound = _facilities("alpha")
+    took = []
+    for _ in range(5):
+        if what == "a command's result":
+            fut: concurrent.futures.Future = concurrent.futures.Future()
+            ident = warmth._register_task(session.app, "compute", "default", "sleep 60", fut, 3600.0)
+            by = threading.Thread(target=fut.set_result, args=(_Res(0, "out", ""),))   # as the SDK's own thread does
+            took.append(await _took(_waiting(session.call().wait_for([ident], 90)), by.start))
+        else:
+            _env, [job] = _jobs(session, "alpha")
+            took.append(await _took(_waiting(session.call().wait_for([job], 90)), lambda job=job: (
+                session.app.ledger.update_job(job, state="running", sched_state="RUNNING"))))
+    assert min(took) < 0.1, took
+
+
+async def test_what_another_process_writes_is_found_at_the_next_look(ticks, monkeypatch):
+    monkeypatch.setattr(waits, "POLL_S", 0.5)
+    session, _bound = _facilities("alpha")
+    _env, [job] = _jobs(session, "alpha")
+    other = Ledger.open()
+    assert await _took(_waiting(session.call().wait_for([job], 90)), lambda: other.update_job(
+        job, state="running", sched_state="RUNNING")) < LIMIT_S
+
+
+async def test_a_look_that_changes_nothing_wakes_nobody(ticks, monkeypatch):
+    """Neither a read of the ledger nor a write that touches no row: a wait's own look would else wake every other."""
+    session, _bound = _facilities("alpha")
+    _env, [job] = _jobs(session, "alpha")
+    pokes = []
+    session.app.ledger.on_write = lambda: pokes.append(1)
+    session.app.ledger.job(job)
+    session.app.ledger.update_job("job-none", state="running")
+    assert not pokes
+    session.app.ledger.update_job(job, state="running")
+    assert pokes == [1]
+
+
+async def test_a_hundred_waits_are_woken_a_few_a_turn_and_a_round_begins_only_so_often(monkeypatch):
+    monkeypatch.setattr(changes, "ROUND_S", 0.2)
+    bus, loop = changes.Changes(), asyncio.get_running_loop()
+    news = [asyncio.Event() for _ in range(100)]
+    with contextlib.ExitStack() as hears:
+        for n in news:
+            hears.enter_context(bus.heard_by(n))
+        began = loop.time()
+        bus.poke()
+        bus.poke()
+        most = last = 0
+        while last < 100:
+            await asyncio.sleep(0)
+            now = sum(n.is_set() for n in news)
+            most, last = max(most, now - last), now
+        assert most == changes.WAKE_EACH
+        for n in news:
+            n.clear()
+        bus.poke()                                        # more, at once: heard of in the next round
+        await asyncio.wait_for(news[0].wait(), LIMIT_S)
+        assert loop.time() - began >= 0.2
+    bus.poke()                                            # nobody listens any more
+    assert not bus._poked and not bus._waits and not bus._due
 
 
 # ---- it holds nothing while it rests ---------------------------------------------------------------------------------

@@ -448,8 +448,7 @@ def _member(app: AppCtx, agent: Agent, row: dict[str, Any]) -> bool:
     coordinator asked from) and the agents bound to its handles."""
     if agent.root and agent.root == row.get("root_id"):
         return True
-    return bool(agent.name) and any(h.get("agent_id") == agent.name
-                                  for h in ledger_session.ledger_of(app).swarm_handles(row["id"], live=True))
+    return ledger_session.ledger_of(app).was_given_a_node(row["id"], agent.name, live=True)
 
 
 def _was_given(app: AppCtx, agent: Agent) -> str | None:
@@ -459,7 +458,7 @@ def _was_given(app: AppCtx, agent: Agent) -> str | None:
     if led is None or not agent.name:
         return None
     return next((str(s["id"]) for s in led.swarms(states=("open", "closing")) if _coordinator(dict(s)) != agent.name
-                 and any(h.get("agent_id") == agent.name for h in led.swarm_handles(str(s["id"])))), None)
+                 and led.was_given_a_node(str(s["id"]), agent.name)), None)
 
 
 def _is_ending(app: AppCtx, sid: str) -> bool:
@@ -529,7 +528,7 @@ def worker_in(app: AppCtx, agent: Agent) -> frozenset[str]:
     if role is not None and role[0] == "swarm_open":
         return frozenset()
     held = {str(s["id"]) for s in led.swarms(states=("open", "closing")) if agent.name != _coordinator(dict(s))
-            and any(agent.name and h.get("agent_id") == agent.name for h in led.swarm_handles(str(s["id"])))}
+            and led.was_given_a_node(str(s["id"]), agent.name)}
     return frozenset(held | ({role[1]} if role is not None and role[0] == "swarm_worker" else set()))
 
 

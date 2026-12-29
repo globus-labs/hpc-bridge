@@ -53,7 +53,6 @@ from .warmth import _past_ceiling
 
 MAX_IDS = 20
 POLL_S = 3.0         # how often a wait looks at what this process and its ledger hold, when nothing here changed it
-GAP_S = 0.1          # …and how soon after a look at the earliest, however much changes
 SCHEDULER_S = 8.0    # how often one facility's scheduler is asked: one read for all that any wait looks at there
 JOIN_S = 5.0         # …and how soon after a read, for a wait that began since and that it did not cover
 NODE_S = 10.0        # how long one question about a swarm node's command waits on that node
@@ -376,8 +375,7 @@ class _Swarm(_Watch):
     def __init__(self, ident: str, app: AppCtx, on: AppCtx | None, facility: str | None, agent: Agent) -> None:
         super().__init__(ident, app, on, facility)
         row = self.led.swarm(ident) or {}
-        self.mine = None if agent.name == _coordinator(row) else {
-            h["handle"] for h in self.led.swarm_handles(ident) if agent.name and h.get("agent_id") == agent.name}
+        self.holder = None if agent.name == _coordinator(row) else agent.name
         swarm_nodes.touch(app, agent, row)   # a coordinator that waits is there (the dead-man's switch)
         swarm_nodes.ensure_loop(app)
 
@@ -388,9 +386,9 @@ class _Swarm(_Watch):
 
     def _nodes(self) -> tuple[int, int, int]:
         """(its nodes, the ready ones, the lost ones)"""
-        nodes = [n for n in self.led.swarm_nodes(self.ident) if self.mine is None or n.get("handle") in self.mine]
-        return (len(nodes), sum(n["state"] in ("free", "assigned", "draining") for n in nodes),
-                sum(n["state"] in ("lost", "refused") for n in nodes))
+        n = self.led.swarm_node_states(self.ident, self.holder)
+        return (sum(n.values()), sum(n.get(s, 0) for s in ("free", "assigned", "draining")),
+                n.get("lost", 0) + n.get("refused", 0))
 
     def look(self) -> _Look:
         state = str((self.led.swarm(self.ident) or {})["state"])
@@ -400,7 +398,7 @@ class _Swarm(_Watch):
     def said(self) -> _Said:
         state = str((self.led.swarm(self.ident) or {})["state"])
         n, ready, lost = self._nodes()
-        whose = "nodes" if self.mine is None else "of your nodes"
+        whose = "nodes" if self.holder is None else "of your nodes"
         return _Said(swarm_nodes.PHASES[state], state == "closed",
                      f"{ready} of {n} {whose} ready" + (f", {lost} lost" if lost else ""))
 
@@ -452,7 +450,7 @@ class _Command(_Watch):
 
     def _node(self) -> dict[str, Any]:
         h = self.led.swarm_handle(self.handle) or {}
-        return next((n for n in self.led.swarm_nodes(str(h.get("swarm_id"))) if n["idx"] == h.get("idx")), {})
+        return self.led.swarm_node(str(h.get("swarm_id")), int(h.get("idx") or 0)) or {}
 
     def _now(self) -> _Said:
         """How it is, by the node's word and the ledger's. A lost node may be heard of again: its command may go on."""
@@ -808,8 +806,7 @@ async def _until_news(watches: list[_Watch], wait: float) -> tuple[list[_Asked],
             while True:
                 for w in watches:
                     w.refresh()
-                looked = time.monotonic()
-                waited = looked - began
+                waited = time.monotonic() - began
                 first = all(r.first for r in readers)
                 if any(w.error == "endpoint_changed" for w in watches):
                     break
@@ -820,8 +817,6 @@ async def _until_news(watches: list[_Watch], wait: float) -> tuple[list[_Asked],
                 if waited >= limit:
                     break
                 await _rest(news, min(POLL_S, limit - waited))
-                if (early := looked + min(GAP_S, POLL_S) - time.monotonic()) > 0:
-                    await asyncio.sleep(early)
         finally:
             for r in readers:
                 r.stop()
