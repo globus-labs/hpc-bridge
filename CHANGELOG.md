@@ -242,9 +242,10 @@ installed plugin only when that version changes); git tags mark releases.
   agent no longer moves the agents that have connected a facility of their own.
 - **One session holds up for 100 clients and a swarm of 200 nodes** (`tests/test_many_clients.py`): its event loop runs a
   timer less than 0.1 s late at the 99th percentile, with ten of the clients reading the telemetry of every node all the
-  time. That read has a thread of its own now, and the session's bill is two short queries. A facility's lock is held for moments now, and who brings a shape up goes
-  by turns (`turns.py`). A swarm's tick writes the ledger twice, not hundreds of times. The waits are woken by a change
-  (`changes.py`). A new exchange token, or a reconnect for one swarm, no longer cuts off the calls of the others.
+  time. That read has a thread of its own now, and the session's bill is two short queries. A facility's lock is held for
+  moments now, and who brings a shape up goes by turns (`turns.py`). A swarm's tick writes the ledger twice, not hundreds
+  of times. The waits are woken by a change (`changes.py`). A new exchange token, or a reconnect for one swarm, no longer
+  cuts off the calls of the others.
 - **`counterpart.py` imports the standard library alone**, and a test holds it to that. It speaks to Academy's exchange with its
   own client (`http.client`), through a facility's proxy where there is one, with one thread for each agent's listen stream, so
   a wait ends at once when it is told to. The five workarounds for academy-py on the nodes (#343, #345, #347, #353 and
