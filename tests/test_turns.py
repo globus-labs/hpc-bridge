@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import os
+import random
 import time
 from pathlib import Path
 
@@ -292,6 +294,79 @@ async def _yes(app: AppCtx, runners: dict[str, _SlowRunner]):
         await asyncio.sleep(0)
     runners["compute"].go.set()
     return await call
+
+
+# ---- in any order ----------------------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("seed", range(int(os.environ.get("TURNS_SEEDS", "30"))))
+async def test_calls_that_meet_in_any_order_keep_to_one_block_and_leave_nothing_held(seed):
+    """Bring-ups, commands, stops and teardowns that begin, and are cancelled, at any step of one another, where every
+    answer from outside takes its time. No command goes out on a block that was let go of, a shape's worker is checked
+    by one call at a time, everyone is answered, and at the end nobody has a turn or the lock."""
+    dice, bad = random.Random(seed), []
+
+    async def some_time() -> None:
+        for _ in range(dice.randrange(12)):
+            await asyncio.sleep(0)
+
+    class Worker(_FakeRunner):
+        checking = 0
+
+        async def canary(self, timeout: float = 8.0) -> CanaryResult:
+            self.checking += 1
+            if self.checking > 1:
+                bad.append("two checks of one worker at once")
+            try:
+                await some_time()
+                return (CanaryResult(ok=True, worker_host="n1") if dice.random() < 0.7
+                        else CanaryResult(ok=False, error="timeout"))
+            finally:
+                self.checking -= 1
+
+        def submit(self, command):
+            if self.closed:
+                bad.append(f"{command!r} went out on a block that was let go of")
+            return super().submit(command)
+
+    class Slow(FakeFacility):
+        starting = 0
+
+        async def provision(self, profile):
+            self.starting += 1
+            if self.starting > 1:
+                bad.append("two starts of one endpoint at once")
+            try:
+                await some_time()
+            finally:
+                self.starting -= 1
+            return await super().provision(profile)
+
+        async def manager_online(self, endpoint_id):
+            await some_time()
+            return await super().manager_online(endpoint_id)
+
+    app = AppCtx(facility=Slow(), profile=Profile())
+    app.facility.workers = 1
+    app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: Worker(eid, _Res(0, "ran", ""))
+    _confirm_slurm(app)
+    ops = [lambda: server._ensure_endpoint_up(app, confirm_spend=True),
+           lambda: server._ensure_endpoint_up(app, shape="login"),
+           lambda: server._run_shell(app, "a command", session_id=f"s{dice.getrandbits(40)}"),
+           lambda: server._run_shell(app, "a login command", shape="login", session_id=f"s{dice.getrandbits(40)}"),
+           lambda: server._stop_endpoint(app), lambda: server._teardown_endpoint(app)]
+    calls = []
+    for _ in range(25):
+        calls.append(asyncio.create_task(dice.choices(ops, (5, 2, 5, 3, 2, 1))[0]()))
+        await some_time()
+        if dice.random() < 0.15:
+            dice.choice(calls).cancel()
+    async with asyncio.timeout(30):
+        out = await asyncio.gather(*calls, return_exceptions=True)
+    assert not bad and not [x for x in out if isinstance(x, Exception)], (bad, out)
+    assert app.turns.free("compute") and app.turns.free("login") and not app.turns.endpoint_taken
+    await server._stop_endpoint(app)
+    left = app.shapes.get("compute")
+    assert left is None or (left.runner, left.spend_confirmed) == (None, False)
 
 
 # ---- nothing outside is waited for under the lock -------------------------------------------------------------------
