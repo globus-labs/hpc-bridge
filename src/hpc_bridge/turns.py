@@ -52,8 +52,9 @@ class Turns:
         return not self.taken(shape) and not self._lock.locked()
 
     def asked_at(self, shape: str) -> float:
-        """When the call that has `shape`'s turn asked for it (time.monotonic)."""
-        return self._asked.get(shape, time.monotonic())
+        """When the call that has `shape`'s turn asked for it (time.monotonic); now, where none has it."""
+        now = time.monotonic()
+        return self._asked.get(shape, now) if self.taken(shape) else now
 
     @asynccontextmanager
     async def one(self, shape: str, *, until: float | None = None) -> AsyncIterator[None]:
