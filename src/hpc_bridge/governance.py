@@ -1325,15 +1325,20 @@ def row_billed(led: Ledger | None, j: dict[str, Any], now: float | None = None) 
     job's `billed`, the node telemetry page. A swarm's job counts from the start its swarm's own look read
     (swarm_sched: the swarm row's `started_at`), as the swarm's status does, so the two say one figure (the Aurora S2
     run, 2026-12-18: 0.371 node-hours by the swarm's clock beside its envelope's 0.149, neither saying which)."""
-    at = sched_channel._now() if now is None else now
+    sw = None
     if j.get("source") == "swarm" and led is not None:
         try:
             sw = led.swarm_of_job(str(j["id"]))
         except LedgerError:
             sw = None
-        if sw is not None:
-            return meter.billed(j, at, start=sw.get("started_at"), start_read=True)
-    return meter.billed(j, at)
+    return billed_of(j, sw, sched_channel._now() if now is None else now)
+
+
+def billed_of(j: dict[str, Any], swarm: dict[str, Any] | None, now: float) -> meter.Billed:
+    """`row_billed` for a caller that has read the row's `swarm` already (None: the row is no swarm's job)."""
+    if swarm is not None:
+        return meter.billed(j, now, start=swarm.get("started_at"), start_read=True)
+    return meter.billed(j, now)
 
 
 def _envelope_rows(app: AppCtx, e: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:

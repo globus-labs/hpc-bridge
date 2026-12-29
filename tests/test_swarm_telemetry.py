@@ -720,6 +720,23 @@ async def test_a_node_given_to_another_worker_while_the_mailbox_is_read_is_not_s
     assert asked == [{("swarm", sid)}]
 
 
+async def test_a_node_given_to_another_worker_while_the_answer_is_read_is_not_shown(tmp_path, monkeypatch):
+    """The ledger is read in another thread, and the server gives nodes out meanwhile."""
+    w, sid, handles = await _watched(tmp_path, monkeypatch)
+    read, reads = telemetry.by_holder, []
+
+    def moved(led, *args, **kw):
+        reads.append(kw["only"])
+        out = read(led, *args, **kw)
+        _ledger().update_swarm_handle(handles["alice"], released_at=w.clock.t)
+        return out
+
+    monkeypatch.setattr(telemetry, "by_holder", moved)
+    out = await _asked(w, WORKER1)
+    assert out["phase"] == "empty" and HOSTS[0] not in json.dumps(out)
+    assert reads == [{("job", _job_of(sid))}]                                    # (it was its own when the read began)
+
+
 async def test_once_its_swarm_is_closed_a_worker_is_told_nothing_of_it(tmp_path, monkeypatch):
     """It is no worker then, and coordinates nothing: the swarm is another agent's."""
     w, sid, handles = await _watched(tmp_path, monkeypatch)

@@ -28,7 +28,7 @@ import sqlite3
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from pathlib import Path
@@ -739,6 +739,8 @@ create table if not exists job (
   hand text
 );
 create index if not exists job_by_native on job (native_id);
+create index if not exists job_by_approver on job (approved_by);
+create index if not exists job_by_state on job (state);
 create table if not exists hand (
   token text primary key,
   envelope_id text not null,
@@ -1246,6 +1248,17 @@ class Ledger:
                     f"({', '.join(repr(s) for s in HOLDING)})")
         con.execute("insert or ignore into meta values ('schema_version', ?)", (str(SCHEMA_VERSION),))
         return cls(path, con)
+
+    @contextlib.contextmanager
+    def snapshot(self) -> Iterator[Ledger]:
+        """The ledger as it is now, to read in another thread than this one's: on a connection of its own, which can
+        write nothing. All that is read through it is of one moment, whatever is written meanwhile. Opened, used and
+        closed in the one thread."""
+        with contextlib.closing(sqlite3.connect(f"{self.path.absolute().as_uri()}?mode=ro", uri=True,
+                                                timeout=BUSY_TIMEOUT_MS / 1000, isolation_level=None)) as con:
+            con.row_factory = sqlite3.Row
+            con.execute("begin")   # (its first read sets the moment)
+            yield Ledger(self.path, con)
 
     def close(self) -> None:
         try:
@@ -2407,14 +2420,28 @@ class Ledger:
             _refuse(c, was, reason)
             return True
 
+    # what `meter.billed` and the session's bill (hpc_bridge.spend_view) read of a job's row. The bill is read at every
+    # answer, and a job has 67 columns: a column either reads and this lacks would count as unset there.
+    # tests/test_spend_view.py bills a row of each kind and fails for such a column: a new kind of row goes there too.
+    _BILL_COLUMNS = ("id", "source", "state", "meter_source", "charged", "committed", "worst_case", "blocks_held",
+                     "metered_at", "ended_at", "released_at", "run_started_at", "run_counted_s", "array_counts",
+                     "native_id", "mailbox", "clock_h", "clock_at", "rate", "min_charge_h", "walltime_s", "limit_s",
+                     "tasks", "nodes", "own_unit", "own_rate")
+
     def session_rows(self, session: str, swarms: Iterable[str] = ()) -> list[dict[str, Any]]:
         """Every row the session's own yeses made (its compute blocks, jobs and campaigns) and those of the swarms
-        named, each with its envelope's unit and facility: what `session_spend` sums (hpc_bridge.spend_view)."""
+        named, oldest first: what `session_spend` sums of each (`_BILL_COLUMNS`), its envelope's unit and facility."""
         ids = [session, *swarms]
-        return [dict(r) for r in self._con.execute(
-            "select job.*, envelope.unit as unit, envelope.facility as facility from job join envelope on "
-            f"envelope.id = job.envelope_id where job.approved_by in ({','.join('?' * len(ids))}) and "
-            "job.state != 'refused' order by job.created_at", ids)]
+        return _dicts(self._con.execute(
+            f"select {', '.join(f'job.{c}' for c in self._BILL_COLUMNS)}, envelope.unit as unit, "
+            "envelope.facility as facility from job join envelope on envelope.id = job.envelope_id "
+            f"where job.approved_by in ({','.join('?' * len(ids))}) and job.state != 'refused' "
+            "order by job.created_at, job.rowid", ids))
+
+    def swarms_of_pid(self, pid: int) -> list[dict[str, Any]]:
+        """The swarms a process `pid` runs or ran, open or closed: whose each is, its job, and when that started."""
+        return _dicts(self._con.execute("select id, owner_host, owner_start, job_id, started_at from swarm "
+                                        "where owner_pid = ?", (pid,)))
 
     # a job's unit is its envelope's (billing units; node-hours on a PBS queue with no charge weights,
     # resources.node_hours)
@@ -3335,6 +3362,28 @@ class Ledger:
         r = self._con.execute("select * from block where endpoint_id || '/' || request = ?", (ref,)).fetchone()
         return None if r is None else dict(r)
 
+    def rows_among(self, table: str, column: str, values: Iterable[Any], *,
+                   order: str = "rowid") -> list[dict[str, Any]]:
+        """The rows of `table` whose `column` is one of `values`, read together: for a page of many records, where a
+        query for each would hold everything else up. Rows with the same value are in `order`. (A job's has its unit,
+        as `job` gives it. 500 values a statement: an older SQLite takes 999.)"""
+        read = self._JOB if table == "job" else f"select * from {table}"
+        wanted = sorted({str(v) for v in values if v})
+        out: list[dict[str, Any]] = []
+        for i in range(0, len(wanted), 500):
+            some = wanted[i:i + 500]
+            out += _dicts(self._con.execute(
+                f"{read} where {column} in ({','.join('?' * len(some))}) order by {order}", some))
+        return out
+
+    def envelopes_held(self, envelope_ids: Iterable[str]) -> dict[str, float]:
+        """`envelope_held` of each of these envelopes, read together."""
+        held = {str(e["id"]): float(e["unledgered_hold"] or 0.0)
+                for e in self.rows_among("envelope", "id", envelope_ids)}
+        for j in self.rows_among("job", "envelope_id", held):
+            held[j["envelope_id"]] += job_hold(j)
+        return {i: h if math.isfinite(h) else math.inf for i, h in held.items()}
+
     def add_samples(self, kind: str, ref: str, samples: Iterable[tuple[Mapping[str, Any], float]]) -> int:
         """Many samples of record (`kind`, `ref`) at once — each (telemetry.clean_sample's sample, our clock at its
         read) — in ONE transaction, as `add_sample` keeps them one by one (a copy dropped; each steward's oldest past
@@ -3403,10 +3452,11 @@ class Ledger:
         the order they were read."""
         if only is None:
             return self._samples(self._con.execute("select * from node_service order by at, rowid"))
-        rows: list[sqlite3.Row] = []
+        rows: list[dict[str, Any]] = []
         for kind, ref in dict.fromkeys(only):
-            rows += self._con.execute("select * from node_service where kind = ? and ref = ?", (kind, ref))
-        return self._samples(sorted(rows, key=lambda r: float(r["at"])))
+            rows += self._samples(self._con.execute("select * from node_service where kind = ? and ref = ?",
+                                                    (kind, ref)))
+        return sorted(rows, key=lambda r: float(r["at"]))
 
     def last_sample(self, agent: str) -> dict[str, Any] | None:
         """The newest sample a node program sent (one indexed row), its body parsed; None: none is kept."""
@@ -3455,16 +3505,14 @@ class Ledger:
             "union all select 'campaign', id from campaign where state != 'closed'", JOB_ENDED)]
 
     @staticmethod
-    def _samples(rows: Iterable[sqlite3.Row]) -> list[dict[str, Any]]:
+    def _samples(rows: sqlite3.Cursor) -> list[dict[str, Any]]:
         """`node_sample` or `node_service` rows, each body parsed."""
-        out = []
-        for r in rows:
-            d = dict(r)
+        out = _dicts(rows)
+        for d in out:
             try:
                 d["body"] = json.loads(d["body"])
             except (TypeError, ValueError):
                 d["body"] = {}
-            out.append(d)
         return out
 
     def samples_since(self, since: float) -> list[dict[str, Any]]:
@@ -3518,6 +3566,13 @@ class Ledger:
             else:
                 c.execute("update steward_box set read_error = ? where kind = ? and ref = ?",
                           ((error or "the read failed")[:300], kind, ref))
+
+
+def _dicts(rows: sqlite3.Cursor) -> list[dict[str, Any]]:
+    """The rows of a select, each a dict. `dict(row)` looks every column up by its name again: on a job's 67 columns
+    that was most of a read of a few hundred rows. (No two columns of the select may share a name.)"""
+    names = [d[0] for d in rows.description]
+    return [dict(zip(names, r, strict=True)) for r in rows]
 
 
 def _busy(exc: BaseException) -> LedgerBusy | None:

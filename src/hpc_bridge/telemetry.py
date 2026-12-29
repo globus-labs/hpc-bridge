@@ -869,12 +869,57 @@ def _node_word(n: Mapping[str, Any]) -> str:
     return {"draining": "being given back", "lost": "not answering"}.get(st, st or "unknown")
 
 
-def _swarm_facts(led: Ledger, job_id: str) -> dict[str, Any] | None:
-    """What the page says of a swarm whose job is ledger job `job_id`: its id, state, queue, the nodes its job asked,
+def _by(column: str, rows: Iterable[dict[str, Any]]) -> dict[Any, list[dict[str, Any]]]:
+    """The rows by what they have in `column`, those of each in the order given."""
+    out: dict[Any, list[dict[str, Any]]] = {}
+    for r in rows:
+        out.setdefault(r[column], []).append(r)
+    return out
+
+
+class _Rows:
+    """The ledger's rows of these records ((kind, ref)), read together: one statement a table, however many the records
+    are (read one by one, those of a page of 200 nodes took over 200, on the loop every client shares). It answers what
+    `_record` asks a `Ledger` of one record, under the same names."""
+
+    def __init__(self, led: Ledger, keys: Iterable[tuple[str, str]]) -> None:
+        refs: dict[str, list[str]] = {"job": [], "block": [], "campaign": []}
+        for kind, ref in keys:
+            refs[kind if kind in refs else "campaign"].append(ref)   # (as `_record` reads any other kind)
+        blocks = led.rows_among("block", "endpoint_id || '/' || request", refs["block"])
+        campaigns = led.rows_among("campaign", "id", refs["campaign"])
+        jobs = led.rows_among("job", "id", [*refs["job"], *(b["row"] for b in blocks),
+                                            *(m["job_id"] for m in campaigns)])
+        swarms = led.rows_among("swarm", "job_id", [j["id"] for j in jobs if j["source"] == "swarm"])
+        envelopes = led.rows_among("envelope", "id", [r["envelope_id"] for r in (*jobs, *campaigns)])
+        self.job = {j["id"]: j for j in jobs}.get
+        self.envelope = {e["id"]: e for e in envelopes}.get
+        self.block_record = {f"{b['endpoint_id']}/{b['request']}": b for b in blocks}.get
+        self.campaign = {m["id"]: m for m in campaigns}.get
+        self.swarm_of_job = {s["job_id"]: s for s in swarms}.get
+        self.envelope_held = led.envelopes_held(m["envelope_id"] for m in campaigns).__getitem__
+        self._nodes = _by("swarm_id", led.rows_among("swarm_node", "swarm_id", [s["id"] for s in swarms], order="idx"))
+        self._blocks = _campaign_blocks(led, campaigns)
+
+    def swarm_nodes(self, swarm_id: str) -> list[dict[str, Any]]:
+        return self._nodes.get(swarm_id, [])
+
+    def campaign_blocks(self, campaign_id: str, *, states: Collection[str]) -> list[dict[str, Any]]:
+        return [j for j in self._blocks[campaign_id] if j["state"] in states]
+
+
+def _campaign_blocks(led: Ledger, campaigns: Iterable[Mapping[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+    """`Ledger.campaign_blocks` of each of these campaigns whose blocks are node jobs (`untied`), read together."""
+    untied = [m for m in campaigns if m.get("untied")]
+    rows = _by("campaign_job", led.rows_among("job", "campaign_job", [m["job_id"] for m in untied], order="created_at"))
+    return {str(m["id"]): rows.get(m["job_id"], []) for m in untied}
+
+
+def _swarm_facts(led: Ledger | _Rows, sw: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    """What the page says of swarm `sw`, a job's (`swarm_of_job`): its id, state, queue, the nodes its job asked,
     its agents (how many may hold nodes at once), and each node of its job (`swarm_node`, by index) — its host, the
     worker holding it (the swarm's assignment: its handle's worker; none while it is free), its state (`_node_word`)
     and its counterpart's agent id (whose samples are that node's: `view`). None when no swarm has that job."""
-    sw = led.swarm_of_job(job_id)
     if sw is None:
         return None
     try:
@@ -891,7 +936,7 @@ def _swarm_facts(led: Ledger, job_id: str) -> dict[str, Any] | None:
                        "agent": n.get("counterpart")} for n in rows]}
 
 
-def _record(led: Ledger, kind: str, ref: str, now: float) -> dict[str, Any]:
+def _record(led: Ledger | _Rows, kind: str, ref: str, now: float) -> dict[str, Any]:
     """What the ledger says of record (`kind`, `ref`): holder, session, facility, partition, live (it bills now, by the
     ledger), ended (the scheduler says it ended), state, billing, and bills_gpu — only on positive evidence: a job's
     requested GPUs or GPU-hour terms (a block's requested GPUs are not in the ledger: none). What it bills never
@@ -900,6 +945,7 @@ def _record(led: Ledger, kind: str, ref: str, now: float) -> dict[str, Any]:
     now (`rate`, the whole record's, an hour, in `unit`; None: not known here) and one node's (`per_node`): a job's
     rate is per task (sched_jobs.Spec.rate), so the record's is that times the tasks billing now (`_tasks_now`) and a
     node's is it over the task's nodes; a block bills each of its nodes (the ledger's node count) a node-hour an hour.
+    `led`: the ledger, or, for one of many records, their rows read together (`_Rows`).
 
     And what the page says of it in plain words: `phase` (running, queued, ended — or `unconfirmed`: a job last read
     running whose walltime has run out since, by `page_ran_out_at`: not live, never in what bills now — or `unread`: a
@@ -931,9 +977,10 @@ def _record(led: Ledger, kind: str, ref: str, now: float) -> dict[str, Any]:
         unread = state == "running" and seen is None and ran_out is None
         phase = ("unconfirmed" if ran_out is not None else "unread" if unread
                  else "running" if state == "running" else "ended" if state in JOB_ENDED else "queued")
+        sw = led.swarm_of_job(ref) if j.get("source") == "swarm" else None
         # its ONE billed figure, as its envelope's `spent` counts it (governance.row_billed; step 1 of the one
         # spend system)
-        bill = governance.row_billed(led, j, now) if j else None
+        bill = governance.billed_of(j, sw, now) if j else None
         return {"unit": unit, "rate": rate, "per_task": per_task,
                 "per_node": None if per_task is None else per_task / max(1, int(j.get("nodes") or 1)),
                 "rate_words": "" if rate is None else (f"{_num(rate)} {unit} an hour now" + (
@@ -966,7 +1013,7 @@ def _record(led: Ledger, kind: str, ref: str, now: float) -> dict[str, Any]:
                 "whole_node": bool(j.get("whole_node")), "tasks": max(1, int(j.get("tasks") or 1)),
                 "node_gpus": int(j["node_gpus"]) if isinstance(j.get("node_gpus"), int) else None,
                 "node_samplers": bool(j.get("node_samplers")),
-                "swarm": _swarm_facts(led, ref) if j.get("source") == "swarm" else None}
+                "swarm": _swarm_facts(led, sw)}
     if kind == "block":
         k = led.block_record(ref) or {}
         j = (led.job(str(k["row"])) if k.get("row") else None) or {}   # (its job, where that is a node job)
@@ -1028,44 +1075,47 @@ def view(led: Ledger, now: float, *, hours: float = 6.0, only: Collection[tuple[
     by_agent: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
     for s in led.samples_since(since) if samples is None else samples:
         by_agent.setdefault((str(s["kind"]), str(s["ref"]), str(s["agent"])), []).append(s)
+    heard: dict[tuple[str, str], dict[str, list[dict[str, Any]]]] = {}   # the same, by record
+    for (kind, ref, a), got in by_agent.items():
+        heard.setdefault((kind, ref), {})[a] = got
     out: list[Holding] = []
-    for box in led.steward_boxes_since(since):
+    boxes = [b for b in led.steward_boxes_since(since) if only is None or (b["kind"], b["ref"]) in only]
+    records = _Rows(led, [(b["kind"], b["ref"]) for b in boxes])
+    stewards = _by("ref", led.rows_among("steward", "ref", [b["ref"] for b in boxes],
+                                         order="coalesce(started_at, last_heard), rowid"))   # (stewards_of's order)
+    for box in boxes:
         kind, ref = str(box["kind"]), str(box["ref"])
-        if only is not None and (kind, ref) not in only:
-            continue
-        rows = led.stewards_of(kind, ref)
+        theirs = heard.get((kind, ref), {})
+        rows = {str(r["agent"]): r for r in stewards.get(ref, []) if r["kind"] == kind}
         # the current run's steward of each task (an array's tasks each have one; a requeued run's newest started
         # stands for its task): the newest started per scheduler job (`native`, an array task's own id)
         newest: dict[str, str] = {}
-        for r in rows:   # (stewards_of's order: by when its `started` was read)
+        for r in rows.values():   # (by when its `started` was read)
             if r.get("started_at") is not None:
                 newest[str(r.get("native") or "")] = str(r["agent"])
         current = set(newest.values())
-        rec = _record(led, kind, ref, now)
+        rec = _record(records, kind, ref, now)
         if rec.get("phase") == "unread" and current:   # never read by the meter, but its steward said it started:
             rec["phase"], rec["live"] = "running", True  # first-hand, so it runs by the ledger (quiet since: unknown)
         # a job that holds its nodes alone bills every GPU there (#395): its sampler counts them all as its own, so a
         # sample that lists GPUs is the positive evidence that it bills some
         if rec.get("whole_node") and not rec["bills_gpu"]:
-            rec["bills_gpu"] = any((s.get("body") or {}).get("gpus") for (k, r, _a), got in by_agent.items()
-                                   if (k, r) == (kind, ref) for s in got)
-        agents = [str(r["agent"]) for r in rows]
-        agents += sorted({a for (k, r, a) in by_agent if (k, r) == (kind, ref) and a not in agents})
+            rec["bills_gpu"] = any((s.get("body") or {}).get("gpus") for got in theirs.values() for s in got)
+        agents = [*rows, *sorted(a for a in theirs if a not in rows)]
         # a node sampler (#395: a multi-node job's other nodes) is no steward: each of its samples names the steward
         # it stands beside (`lead`), and it is that steward's run's node — current, its task's, ending with it
-        lead_of = {a: str(got[-1]["body"]["lead"]) for (k, r, a), got in by_agent.items()
-                   if (k, r) == (kind, ref) and not any(x["agent"] == a for x in rows)
-                   and isinstance((got[-1].get("body") or {}).get("lead"), str)}
+        lead_of = {a: str(got[-1]["body"]["lead"]) for a, got in theirs.items()
+                   if a not in rows and isinstance((got[-1].get("body") or {}).get("lead"), str)}
         open_live = bool(rec["live"]) and box.get("closed_at") is None
         # a steward with samples in the window; and the current one of a live record even with none (unknown)
-        shown: list[str | None] = [a for a in agents if (kind, ref, a) in by_agent or (a in current and open_live)]
+        shown: list[str | None] = [a for a in agents if a in theirs or (a in current and open_live)]
         if not shown and not open_live:
             continue
         for agent in (shown or [None]):   # (none heard yet: one row saying so)
             lead = lead_of.get(agent) if agent else None
-            st = next((r for r in rows if r["agent"] == agent), {})
-            run = st or next((r for r in rows if lead is not None and r["agent"] == lead), {})   # whose run it is
-            taken = by_agent.get((kind, ref, agent), []) if agent else []
+            st = rows.get(agent or "", {})
+            run = st or rows.get(lead or "", {})   # whose run it is
+            taken = theirs.get(agent, []) if agent else []
             pts = [point(float(s["at"]), s.get("t"), s.get("body") or {}) for s in taken]
             up = run.get("state", "up") == "up"
             h = Holding(kind=kind, ref=ref, agent=agent, holder=str(rec["holder"]), session=rec["session"],
@@ -1114,14 +1164,16 @@ def _swarm_holdings(led: Ledger, now: float, since: float,
     from the ledger only."""
     out: list[Holding] = []
     sampled = {(k, r) for (k, r, _a) in by_agent}
-    for sw in led.swarms():
-        jid = str(sw.get("job_id") or "")
+    swarms = [sw for sw in led.swarms() if sw.get("job_id")
+              and (only is None or ("job", sw["job_id"]) in only)
+              and (sw.get("state") in ("open", "closing") or ("job", sw["job_id"]) in sampled)]
+    records = _Rows(led, [("job", sw["job_id"]) for sw in swarms])
+    for sw in swarms:
+        jid = str(sw["job_id"])
         open_ = sw.get("state") in ("open", "closing")
-        if only is not None and ("job", jid) not in only:
+        if records.job(jid) is None:   # (its job is only being submitted: "submitting")
             continue
-        if not jid or jid == "submitting" or not (open_ or ("job", jid) in sampled) or led.job(jid) is None:
-            continue
-        rec = _record(led, "job", jid, now)
+        rec = _record(records, "job", jid, now)
         facts = rec.get("swarm") or {}
         heard = [(n, by_agent[("job", jid, str(n["agent"]))]) for n in facts.get("nodes", [])
                  if n.get("agent") and ("job", jid, str(n["agent"])) in by_agent]
@@ -1163,12 +1215,14 @@ def node_job_records(led: Ledger, since: float) -> dict[str, tuple[str, str, dic
     from . import node_job
 
     blocks: dict[str, tuple[str, str, dict[str, Any]]] = {}
-    for b in led.open_blocks(since=since):   # (oldest first)
-        if b.get("row") and (j := led.job(str(b["row"]))) is not None:
+    opened = led.open_blocks(since=since)   # (oldest first)
+    jobs = {j["id"]: j for j in led.rows_among("job", "id", [b["row"] for b in opened])}
+    for b in opened:
+        if (j := jobs.get(b["row"])) is not None:
             blocks[node_job.origin_of(j)] = ("block", f"{b['endpoint_id']}/{b['request']}", j)
-    for m in led.campaigns():
-        if m.get("untied") and (m.get("closed_at") is None or float(m["closed_at"]) >= since):
-            blocks |= {node_job.origin_of(j): ("campaign", str(m["id"]), j) for j in led.campaign_blocks(str(m["id"]))}
+    pools = [m for m in led.campaigns() if m.get("closed_at") is None or float(m["closed_at"]) >= since]
+    for campaign_id, rows in _campaign_blocks(led, pools).items():
+        blocks |= {node_job.origin_of(j): ("campaign", campaign_id, j) for j in rows}
     return blocks
 
 
@@ -1180,15 +1234,19 @@ def _node_job_holdings(led: Ledger, now: float, since: float,
     page (`node_job_records`). One none of whose nodes sampled has no `Holding`: the page says so of its record
     (`_record`'s `unheard`). Reads the ledger only."""
     blocks = node_job_records(led, since)
-    records: dict[tuple[str, str], dict[str, Any]] = {}
+    sampled = {name for (kept, name, _a) in by_agent if kept == "job"}
+    keys = {(kind, ref) for name, (kind, ref, _j) in blocks.items()
+            if name in sampled and (only is None or (kind, ref) in only)}
+    rows = _Rows(led, keys)
+    records = {key: _record(rows, *key, now) for key in keys}
     out: list[Holding] = []
     for (kept, name, agent), samples in by_agent.items():
         if kept != "job" or name not in blocks:
             continue
         kind, ref, j = blocks[name]
-        if only is not None and (kind, ref) not in only:
+        if (kind, ref) not in records:   # (not asked for)
             continue
-        rec = records.get((kind, ref)) or records.setdefault((kind, ref), _record(led, kind, ref, now))
+        rec = records[kind, ref]
         pts = [point(float(s["at"]), s.get("t"), s.get("body") or {}) for s in samples]
         node = (samples[-1].get("body") or {}).get("node")
         many = int(j.get("nodes") or 1) > 1
@@ -1417,7 +1475,9 @@ def by_holder(led: Ledger, now: float, *, hours: float, start: float,
     live_list = [k for k in led.live_records() if only is None or k in only]
     live_now = set(live_list)
     for h in view(led, now, hours=hours, only=only, samples=samples):
-        hd = holders.setdefault((h.kind, h.ref), holder(h))
+        if (h.kind, h.ref) not in holders:   # (once a record: a swarm's has a row for each of its nodes)
+            holders[h.kind, h.ref] = holder(h)
+        hd = holders[h.kind, h.ref]
         hd["live"] = hd["live"] or h.live
         if h.agent is None:   # live, with no steward heard yet
             hd["why"] = "no steward heard yet"
@@ -1440,13 +1500,15 @@ def by_holder(led: Ledger, now: float, *, hours: float, start: float,
     # against its cap until the accounting lists it: the page's "ended, not confirmed", with its hold (round 4)
     from . import governance
 
-    bound_ended = [("job", str(j["id"])) for j in led.jobs(states=("ended",))
-                   if j.get("meter_source") == governance.RAN_OUT and j.get("source") not in governance.RESERVATIONS
+    bound_ended = [("job", str(j["id"]))
+                   for j in led.rows_among("job", "meter_source", [governance.RAN_OUT], order="created_at")
+                   if j.get("state") == "ended" and j.get("source") not in governance.RESERVATIONS
                    and job_hold(j) > 0] if only is None else sorted(only)   # (…or the records asked for)
-    for kind, ref in [*live_list, *bound_ended]:
-        if (kind, ref) in holders:
-            continue
-        rec = _record(led, kind, ref, now)
+    unheard = [key for key in dict.fromkeys([*live_list, *bound_ended]) if key not in holders]
+    records = _Rows(led, unheard)
+    boxes = {(b["kind"], b["ref"]): b for b in led.rows_among("steward_box", "ref", [ref for _k, ref in unheard])}
+    for kind, ref in unheard:
+        rec = _record(records, kind, ref, now)
         h = Holding(kind=kind, ref=ref, agent=None, holder=str(rec["holder"]), session=rec["session"],
                     facility=rec["facility"], partition=rec["partition"], live=bool(rec["live"]),
                     state=str(rec["state"]), billing=str(rec["billing"]), bills_gpu=bool(rec["bills_gpu"]),
@@ -1454,7 +1516,7 @@ def by_holder(led: Ledger, now: float, *, hours: float, start: float,
                     rate_words=str(rec["rate_words"]), nodes=rec["nodes"], facts=rec)
         hd = holders[(kind, ref)] = holder(h)
         hd["live"] = bool(rec["live"])   # (not live: past its walltime bound, `unconfirmed`)
-        hd["why"] = hd["unheard"] or no_steward(led.steward_box(kind, ref))
+        hd["why"] = hd["unheard"] or no_steward(boxes.get((kind, ref)))
     out = []
     for hd in holders.values():
         sampled_now = hd["swarm"] is not None or (hd["kind"], hd["ref"]) in sampling
