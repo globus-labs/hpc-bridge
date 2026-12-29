@@ -3,13 +3,17 @@
 > [!abstract] Role
 > The per-shape warmth state machine: build or reuse the shape's runner (`_runner_for`), prove a worker is live (`_confirm_worker`: the canary), hold a billed block behind the spend floor (`_provision`, `_apply_partition` / `_apply_account` / `_apply_walltime` / `_apply_resources`), and drop shapes (`_drop_compute_shape`, `_drop_all_shapes`, `_forget_identity_verdicts`). Poll handles are registered, resolved and drained here too, because a live task is itself a warmth signal.
 
-Every function runs under `app.lock`, held by the caller, with two exceptions: a cancelled call registers its still-running command in one synchronous step without the lock, and `_endpoint_gone` is a web call made off it.
+The caller has the shape's turn and holds `app.lock` ([[turns]]), and what is awaited here lets go of the lock meanwhile (`turns.aside`): the endpoint's start and status, the check that a worker answers, the reads of a login node. So a bring-up of minutes holds up neither a result read nor the other shape. Two functions need neither: a cancelled call registers its still-running command in one synchronous step, and `_endpoint_gone` is a web call.
+
+**Calls that wait for one bring-up share its look.** `_provision` notes each look at a worker as it ends (`_note_looked`, `ShapeRuntime.looked`: what it found, and what it checked). A call that asked for the turn before a look ended answers from it (`_looked_while_waiting`), so fifty calls on a block that is starting send one check, and a failed one is theirs too. A call that comes later checks for itself, as before. What a yes covers is still each call's own.
+
+**The endpoint is both shapes' own**, so starting it and repairing its environment have a turn of their own (`_endpoint_up`, `_repair_broken_env`). A repair restarts the endpoint, so it is put off while the other shape's bring-up is on (`_work_on_the_endpoint`).
 
 ## Two kinds of block, one path
 
 `_fresh_block` asks `DRIVERS` (a ContextVar the bring-up sets) once per yes who runs the block it makes, and keeps the answer on `Block.driver` ([[block_runner]]):
 
-- **A node job** (`Block.driver` set; a personal route that names Slurm or PBS, [[context]] `serves`): a scheduler job hpc-bridge submits, [[counterpart_driver]]. The scheduler says whether it is up or over, so nothing below about guessing that is done for it: no wrong-block guard, no presumed reap, no D9 clock. `advance` lets the driver work off `app.lock` before a check reads it.
+- **A node job** (`Block.driver` set; a personal route that names Slurm or PBS, [[context]] `serves`): a scheduler job hpc-bridge submits, [[counterpart_driver]]. The scheduler says whether it is up or over, so nothing below about guessing that is done for it: no wrong-block guard, no presumed reap, no D9 clock. `advance` lets the driver work with the lock let go before a check reads it.
 - **Behind Globus Compute** (`Block.driver` None; a facility endpoint, or an endpoint the user runs): a canary task through the endpoint, whose template starts the block. hpc-bridge cannot read or cancel its job, so much of this module infers: from answers, from the clock, from the guard.
 
 A facility block's config also carries its steward's key, set by `_fresh_block` ([[stewards]]).
