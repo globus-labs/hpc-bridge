@@ -2595,12 +2595,13 @@ def _changed_block(app: AppCtx, exc: EndpointChanged) -> EndpointStatus:
 
 def retire_block_budgets(app: AppCtx) -> None:
     """The block budgets here that admit nothing more, drained: one whose server is gone (its session cannot confirm
-    another block in it) or whose deadline has passed. What its blocks may still bill is held until a reading settles
-    it, or until no block of it can still run (`released_by`: a walltime and the grace from now, or from its stop; a job
-    of hpc-bridge's own only once the scheduler no longer lists it), and then it is closed — so a budget nobody is left
-    to close never holds the ceiling for good. What a gone server never came to submit is given back at once. On a
-    facility endpoint an envelope of campaigns past its deadline is drained here too, and a block let go of in one ended
-    at that bound: no tick reads that scheduler, and the tick is what does both elsewhere."""
+    another block in it), one whose client left this server and whose blocks are over or let go of (until then the
+    other clients work on them), or one whose deadline has passed. What its blocks may still bill is held until a
+    reading settles it, or until no block of it can still run (`released_by`: a walltime and the grace from now, or from
+    its stop; a job of hpc-bridge's own only once the scheduler no longer lists it), and then it is closed — so a budget
+    nobody is left to close never holds the ceiling for good. What a gone server never came to submit is given back at
+    once. On a facility endpoint an envelope of campaigns past its deadline is drained here too, and a block let go of
+    in one ended at that bound: no tick reads that scheduler, and the tick is what does both elsewhere."""
     led, now = _ledger(app), sched_channel._now()
     metered = facility_caps(app).can_meter_scheduler
     for e in led.envelopes(facility=facility_key(app), states=(*ENVELOPE_ADMITTING, "draining")):
@@ -2615,10 +2616,11 @@ def retire_block_budgets(app: AppCtx) -> None:
         mine = is_ours(app, e.get("approved_by"))
         live = [j for j in led.jobs(envelope_id=e["id"]) if j.get("state") in JOB_LIVE]
         if e["state"] != "draining":
-            if float(e["deadline"]) > now and (mine or _owner_alive(app, e)):
+            over = e.get("approved_by") in app.left_tokens and all(j.get("released_at") is not None for j in live)
+            if float(e["deadline"]) > now and not over and (mine or _owner_alive(app, e)):
                 continue
-            led.update_envelope(e["id"], state="draining", close_reason="its deadline passed" if mine else
-                                "its server is gone")
+            led.update_envelope(e["id"], state="draining", close_reason="its client left" if over else
+                                "its deadline passed" if mine else "its server is gone")
         for j in live if not mine and not _owner_alive(app, e) else ():
             if not j.get("script_path") and _never_submitted(led, j, str(j.get("endpoint_id") or e.get("endpoint_id"))):
                 led.drop_reservation(j["id"], reason="its hpc-bridge session ended before its job was submitted")
@@ -2724,6 +2726,8 @@ async def _admit_block(app: AppCtx, shape: str, uec: dict[str, Any], b: BlockBud
             e = _ledger(app).envelope(e["id"]) or e
     if e is not None and (why := unit_refusal(e, p.unit, call=None)) is not None:   # a yes cannot fix it: never asked
         return _block_refused(app, "envelope_unit", f"this block: {why}.{'' if is_block_budget(e) else close_words(e)}")
+    if app.client not in app.clients:   # it left while its batch's loop asked for this block (`Queue.next_block`)
+        return _block_refused(app, "client_left", "the client whose user said yes to this block has left.")
     try:
         rid = _reserve_block(app, e, uec, b)
     except CeilingUnreadable as exc:

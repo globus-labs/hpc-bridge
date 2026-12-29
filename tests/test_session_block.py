@@ -14,7 +14,7 @@ from globus_compute_sdk.errors import TaskExecutionFailed
 from hpc_bridge import ledger_session, live_work, pool_backend, row_engine, session_block, warmth, work_queue
 from hpc_bridge.context import ShapeRuntime
 from hpc_bridge.ledger import LedgerBusy
-from hpc_bridge.pool_backend import Pause, Queue, Room, RowRef, Wait
+from hpc_bridge.pool_backend import NextYes, Pause, Queue, Room, RowRef, Wait
 from hpc_bridge.session_block import SessionBlock
 from tests.support.runners import _Res
 from tests.test_batch_phase1 import _batch_app, _ok_report, _start
@@ -99,9 +99,9 @@ async def test_a_block_about_to_end_pauses_and_one_of_unknown_end_waits():
     app, _rt, _runner, q, block = await _up()
     block.block_end_at = session_block._now() + 60 + row_engine.MARGIN_S - 5     # the rows' walltime is 60 s
     assert isinstance(_room(app, q), Pause)
-    q.next_block = True                                                         # the user's yes covers the next one
+    q.next_block = NextYes(app.client, None)                                    # the user's yes covers the next one
     assert isinstance(_room(app, q), Wait)
-    block.block_end_at, q.next_block = None, False
+    block.block_end_at, q.next_block = None, None
     block._note_block = lambda _app, _rt: None                                  # no check has said
     assert isinstance(_room(app, q), Wait)
 

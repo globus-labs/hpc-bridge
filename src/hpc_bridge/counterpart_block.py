@@ -121,7 +121,6 @@ class CounterpartSessionBlock(RowBackend):
 
     batch_id: str
     rt: ShapeRuntime | None
-    ensure_up: block_terms.EnsureUp | None = None
     # no admission while the next block is being confirmed (`next_block` drops the shape, then awaits its start)
     switching: bool = False
     # the pause of a batch whose block is over or starts nothing: it asks for the user's yes once a row waits, whatever
@@ -250,8 +249,8 @@ class CounterpartSessionBlock(RowBackend):
         if driver.agent is None and (cold := driver.cold()).stuck:   # its job is held, say: no wait brings it up
             return Wait(cold.words.rstrip("."), record)
         what, left = self._ends() or ("walltime", None)
-        if (held := block_terms.time_gate(rec, record, left_s=left, job=driver.native, next_block=q.next_block,
-                                          beside=True, until=what)) is not None:
+        if (held := block_terms.time_gate(rec, record, left_s=left, job=driver.native,
+                                          next_block=q.next_block is not None, beside=True, until=what)) is not None:
             return held
         if rec.get("cores") is None:
             return Room(block_terms.capacity_for(driver.workers()), record=record)
@@ -535,14 +534,14 @@ class CounterpartSessionBlock(RowBackend):
         """The next block, under the yes the user gave for it, once this one is too short for a row and nothing that
         this session sent runs on it. This one is then ended, once its node says that nothing runs there: all it would
         do is bill."""
-        led = ledger_session.ledger_of(app)
-        if not block_terms.next_block_due(q, rec, led.counts(q.id), self._left()) or self.ensure_up is None:
+        led, yes = ledger_session.ledger_of(app), q.next_block
+        if yes is None or not block_terms.next_block_due(q, rec, led.counts(q.id), self._left()):
             return None
         async with app.lock:   # what this session has on the block is asked here: nothing is sent to it meanwhile
             rt, driver = app.shapes.get("compute"), self._driver()
             left = driver.remaining_s() if driver is not None else None
             if (rt is None or rt is not self.rt or driver is None or left is None
-                    or led.batch(q.id)["state"] != "admitting"
+                    or led.batch(q.id)["state"] != "admitting" or q.next_block is not yes
                     or rt.inflight or rt.batch_inflight or warmth._live_task_handles(app, "compute")):
                 return None   # what still runs on this one must come home first
             old = driver.native
@@ -557,10 +556,10 @@ class CounterpartSessionBlock(RowBackend):
                 counterpart_driver.watch_leaving(app)   # the call may be cut from here on
             warmth._drop_compute_shape_locked(app)
             self.rt = warmth._shape_runtime(app, "compute")
-            q.next_block, q.busy_streak = False, 0   # the yes is spent: a call that is cut asks for a new one
+            q.next_block, q.busy_streak = None, 0   # the yes is spent: a call that is cut asks for a new one
             self.switching = True
         try:
-            st = await self.ensure_up(app, True)   # it ends the one before too (`counterpart_driver.end_switched`)
+            st = await yes.ensure_up(app, True)   # it ends the one before too (`counterpart_driver.end_switched`)
         finally:
             self.switching = False
         if st.status not in ("up", "provisioning"):
@@ -651,14 +650,13 @@ async def _cut(driver: NodeBlock) -> bool:
                 return True
 
 
-def for_batch(bid: str, rt: ShapeRuntime | None, ensure_up: block_terms.EnsureUp | None,
-              old: CounterpartSessionBlock | None = None) -> CounterpartSessionBlock:
+def for_batch(bid: str, rt: ShapeRuntime | None, old: CounterpartSessionBlock | None = None) -> CounterpartSessionBlock:
     """The session's block `rt` for the batch `bid` (`backends.for_batch`). `old`: what ran it here before a resume,
     itself while it is on that same runtime; else the rows it still asks after go on."""
     if old is not None and rt is not None and old.rt is rt:
-        old.ensure_up, old.owed, old.declines = ensure_up, None, 0
+        old.owed, old.declines = None, 0
         return old
-    block = CounterpartSessionBlock(bid, rt, ensure_up)
+    block = CounterpartSessionBlock(bid, rt)
     if old is not None:   # the same objects: the read under way settles rows for both
         block.found, block.cut, block.watched, block.reading = old.found, old.cut, old.watched, old.reading
     return block

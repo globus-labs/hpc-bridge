@@ -943,9 +943,12 @@ class CounterpartPoolBackend(PoolBackend):
             return
         job_id, spec = sched_channel._new_id("job"), _spec(app, rec, wall)
         refusal: str | None = None
-        async with app.lock:   # a stop, a teardown or a connect while that was made ready: nothing goes out after it
+        # a stop, a teardown or a connect while that was made ready, or its client left: nothing goes out after it
+        async with app.lock:
             if self.closed or (moved := sched_channel.call_changed(app)) is not None or not sched_jobs.reachable(app):
                 refusal = "this server is done with it" if self.closed else str(moved or NOT_BOUND)
+            elif rec["session"] in app.left_tokens:
+                refusal = "the client whose user said yes to it has left"
             else:
                 try:
                     led.reserve_block(cid, job_id, session=str(rec["session"]), worst_case=spec.worst_case,

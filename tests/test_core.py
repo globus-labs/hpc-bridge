@@ -486,6 +486,47 @@ def test_a_client_that_left_is_forgotten_and_its_work_stays_the_servers():
     assert session.call(client=b).app.here is bound["delta"]
 
 
+def test_what_a_facility_kept_for_a_client_goes_when_it_leaves():
+    """The terms and quotes it was shown, on every facility; another client's stay. Its yes to a block stays named:
+    with nobody named, that block would read as the first client's."""
+    session, bound = _facilities("anvil", "delta")
+    first, a, b = (session.app, *(session.app.for_client(session.new_client()) for _ in range(2)))
+    for context in bound.values():
+        for app in (first, a, b):
+            key = Agent(client=app.client_key).consent
+            context.stated_terms[key] = None
+            context.batch_quoted.add((app.client_key, "anvil", "ep-1", "main", None, 4))
+            context.earlier_told.add((app.client_key, "ep-1", "4242"))
+        rt = _shape_runtime(first.on(context), "compute")
+        rt.spend_confirmed, rt.confirmed_by = True, {a.client_key}
+    session.release_client(a.client)
+    kept = {first.client_key, b.client_key}
+    for context in bound.values():
+        assert set(context.stated_terms) == kept
+        assert {q[0] for q in context.batch_quoted} == {t[0] for t in context.earlier_told} == kept
+        confirmed = context.shapes["compute"].confirmed_by
+        assert confirmed == {a.client_key} and not any(agents.yes_covers(confirmed, key) for key in kept)
+    session.release_client(first.client)                          # the first client's own, "", are not told apart
+    assert all(set(c.stated_terms) == kept for c in bound.values())
+
+
+def test_a_local_default_goes_with_the_client_that_left_it():
+    """The local default a client started on, where nothing chose a facility, goes once it connects one that is bound
+    already: the first client's too."""
+    session = Core(_unbound_app())
+    first, a = session.app, session.app.for_client(session.new_client())
+    manager = session.app.facility_manager
+    mine, theirs = first.last, a.last
+    assert manager.contexts == (mine, theirs) and mine is not theirs
+    anvil = manager.bind(FacilityContext(facility=FakeFacility(), machine="anvil"), default=False)
+    connected(a.on(anvil))
+    assert manager.contexts == (mine, anvil)
+    connected(first.on(anvil))
+    assert manager.contexts == (anvil,) and first.last is a.last is anvil
+    connected(first.on(anvil))                                    # again: the facility itself is no local default
+    assert manager.contexts == (anvil,)
+
+
 def test_what_was_given_as_one_context_is_still_routed_to_its_owner():
     """`AppCtx(facility=…, profile=…, **given)` takes a field of any of the three, and refuses one of none."""
     app = AppCtx(facility=FakeFacility(), profile=Profile(), machine="anvil", session_token="mine", reach=True,

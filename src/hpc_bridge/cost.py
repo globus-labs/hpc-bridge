@@ -7,7 +7,6 @@ import uuid
 from . import shapes
 from .context import AppCtx, BlockClock, ShapeRuntime, facility_key, serves
 from .runner import CanaryResult
-from .state import _state_dir
 
 
 def node_hours(elapsed_s: float, nodes: int) -> float:
@@ -104,19 +103,16 @@ _MIN_BILLED_S = 1.0
 
 def start_clock(rt: ShapeRuntime, app: AppCtx, reservation: str | None) -> None:
     """The block a yes was just recorded for takes the ledger row that yes reserved (governance.block_admission): from
-    here its hours are counted there too. None: it has no row (the ledger was busy, its walltime is not known), and its
-    hours are the in-memory total's alone. Where there is a ledger it has its clock all the same, under an id no row
-    has."""
-    if reservation is None and (app.ledger is not None or (_state_dir() / "ledger.sqlite3").exists()):
-        reservation = f"no-row-{uuid.uuid4().hex}"
+    here its hours are counted there too. None: it has no row (no ledger, or a busy one; its walltime is not known), and
+    its hours are the in-memory total's alone. It has its clock all the same, under an id no row has: that says whose
+    client's block it is."""
+    reservation = reservation or f"no-row-{uuid.uuid4().hex}"
     rt.block.reservation = reservation
     app.blocks_asked += 1
     rt.block.number = app.blocks_asked
     app.blocks_open[rt.block.number] = app.state.endpoint_id
-    if reservation is not None:
-        app.block_clocks[reservation] = BlockClock(nodes=_block_nodes(rt, app), session=app.session_token,
-                                                   metered=serves(app),
-                                                   endpoint_id=app.state.endpoint_id)
+    app.block_clocks[reservation] = BlockClock(nodes=_block_nodes(rt, app), session=app.session_token,
+                                               metered=serves(app), endpoint_id=app.state.endpoint_id)
 
 
 def unstart_clock(rt: ShapeRuntime, app: AppCtx, reservation: str | None) -> None:
@@ -132,8 +128,8 @@ def unstart_clock(rt: ShapeRuntime, app: AppCtx, reservation: str | None) -> Non
 
 
 def clock_of(app: AppCtx, reservation: str | None) -> BlockClock | None:
-    """The clock a block's reservation is counted on (`AppCtx.block_clocks`), or None: the block has none (there is no
-    ledger), so its hours are the in-memory total's alone."""
+    """The clock a block's reservation is counted on (`AppCtx.block_clocks`), or None: the block has none (no yes of
+    this session's was recorded for it), so its hours are the in-memory total's alone."""
     return app.block_clocks.get(reservation) if reservation is not None else None
 
 

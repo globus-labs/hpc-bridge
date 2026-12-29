@@ -67,6 +67,7 @@ from . import sizing as sz
 from .config import _parse_hhmmss
 from .context import (
     AppCtx,
+    ClientCtx,
     _no_facility_bound,
     facility_caps,
     facility_key,
@@ -112,7 +113,9 @@ from .models import (
 from .pool_backend import (
     Answer,
     Ended,
+    EnsureUp,
     Listing,
+    NextYes,
     OpenPool,
     Pause,
     PoolBackend,
@@ -494,7 +497,7 @@ def pause(app: AppCtx, bid: str, reason: str) -> None:
         ledger_session.journal({"event": "batch.pause", "batch_id": bid, "reason": reason})
     q = app.batches.get(bid)
     if q is not None:
-        q.next_block = False   # any pause withdraws the user's yes for the next block: it is asked for again
+        q.next_block = None   # any pause withdraws the user's yes for the next block: it is asked for again
         q.wake.set()
 
 
@@ -537,8 +540,18 @@ def pause_sizing(app: AppCtx, bid: str, reason: str, *, proposal: sz.Proposal | 
         ledger_session.journal({"event": "batch.pause", "batch_id": bid, "reason": reason})
     q = app.batches.get(bid)
     if q is not None:
-        q.next_block = False
+        q.next_block = None
         q.wake.set()
+
+
+def withdraw_next_blocks(app: AppCtx, client: ClientCtx) -> None:
+    """`client` left, and its user's yeses to a batch's next block with it: such a batch pauses where it needs that
+    block, as with no yes."""
+    for context in app.facility_manager.contexts:
+        for q in context.batches.values():
+            if q.next_block is not None and q.next_block.by is client:
+                q.next_block = None
+                q.wake.set()
 
 
 # ---- a campaign's states: its deadline, its envelope -----------------------------------------------------------------
@@ -756,7 +769,7 @@ async def batch_env(app: AppCtx, env: Any) -> tuple[dict[str, Any] | None, str, 
     return record, env_said, None
 
 
-async def run_batch(app: AppCtx, *, ensure_up: block_terms.EnsureUp, command: str | None = None,
+async def run_batch(app: AppCtx, *, ensure_up: EnsureUp, command: str | None = None,
                     rows: list[Any] | None = None, task_walltime_s: float | None = None,
                     results_dir: str | None = None, session_id: str = "default", shape: str = "compute",
                     idempotent: bool = False, confirm_spend: bool = False, batch_id: str | None = None,
@@ -937,7 +950,7 @@ async def run_batch(app: AppCtx, *, ensure_up: block_terms.EnsureUp, command: st
                                       "the user's yes — the same call with confirm_spend=True. Nothing was recorded.")
         led.unretire(app.state.endpoint_id, uec_hash(rt))
     owner = ledger_session.owner_of(app)
-    block = backends.for_batch(app, bid, rt, ensure_up)
+    block = backends.for_batch(app, bid, rt)
     known = block.facts()
     led.add_batch(bid, command=command, rows=rows, task_walltime_s=wall,
                   capacity=block_terms.capacity_for(known.workers), results_dir=rd, idempotent=idempotent,
@@ -1114,7 +1127,7 @@ def _pilot_done_proposal(app: AppCtx, q: Queue, b: dict[str, Any]) -> None:
                                                "concurrency": p.concurrency, "evidence": p.evidence}, default=str))
 
 
-async def _resume_batch(app: AppCtx, bid: str, *, ensure_up: block_terms.EnsureUp, confirm_spend: bool,
+async def _resume_batch(app: AppCtx, bid: str, *, ensure_up: EnsureUp, confirm_spend: bool,
                         resize: dict[str, Any] | None = None) -> BatchStatus:
     """run_batch(batch_id=…): a paused batch resumed, or its rows given another size. What the call put on the record
     before a later step failed is what it answers; a call that recorded nothing raises."""
@@ -1129,7 +1142,7 @@ async def _resume_batch(app: AppCtx, bid: str, *, ensure_up: block_terms.EnsureU
         return _recorded(app, bid, said + (", and it goes on by itself" if "its resume" in recorded else ""), exc)
 
 
-async def _resume_steps(app: AppCtx, bid: str, *, ensure_up: block_terms.EnsureUp, confirm_spend: bool,
+async def _resume_steps(app: AppCtx, bid: str, *, ensure_up: EnsureUp, confirm_spend: bool,
                         resize: dict[str, Any] | None, recorded: list[str]) -> BatchStatus:
     """`_resume_batch`'s steps. `recorded`: what they have put on the record, in words."""
     if not BATCH_ID.match(bid):
@@ -1305,13 +1318,13 @@ async def _resume_steps(app: AppCtx, bid: str, *, ensure_up: block_terms.EnsureU
     if confirm_spend:
         led.unretire(app.state.endpoint_id, h)   # the user's yes is consent to this block's config again
     q = app.batches.get(bid)
-    block = backends.for_batch(app, bid, rt, ensure_up, q.backend if q is not None else None)
+    block = backends.for_batch(app, bid, rt, q.backend if q is not None else None)
     if q is None:
         q = app.batches[bid] = Queue(bid, block)
     elif q.backend is not block:
         # the same queue on another block: what it has out settles through its own handles, one lock covers every pass,
         # and a pass under way goes on with the block the batch runs on now
-        q.backend, q.next_block, q.busy_streak, q.waiting, q.held_by = block, False, 0, None, None
+        q.backend, q.next_block, q.busy_streak, q.waiting, q.held_by = block, None, 0, None, None
         if q.loop is not None:   # it may be deep in a check of the block before: the next one starts afresh
             q.loop.cancel()
             q.loop = None
@@ -1324,7 +1337,7 @@ async def _resume_steps(app: AppCtx, bid: str, *, ensure_up: block_terms.EnsureU
         wall = float(led.batch(bid)["task_walltime_s"])
         left = q.backend.facts().left_s
         if confirm_spend and left is not None and not row_engine.admit_ok(left, wall):
-            q.next_block, q.next_by = True, app.client   # this one cannot take a row: the yes is for the next one
+            q.next_block = NextYes(app.client, ensure_up)   # this one cannot take a row: the yes is for the next one
             receipt = await _maybe_switch(app, q)
             if receipt is not None:
                 st = receipt
@@ -2146,10 +2159,11 @@ HOLD_MARGIN_S = row_engine.WRAPPER_TAIL_S + DELIVERY_S
 
 
 def _may_admit(app: AppCtx, q: Queue, rec: dict[str, Any]) -> bool:
-    """The record lets rows out: a batch that is admitting; a campaign that is open, one this server runs, and on the
-    endpoint it is bound to."""
+    """The record lets rows out: a batch that is admitting; a campaign that is open, one this server runs for a client
+    it still has, and on the endpoint it is bound to."""
     if _is_campaign(q):
-        return rec["state"] == "open" and _runs_it(app, rec) and _elsewhere(app, rec) is None
+        return (rec["state"] == "open" and _runs_it(app, rec) and rec["session"] not in app.left_tokens
+                and _elsewhere(app, rec) is None)
     return bool(rec["state"] == "admitting")
 
 
@@ -2348,12 +2362,10 @@ def _env_nonce(bid: str, rec: dict[str, Any], index: int, attempt: int) -> str:
 
 async def _maybe_switch(app: AppCtx, q: Queue) -> EndpointStatus | None:
     """The next block the user's yes covers (`RowBackend.next_block`), and what asking for it means for the batch.
-    It is asked for as the client that gave the yes; once that one has left, not at all: the pass then pauses the batch,
-    as with no yes. Returns the confirming answer (its receipt), or None when nothing was asked for."""
-    led, by = _led(app), q.next_by or app.client
-    if by not in app.clients:
-        q.next_block = False
-    nxt = await q.backend.next_block(app.for_client(by), q, led.batch(q.id))
+    It is asked for as the client that gave the yes, whichever one's call or loop this is. Returns the confirming answer
+    (its receipt), or None when nothing was asked for."""
+    led, yes = _led(app), q.next_block
+    nxt = await q.backend.next_block(app.for_client(yes.by), q, led.batch(q.id)) if yes is not None else None
     if nxt is None:
         return None
     if nxt.pause is not None:
@@ -3604,7 +3616,7 @@ async def _apply_cancel(app: AppCtx, q: Queue, mode: str, *, deadline: float | N
     bid = q.id
     b = led.batch(bid)
     led.update_batch(bid, cancel_requested=None)
-    q.next_block = False   # a cancel never asks for another block
+    q.next_block = None   # a cancel never asks for another block
     if mode == "drain":
         if b["state"] not in ("done", "cancelled"):
             pause(app, bid, f"drained by cancel('{bid}', 'drain'): the backlog is kept")

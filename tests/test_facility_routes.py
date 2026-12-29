@@ -1347,6 +1347,28 @@ async def test_a_pinned_route_is_the_sessions_choice(monkeypatch, route):
         assert not hasattr(step, "phase") and step.route == (route or "facility"), step
 
 
+async def test_a_route_is_the_choice_of_the_client_whose_user_made_it(monkeypatch):
+    """Two clients of one server, on a facility with two routes: one's route answers the question for it alone. The
+    route a startup pin settled is every client's, until its user names another."""
+    from hpc_bridge.core import Core
+
+    session = Core(_routes_app())
+    a, b = (session.app.for_client(session.new_client()) for _ in range(2))
+    res, _seen = await _connect(a, monkeypatch, route="facility")
+    assert res.phase != "choose_route" and a.route_chosen == {"anvil": "facility"}, res
+    asked, seen = await _connect(b, monkeypatch)
+    assert asked.phase == "choose_route" and seen == [] and b.route_chosen == {}, asked
+    again, _seen = await _connect(a, monkeypatch)
+    assert again.phase != "choose_route", again
+    assert connect.renews(b, "anvil", None) is not None and session.app.route_chosen == {}
+
+    session.app.facility_manager.pin = Pin(machine="anvil", entry=_two(), choice=("anvil", "personal"))
+    c, d = (session.app.for_client(session.new_client()) for _ in range(2))
+    c.route_chosen["anvil"] = "facility"
+    step = await connect._route_step(d, "anvil", None, None)
+    assert d.route_chosen == {"anvil": "personal"} and step.route == "personal", step
+
+
 # --- should-fix 3: a typo inside the personal block is refused at ingest --------------------------------------------
 
 @pytest.mark.parametrize(("where", "typo"), [("defaults", {"partiton": "debug"}), ("compute", {"scratch_rot": "/x"})])

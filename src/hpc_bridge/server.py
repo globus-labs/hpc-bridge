@@ -1448,9 +1448,13 @@ def build_server(shared: Core | None = None, *, reach: bool | None = None, envel
     """hpc-bridge's MCP server. Alone (`shared` None), it has a session of its own per connection, started from the
     environment and closed with it (`lifespan`): the stdio server's one. On `shared`, a session its caller starts and
     closes, each connection is a client of that session (`_connection_to`), with the tools `reach` gives it (default: as
-    the session started) and the ceiling `envelope_max` (`Core.new_client`)."""
+    the session started) and the ceiling `envelope_max` (`Core.new_client`). Both are refused without `shared`: a
+    session of its own takes them from the environment."""
     life: Callable[[FastMCP], AbstractAsyncContextManager[Core]] = lifespan
     if shared is None:
+        if reach is not None or envelope_max is not None:
+            raise ValueError("reach and envelope_max are for a client of a shared session; without one, set "
+                             "HPC_BRIDGE_REACH and HPC_BRIDGE_ENVELOPE_MAX")
         reach = REACH
     else:
         reach = shared.app.reach if reach is None else reach

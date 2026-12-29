@@ -217,7 +217,8 @@ def session_bill(app: AppCtx) -> Bill:
     counted = {str(r["id"]) for r in rows} | others   # (here, or in the bill of the client that said yes to it)
     left = cost.held_hours(app, mono) - sum(cost.clock_hours(app, rid, mono) for rid in app.block_clocks
                                             if rid in counted)
-    if not counted and app.billed_block_seen:
+    seen = {clock.session for clock in app.block_clocks.values() if clock.seen}   # (whose blocks have billed)
+    if not rows and app.billed_block_seen and (not seen or app.session_token in seen):
         left = max(left, cost.node_hours(cost._MIN_BILLED_S, 1))
     if left * 3600 > 1e-3:   # blocks with no row, by the clock alone
         bill.add(*((NODE_HOURS, left) if factor is None else (BILLING_UNITS, left * factor)), "clock")

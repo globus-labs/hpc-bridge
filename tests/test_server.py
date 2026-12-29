@@ -2373,6 +2373,13 @@ async def test_servers_on_one_shared_session_give_their_clients_their_own_tools_
     assert "submit_job" not in tools[0] and "submit_job" in tools[1]
 
 
+@pytest.mark.parametrize("given", [{"reach": True}, {"reach": False}, {"envelope_max": "5"}, {"envelope_max": ""}])
+def test_a_server_of_its_own_takes_its_tools_and_ceiling_from_the_environment(given):
+    """Given here they would be dropped in silence: a ceiling the caller believes in, and nobody keeps."""
+    with pytest.raises(ValueError, match="HPC_BRIDGE_REACH and HPC_BRIDGE_ENVELOPE_MAX"):
+        build_server(**given)
+
+
 async def test_a_server_of_its_own_starts_a_session_per_connection_and_closes_it(monkeypatch):
     """The stdio server's way, as before: what it starts, it closes."""
     closed = []

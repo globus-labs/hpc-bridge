@@ -16,6 +16,7 @@ from dataclasses import replace
 import pytest
 
 from hpc_bridge import (
+    cost,
     counterpart_driver,
     display,
     governance,
@@ -27,10 +28,19 @@ from hpc_bridge import (
     stopping,
     warmth,
 )
-from hpc_bridge.context import FacilityContext
+from hpc_bridge.context import BlockClock, FacilityContext
 from hpc_bridge.core import Core
 from hpc_bridge.facility import remote
-from hpc_bridge.ledger import JOB_LIVE, Ledger, LedgerBusy, LedgerError, Owner, envelope_hold, job_hold
+from hpc_bridge.ledger import (
+    JOB_LIVE,
+    Ledger,
+    LedgerBusy,
+    LedgerError,
+    NetworkFilesystemError,
+    Owner,
+    envelope_hold,
+    job_hold,
+)
 from hpc_bridge.models import AllocationUnits, EndpointStatus, PartitionShape, ShellOutcome
 from tests.fake_sched import FakeSched
 from tests.fakes import FakeFacility
@@ -831,6 +841,34 @@ async def test_each_client_of_a_server_is_told_its_own_spend(world, monkeypatch)
         assert [_said(app)["session_spend"] for app in (a, b, world.app)] == [pytest.approx(1.0, abs=0.1), 0.0, 0.0]
     core.release_client(a.client)
     assert (_said(b)["session_spend"], _said(world.app)["session_spend"]) == (9.0, 0.0)
+
+
+@pytest.mark.parametrize("ledger", ["none", "unreadable"])
+async def test_a_block_with_no_row_to_read_is_its_own_clients_spend(ledger, monkeypatch):
+    """Where no ledger can be kept, or it cannot be read now: a block one client said yes to is not in another's bill.
+    One that a worker has just answered on never reads 0 to its own client, whoever else has a block here."""
+    def none(*_a, **_k):
+        raise (NetworkFilesystemError("the state dir is on a network filesystem") if ledger == "none" else
+               LedgerError("another hpc-bridge process holds the ledger"))
+
+    if ledger == "none":
+        monkeypatch.setattr(Ledger, "open", none)
+    app, _runner = await _attached(monkeypatch)
+    core = Core(app)
+    a, b = (app.for_client(core.new_client()) for _ in range(2))
+    up = await _block(a, partition=None, wall=None)
+    assert up.status == "up" and (app.ledger is None) == (ledger == "none"), up
+    if ledger == "unreadable":
+        monkeypatch.setattr(ledger_session, "ledger_if_any", none)
+    rt = a.shapes["compute"]
+    least = cost.node_hours(cost._MIN_BILLED_S, 1)
+    for asked in (False, True):
+        if asked:   # the other client has a block of its own, not answered on yet
+            app.block_clocks["no-row-b"] = BlockClock(session=b.session_token)
+        rt.warm_since = time.monotonic()                       # its clock is read in the tick it started
+        assert (_said(a)["session_spend"], _said(b)["session_spend"]) == (pytest.approx(least), 0.0), asked
+    rt.warm_since -= 3600
+    assert (_said(a)["session_spend"], _said(b)["session_spend"]) == (pytest.approx(1.0, abs=0.01), 0.0)
 
 
 async def test_a_swarm_its_user_confirmed_here_is_in_the_sessions_spend(tmp_path, monkeypatch):

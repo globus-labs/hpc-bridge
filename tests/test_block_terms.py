@@ -10,7 +10,7 @@ import pytest
 
 from hpc_bridge import block_terms, row_engine
 from hpc_bridge import envs as env_mod
-from hpc_bridge.pool_backend import Pause, Queue, Room, Wait
+from hpc_bridge.pool_backend import NextYes, Pause, Queue, Room, Wait
 from hpc_bridge.sizing import BlockMeasure, Sizing
 
 WALL = 60.0
@@ -121,13 +121,14 @@ def test_a_next_block_that_cannot_run_beside_this_one_is_said_to_come_after_it()
 # ---- the next block --------------------------------------------------------------------------------------------------
 
 def _due(counts=None, left_s=5.0, *, rec=None, **q_kw):
-    q = Queue(id="batch-1", backend=None, **{"next_block": True, **q_kw})
-    return block_terms.next_block_due(q, rec or _rec(), counts or {"backlog": 3}, left_s), q.next_block
+    """(whether it is due, whether the yes for it still stands)"""
+    q = Queue(id="batch-1", backend=None, **{"next_block": NextYes(by=None, ensure_up=None), **q_kw})
+    return block_terms.next_block_due(q, rec or _rec(), counts or {"backlog": 3}, left_s), q.next_block is not None
 
 
 def test_the_next_block_is_due_once_the_one_in_front_is_short_and_empty():
     assert _due() == (True, True)
-    assert _due(next_block=False) == (False, False)                    # no yes covers it
+    assert _due(next_block=None) == (False, False)                     # no yes covers it
     assert _due(left_s=None) == (False, True)                          # its end is not known
     assert _due(left_s=ENOUGH) == (False, True)                        # a row still fits
     assert _due(sent={"k": None}) == (False, True)

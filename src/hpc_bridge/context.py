@@ -637,9 +637,6 @@ class SessionState:
     # stale NFS handle) must not cost a config that started. Cleared by the next details= for the id and when it comes
     # up.
     details_started: set[str] = field(default_factory=set)
-    # The route the user chose for a facility this session (registry id -> "facility" | "personal"): a later connect
-    # that names none takes it instead of asking again (connect._route_step); an explicit route replaces it.
-    route_chosen: dict[str, str] = field(default_factory=dict)
     # Every facility id a connect_facility named this session that the registry answered it does not know, with every
     # ssh_host a call for it gave ("" for none), whatever came of it (asked for the host, proposed a config, failed to
     # probe, handed off for a code): names the user gave, which a bug report never shows (issue_report._session_values).
@@ -777,6 +774,10 @@ class ClientCtx:
     # that omits env_setup takes the proposal's, so the agent never has to echo hpc-bridge's env_setup line back
     # (gpt-oss corrupted a 3.8 KB one doing that, 2026-10-10).
     proposed_drafts: dict[str, FacilityDetails] = field(default_factory=dict)
+    # The route this client's user chose for a facility (registry id -> "facility" | "personal"): a later connect that
+    # names none takes it instead of asking again (connect._route_step); an explicit route replaces it. A startup pin's
+    # (HPC_BRIDGE_MACHINE) is every client's to start with (`FacilityManager.pinned_route`).
+    route_chosen: dict[str, str] = field(default_factory=dict)
     # The one-time logins the user was asked for, by (the conversation asked, `Call.agent_scope`; the facility): what
     # complete_preauth(code) opens the shared connection for. Two conversations, or two facilities, never see each
     # other's. Each cleared once opened, and by a connect that reaches that facility.
@@ -1007,10 +1008,11 @@ def connected(app: AppCtx) -> None:
     app.default_of[app.call.agent] = app.here
     if app.call.agent:
         app.default_of[app.call.agent_scope] = app.here
-    left =app.client.last_connected
-    app.facility_manager.bind(app.here, default=left is None)   # (None: the client the server started with)
-    if left is not None:
+    left, first = app.last, app.client.last_connected is None   # (None: the client the server started with)
+    app.facility_manager.bind(app.here, default=first)
+    if not first:
         app.client.last_connected = app.here
+    if left is not app.here:
         app.facility_manager.leave(left)
     app.call.bound = app.here
 

@@ -26,9 +26,9 @@ answer says so. These are guard rails against a relayed or forged consent, not a
 the user's own shell (D13).
 
 The identity of a caller is hpc_bridge.agents' (roles go by its `name`). The swarm's rows are the ledger's (`swarm`,
-`swarm_confirm`). Roles (`spend_refusal`): in the process that opened a swarm (`AppCtx.swarms`) every agent but its
-coordinator is a worker; in any process, an agent whose root is an open swarm's, or bound to one of its handles, is a
-member — read from the ledger, so a restarted server enforces them too.
+`swarm_confirm`). Roles (`spend_refusal`): of the client that opened a swarm (`ClientCtx.swarms`) every agent but its
+coordinator is a worker; of any client, in any process, an agent whose root is an open swarm's, or bound to one of its
+handles, is a member — read from the ledger, so a restarted server enforces them too.
 """
 from __future__ import annotations
 

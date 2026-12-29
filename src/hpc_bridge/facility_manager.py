@@ -247,7 +247,8 @@ class FacilityContext:
     # The terms of a block of this facility that an answer last stated to each conversation (`Agent.consent`), whichever
     # tool's (calls.note_stated): a yes to a bigger block than those starts nothing and is asked again
     # (bring_up._checked_args). None stated: the yes and the terms it names may come in one call. Cleared by a re-bind
-    # or a teardown (`warmth._drop_all_shapes`); a stop keeps them, as it keeps `compute_choice`.
+    # or a teardown (`warmth._drop_all_shapes`); a stop keeps them, as it keeps `compute_choice`. A client's own entry
+    # here, and in `batch_quoted` and `earlier_told`, goes when it leaves (`core.Core.release_client`).
     stated_terms: dict[str, BlockTerms] = field(default_factory=dict)
     # Batch phase 1 (work_queue): this process's live part of each batch it admits for on this facility's block,
     # by id. Batch phase 3a (work_queue): the same of each campaign here — its pool's runner and the chunks it has
@@ -313,7 +314,7 @@ class Pin:
     entry: CatalogEntry    # the entry the facility was built from: one route's (CatalogEntry.route), never two
     origin: TermsOrigin | None = None      # where its default terms came from
     offer: str | None = None               # the facility id whose personal route it points at (binding.offer_of)
-    choice: tuple[str, str] | None = None  # (registry id, route), of a facility with two: the session's choice for it
+    choice: tuple[str, str] | None = None  # (registry id, route), of a facility with two: every client's first choice
 
 
 class UnknownFacility(ValueError):
@@ -362,6 +363,12 @@ class FacilityManager:
         if self._default is None:
             raise RuntimeError("no facility context: the session was not started")
         return self._default
+
+    @property
+    def pinned_route(self) -> dict[str, str]:
+        """The route the startup pin settled for a facility with two, by its registry id: each client's choice for it
+        to start with (`ClientCtx.route_chosen`)."""
+        return dict([self.pin.choice]) if self.pin is not None and self.pin.choice is not None else {}
 
     def bind(self, context: FacilityContext, *, default: bool = True) -> FacilityContext:
         """Add `context` to the session's facilities (once), and make it the default unless told not to."""

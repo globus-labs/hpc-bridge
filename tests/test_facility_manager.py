@@ -33,7 +33,7 @@ from hpc_bridge import (
 )
 from hpc_bridge.agents import Agent
 from hpc_bridge.catalog.entry import CatalogEntry
-from hpc_bridge.context import AppCtx, LeftBehind, PendingPreauth, TaskHandle, ask_preauth, preauths
+from hpc_bridge.context import AppCtx, LeftBehind, PendingPreauth, TaskHandle, ask_preauth, connected, preauths
 from hpc_bridge.core import Core
 from hpc_bridge.facility.base import EndpointHandle, ssh_of
 from hpc_bridge.facility.mep import MEPFacility
@@ -287,6 +287,28 @@ async def test_two_clients_of_one_server_each_connect_their_own_facility(monkeyp
         session.release_client(client)
     assert [x.key for x in manager.contexts if not x.implicit] == ["anvil", "delta"]
     assert [x for x in manager.contexts if x.implicit] == [unconnected]
+
+
+@pytest.mark.parametrize("meanwhile", ["left", "connected another", None])
+async def test_a_first_connect_cut_off_puts_its_clients_local_default_back_where_it_is_of_use(meanwhile, monkeypatch):
+    session = _registry(monkeypatch)
+    manager, client = session.app.facility_manager, session.new_client()
+    unconnected, own = manager.contexts
+    delta = FacilityContext(facility=_Machine("delta"), machine="delta")
+
+    async def cut(app, *_a, **_kw):
+        assert app.here is own and not own.implicit               # taken for the facility, until this ends
+        if meanwhile == "left":
+            session.release_client(client)
+        elif meanwhile:   # …by another of its agents
+            connected(session.app.for_client(client).on(delta))
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(connect, "_bind", cut)
+    with pytest.raises(asyncio.CancelledError):
+        await session.call(client=client).connect_facility("anvil")
+    kept = {"left": (), "connected another": (delta,), None: (own,)}[meanwhile]
+    assert manager.contexts == (unconnected, *kept) and own.implicit
 
 
 async def test_a_first_connect_still_on_its_way_holds_up_no_call_on_the_facility_another_bound(monkeypatch):

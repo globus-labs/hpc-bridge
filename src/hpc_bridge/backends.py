@@ -5,7 +5,6 @@ from __future__ import annotations
 from collections.abc import Sequence
 
 from . import counterpart_block, counterpart_driver, ledger_session, session_block
-from .block_terms import EnsureUp
 from .context import AppCtx, ShapeRuntime, facility_caps
 from .counterpart_block import CounterpartSessionBlock, Handover
 from .counterpart_pool import CounterpartPoolBackend
@@ -16,8 +15,7 @@ from .pool_backend import PoolBackend, Record, RowBackend
 from .pool_terms import named, uec_of
 
 
-def for_batch(app: AppCtx, bid: str, rt: ShapeRuntime | None = None, ensure_up: EnsureUp | None = None,
-              old: RowBackend | None = None) -> RowBackend:
+def for_batch(app: AppCtx, bid: str, rt: ShapeRuntime | None = None, old: RowBackend | None = None) -> RowBackend:
     """What a batch outside a campaign runs on: the session's compute block `rt`, a node job on a personal route
     (`counterpart_driver.serves`), else one behind Globus Compute. `rt` None: a batch taken over from a server that is
     gone, whose block nothing here knows; its record says the kind (`kind_of`). `old`: what ran it here before a resume.
@@ -31,9 +29,9 @@ def for_batch(app: AppCtx, bid: str, rt: ShapeRuntime | None = None, ensure_up: 
     out = {counterpart_driver.is_row_id(t["task_id"]) if t.get("task_id") else was
            for t in (led.tasks(bid, states=HOLDING) if known else ())}
     old_node, old_globus = counterpart_block.parts(old)
-    node = (counterpart_block.for_batch(bid, rt if on_node else None, ensure_up, old_node)
+    node = (counterpart_block.for_batch(bid, rt if on_node else None, old_node)
             if on_node or True in out or old_node is not None else None)
-    globus = (session_block.for_batch(app, bid, None if on_node else rt, ensure_up, old_globus)
+    globus = (session_block.for_batch(app, bid, None if on_node else rt, old_globus)
               if not on_node or False in out or old_globus is not None else None)
     now, before = (node, globus) if on_node else (globus, node)
     assert now is not None

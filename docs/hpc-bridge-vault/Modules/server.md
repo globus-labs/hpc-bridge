@@ -22,7 +22,7 @@ What each tool takes and answers: [[The MCP tools]].
 
 `build_server(shared=None)` makes the FastMCP server, and `mcp = build_server()` is the console script's.
 - **Alone** (stdio, the default): a connection starts a session (`lifespan`: `Core.start`), and its end closes it.
-- **On a shared session** (`build_server(core, reach=, envelope_max=)`): the caller starts and closes the `Core`. A connection only makes a client of it, and lets go of that client when the host goes (`_connection_to`; [[core]] `new_client`, `release_client`). The SDK enters a server's lifespan once per connection, so one server serves several clients. Nothing starts one this way yet: it is the seam for a local daemon (Wave 3C-3).
+- **On a shared session** (`build_server(core, reach=, envelope_max=)`): the caller starts and closes the `Core`. A connection only makes a client of it, and lets go of that client when the host goes (`_connection_to`; [[core]] `new_client`, `release_client`). The SDK enters a server's lifespan once per connection, so one server serves several clients. `reach` and `envelope_max` without a shared session are refused: a session of its own takes them from the environment. Nothing starts one this way yet: it is the seam for a local daemon (Wave 3C-3).
 
 A tool, and what wraps its answer, reads the session from its own request (`_core`, `_call`): with a shared session that is the connection's client view.
 

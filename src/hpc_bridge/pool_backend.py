@@ -27,7 +27,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, NamedTuple, Protocol
 
@@ -40,6 +40,9 @@ if TYPE_CHECKING:
     from .stewards import Prepared
 
 Record = dict[str, Any]   # a ledger row: a batch's, or a campaign's
+# ensure_up(app, confirm_spend, size=None): the compute block's spend floor (core._batch_ensure_up); `size` a block
+# derived from a batch's rows (sizing.DerivedBlock), asked for in the same call
+EnsureUp = Callable[..., Awaitable[EndpointStatus]]
 
 
 def uec_hash(rt: ShapeRuntime | dict[str, Any]) -> str:
@@ -84,6 +87,14 @@ class Sent:
     own_job: bool = False
 
 
+class NextYes(NamedTuple):
+    """The user's yes to the block after the one in front (`Queue.next_block`): the client it was given at, whose block
+    that will be, and `ensure_up` of the call that gave it, which asks for the block as the agent that made the call."""
+
+    by: ClientCtx
+    ensure_up: EnsureUp
+
+
 @dataclass
 class Queue:
     """This process's live part of one queue: a batch on the session's block, or a campaign and all its batches. The
@@ -100,10 +111,9 @@ class Queue:
     waiting: str | None = None                                 # why nothing is admitted now, for the answer
     held_by: str | None = None      # the other queues whose tasks fill the slice while this one is refused slots
     busy_streak: int = 0            # how many rows in a row found no free slot on their node (`slot_busy`)
-    # the user's yes covers the slice's NEXT block while the one in front cannot take a row (`RowBackend.next_block`),
-    # and the client it was given at: the block is that one's, and the yes goes when it leaves
-    next_block: bool = False
-    next_by: ClientCtx | None = None
+    # the user's yes covers the slice's NEXT block while the one in front cannot take a row (`RowBackend.next_block`).
+    # It goes when its client leaves (work_queue.withdraw_next_blocks)
+    next_block: NextYes | None = None
     last_recover: float = 0.0
     last_unsent: float = 0.0
     last_end: float = 0.0

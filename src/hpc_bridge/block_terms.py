@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 from . import envs as env_mod
@@ -13,12 +13,7 @@ from . import ledger_session, resources, row_engine, warmth
 from . import sizing as sz
 from .context import AppCtx, ShapeRuntime, facility_caps, facility_meta, facility_ssh, fixed_workers
 from .ledger import HOLDING, TERMINAL, LedgerError, window_for
-from .models import EndpointStatus
 from .pool_backend import Pause, Queue, Record, Room, Wait, uec_hash
-
-# ensure_up(app, confirm_spend, size=None): the compute block's spend floor (core._batch_ensure_up); `size` a block
-# derived from a batch's rows (sizing.DerivedBlock), asked for in the same call
-EnsureUp = Callable[..., Awaitable[EndpointStatus]]
 
 
 def workers_of(rt: ShapeRuntime) -> int | None:
@@ -197,9 +192,10 @@ def next_block_due(q: Queue, rec: Record, counts: Mapping[str, int], left_s: flo
     known to be too short for one, and nothing of the batch is out on it. `counts`: its rows by state. A batch with
     nothing left to run, or no longer admitting, gives that yes up."""
     if not counts.get("backlog", 0) or rec["state"] != "admitting":
-        q.next_block = False   # nothing left for a next block to run, or the batch was paused, drained or stopped
+        q.next_block = None   # nothing left for a next block to run, or the batch was paused, drained or stopped
         return False
-    return (q.next_block and left_s is not None and not row_engine.admit_ok(left_s, float(rec["task_walltime_s"]))
+    return (q.next_block is not None and left_s is not None
+            and not row_engine.admit_ok(left_s, float(rec["task_walltime_s"]))
             and not q.sent and not counts.get("submit_unknown", 0) and not counts.get("in_flight", 0))
 
 
