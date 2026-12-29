@@ -1303,8 +1303,8 @@ class CampaignPool(BaseModel):
     `walltime` (HH:MM:SS, per block) and `task_walltime_s` (the most seconds one row of any batch of the campaign may
     run; it fixes the pool's drain period) are required. The size words are ensure_endpoint_up's (`cores`,
     `memory_gb`, `gpus` per block; `whole_node`; `nodes` 1 only). `workers_per_node`: default one per GPU, else one
-    per core of the block. `max_idletime`: seconds an idle block is kept (default 120; never below a queue's minimum
-    charge). Any other key is refused by name."""
+    per core of the block. `max_idletime`: seconds an idle block is kept (default 120). A block is not released before
+    it is as old as its queue's minimum charge, which is paid in any case. Any other key is refused by name."""
 
     model_config = ConfigDict(extra="allow")
 
@@ -1325,10 +1325,10 @@ class CampaignPool(BaseModel):
 class CampaignTerms(BaseModel):
     """What a campaign's pool may start and bill: the spend question's terms, and the receipt of the yes.
     `worst_case` = max_blocks × rate × (hours to the deadline × max(life + A, min_charge) ÷ life + after ×
-    max(walltime + A, min_charge)), life = min(idle, drain_period, walltime) and A the charge allowance a facility may
-    bill each block past its end (resources.CHARGE_ALLOWANCE_MIN): blocks back to back until the deadline, each charged
-    at least the queue's minimum, plus the one straddling it (`after` 1; 2 on PBS and facility endpoints, which no
-    --deadline reaches) — `pool_terms.worst_case`. `binds`: what the envelope can and cannot bind.
+    max(walltime + A, min_charge)), life = min(max(idle, min_life), drain_period, walltime) and A the charge allowance a
+    facility may bill each block past its end (resources.CHARGE_ALLOWANCE_MIN): blocks back to back until the deadline,
+    each charged at least the queue's minimum, plus the one straddling it (`after` 1; 2 on PBS and facility endpoints,
+    which no --deadline reaches) — `pool_terms.worst_case`. `binds`: what the envelope can and cannot bind.
     `max_charge` / `charge_unit` / `charge_basis`: its worst case as every terms model states it (terms.cost_line, the
     one writer BlockTerms shares; step 3 of the one spend system) — in the allocation's own unit where the registry
     states one for the partition's kind (Delta's GPU-hours: billing ÷ 1000, rounded up to the cent, its billing said in
@@ -1358,6 +1358,8 @@ class CampaignTerms(BaseModel):
     # task_walltime_s (+ its tail and margin) left, checked in the block itself
     row_walltime_check: bool = False
     max_idletime_s: float
+    # no block is released for idleness before it is this old: its queue's minimum charge (hpc-bridge's own blocks)
+    min_life_s: float | None = None
     rate: float
     unit: str = "billing units"
     min_charge_h: float | None = None
@@ -1394,6 +1396,7 @@ class CampaignInfo(BaseModel):
     deadline: str | None = None
     drain_period_s: int = 0
     max_idletime_s: float = 0.0
+    min_life_s: float | None = None   # as in its terms: no block is released for idleness before it is this old
     envelope_id: str | None = None
 
 

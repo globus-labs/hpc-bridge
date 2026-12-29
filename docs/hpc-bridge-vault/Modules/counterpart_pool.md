@@ -15,9 +15,13 @@ On PBS a block's slice asks to share its node where the queue's default place is
 
 - **Up** (`ready`): while the rows that wait need more slots than the blocks up and queued have, one block is submitted,
   then the next at a later pass. Its row is reserved in the ledger before the submit, under the campaign's envelope.
-- **Down**: the node program ends its own job after `max_idletime` with nothing to run. A block still queued that
-  nothing waits for is cancelled (`_cancel_waiting`). One that had started by then stays one of the pool's: it takes
-  rows, and ends by its own idle time.
+- **Down**: the node program ends its own job after `max_idletime` with nothing to run, but not before the job is as old
+  as its queue's minimum charge (`min_life_s`, [[pool_terms]]). A block still queued that
+  nothing waits for is cancelled after `max_idletime` too (`_spare`, `_cancel_waiting`), whatever the minimum: one that
+  never starts is charged nothing, and one that starts would be charged it. The cancel takes only what has not started.
+  On PBS that is a look and then a `qdel`, so a block that starts between the two is ended and charged its minimum:
+  accepted, as `reserve_block` submits no block that the campaign's reservation has no room for. One that had started by then stays one of the pool's: it takes
+  rows, and ends itself as the others do.
 - **The smallest walltime** (`_least_walltime`) has room for one chunk at the longest it may take, the margin, and
   `START_S` (180 s) for the block's program to come up, since the walltime runs from the job's start. `plan` refuses a
   shorter one.

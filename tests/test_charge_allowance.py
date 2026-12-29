@@ -207,10 +207,10 @@ async def test_a_budget_in_node_hours_holds_a_short_block_for_as_long_as_it_is_c
 async def test_a_campaigns_blocks_are_each_charged_the_least(tmp_path):
     from tests.test_campaign_phase3a import _open, _world
 
-    # a block of 4 cores bills the least in 2 h
+    # a block of 4 cores bills the least in 2 h, and lives its 1 h of walltime at most
     w = _world(tmp_path, partitions=(_floor(name="main", kind="whole_node", min_charge=8.0),))
     t = (await _open(w.app)).terms
-    assert t.min_charge_h == pytest.approx(2.0) and t.max_idletime_s >= 7200, t
+    assert t.min_charge_h == pytest.approx(2.0) and t.min_life_s == 3600, t
 
 
 # ---- the session spend: where a walltime bounds a bill ------------------------------------------------------------------

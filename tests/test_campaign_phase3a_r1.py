@@ -202,7 +202,7 @@ async def test_the_terms_count_the_drain_cycle(tmp_path):
     from hpc_bridge import work_queue
 
     d = out.terms.drain_period_s
-    lives = [min(out.terms.max_idletime_s, d)]
+    lives = [min(max(out.terms.max_idletime_s, out.terms.min_life_s), d)]
     # Slurm: every block that starts before the deadline counts (the last straddles it), none after — as the
     # simulation above (extra 0 on Slurm). This had passed extra=1, one block past the model, which the 2026-12 merge's
     # one formula (the handoff's own) no longer adds.

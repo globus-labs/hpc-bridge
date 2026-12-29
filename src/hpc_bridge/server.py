@@ -1260,7 +1260,7 @@ async def open_campaign(ctx: Context, pool: CampaignPool | None = None, envelope
     that much walltime left) are required; partition, account,
     cores / memory_gb / gpus / whole_node (each block, as ensure_endpoint_up's), workers_per_node (default one per GPU,
     else one per core), max_idletime (seconds an idle block is kept; default 120 — on a facility endpoint, its
-    template's). Any other key is refused by name.
+    template's; never released before it has used its queue's minimum charge). Any other key is refused by name.
     `envelope`: as submit_job's (cap, deadline_hours — the campaign ends by this deadline —, site_backstop, …), plus
     max_concurrent_blocks.
 

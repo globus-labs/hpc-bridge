@@ -17,6 +17,12 @@ installed plugin only when that version changes); git tags mark releases.
   budgets that hold them now count it on Expanse's `shared` and `debug`. Budgets count it for the jobs you start there
   yourself, too. A registry entry states such a minimum with a partition's new `min_charge`, in the units of its charge
   weights. A minimum in hours (`min_charge_h`) now counts in a block's terms as well, which had left it out.
+- **A campaign's block no longer idles for an hour after its work on Expanse.** Where a queue has a minimum charge, a
+  block used to stay up, idle, for that whole time after its last row. It now goes 2 minutes after its last row (or your
+  `max_idletime`), as elsewhere, once it is as old as the minimum charge. So one that works for 70 minutes at 1 SU an hour
+  is up for 72 minutes instead of 130. A younger block still stays: that time is paid already, and it takes the rows that
+  come. A block still queued when nothing waits is cancelled after the same 2 minutes. The terms' worst case is unchanged,
+  and their new `min_life_s` says how long a block lives at least. A campaign that is already open keeps its terms.
 - **Expanse's `debug` queue has a price.** Its node size, default memory and charge weights are in the registry, so its terms
   state a cost, also for a block that asks for memory, and propose a few cores as on `shared`.
 - **A block that came and went between two calls is now counted and named.** On a facility endpoint, `ensure_endpoint_up` could
