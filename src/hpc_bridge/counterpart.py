@@ -414,7 +414,7 @@ class Node:
     def __init__(self, *, swarm_id: str, job_id: str, node: int, dir: str, dead_man_s: float,  # noqa: A002
                  deadline: float, native: str, scheduler: str = "pbs", lead: bool = False, host: str = "",
                  proxy: str | None = None, clock: Callable[[], float] = time.time, grace_s: float = GRACE_S,
-                 mailbox: str | None = None, idle_s: float = 0.0, whole_node: bool = True,
+                 mailbox: str | None = None, idle_s: float = 0.0, min_life_s: float = 0.0, whole_node: bool = True,
                  lead_only: bool = False, scratch: str | None = None, interface: str | None = None,
                  t0: float | None = None, t_proc: float = T_PROC) -> None:
         self.id = str(uuid.uuid4())
@@ -437,6 +437,8 @@ class Node:
         self.timings: dict[str, float | None] = {"t0": t0, "t_proc": t_proc, "t_imported": None,
                                                  "t_registered": None, "t_running": None}
         self.idle_s = float(idle_s)    # the lead stops once no command has run for this long (`_idle`); 0: never
+        self.min_life_s = float(min_life_s)   # …and its job began this long ago: what its queue charges in any case
+        self._job_began = self.began if t0 is None else min(t0, self.began)
         self._busy_at = self.began     # when a command was last seen running, or came
         self._looked = self.began      # when `_idle` last counted what the commands detached
         self.stopped = False
@@ -926,9 +928,14 @@ class Node:
         if sig is not None:
             self._signal_marked(sig)
 
+    def _may_go(self, t: float) -> bool:
+        """Whether both limits are over: `idle_s` since a command was last seen, `min_life_s` since the job began."""
+        return t - self._busy_at >= self.idle_s and t - self._job_began >= self.min_life_s
+
     def _idle(self, t: float) -> bool:
-        """Whether no command has run here for `idle_s`: since its start, or since the last one ended (its output kept
-        where it asked), what they detached counted with them (`_marked`; seen every IDLE_SCAN_S, so to within that). A
+        """Whether this node may give its job back (`_may_go`): no command has run here for `idle_s`, since its start or
+        since the last one ended (its output kept where it asked), and the job is `min_life_s` old. What the commands
+        detached counts with them (`_marked`; seen every IDLE_SCAN_S, so to within that). A
         process not read, in time or at all (`Scan`), may be a command's: no sign of idleness, and neither is a look
         the node could not take (no thread to be had). Only the lead asks: no other node can end the job, and it sees
         its own node's commands only, so a job of several nodes is given `idle_s` only where the lead runs them all
@@ -938,7 +945,7 @@ class Node:
             return False
         with self._lock:
             busy = bool(self._groups()) or not all(c.over.is_set() for c in self.commands.values())
-        if not busy and (t - self._looked >= IDLE_SCAN_S or t - self._busy_at >= self.idle_s):
+        if not busy and (t - self._looked >= IDLE_SCAN_S or self._may_go(t)):
             self._looked = t
             try:
                 busy = any(self._marked())   # any of the three
@@ -947,7 +954,7 @@ class Node:
         with self._lock:
             if busy:
                 self._busy_at = max(self._busy_at, t)
-        return t - self._busy_at >= self.idle_s
+        return self._may_go(t)
 
     def _cleared(self) -> bool:
         """Whether nothing of a cancelled job's commands is left, what they detached counted with them: `timeout` and
@@ -987,8 +994,8 @@ class Node:
             return self._wind_down("deadline", t)
         if t - self.last_heard >= self.dead_man_s:
             return self._wind_down("dead_man", t)
-        if idle and t - self._busy_at >= self.idle_s:   # (no command came since it looked)
-            log.warning("no command for %.0f s: this job gives its allocation back", self.idle_s)
+        if idle and self._may_go(t):   # (no command came since it looked)
+            log.warning("no command for %.0f s: this job gives its allocation back", t - self._busy_at)
             self.winding = ("idle", t)
             return self._stop()   # at once: nothing runs that a grace would serve
         return None
@@ -1126,6 +1133,7 @@ def parse_args(argv: list[str]) -> dict[str, Any]:
     p.add_argument("--scheduler", default="pbs")
     p.add_argument("--lead", action="store_true")
     p.add_argument("--idle-s", type=_positive, default=0.0)   # not passed: it never stops for idleness
+    p.add_argument("--min-life-s", type=_positive, default=0.0)   # …nor before its job is this old (MIN_LIFE_MARK)
     p.add_argument("--no-whole-node", dest="whole_node", action="store_false")   # its job shares its nodes (a slice)
     p.add_argument("--lead-only", action="store_true")   # the job's one shell is the lead's (every node is told)
     p.add_argument("--scratch")   # the scratch root: a command's `result` may be there too, not under --dir only
@@ -1134,7 +1142,8 @@ def parse_args(argv: list[str]) -> dict[str, Any]:
     return {"swarm_id": a.swarm, "job_id": a.job, "node": a.node, "dir": a.dir, "dead_man_s": a.dead_man_s,
             "deadline": a.deadline, "native": a.native, "scheduler": a.scheduler, "lead": a.lead,
             "mailbox": a.mailbox, "idle_s": a.idle_s, "whole_node": a.whole_node,
-            "lead_only": a.lead_only, "scratch": a.scratch, "t0": a.t0}
+            "lead_only": a.lead_only, "scratch": a.scratch, "t0": a.t0,
+            "min_life_s": a.min_life_s}
 
 
 # ================================================================================================================

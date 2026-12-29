@@ -87,7 +87,9 @@ def test_a_campaign_opened_now_takes_the_kind_the_route_says(tmp_path):
 
 @pytest.mark.parametrize(("change", "idle_s", "min_h", "worst"), [
     ({}, 120.0, None, {"pbs": 124.2, "slurm": 122.1}),
-    ({"partition": "minq"}, 7200.0, 2.0, {"pbs": 111.32, "slurm": 107.32}),   # each block is charged 2 h at least
+    # each block is charged 2 h at least and lives them or to its drain period (3345 s), however short its idle time
+    ({"partition": "minq"}, 120.0, 2.0, {"pbs": 111.32, "slurm": 107.32}),
+    ({"partition": "minq", "max_idletime": 300}, 300.0, 2.0, {"pbs": 111.32, "slurm": 107.32}),
     ({"account": "MyProject", "max_idletime": 300}, 300.0, None, {"pbs": 81.0, "slurm": 78.9}),
 ])
 @pytest.mark.parametrize("scheduler", ["pbs", "slurm"])
@@ -102,6 +104,10 @@ def test_the_terms_bound_what_the_blocks_can_cost_and_what_is_shown_is_the_job_e
     t = mine.terms
     assert (mine.rate, mine.min_h, mine.idle_s, mine.workers) == (1.0, min_h, idle_s, 2)
     assert (t.rate, t.min_charge_h, t.max_idletime_s, t.workers_per_node) == (1.0, min_h, idle_s, 2)
+    assert mine.min_life_s == (t.min_life_s or 0.0) == (3600.0 if min_h else 0.0)   # 2 h, of a walltime of 1 h
+    held = f"{idle_s:g} s idle, but not before 3600 s after its start (its queue charges that much in any case)"
+    assert (held if min_h else f"after {idle_s:g} s idle, and") in mine.life, mine.life
+    assert ("minimum charge is used" in t.basis) is (min_h is not None), t.basis
     assert t.worst_case == t.max_charge == pytest.approx(worst[scheduler])
     assert (t.init_blocks, t.min_blocks, t.max_blocks, t.drain_period_s) == (0, 0, 2, 3345)
     assert mine.shown == {"partition": ask["partition"], "account": ask.get("account"), "nodes": 1, "cores": 4,
@@ -373,6 +379,71 @@ def test_back_to_none_the_idle_block_ends_itself_and_the_queued_one_is_cancelled
     assert len(site.blocks()) == 3 and len(site.attempts(bid)) == 3 and len(site.attempts(more)) == 1
     boxes = [r["mailbox"] for r in site.blocks()]
     assert len(set(boxes)) == 3 and set(boxes[:2]) <= set(site.ex.ended) and boxes[2] not in site.ex.ended
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("over", ["within the minimum", "past the minimum"])
+def test_a_block_is_given_back_soon_after_its_rows_once_its_queues_minimum_charge_is_used(site, scheduler, over):
+    """`minq` charges any job 2 h. The block stays for them, as they are paid already, and takes rows until then; past
+    them it goes 120 s after its last row, no longer another 2 h."""
+    site.open({"partition": "minq", "walltime": "04:00:00"})
+    site.rows(1)
+    node, = site.up(1)
+    site.until(lambda: site.counts() == {"done": 1}, "the row done")
+    assert (site.camp()["max_idletime_s"], node.idle_s, node.min_life_s) == (120.0, 120.0, 7200.0)
+    assert work_queue.campaign_info(site.app, site.camp()).min_life_s == 7200.0
+    site.w.clock.advance(6000 if over == "within the minimum" else 9000)
+    if over == "within the minimum":
+        site.ex.tick()
+        assert not node.stopped
+    more = site.rows(1)
+    site.until(lambda: site.counts() == {"done": 2}, "another row done on it")
+    assert len(site.blocks()) == 1 and len(site.attempts(more)) == 1
+    kill(node)
+    site.until(lambda: not any(node.work()) and all(c.over.is_set() for c in node.commands.values()), "all of it over")
+    site.ex.tick()
+    if over == "within the minimum":
+        site.w.clock.advance(600)
+        site.ex.tick()
+        assert not node.stopped
+        site.w.clock.advance(600)
+    _idle_out(site, node)
+    ran = site.w.clock.t - site.sched.job(node.native)["start_time"]
+    assert 7200 <= ran < (7200 if over == "within the minimum" else 9000) + 1000, ran
+
+
+@pytest.mark.slow
+def test_a_queued_block_nothing_needs_is_cancelled_after_the_idle_time_whatever_its_queues_minimum(site, scheduler):
+    """A job that never started is charged nothing, so there is no minimum to use up; started, it would be charged it."""
+    site.open({"partition": "minq", "walltime": "04:00:00"})
+    bid = site.rows(1)
+    site.until(site.queued, "a block submitted")
+    asyncio.run(server._cancel(site.app, bid, "abort"))
+    site.tick(2)
+    site.w.clock.advance(121)
+    site.until(lambda: not site.queued(), "cancelled")
+    assert site.states() == ["cancelled"]
+
+
+@pytest.mark.slow
+def test_a_campaign_an_earlier_build_opened_keeps_the_idle_time_its_terms_state(site):
+    """Its record has the one limit, raised to the queue's minimum: what the user said yes to."""
+    site.open({"partition": "minq", "walltime": "04:00:00"})
+    terms = {k: v for k, v in json.loads(site.camp()["terms"]).items() if k != "min_life_s"} | {"max_idletime_s": 7200.0}
+    with site.led._tx() as c:
+        c.execute("update campaign set terms = ?, max_idletime_s = 7200.0 where id = ?", (json.dumps(terms), site.cid))
+    site.rows(1)
+    site.until(site.queued, "a block submitted")
+    node = site.start()
+    assert (node.idle_s, node.min_life_s) == (7200.0, 0.0)
+
+
+def test_a_drains_words_say_that_a_block_stays_for_its_queues_minimum_charge(site):
+    site.open({"partition": "minq", "walltime": "04:00:00"})
+    site.rows(1)
+    site.until(lambda: len(site.queued()) == 1, "a block submitted")
+    said = site.cancel("drain").notice
+    assert "idle-release after 120 s, but not before 7200 s after their start (their queue charges that much in any case)" in said
 
 
 def test_a_drains_words_name_only_what_ends_these_blocks(site):

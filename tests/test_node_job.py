@@ -158,6 +158,29 @@ async def test_its_programs_are_told_when_the_job_began_unless_they_are_an_earli
     assert lead == other and before - 1 <= lead <= time.time() - 1   # from the script's first line: the setup is in it
 
 
+@pytest.mark.parametrize(("build", "limits"), [("this one", (120.0, 3600.0)), ("an earlier one", (3600.0, None))])
+async def test_a_block_is_told_its_least_life_and_an_earlier_builds_program_idles_for_all_of_it(w, build, limits):
+    """An earlier build's program knows one limit, the idle time, and refuses a flag it does not know. It is given the
+    longer of the two, so no block ends before it has used what its queue charges in any case."""
+    native, _box = await _submitted(w, idle_s=120.0, min_life_s=3600.0)
+    program = counterpart_dir(w) / "counterpart.py"
+    if build != "this one":
+        text = program.read_text()
+        assert text.count(node_job.MIN_LIFE_MARK) == 1
+        program.write_text(text.replace(node_job.MIN_LIFE_MARK, '"was": 0'))
+    node, = w.exchange.start(w, hosts=HOSTS[:1], native=native)
+    argv, = w.exchange.started
+    assert ("--min-life-s" in argv) is (limits[1] is not None), argv
+    assert (node.idle_s, node.min_life_s or None) == limits
+
+
+@pytest.mark.parametrize("limits", [{}, {"min_life_s": 3600.0}, {"idle_s": 600.0}, {"idle_s": 600.0, "min_life_s": 600.0}])
+def test_a_least_life_is_in_the_script_only_where_it_outlasts_the_idle_time(tmp_path, limits):
+    """A job idle for `idle_s` has lived that long, and one that never ends for idleness needs no least life."""
+    app, idle = _app(tmp_path, "slurm"), {k: v for k, v in limits.items() if k == "idle_s"}
+    assert node_job.script(app, _job(deadline_at=2e9, **limits)) == node_job.script(app, _job(deadline_at=2e9, **idle))
+
+
 @pytest.mark.parametrize(("said", "args"), [(None, ["--no-whole-node"]), (False, ["--no-whole-node"]), (True, [])])
 @pytest.mark.parametrize("scheduler", ["pbs", "slurm"])
 def test_whether_a_job_has_its_nodes_to_itself_is_read_from_its_directives_unless_it_is_said(tmp_path, scheduler, said,

@@ -61,6 +61,13 @@ def terms_of(rec: Record) -> CampaignTerms | None:
         return None
 
 
+def min_life_of(rec: Record) -> float:
+    """How long a campaign's blocks live at least, by the terms it was opened on; 0 where they state none (a facility's
+    pool, or one an earlier build opened: its idle time alone is as long as the minimum charge)."""
+    said = terms_of(rec)
+    return float(said.min_life_s or 0.0) if said is not None else 0.0
+
+
 def drain_period_s(walltime_s: float, task_walltime_s: float) -> int:
     """parsl's drain_period for the pool: a manager takes no task this long after it starts, so the block has a whole
     task's bound (and a margin that also covers the manager's start after its job's) left for any task it took."""
@@ -77,23 +84,27 @@ def drain_period_s(walltime_s: float, task_walltime_s: float) -> int:
 
 def worst_case(*, max_blocks: int, rate: float, walltime_s: float, idle_s: float, min_charge_h: float | None,
                horizon_s: float, drain_s: float | None = None, scheduler: str = "slurm",
-               after: int | None = None) -> float:
+               after: int | None = None, min_life_s: float = 0.0) -> float:
     """The most a campaign's pool can bill to its deadline. Each of its `max_blocks` slots
     holds one block at a time (parsl counts a draining block among them), back to back. `rate`: one block's billing
     per hour. A block holds its slot from its submission to its end — its slot time, queued and running — and is
     charged max(its run + A, the queue's minimum), A the charge allowance a facility may bill a job past its end
     (resources.CHARGE_ALLOWANCE_S); one that never runs is charged nothing. Its slot time is at least
-    `shortest_life_s` — min(idle release, drain_period, walltime): its idle clock starts no earlier than its
-    submission (parsl submits a block only for work queued), so even a block idle-released soon after it starts has
-    held its slot that long; a busy one drains at its drain_period and parsl starts the next for the work queued
-    (review round 1); walltime counts from its start. So its charge is at most its slot time × max(life + A, minimum)
-    ÷ that life: the allowance and the minimum weigh most on the shortest block. In a slot, every block submitted
-    before the deadline but the last had ended before the last was submitted, so their slot times sum to at most the
-    horizon (review 2026-12, round 1: slot time, not run time — a run alone can be shorter than the life); the last,
-    and on PBS (no --deadline) one more submitted after it for rows already out — `after` blocks in all — are charged
-    at most max(walltime + A, minimum) each:
+    `shortest_life_s` — min(idle release, drain_period, walltime), the idle release no sooner than `min_life_s` after
+    the block's start: its idle clock starts no earlier than its submission (parsl submits a block only for work
+    queued), so even a block idle-released soon after it starts has held its slot that long; a busy one drains at its
+    drain_period and parsl starts the next for the work queued (review round 1); walltime counts from its start. So its
+    charge is at most its slot time × max(life + A, minimum) ÷ that life: the allowance and the minimum weigh most on
+    the shortest block. In a slot, every block submitted before the deadline but the last had ended before the last was
+    submitted, so their slot times sum to at most the horizon (review 2026-12, round 1: slot time, not run time — a run
+    alone can be shorter than the life); the last, and on PBS (no --deadline) one more submitted after it for rows
+    already out — `after` blocks in all — are charged at most max(walltime + A, minimum) each:
 
         per slot = horizon × max(life + A, minimum) ÷ life + after × max(walltime + A, minimum)
+
+    One block is outside it: a queued one that nothing needs is cancelled after the idle time alone, and one that starts
+    just before its cancel (PBS: a look, then a qdel) is charged the minimum for less slot time. The ledger bounds
+    those: `reserve_block` submits none that the campaign's reservation, this figure, has no room for.
 
     With no minimum that is the horizon × (1 + A ÷ life) plus `after` × (walltime + A). (The pool's own bound, with
     drain_period counted — review 2026-12 — and, the allowance aside, never above round 2's min(n × max(minimum,
@@ -101,7 +112,7 @@ def worst_case(*, max_blocks: int, rate: float, walltime_s: float, idle_s: float
     hours = max(0.0, float(horizon_s)) / 3600
     if after is None:   # a facility endpoint's blocks never carry --deadline: two there (the caller says so)
         after = adapter_for(scheduler).pool_overrun_blocks
-    factor = slot_factor(shortest_life_s(idle_s, drain_s, walltime_s), min_charge_h)
+    factor = slot_factor(shortest_life_s(idle_s, drain_s, walltime_s, min_life_s), min_charge_h)
     return float(max_blocks) * float(rate) * (hours * factor + after * resources.billed_hours(walltime_s,
                                                                                               min_charge_h))
 
@@ -143,9 +154,16 @@ def slot_words(life_s: float, min_charge_h: float | None, walltime: str) -> tupl
     return run, last
 
 
-def shortest_life_s(idle_s: float, drain_s: float | None, walltime_s: float) -> float:
-    """The shortest a pool block lives: its idle release, its drain_period (none: its walltime), or its walltime."""
-    return max(1.0, min(float(idle_s), float(drain_s or walltime_s), float(walltime_s)))
+def shortest_life_s(idle_s: float, drain_s: float | None, walltime_s: float, min_life_s: float = 0.0) -> float:
+    """The shortest a pool block lives: its idle release (never before it is `min_life_s` old), its drain_period (none:
+    its walltime), or its walltime."""
+    return max(1.0, min(max(float(idle_s), float(min_life_s)), float(drain_s or walltime_s), float(walltime_s)))
+
+
+def held_words(idle_s: float, min_life_s: float, whose: str = "its") -> str:
+    """What the idle release waits for beside the idle time, to follow it: "" where that alone is long enough."""
+    return (f", but not before {min_life_s:g} s after {whose} start ({whose} queue charges that much in any case)"
+            if min_life_s > idle_s else "")
 
 
 def size_refusal(app: AppCtx, spec: PoolSpec, uec: dict[str, Any], *, words: tuple[str, ...],
@@ -228,8 +246,9 @@ def pool_config(app: AppCtx, spec: PoolSpec, *, workers: int | None, idle_s: flo
 
 
 def pool_plan(app: AppCtx, spec: PoolSpec, deadline: float, backstop: str | None) -> PoolPlan:
-    """The pool's config and terms: the block's size and rate as the facility gives them, the idle release raised to a
-    queue's minimum charge, the worst case to `deadline`. How its config is shown, how a block lives and what makes the
+    """The pool's config and terms: the block's size and rate as the facility gives them, its idle time, how long it
+    lives at least (its queue's minimum charge: it is paid already, so the block stays for it), the worst case to
+    `deadline`. How its config is shown, how a block lives and what makes the
     pool its own are its kind's to say (`shown`, `life`, `own`)."""
     probe = pool_config(app, spec, workers=None, idle_s=POOL_IDLE_S)
     size_refusal(app, spec, probe, words=("cores", "memory_gb", "whole_node", "gpus"), channel="ssh")
@@ -242,18 +261,22 @@ def pool_plan(app: AppCtx, spec: PoolSpec, deadline: float, backstop: str | None
                           reason="unbounded")
     rate, unit, _per = got
     min_h = resources.min_hours(shape, rate if unit == resources.BILLING_UNITS else None)
-    idle = max(float(spec.max_idletime or POOL_IDLE_S), float(min_h or 0.0) * 3600)
+    idle = float(spec.max_idletime or POOL_IDLE_S)
+    min_life = min(float(min_h or 0.0) * 3600, float(spec.walltime_s))   # (none lives past its walltime)
     workers = spec.workers_per_node or spec.gpus or size.gpus or size.cores or None
     uec = pool_config(app, spec, workers=workers, idle_s=idle)
     horizon = max(0.0, deadline - _now())
     worst = worst_case(max_blocks=spec.max_blocks, rate=float(rate), walltime_s=spec.walltime_s, idle_s=idle,
-                       min_charge_h=min_h, horizon_s=horizon, drain_s=spec.drain_period_s, scheduler=sched)
+                       min_life_s=min_life, min_charge_h=min_h, horizon_s=horizon, drain_s=spec.drain_period_s,
+                       scheduler=sched)
     worst = sched_channel._up(worst, 2)
     after = "one more" if adapter_for(sched).has_deadline else "two more (PBS has no --deadline)"
-    life = shortest_life_s(idle, spec.drain_period_s, spec.walltime_s)
+    life = shortest_life_s(idle, spec.drain_period_s, spec.walltime_s, min_life)
+    release = ("the idle release, which waits until its queue's minimum charge is used," if min_life > idle else
+               "the idle release")
     charged, last = slot_words(life, min_h, spec.walltime)
     basis = (f"{spec.max_blocks} block slot(s) × {fig(float(rate))} {unit}/h, each slot's blocks back to back: "
-             f"a block lives at least {life:g} s (the idle release or the drain period) and is charged {charged}, "
+             f"a block lives at least {life:g} s ({release} or the drain period) and is charged {charged}, "
              f"so the {horizon / 3600:.4g} h to the deadline bill at most {slot_factor(life, min_h):.4g}× their "
              f"hours, plus {after}, each charged {last}")
     partition = uec.get("partition")
@@ -264,7 +287,7 @@ def pool_plan(app: AppCtx, spec: PoolSpec, deadline: float, backstop: str | None
         max_blocks=spec.max_blocks, init_blocks=0, min_blocks=0, cores_per_node=size.cores,
         memory_gb=size.memory_gb, gpus_per_node=size.gpus, workers_per_node=workers, walltime=spec.walltime,
         task_walltime_s=spec.task_walltime_s, drain_period_s=spec.drain_period_s, max_idletime_s=idle,
-        rate=float(rate), unit=unit, min_charge_h=min_h, worst_case=worst, basis=basis,
+        min_life_s=min_life or None, rate=float(rate), unit=unit, min_charge_h=min_h, worst_case=worst, basis=basis,
         deadline=iso_utc(deadline) or "",
         binds=governance.BINDS + (" Every pool block carries the deadline (Slurm --deadline)."
                                   if adapter_for(sched).has_deadline else
@@ -272,4 +295,4 @@ def pool_plan(app: AppCtx, spec: PoolSpec, deadline: float, backstop: str | None
         site_backstop=backstop or "none", max_charge=line.max_charge, charge_unit=line.charge_unit,
         charge_basis=line.charge_basis)
     return PoolPlan(spec, uec, terms, float(rate), min_h, idle, workers, account, partition, deadline, unit,
-                    binds=governance.BINDS)
+                    binds=governance.BINDS, min_life_s=min_life)

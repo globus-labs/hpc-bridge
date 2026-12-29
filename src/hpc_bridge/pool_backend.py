@@ -282,6 +282,7 @@ class PoolPlan:
     binds: str = ""                                       # what the envelope binds
     own: str = ""                                         # what makes the pool its own, by its name
     no_abort: str = ""                                    # why cancel(…, "abort") cannot end it; "" where it can
+    min_life_s: float = 0.0                               # no block is released for idleness before it is this old
 
 
 @dataclass
