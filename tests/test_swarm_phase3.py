@@ -1636,11 +1636,11 @@ async def _asked_for(w, g, monkeypatch, *, agents: int = 2, loop: bool = False) 
 async def test_the_loop_hears_a_starting_node_within_5_s_and_renews_and_reads_the_scheduler_as_before(
         tmp_path, monkeypatch):
     """At the product's own times. A node that came up just after a tick was found by the next one, 60 s later."""
-    from hpc_bridge import swarm_nodes, waits
+    from hpc_bridge import swarm_nodes
 
     n = swarm_nodes
     assert (n.RENEW_S, n.LOOP_S, n.SILENT_S, n.STALE_S, n.CONFIRM_GRACE_S) == (60, 60, 180, 180, 120)
-    assert n.HEAR_AGAIN_S < n.START_HEAR_S <= 3 and waits.POLL_S <= 0.5
+    assert n.HEAR_AGAIN_S < n.START_HEAR_S <= 3                               # (a wait hears of it at once: `changes`)
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
     sid = await _asked_for(w, g, monkeypatch, loop=True)

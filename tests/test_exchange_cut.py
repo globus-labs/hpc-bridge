@@ -289,9 +289,8 @@ async def test_hpc_bridges_exchange_client_keeps_receiving_replies_across_a_cut(
     finally:
         node.cancel()
         await asyncio.gather(node, return_exceptions=True)
-        for c in (hb._client, other):
-            if c is not None:   # a client whose listener died re-raises its error here: the test said what failed
-                await asyncio.gather(c.close(), return_exceptions=True)
+        for c in (hb, other):   # (a client whose listener died re-raises its error here: the test said what failed)
+            await asyncio.gather(c.close(), return_exceptions=True)
         await ex.stop()
 
 
@@ -418,9 +417,8 @@ async def test_hpc_bridges_exchange_client_keeps_receiving_replies_across_a_stal
     finally:
         node.cancel()
         await asyncio.gather(node, return_exceptions=True)
-        for c in (hb._client, other):
-            if c is not None:
-                await asyncio.gather(c.close(), return_exceptions=True)
+        for c in (hb, other):   # (a client whose listener died re-raises its error here: the test said what failed)
+            await asyncio.gather(c.close(), return_exceptions=True)
         await ex.stop()
 
 
@@ -437,7 +435,7 @@ async def test_a_counterparts_started_message_waits_in_the_swarms_mailbox_for_an
     proc = log = None
     try:
         box = await maker.new_mailbox()                                         # at the submit, by the first server
-        await asyncio.gather(maker._client.close(), return_exceptions=True)    # …which then goes away
+        await maker.close()                                                    # …which then goes away
         argv = [sys.executable, "-I", str(home / ".hpc-bridge" / "counterpart" / "counterpart.py"),
                 "--swarm", "swm-0123456789ab", "--job", "job-box", "--node", "0", "--dir", str(job),
                 "--dead-man-s", "600", "--deadline", str(int(time.time()) + 600), "--mailbox", box,
