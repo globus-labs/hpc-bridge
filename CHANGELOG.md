@@ -62,6 +62,12 @@ installed plugin only when that version changes); git tags mark releases.
   are now 18 tools by default, and 23 with `HPC_BRIDGE_REACH=1`.
 - **`status(id, wait_s=…)` waits for every kind of id**, up to 90 s (it was 60 s): jobs, envelopes, campaigns and swarms as
   well as batches. The session's other calls go on while it waits.
+- **A wait ends as soon as hpc-bridge knows**: a command's result or a change that this server records ends it at once.
+  Every wait looked twice a second before, whether or not anything had changed. What another hpc-bridge process records is
+  found within 3 s.
+- **A restarted server goes on with its own batches and swarms at once.** After a crash it waited 30 s for a batch and 180 s
+  for a swarm, although the old process was gone. A server that still runs is never taken over, and one whose process
+  cannot be checked from here (another host name, a container) still has that time.
 - **All the waits of a session share one question to each facility's scheduler**, about every 8 s, however many jobs they
   wait for.
 - **A node that has started is seen within a few seconds.** A swarm's node was noticed up to 60 s after it came up, on
@@ -94,6 +100,10 @@ installed plugin only when that version changes); git tags mark releases.
 
 ### Running commands
 
+- **Nothing waits behind a block that is starting any more, except work for that block.** While `ensure_endpoint_up` or a
+  first command waited for a block's worker, every other call on that facility waited too, for up to minutes. A login-node
+  command, a finished command's output and `status` now go through at once. Several calls for one block that is starting
+  share one check of it.
 - **`run_shell` takes `wait_s`**, how long the call waits before it hands a running command back: 0 to about 120 seconds, and
   about 120 when it is not given, as before. A server started with `run_shell("python server.py", wait_s=5)` comes back with
   its `task_id` in seconds on a block that is up. `status(detail="services")` then says where it listens, and `poll_task`,
@@ -230,6 +240,10 @@ installed plugin only when that version changes); git tags mark releases.
   shares. `Core.new_client` makes one, and `server.build_server(core)` serves a session its caller owns, which a disconnect does not close. The
   stdio server still has one session per connection. One change is visible there: a `connect_facility` whose call names no
   agent no longer moves the agents that have connected a facility of their own.
+- **One session holds up for 100 clients and a swarm of 200 nodes** (`tests/test_many_clients.py`): its event loop runs a
+  timer less than 0.1 s late at the 99th percentile. A facility's lock is held for moments now, and who brings a shape up goes
+  by turns (`turns.py`). A swarm's tick writes the ledger twice, not hundreds of times. The waits are woken by a change
+  (`changes.py`). A new exchange token, or a reconnect for one swarm, no longer cuts off the calls of the others.
 - **`counterpart.py` imports the standard library alone**, and a test holds it to that. It speaks to Academy's exchange with its
   own client (`http.client`), through a facility's proxy where there is one, with one thread for each agent's listen stream, so
   a wait ends at once when it is told to. The five workarounds for academy-py on the nodes (#343, #345, #347, #353 and
