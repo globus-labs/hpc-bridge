@@ -2724,7 +2724,7 @@ async def test_a_stop_names_no_command_that_ended_by_itself(w, monkeypatch):
 
 # ---- a command that is cancelled -------------------------------------------------------------------------------------
 
-def _by_posix_session(node, session=None, groups=None):
+def _by_posix_session(node, session=None, groups=None, slice_idx=None, by=None):
     """`Node._marked` on a machine without /proc: what the commands started that left their process group (as `timeout`
     does), found by the POSIX session it is still in."""
     with node._lock:

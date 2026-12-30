@@ -351,6 +351,10 @@ installed plugin only when that version changes); git tags mark releases.
 - **A spend guard for runs on a real facility** (`agentic/harness/world/spend_guard.py`): a program between the model and
   hpc-bridge's server that refuses every call outside the run's account, partition, nodes, walltime and total cost before
   the server sees it. Campaigns and swarms are closed there.
+- **The node program can cut its node into slices** (`counterpart.py --slices N`): fixed shares with their own CPUs, GPUs,
+  files, services and commands, each for an agent of its own. A reset can name a slice's next holder, and a late call of
+  the last one is then refused. Nothing in hpc-bridge asks for slices yet, and a node without them works as before (vault
+  `Modules/counterpart.md`, "A node cut into slices").
 
 ## 0.2.0 — 2026-12-25 — compute over SSH runs as hpc-bridge's own batch jobs; several facilities in one session; one queue and one spend record
 
