@@ -24,6 +24,9 @@ installed plugin only when that version changes); git tags mark releases.
 - **A worker reads only the commands it sent.** `poll_task` took any command's number on the worker's own node, so the next
   holder of a node could read the output of the last one's commands. The last holder's services are no longer shown
   as the next one's either.
+- **A node is given to its next worker only once what had to be killed there has fully ended.** A process that had
+  just been killed was no longer counted a moment before it let go of its port or its GPU, which the next worker could then
+  find still in use.
 - **`node_telemetry` gives a swarm's node the number that `status` and `assign_node` give it.**
 
 ### Batches

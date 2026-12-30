@@ -48,11 +48,15 @@ def _node(tmp_path: Path, **kw) -> cp.Node:
     return n
 
 
+def _stat_line(pid: int, pgrp: int, state: str = "S", threads: int = 1, start: int = 1) -> str:
+    return f"{pid} (sleep) {state} 1 {pgrp} {pgrp} 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 {threads} 0 {start} 0 0\n"
+
+
 def _proc(root: Path, pid: int, *, pgrp: int, env: dict[str, str]) -> Path:
     """One process in a /proc tree under tmp: its stat (its group, as the kernel writes it) and its environ."""
     d = root / str(pid)
     d.mkdir(parents=True)
-    (d / "stat").write_text(f"{pid} (sleep) S 1 {pgrp} {pgrp} 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 1 0 0\n")
+    (d / "stat").write_text(_stat_line(pid, pgrp))
     (d / "environ").write_bytes(b"\0".join(f"{k}={v}".encode() for k, v in env.items()) + b"\0")
     return d / "environ"
 
@@ -229,6 +233,132 @@ def test_unread_counts_only_this_users_processes(tmp_path, quick, monkeypatch):
         assert n._marked(None, set()) == cp.Scan([], 1)
     finally:
         n.read_environ.release.set()
+
+
+# ---- a killed process counts until it is over (CI, 2026-12-30) -------------------------------------------------------
+
+class Dying:
+    """A detached process of the node's slice `at`, in a /proc tree under tmp, and the `os` that signals it. A SIGKILL
+    takes its memory at once, its marker with it (the kernel then refuses its environ), and it is not over before
+    `then`: it lets go of its files, so of a port or a GPU, after its memory. (Linux: 1 kill in 6 seen so, for up to
+    28 ms.) With `reads`, it is over once its stat has been read that many times since."""
+
+    def __init__(self, n: cp.Node, root: Path, monkeypatch: pytest.MonkeyPatch, at: int = 0, reads: int = 0) -> None:
+        self.env = _proc(root, FAKE, pgrp=FAKE, env={cp.WORK_MARKER: f"{n.id}/{at}/a" if n.sliced else f"{n.id}/a"})
+        self.kills, self.reads, real = 0, reads, cp._stat
+        dying = self
+
+        class _Os:
+            def __getattr__(self, name):
+                return getattr(os, name)
+
+            def getpgid(self, pid):
+                return pid
+
+            def kill(self, pid, sig):
+                assert (pid, sig) == (FAKE, signal.SIGKILL)
+                dying.kills += 1
+                dying.then("R")
+
+        def stat(proc, pid):
+            got = real(proc, pid)
+            if pid == FAKE and self.kills and self.reads:
+                self.reads -= 1
+                if not self.reads:
+                    self.then("Z")
+            return got
+
+        def environ(path):
+            if self.kills:
+                raise PermissionError(13, "Permission denied", path)
+            return cp.read_environ(path)
+
+        monkeypatch.setattr(cp, "os", _Os())
+        monkeypatch.setattr(cp, "_stat", stat)
+        n.proc, n.read_environ = str(root), environ
+
+    def then(self, state: str, **kw: int) -> None:
+        new = self.env.with_name("new")
+        new.write_text(_stat_line(FAKE, FAKE, state, **kw))
+        new.replace(self.env.with_name("stat"))
+
+    @property
+    def state(self) -> str:
+        return cp._stat(str(self.env.parent.parent), FAKE)[0]
+
+
+@pytest.mark.parametrize("args", [{"slice": 1}, {"slice": 0, "session": "a"}, {}, {"session": "a"}, {"next_fence": "h-1"}])
+def test_a_reset_answers_once_what_it_killed_is_over(tmp_path, monkeypatch, args):
+    """A slice's next holder found its port or its GPU still held: the reset had said that nothing ran."""
+    monkeypatch.setattr(cp, "SETTLE_S", 60.0)
+    n = _node(tmp_path, slices_per_node=2 if "slice" in args else 1)
+    dying = Dying(n, tmp_path / "proc", monkeypatch, at=args.get("slice", 0), reads=6)
+    got = n.act("reset", args)
+    assert (got["killed"], got["running"], got["unread"]) == (1, 0, 0), got
+    assert dying.state == "Z", "it still lets go of its files"
+    assert n._killed == {}
+
+
+def test_one_that_is_long_in_going_is_counted_until_it_has_and_its_slice_takes_nothing(tmp_path, monkeypatch):
+    """Every count says it, not the first reset's alone: hpc-bridge gives a node away once a renewal counts nothing."""
+    monkeypatch.setattr(cp, "SETTLE_S", 0.0)
+    n = _node(tmp_path, slices_per_node=2)
+    dying = Dying(n, tmp_path / "proc", monkeypatch, at=1)
+
+    def counts() -> tuple[int, list[tuple[int, bool]]]:
+        st = n.act("status", {})
+        return n.act("renew", {})["running"], [(s["running"], s["cleared"]) for s in st["slices"]]
+
+    for killed in (1, 0):   # the second finds nothing to kill, and knows it all the same
+        got = n.act("reset", {"slice": 1})
+        assert (got["killed"], got["running"]) == (killed, 1), got
+        assert counts() == (1, [(0, True), (1, False)])
+        assert n.act("run", {"slice": 1, "session": "a", "command": "echo x"})["refused"] == "not_cleared"
+    dying.then("Z")
+    assert counts() == (0, [(0, True), (0, False)])
+    assert n.act("reset", {"slice": 1})["running"] == 0 and counts() == (0, [(0, True), (0, True)])
+
+
+def test_one_killed_while_another_call_counts_is_not_missed(tmp_path, monkeypatch):
+    """A renewal's count, at its scan as a reset kills: the process is no longer seen there, and was not known before."""
+    n = _node(tmp_path)
+    dying, real = Dying(n, tmp_path / "proc", monkeypatch), n._marked
+    monkeypatch.setattr(cp, "SETTLE_S", 0.0)
+
+    def marked(*a, **kw):
+        monkeypatch.setattr(n, "_marked", real)
+        assert n.act("reset", {})["killed"] == 1
+        return real(*a, **kw)
+
+    monkeypatch.setattr(n, "_marked", marked)
+    assert n.act("renew", {})["running"] == 1
+    dying.then("Z")
+    assert n.act("renew", {})["running"] == 0
+
+
+@pytest.mark.parametrize("then, left", [
+    ({"state": "D"}, 1),
+    ({"state": "Z"}, 0),                    # only to be collected, which not every node does
+    ({"state": "Z", "threads": 2}, 1),      # its first thread ended before the others
+    ({"state": "S", "start": 2}, 0),        # another's by now: the number was used again
+    (FileNotFoundError(2, "gone"), 0),
+    (ProcessLookupError(3, "gone"), 0),
+    (PermissionError(13, "another user's, and hidden"), 0),
+    (OSError(24, "no descriptor to read it with"), 1),
+], ids=lambda v: str(v))
+def test_what_counts_as_over(tmp_path, monkeypatch, then, left):
+    monkeypatch.setattr(cp, "SETTLE_S", 0.0)
+    n = _node(tmp_path)
+    dying = Dying(n, tmp_path / "proc", monkeypatch)
+    assert n.act("reset", {})["running"] == 1
+    if isinstance(then, dict):
+        dying.then(**then)
+    else:
+        def fails(proc, pid):
+            raise then
+        monkeypatch.setattr(cp, "_stat", fails)
+        monkeypatch.setattr(n, "_marked", lambda *a: cp.Scan([], 0))
+    assert n.work() == (left, 0) and len(n._killed) == left
 
 
 # ---- Linux: the real /proc; the read that hangs is the module's own `open` of one process's environ ------------------
