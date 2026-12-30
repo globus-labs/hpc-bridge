@@ -129,7 +129,7 @@ async def test_the_tick_s_read_for_started_messages_keeps_the_samples_it_takes(t
         _post(w, n, BUSY)
     await swarm_nodes.tick(w.app)                                        # its `read_started`: started + samples
     led = _ledger()
-    assert all(r["counterpart"] for r in led.swarm_nodes(out.swarm.swarm_id))
+    assert all(r["counterpart"] for r in led.swarm_slices(out.swarm.swarm_id))
     assert {r["agent"] for r in led.samples_since(0)} == {n.id for n in nodes}
 
 
@@ -161,7 +161,7 @@ async def test_with_telemetry_off_the_tick_s_read_keeps_its_starts_and_no_sample
         _post(w, n, BUSY)
     await swarm_nodes.tick(w.app)
     led = _ledger()
-    assert all(r["counterpart"] for r in led.swarm_nodes(out.swarm.swarm_id))
+    assert all(r["counterpart"] for r in led.swarm_slices(out.swarm.swarm_id))
     assert led.samples_since(0) == [] and not any(w.exchange.boxes.values())   # read, and dropped
 
 

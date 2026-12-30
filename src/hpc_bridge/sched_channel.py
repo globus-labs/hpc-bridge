@@ -984,6 +984,11 @@ class Cancelled:
     def why(self, native: str) -> str:
         return self.failed.get(native, "no answer")
 
+    def took(self, native: str) -> bool:
+        """The scheduler took the cancel of `native`: the command ran to its end (its own mark came back: never one that
+        was not sent), and nothing was said against that job."""
+        return "HPCB_CANCEL_END" in self.text and native not in self.failed
+
 
 _BENIGN = ("Invalid job id", "already completing or completed", "Unknown Job Id", "has finished", "Job has finished")
 

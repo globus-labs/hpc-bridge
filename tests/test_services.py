@@ -30,7 +30,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from hpc_bridge import config, display, governance, services, stewards, telemetry
+from hpc_bridge import config, display, governance, services, stewards, telemetry, telemetry_view
 from hpc_bridge.agents import IMPLICIT
 from hpc_bridge.ledger import Ledger, LedgerError
 from hpc_bridge.models import BatchStatus, ServiceInfo
@@ -326,6 +326,20 @@ async def test_a_word_read_only_now_is_as_old_as_its_node_said_it(s):
     assert services.take(s.led, "job", JOB, old, s.clock.t - 1)
     [got] = (await _ask(s))["services"]
     assert (got["stale"], got["age_s"]) == (True, 1800)
+
+
+@pytest.mark.parametrize("said_at, now, whose", [
+    (99.7, 105.0, "the last holder's"),      # 5.3 s ago reads as 5
+    (100.3, 104.9, "its own"),               # 4.6 s ago does too
+    (100.0, 104.4, "its own"),
+])
+def test_what_a_slices_holder_may_see_goes_by_when_it_was_said_not_by_its_rounded_age(said_at, now, whose):
+    node = services._node(("job", JOB), {"at": now, "t": said_at, "body": {"node": 0, "services": [_svc()]}}, {}, now,
+                          ended=False, stale=False, left_s=None)
+    scope = telemetry_view._Scope(nodes={JOB: frozenset({0})}, slices={(JOB, 0): frozenset({0})},
+                                  used={(JOB, 0, 0): 100.0})
+    [seen] = services.within([node], scope)
+    assert bool(seen.services) == (whose == "its own")
 
 
 async def test_its_job_s_end_ends_it(s):

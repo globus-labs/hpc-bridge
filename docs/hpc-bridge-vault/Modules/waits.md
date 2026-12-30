@@ -18,7 +18,7 @@
 
 ## How it waits
 
-- What this process and its ledger hold is read at once when this process changed any of it ([[changes]]), and every `POLL_S` (3 s) for what another process wrote. It was read twice a second by every wait before, whatever happened. A look reads counts, not rows ([[ledger]] `swarm_node_states`): `tests/test_many_clients.py` has 100 clients wait beside a swarm of 200 nodes, and holds how late the event loop may run.
+- What this process and its ledger hold is read at once when this process changed any of it ([[changes]]), and every `POLL_S` (3 s) for what another process wrote. It was read twice a second by every wait before, whatever happened. A look reads counts, not rows ([[ledger]] `swarm_slice_states`): `tests/test_many_clients.py` has 100 clients wait beside a swarm of 200 nodes, and holds how late the event loop may run.
 - What must be asked elsewhere is asked beside the wait by a reader, one for each thing asked, so a slow or failed read on one facility never holds up the news of another:
   - one [[governance]] `tick` a facility every `SCHEDULER_S` (8 s), however many of its jobs and envelopes are waited for, and by however many waits (below), and none while a command holds that facility's login channel;
   - the passes of a batch's or a campaign's queue that this server runs ([[work_queue]] `_call_pass`, `runs_here`), left to the queue's own loop once that runs. Another server's is read from the ledger, which is the same;

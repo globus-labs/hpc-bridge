@@ -7,8 +7,8 @@ line a facility chooses) and runs node 0's, the lead, in the foreground: when th
 A block of one's own (`NodeJob`) is a row of the ledger reserved by its owner, who is a campaign's pool or a session:
 this module knows neither, only the row's id and the name the program is given for whose it is.
 - `script`, `submit`: its script, written and submitted once (sched_jobs.submit_reserved: `JobSubmit`, its fate).
-- `hear`: its nodes' `started` events, from the job's mailbox; `look`: the same from its directory, over the login
-  shape, for when the exchange is silent — or why its lead never started.
+- `hear`: its nodes' `started` events, from the job's mailbox; `look_nodes`: the same from its directory, over the login
+  shape, for when the exchange is silent — or why a node never started; `look`: its lead alone.
 - `read_box`: that mailbox once its lead is known, for the samples its nodes send into it (hpc_bridge.telemetry).
 - `run`, `poll`, `status`, `end`: the program's actions, by the id `hear` or `look` gave, typed. `output`: a command's
   whole output. NoAnswer is silence (the block may be running all the same); MailboxGone is the exchange's own word
@@ -27,8 +27,8 @@ import posixpath
 import re
 import shlex
 import uuid
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass, field
 from typing import Any, Literal, assert_never, cast
 
 from . import (
@@ -93,7 +93,8 @@ MIN_LIFE_MARK = '"min_life_s": a.min_life_s'   # …and before it says how long 
 
 def body(app: AppCtx, *, sched: str, holder: str, job_id: str, mailbox: str, deadline_at: float, dead_man_s: int,
          whole_node: bool, idle_s: float, lead_only: bool, results_in_scratch: bool, comment: str,
-         setup: str = "", min_life_s: float = 0.0) -> list[str]:
+         setup: str = "", min_life_s: float = 0.0, slices_per_node: int = 1, gpus_per_slice: int | None = None
+         ) -> list[str]:
     """The lines of a job's script below its scheduler directives: when it began, the setup, if any (`_setup_lines`),
     the job's hosts in order, its scheduler variables for the commands on every node, one node program per other host
     (the launch line), and the lead's in the foreground. `holder` is whose the job is (the program's `--swarm`)."""
@@ -130,6 +131,9 @@ def body(app: AppCtx, *, sched: str, holder: str, job_id: str, mailbox: str, dea
     cmd += "" if whole_node else " --no-whole-node"
     cmd += " --lead-only" if lead_only else ""
     cmd += " --scratch '$__hpcb_scratch'" if results_in_scratch else ""
+    # (said whatever program is there: an earlier build's does not start with it, and must not run as a whole node)
+    cmd += f" --slices {slices_per_node}" if slices_per_node > 1 else ""
+    cmd += f" --gpus-per-slice {gpus_per_slice}" if gpus_per_slice is not None else ""
     scratch = [f"__hpcb_scratch={row_engine.quoted_dir(app.scratch_root)}"] if results_in_scratch else []
     scrub = session_shell.ENDPOINT_VENV_SCRUB.rstrip("\n").split("\n")
     return [
@@ -202,6 +206,12 @@ class NodeJob:
     directory. `setup`: shell text the job runs first, for its commands (`_setup_lines`; the facility's `block_setup`).
     A node of a job of several that is reached over ssh does not have what it exported.
 
+    A swarm's jobs say more. `dead_man_s`: its nodes' lease, which the swarm's owner renews (None: the job's walltime,
+    with nobody to renew it). `slices_per_node`: each node cut into so many shares, `gpus_per_slice` GPUs in each (None:
+    as many as divide evenly). `scheduler`: the one its script is for, which the terms the user confirmed name (None:
+    the bound facility's). `request`: the lines the scheduler reads, below the facility's own, where the user confirmed
+    them word for word (empty: written from `spec`). `comment`: what the script says it is.
+
     ValueError where one of them could not go into a script."""
     job_id: str
     holder: str
@@ -214,6 +224,12 @@ class NodeJob:
     whole_node: bool | None = None
     results_in_scratch: bool = False
     setup: str = ""
+    dead_man_s: int | None = None
+    slices_per_node: int = 1
+    gpus_per_slice: int | None = None
+    scheduler: str | None = None
+    request: tuple[str, ...] = ()
+    comment: str = ""
 
     def __post_init__(self) -> None:
         if not sched_channel.JOB_ID.match(self.job_id):
@@ -224,21 +240,28 @@ class NodeJob:
         if self.spec.array:
             raise ValueError("an array runs no node program: a job of its own for each")
         check_idle(self.idle_s, self.spec.nodes, self.lead_only)
+        if self.slices_per_node < 1 or (self.gpus_per_slice is not None and self.gpus_per_slice < 0):
+            raise ValueError(f"{self.slices_per_node} slices a node, {self.gpus_per_slice} GPUs each: not a cut")
+        if self.lead_only and self.slices_per_node > 1:
+            raise ValueError("lead_only gives the job one shell, and a node cut into slices has one for each")
 
 
 _HOLDER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\Z")
 
 
 def script(app: AppCtx, job: NodeJob) -> str:
-    """The job's frozen script. Its lease is its walltime: nothing renews it, and a job whose server is gone finishes
-    what it runs. Its walltime, its deadline and `idle_s` end it."""
-    head = sched_jobs.job_header(app, job_id=job.job_id, spec=job.spec)
+    """The job's frozen script. Its lease is its walltime, unless its owner renews one (`dead_man_s`): a job whose
+    server is gone then finishes what it runs. Its walltime, its deadline and `idle_s` end it."""
+    sched = sched_jobs.scheduler_of(app) if job.scheduler is None else job.scheduler
+    head = (["#!/bin/bash", *sched_channel.facility_directives(app, sched), *job.request] if job.request else
+            sched_jobs.job_header(app, job_id=job.job_id, spec=job.spec, scheduler=sched))
     return "\n".join([*head, *body(
-        app, sched=sched_jobs.scheduler_of(app), holder=job.holder, job_id=job.job_id, mailbox=job.mailbox,
-        deadline_at=job.deadline_at, dead_man_s=math.ceil(job.spec.walltime_s),
+        app, sched=sched, holder=job.holder, job_id=job.job_id, mailbox=job.mailbox, deadline_at=job.deadline_at,
+        dead_man_s=math.ceil(job.spec.walltime_s) if job.dead_man_s is None else job.dead_man_s,
         whole_node=is_whole(head, job.whole_node), idle_s=job.idle_s, min_life_s=job.min_life_s,
         lead_only=job.lead_only, results_in_scratch=job.results_in_scratch,
-        comment=f"hpc-bridge {job.job_id} (for {job.holder})", setup=job.setup)]) + "\n"
+        comment=job.comment or f"hpc-bridge {job.job_id} (for {job.holder})", setup=job.setup,
+        slices_per_node=job.slices_per_node, gpus_per_slice=job.gpus_per_slice)]) + "\n"
 
 
 async def submit(app: AppCtx, job: NodeJob) -> sched_jobs.JobSubmit:
@@ -289,13 +312,14 @@ class MailboxGone(RuntimeError):
 class Started:
     """A node program that runs, as it said itself: `agent`, its id on the exchange (what `run` and the others are
     given), its node's index and host, whether it is the lead, and when it began (its own clock). `ended`: it has
-    ended since, for want of work (`idle_s`); only `look` can tell."""
+    ended since, for want of work (`idle_s`); only `look` can tell. `timings`: how long each step of its start took."""
     agent: str
     node: int
     host: str
     lead: bool
     began: float
     ended: bool = False
+    timings: Mapping[str, Any] | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True)
@@ -306,10 +330,18 @@ class Refused:
     host: str
 
 
-def _started(rec: Mapping[str, Any]) -> Started | None:
+def _is_index(v: Any) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def started(rec: Mapping[str, Any]) -> Started | None:
+    """What a node program said as it started. None for anything else: a record is data, whoever wrote it."""
+    if not _is_index(rec.get("node")):
+        return None
     try:
+        timings = rec.get("timings") if isinstance(rec.get("timings"), dict) else None
         return Started(str(uuid.UUID(str(rec["counterpart"]))), int(rec["node"]), str(rec["host"]), rec["lead"] is True,
-                       float(rec["began"]), ended="ended" in rec)
+                       float(rec["began"]), ended="ended" in rec, timings=timings)
     except (KeyError, TypeError, ValueError):
         return None
 
@@ -333,7 +365,7 @@ async def hear(app: AppCtx, mailbox: str, *, job_id: str, keep: Callable[[Starte
     def take(ev: dict[str, Any]) -> None:
         try:
             if ev.get("kind") == "started":
-                if ev.get("job") == job_id and (got := _started(ev)) is not None:
+                if ev.get("job") == job_id and (got := started(ev)) is not None:
                     keep(got)
             elif ev.get("record") == job_id:
                 if (sample := telemetry.sample_of(app, ev)) is not None:
@@ -401,34 +433,46 @@ def _directory(app: AppCtx, job_id: str) -> str | None:
 
 
 async def look(app: AppCtx, job_id: str) -> Started | Refused | None:
-    """What the job's lead left in the job's directory, read over the login shape: that it started, or why it could
-    not. None: neither yet. NoAnswer where the directory could not be read. After a refusal the next job's
-    install runs again (stewards.make_ready): the user may have put in place what was missing."""
+    """What the job's lead left in the job's directory (`look_nodes`): that it started, or why it could not. None:
+    neither yet."""
+    return (await look_nodes(app, job_id, only=0)).get(0)
+
+
+async def look_nodes(app: AppCtx, job_id: str, *, only: int | None = None,
+                     read: Callable[[str], Awaitable[str]] | None = None, endpoint_id: str | None = None
+                     ) -> dict[int, Started | Refused]:
+    """What each node of the job left in the job's directory, by its index: that its program started, or why it could
+    not. A node that said neither yet is not there. `only`: that node alone. Read over the login shape, by `read` where
+    the caller has a way of its own to the job's facility (a swarm's, connected here or not), through the endpoint
+    `endpoint_id` (None: the bound one). NoAnswer where the directory could not be read. After a refusal the next job's
+    install there runs again (stewards.make_ready): the user may have put in place what was missing."""
     where = _directory(app, job_id)
     if where is None:
-        return None
-    d = shlex.quote(where)
+        return {}
+    d, i = shlex.quote(where), "*" if only is None else str(only)
+    cmd = (f"echo HPCB_NODE_BEGIN; for f in {d}/counterparts/node{i}.json {d}/refused.*.{i}.json; do "
+           'cat "$f" 2>/dev/null; echo; done; echo HPCB_NODE_END')
     try:
-        out = await sched_channel._login(app, "echo HPCB_NODE_BEGIN; "
-                                         f"for f in {d}/counterparts/node0.json {d}/refused.*.0.json; do "
-                                         'cat "$f" 2>/dev/null; echo; done; echo HPCB_NODE_END')
+        text = await read(cmd) if read is not None else sched_channel._text(await sched_channel._login(app, cmd))
     except Exception as exc:
         raise NoAnswer(stewards._why(exc)) from exc
-    said = _LOOKED.search(sched_channel._text(out))
+    said = _LOOKED.search(text)
     if said is None:
         raise NoAnswer(f"{job_id}'s directory could not be read over the login shape")
-    refused: Refused | None = None
+    out: dict[int, Started | Refused] = {}
     for line in said.group(1).splitlines():
         try:
             rec = json.loads(line)
         except ValueError:
             continue
-        if isinstance(rec, dict) and (started := _started(rec)) is not None:
-            return started
-        if (why := node_install.refusal(rec)) is not None:
-            refused = Refused(why, str(rec.get("host")))
-            stewards.local(app).ready.discard(app.state.endpoint_id or "")
-    return refused
+        if not isinstance(rec, dict):
+            continue
+        if (up := started(rec)) is not None:
+            out[up.node] = up
+        elif (why := node_install.refusal(rec)) is not None and _is_index(rec.get("node")):
+            stewards.local(app).ready.discard(endpoint_id or app.state.endpoint_id or "")
+            out.setdefault(rec["node"], Refused(why, str(rec.get("host"))))
+    return {n: got for n, got in out.items() if only in (None, n)}
 
 
 # ---- the program's actions -------------------------------------------------------------------------------------------

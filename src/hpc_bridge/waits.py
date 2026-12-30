@@ -385,8 +385,8 @@ class _Swarm(_Watch):
         await swarm_nodes.hear_starting(self.app, self.ident)
 
     def _nodes(self) -> tuple[int, int, int]:
-        """(its nodes, the ready ones, the lost ones)"""
-        n = self.led.swarm_node_states(self.ident, self.holder)
+        """(what it has to give out: its nodes, or their slices; the ready ones; the lost ones)"""
+        n = self.led.swarm_slice_states(self.ident, self.holder)
         return (sum(n.values()), sum(n.get(s, 0) for s in ("free", "assigned", "draining")),
                 n.get("lost", 0) + n.get("refused", 0))
 
@@ -450,7 +450,7 @@ class _Command(_Watch):
 
     def _node(self) -> dict[str, Any]:
         h = self.led.swarm_handle(self.handle) or {}
-        return self.led.swarm_node(str(h.get("swarm_id")), int(h.get("idx") or 0)) or {}
+        return self.led.swarm_slice(str(h.get("swarm_id")), int(h.get("idx") or 0)) or {}
 
     def _now(self) -> _Said:
         """How it is, by the node's word and the ledger's. A lost node may be heard of again: its command may go on."""

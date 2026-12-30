@@ -22,7 +22,7 @@ The samples were on the user's page only ([[dashboard]]). An agent whose job run
 | none | all that the session's connected facilities hold (`facility=`: that one, connected or not). The ledger is shared by every session of the user on the machine, so what is on another facility is not shown unasked |
 | `job-…` | that job; the swarm, campaign or block it belongs to, where it does |
 | `batch-…` | the nodes it runs on: its campaign's, or the facility's compute block's |
-| `camp-…` · `swm-…` | the campaign's blocks · the swarm's one job |
+| `camp-…` · `swm-…` | the campaign's blocks · the swarm's jobs |
 | `hnd-…` | that node of its swarm |
 | `block` · `block at <facility>` | the compute block up at the agent's current facility (or `facility=`) · at that one, on whichever of its endpoints; none up, the last one in the window |
 | `block at <facility> (<id>)` | that one block, by its scheduler's id or its request's, up or not |
@@ -31,7 +31,7 @@ A facility is looked for by the name given, then by the key of the bound facilit
 
 An answer gives each block the first of those names that shows that block and no other when it is given back as `id` (`_names_of`, which asks `_Look.named`): `block` where it is the only one, with its facility where there are several, with its scheduler's id where one facility has two (an idle release and a new block, both in the window).
 
-**A worker of an open swarm** (as `swarm_nodes.status` tells one: [[swarm_nodes]]) sees the nodes it holds now, whatever its id, and nothing else:
+**A worker of an open swarm** (as `swarm_nodes.status` tells one: [[swarm_nodes]]) sees the nodes it holds now, whatever its id, and nothing else. Of a node cut into slices it sees its own slices' worker, state, numbers and services, never another's; what is measured (CPU, memory, GPUs) is the whole node's:
 - every other id — another worker's handle, the swarm's job, another job of the session, one that does not exist — gets the same `unknown_id` answer, word for word, and no mailbox is read for it; so no answer tells it that something exists. The tool passes no id to `ToolCall._on` for the same reason ([[core]]): that would answer "that id is on another facility".
 - it sees nothing of the job (its id, its scheduler id, its bill), and of its node only what was sampled since the node was given to it: OOM kills counted before, and numbers a program wrote before, are the previous holder's (`_since`). A kill counted between the last sample before the hand-over and the first after it may be either's: it is shown, and, where the node had another holder before, the notice says so (`_killed_around`).
 - a node is its own from its first command on it (`Ledger.bind_handle`); the answer says so.

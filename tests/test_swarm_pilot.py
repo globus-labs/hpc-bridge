@@ -259,7 +259,7 @@ async def test_a_command_running_when_the_dead_man_ended_the_job_is_settled_with
     w = pbs_world(tmp_path)
     try:
         sid, h, _task = await _dead_man(w, g, monkeypatch, command="sleep 600")
-        nodes = _ledger().swarm_nodes(sid)
+        nodes = _ledger().swarm_slices(sid)
         assert [(n["state"], n["running"]) for n in nodes] == [("ended", 0)] * len(nodes), nodes
         req = next(r for r in _rows("swarm_request", handle=h) if r["command"] == "sleep 600")
         assert req["ended_at"] is not None and req["returned"] == 0, req      # settled; its outcome never came
@@ -413,7 +413,7 @@ async def test_a_give_back_in_flight_as_the_job_ends_leaves_nothing_running(tmp_
 
         monkeypatch.setattr(w.exchange, "call", call)
         out = await _as(w.app, W1, "cancel", id=h)
-        nodes = [(n["state"], n["running"]) for n in _ledger().swarm_nodes(sid)]
+        nodes = [(n["state"], n["running"]) for n in _ledger().swarm_slices(sid)]
         assert nodes == [("ended", 0)] * len(nodes), nodes
         assert out.status == "down" and "assign_node" not in (out.notice or ""), out
         assert "ended with the swarm's job" in (out.notice or ""), out.notice
@@ -482,7 +482,7 @@ async def test_a_second_give_back_in_an_open_swarm_says_it_was_already_given_bac
     assert first.status == "down" and "already given back" in (first.notice or ""), first
     assert "given back by the coordinator" in (first.notice or ""), first.notice
     assert "being ended" not in (first.notice or "") and _ledger().swarm(sid)["state"] == "open", first.notice
-    assert next(n for n in _ledger().swarm_nodes(sid) if n["idx"] == 0)["state"] == "free"
+    assert next(n for n in _ledger().swarm_slices(sid) if n["slice_id"] == 0)["state"] == "free"
     assert len(_releases(sid)) == 1, _releases(sid)
     _reset_all(w)
 
@@ -506,7 +506,7 @@ async def test_a_draining_give_back_sets_the_nodes_count_with_the_handles_retire
 
     def then_the_job_ends(handle, **kw):
         done = retire(handle, **kw)
-        returned.append((kw["node_state"], kw["running"]))
+        returned.append((kw["slice_state"], kw["running"]))
         other = _ledger()                              # another process closes the swarm right after
         other.finish_swarm(sid, reason="its job ended on its own (exit 0)")
         other.close()
@@ -515,7 +515,7 @@ async def test_a_draining_give_back_sets_the_nodes_count_with_the_handles_retire
     monkeypatch.setattr(led, "release_swarm_handle", then_the_job_ends)
     await _as(w.app, W1, "cancel", id=h)
     assert returned == [("draining", 1)], returned     # the premise: a draining give-back, its count 1
-    nodes = [(n["state"], n["running"]) for n in _ledger().swarm_nodes(sid)]
+    nodes = [(n["state"], n["running"]) for n in _ledger().swarm_slices(sid)]
     assert nodes == [("ended", 0)] * len(nodes), nodes
     _reset_all(w)
 

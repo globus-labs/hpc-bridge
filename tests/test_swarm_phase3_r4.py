@@ -167,8 +167,8 @@ async def test_a_job_for_a_swarm_closed_meanwhile_is_ended_by_its_id_with_eviden
     assert _user_confirms(g, sid).ok
     real = Ledger.add_swarm_nodes
 
-    def closed_meanwhile(self, swarm_id, job_id, n):                          # another path closed it just as the
-        real(self, swarm_id, job_id, n)                                        # qsub returned
+    def closed_meanwhile(self, swarm_id, *job):                               # another path closed it just as the
+        real(self, swarm_id, *job)                                             # qsub returned
         self.finish_swarm(swarm_id, reason="closed elsewhere while its job was being submitted")
 
     monkeypatch.setattr(Ledger, "add_swarm_nodes", closed_meanwhile)

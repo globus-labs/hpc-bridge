@@ -134,6 +134,7 @@ from pathlib import Path
 import pytest
 
 from tests.support import node_home
+from tests.support.swarm_rows import job_row, set_node
 from tests.swarm_world import BASH, HOSTS, MINQ, counterpart_dir, pbs_world, read_json, swarm_job
 from tests.test_swarm_phase2 import (
     COORD,
@@ -945,7 +946,7 @@ async def test_collecting_the_users_confirmation_submits_one_job_and_reserves_it
     env = led.envelope(s["envelope_id"])
     assert env["cap"] == pytest.approx(out.terms.cap) and env["approved_by"] == sid
     nodes = _rows("swarm_node", swarm_id=sid)
-    assert sorted(r["idx"] for r in nodes) == [0, 1, 2, 3] and {r["state"] for r in nodes} == {"starting"}
+    assert sorted(r["node_idx"] for r in nodes) == [0, 1, 2, 3] and {r["state"] for r in nodes} == {"starting"}
     assert "assign_node" in (out.notice or "")
 
 
@@ -1112,11 +1113,10 @@ def _dead_claim(sid: str, *, reached_qsub: bool = False) -> None:
                         scheduler="pbs")
         led.update_swarm(sid, envelope_id=env)
         led.close()
-    con = sqlite3.connect(_ledger().path)
-    con.execute("update swarm set state = 'open', opened_at = ?, job_id = 'submitting', owner_pid = ?, "
-                "heartbeat = ? where id = ?", (time.time(), os.getpid(), time.time() - 3600, sid))
-    con.commit()
-    con.close()
+    led = _ledger()
+    led._con.execute("update swarm set state = 'open', opened_at = ?, job_id = 'submitting', owner_pid = ?, "
+                     "heartbeat = ? where id = ?", (time.time(), os.getpid(), time.time() - 3600, sid))
+    led.close()
 
 
 @pytest.mark.parametrize("submitted", [True, False])
@@ -1609,7 +1609,7 @@ def _reads(w) -> list[str]:
 
 
 def _states(sid: str) -> list[str]:
-    return [n["state"] for n in _ledger().swarm_nodes(sid)]
+    return [n["state"] for n in _ledger().swarm_slices(sid)]
 
 
 async def _comes_true(pred, s: float) -> float:
@@ -1651,7 +1651,8 @@ async def test_the_loop_hears_a_starting_node_within_5_s_and_renews_and_reads_th
     assert {c[1] for c in w.exchange.calls} == {"status"}, w.exchange.calls   # each asked who it is; no lease renewed
     assert (w.app.swarm_ticks, len(w.login.commands)) == (ticks, sent)        # nothing on the login node
     row = _ledger().swarm(sid)
-    assert row["heartbeat"] == beat and row["started_at"] == w.clock.t - 30   # its bill runs from the node's own start
+    [job] = _ledger().swarm_jobs(sid)
+    assert row["heartbeat"] == beat and job["started_at"] == w.clock.t - 30   # its bill runs from the node's own start
 
 
 async def test_the_loop_listens_only_while_a_node_is_starting_and_its_ticks_come_as_before(tmp_path, monkeypatch):
@@ -1726,7 +1727,7 @@ async def test_a_swarm_queued_for_10_minutes_is_listened_for_every_30_s_until_it
 
     monkeypatch.setattr(swarm_nodes, "HEAR_SLOWLY_S", 3600.0)
     if starts == "the swarm's start":
-        _ledger().update_swarm(sid, started_at=w.clock.t)
+        _ledger().update_job(str(_ledger().swarm(sid)["job_id"]), started_at=w.clock.t)
     else:
         _ledger().update_job(str(_ledger().swarm(sid)["job_id"]), state="running")
     await listens(box)
@@ -1878,7 +1879,7 @@ async def test_a_second_processs_open_leaves_the_counterparts_to_the_swarms_owne
     w.app.ledger = _ledger()
     w.app.ledger.pid_alive = lambda pid: True                                  # B runs (its pid in this test is no one's)
     await swarm_nodes.tick(w.app)                                              # A is not the owner: it takes nothing
-    assert not [n for n in _ledger().swarm_nodes(sid) if n.get("counterpart")]
+    assert not [n for n in _ledger().swarm_slices(sid) if n.get("counterpart")]
     await swarm_nodes.tick(w2.app)
     st = await _as(w2.app, COORD, "status", id=sid)
     assert sorted(n.state for n in st.swarm.nodes) == ["free"] * 4, st.swarm.nodes
@@ -2334,11 +2335,11 @@ def test_a_clock_set_back_costs_a_node_none_of_its_seconds(tmp_path):
     from hpc_bridge.ledger import Ledger
 
     led, sid = Ledger.open(tmp_path / "state"), "swm-0000000000aa"
-    led.add_swarm_nodes(sid, "4242", 1)
-    led.update_swarm_node(sid, 0, state="free", acct_at=1_000.0)
+    led.add_swarm_nodes(sid, job_row(led, "4242"), 1)
+    set_node(led, sid, 0, state="free", acct_at=1_000.0)
     for now in (1_050.0, 1_100.0, 1_040.0, 1_090.0, 1_140.0):                 # 100 s, set back by 60 s, 100 s more
         led.accrue_swarm(sid, now)
-    assert led.swarm_nodes(sid)[0]["free_s"] == 200.0
+    assert led.swarm_slices(sid)[0]["free_s"] == 200.0
 
 
 def test_a_swarms_accounting_is_one_transaction_whatever_its_size(tmp_path):
@@ -2351,18 +2352,18 @@ def test_a_swarms_accounting_is_one_transaction_whatever_its_size(tmp_path):
              for r in (0, 2) for at in (1_000.0, 1_030.5, None)]
     bucket = {"free": "free_s", "starting": "starting_s", "lost": "lost_s", "refused": "lost_s"}
     led, sid = Ledger.open(tmp_path / "state"), "swm-000000000200"
-    led.add_swarm_nodes(sid, "4242", 200)
-    led.add_swarm_nodes("swm-other", "4243", 1)
-    led.update_swarm_node("swm-other", 0, state="free", acct_at=1_000.0)
+    led.add_swarm_nodes(sid, job_row(led, "4242"), 200)
+    led.add_swarm_nodes("swm-other", job_row(led, "4243"), 1)
+    set_node(led, "swm-other", 0, state="free", acct_at=1_000.0)
     for i in range(200):
         state, running, at = kinds[i % len(kinds)]
         # five nodes in a row share a handle, so each handle holds busy nodes and idle ones; one node names none
         handle = f"hnd-{i // 5:012x}" if state in ("assigned", "draining") and i != 6 else None
-        led.update_swarm_node(sid, i, state=state, running=running, acct_at=at, handle=handle, busy_s=float(i),
+        set_node(led, sid, i, state=state, running=running, acct_at=at, handle=handle, busy_s=float(i),
                               held_s=None if i % 2 else 1.5)
         led._con.execute("insert or ignore into swarm_handle (handle, swarm_id, idx, worker, assigned_at, busy_s) "
                          "values (?,?,?,'w',0,7)", (f"hnd-{i // 5:012x}", sid, i))
-    nodes = {n["idx"]: n for n in led.swarm_nodes(sid)}
+    nodes = {n["slice_id"]: n for n in led.swarm_slices(sid)}
     handles = {h["handle"]: h for h in led.swarm_handles(sid)}
     now = 1_060.0
     for n in nodes.values():
@@ -2378,12 +2379,12 @@ def test_a_swarms_accounting_is_one_transaction_whatever_its_size(tmp_path):
     swarm_nodes.accrue(led, sid, now)
     led._con.set_trace_callback(None)
     assert [s for s in said if s.startswith(("begin", "commit"))] == ["begin immediate", "commit"]
-    assert {n["idx"]: n for n in led.swarm_nodes(sid)} == nodes
+    assert {n["slice_id"]: n for n in led.swarm_slices(sid)} == nodes
     assert {h["handle"]: h for h in led.swarm_handles(sid)} == handles
-    assert len({n["handle"] for n in nodes.values()}) > 10 and led.swarm_nodes("swm-other")[0]["free_s"] == 0
+    assert len({n["handle"] for n in nodes.values()}) > 10 and led.swarm_slices("swm-other")[0]["free_s"] == 0
     # nothing to account: nothing written
-    led.add_swarm_nodes("swm-queued", "4244", 4)
-    led.update_swarm_node("swm-queued", 0, state="ended", acct_at=1_000.0)
+    led.add_swarm_nodes("swm-queued", job_row(led, "4244"), 4)
+    set_node(led, "swm-queued", 0, state="ended", acct_at=1_000.0)
     before = led._con.total_changes
     swarm_nodes.accrue(led, "swm-queued", now)
     assert led._con.total_changes == before

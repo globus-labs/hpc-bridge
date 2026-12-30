@@ -41,6 +41,7 @@ from types import SimpleNamespace
 import pytest
 
 from tests.support import node_home
+from tests.support.swarm_rows import script_app
 
 SRC = Path(__file__).resolve().parents[1] / "src" / "hpc_bridge"
 
@@ -530,8 +531,8 @@ def test_a_launch_with_no_python_that_runs_it_starts_nothing_and_says_what_to_do
 @pytest.mark.parametrize("sh", ["/bin/dash", str(BASH)], ids=["dash", "bash"])
 def test_two_ranks_of_a_job_on_one_host_each_leave_their_own_refusal(tmp_path, sh):
     """A record's name carries the node index (`--node`) where the launch names one, so neither rank writes over the
-    other's: the server reads both (`swarm_nodes.REFUSED`), and a launch with no index."""
-    from hpc_bridge import node_install, swarm_nodes
+    other's: the server reads both (`node_job.look_nodes`), and a launch with no index."""
+    from hpc_bridge import node_install
 
     if not shutil.which(sh):
         pytest.skip(f"needs {sh}")
@@ -540,7 +541,7 @@ def test_two_ranks_of_a_job_on_one_host_each_leave_their_own_refusal(tmp_path, s
     for rank in ("--node 1", "--node 2", ""):
         p = _sh(f'{sh} "{cp}/node-python" "{cp}/counterpart.py" --swarm swm-1 --dir "$1" {rank}', home, stubs, str(job))
         assert p.returncode == node_install.NO_PYTHON_EXIT, p
-    records = {f.name: json.loads(f.read_text()) for f in job.glob(swarm_nodes.REFUSED)}
+    records = {f.name: json.loads(f.read_text()) for f in job.glob("refused.*.json")}
     assert {name: r["node"] for name, r in records.items()} == {
         f"refused.{host}.1.json": 1, f"refused.{host}.2.json": 2, f"refused.{host}.json": None}
     assert all(node_install.refusal(r) for r in records.values()) and len(list(job.iterdir())) == 3
@@ -563,17 +564,17 @@ def _refusing(tmp_path: Path) -> tuple[Path, Path, Path]:
 def test_a_refusals_record_is_under_its_name_only_once_it_is_whole(tmp_path):
     """The server reads the job's directory while its other nodes may still be writing there: a record cut short before
     its rename (here: `mv` ends at once) is under no name the server reads."""
-    from hpc_bridge import node_install, swarm_nodes
+    from hpc_bridge import node_install
 
     home, stubs, job = _refusing(tmp_path)
     cp = node_home.root(home)
     launch = f'"{cp}/node-python" "{cp}/counterpart.py" --swarm swm-1 --dir "$1" --node 3'
     node_home.program(stubs / "mv", "#!/bin/sh\nexit 1\n")
     assert _sh(launch, home, stubs, str(job)).returncode == node_install.NO_PYTHON_EXIT
-    assert list(job.glob(swarm_nodes.REFUSED)) == []
+    assert list(job.glob("refused.*.json")) == []
     (stubs / "mv").unlink()
     assert _sh(launch, home, stubs, str(job)).returncode == node_install.NO_PYTHON_EXIT
-    assert [json.loads(f.read_text())["node"] for f in job.glob(swarm_nodes.REFUSED)] == [3]
+    assert [json.loads(f.read_text())["node"] for f in job.glob("refused.*.json")] == [3]
 
 
 @pytest.mark.parametrize("record", [None, [], {}, {"refused": "no_venv", "host": "n1", "machine": "x86_64"},
@@ -1162,8 +1163,7 @@ def _swarm_script(tmp_path: Path, *, nodes: int = 1, request: str | None = None,
     terms = SwarmTerms(scheduler=scheduler, coordinator="agent-a", agents=nodes // nodes_per_agent, jobs=1,
                        nodes_per_agent=nodes_per_agent, nodes_per_job=nodes, walltime="01:00:00", queue="workq",
                        request=req, hours_per_agent=1, deadline_hours=1, cap=10, rate=1, worst_case=10)
-    app = SimpleNamespace(facility=SimpleNamespace(profile=SimpleNamespace(scheduler_options=options)),
-                          scratch_root=str(tmp_path / "scratch"))
+    app = script_app(tmp_path, scheduler, options)
     row = {"id": "swm-0123456789ab", "terms": json.dumps(terms.model_dump(mode="json"))}
     return swarm_sched.job_script(app, row, job_id="job-0123456789ab", envelope_id="env-0123456789ab",
                                   mailbox="0b7c9a52-1d3e-4f60-8a71-92b3c4d5e6f7", deadline_at=2e9, **asked)

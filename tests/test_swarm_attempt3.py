@@ -39,7 +39,7 @@ async def test_the_jobs_start_is_read_in_the_login_nodes_time_zone(tmp_path, mon
     w = pbs_world(tmp_path)
     _facility_tz(w, monkeypatch)
     out = await _running(w, g, monkeypatch)
-    started = _ledger().swarm(out.swarm.swarm_id)["started_at"]
+    started = _ledger().swarm_jobs(out.swarm.swarm_id)[0]["started_at"]
     assert started == pytest.approx(float(swarm_job(w)["start_time"]), abs=1.0), started   # its stime, to the second
 
 
@@ -77,7 +77,7 @@ async def test_a_job_that_ran_never_reads_0_billed_when_its_start_is_not_known(t
     out = await _running(w, g, monkeypatch)
     sid = out.swarm.swarm_id
     job = swarm_job(w)
-    _ledger().update_swarm(sid, started_at=w.clock.t + 6 * 3600)              # a start read wrong: after its end
+    _ledger().update_job(_ledger().swarm(sid)["job_id"], started_at=w.clock.t + 6 * 3600)   # a start read wrong: after its end
     w.clock.advance(92)
     w.exchange.dead.update(w.exchange.nodes)
     w.sched.knob(hide_sacct=[str(job["id"])])                                  # its end is not listed: no reading
@@ -97,6 +97,7 @@ async def test_a_node_that_does_not_answer_names_the_bound_and_what_is_known_of_
     w = pbs_world(tmp_path)
     sid = (await _running(w, g, monkeypatch)).swarm.swarm_id
     h = (await _assign(w, sid, "w1")).handle
+    assert (await _on(w, W1, h, "true")).phase == "complete"                   # the node is w1's now
 
     async def silent(*a, **kw):
         raise TimeoutError()                                                   # asyncio.wait_for's: no text

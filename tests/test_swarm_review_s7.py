@@ -174,7 +174,7 @@ async def test_one_sessions_quick_look_never_reads_its_node_as_idle_and_a_drain_
     quick = await _on(w, W1, h, "echo checked", session_id="watch")          # a quick look in another session
     assert quick.phase == "complete", quick
     led = Ledger.open()
-    assert led.swarm_nodes(sid)[0]["running"] >= 1                           # the node still runs the simulation
+    assert led.swarm_slices(sid)[0]["running"] >= 1                           # the node still runs the simulation
     before = len(w.exchange.calls)
     res = await _as(w.app, COORD, "cancel", id=sid)                           # drain, the default
     assert [c for c in w.exchange.calls[before:] if c[1] == "signal"], w.exchange.calls[before:]   # TERM went out

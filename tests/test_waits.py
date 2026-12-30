@@ -66,6 +66,7 @@ from tests.support.facility_pool import POOL, _opened, _pool_runners, _rows, wor
 from tests.support.node_block import node_jobs
 from tests.support.runners import _FakeRunner, _Res
 from tests.support.sessions import _facilities, _unbound_app, _warm_app
+from tests.support.swarm_rows import set_node
 from tests.swarm_world import BASH, HOSTS, pbs_world
 from tests.test_batch_phase1 import _batch_app, _ok_report, _restart, _start
 from tests.test_batch_phase2a import _confirmed
@@ -1003,7 +1004,7 @@ async def test_a_swarms_node_ready_ends_its_coordinators_wait(tmp_path, monkeypa
     wait = _waiting(_as(w.app, COORD, "status", id=sid, wait_s=90))
     await _still_waits(rests, wait)
     assert led.swarm(sid)["coordinator_call"] == w.clock.t        # a coordinator that waits is there (the dead man's)
-    led.update_swarm_node(sid, 1, state="lost")
+    set_node(led, sid, 1, state="lost")
     assert (await _done(wait)).swarm.swarm_id == sid
 
 
@@ -1088,7 +1089,7 @@ async def test_a_stopped_wait_leaves_its_read_of_a_swarms_mailbox_to_finish(tmp_
         if not w.app.reconciler.running():
             break
         await asyncio.sleep(0.01)
-    assert [n["state"] for n in _ledger().swarm_nodes(sid)] == ["free", "free"] and not w.app.reconciler.running()
+    assert [n["state"] for n in _ledger().swarm_slices(sid)] == ["free", "free"] and not w.app.reconciler.running()
 
 
 @needs_bash
@@ -1101,7 +1102,7 @@ async def test_a_worker_is_woken_by_its_own_node_and_told_of_no_other(tmp_path, 
     w.exchange.start(w, hosts=HOSTS[:2])
     box = w.exchange.boxes[str(_ledger().swarm(sid)["mailbox"])]
     own = box.pop(next(i for i, said in enumerate(box) if said["node"] == 0))         # its message is still on its way
-    while [n["state"] for n in _ledger().swarm_nodes(sid)] != ["starting", "free"]:   # node 1 is another's
+    while [n["state"] for n in _ledger().swarm_slices(sid)] != ["starting", "free"]:   # node 1 is another's
         await rests()
     await _still_waits(rests, wait)
     box.append(own)
@@ -1119,7 +1120,7 @@ async def test_a_swarms_node_that_cannot_start_ends_a_wait(tmp_path, monkeypatch
     sid = (await _open(w, g, agents=2)).swarm.swarm_id
     wait = _waiting(_as(w.app, COORD, "wait_for", ids=[sid], wait_s=90))
     await _still_waits(rests, wait)
-    _ledger().update_swarm_node(sid, 1, state="refused")
+    set_node(_ledger(), sid, 1, state="refused")
     out = await _done(wait)
     [item] = out.items
     assert (out.woke, item.changed, item.done) == ([sid], True, False), out

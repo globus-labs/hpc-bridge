@@ -34,6 +34,7 @@ from pathlib import Path
 import pytest
 
 from tests.support import node_home
+from tests.support.swarm_rows import script_app
 from tests.swarm_world import HOSTS, new_server, pbs_world, swarm_job
 from tests.test_swarm_phase2 import COORD, W1, W2, _fake_globus, _ledger, _user_confirms
 from tests.test_swarm_phase3 import (
@@ -277,7 +278,7 @@ async def test_a_qdel_with_no_listing_back_is_owed_again_and_never_said_to_have_
         monkeypatch.setattr(mod, "_login_run", busy_once)
     first = await _as(w.app, COORD, "cancel", id=sid, mode="abort")
     assert not _RAN.search(first.notice or "") and "could not be sent yet" in (first.notice or ""), first
-    row = _ledger().swarm(sid)
+    row = _ledger().swarm_jobs(sid)[0]
     assert row["stop"] == "qdel_due", row                                      # owed again
     second = await _as(w.app, COORD, "cancel", id=sid, mode="abort")
     assert w.sched.calls("qdel") == [["qdel", native]], w.sched.calls("qdel")
@@ -296,7 +297,7 @@ async def test_close_with_no_listing_back_says_the_qdel_could_not_be_sent_yet(tm
     text = "\n".join(said)
     assert ok is False and "could not be sent yet" in text and f"qdel {native}" in text, text
     assert not _RAN.search(text) and "dead-man" in text, text
-    assert _ledger().swarm(sid)["stop"] == "qdel_due" and w.sched.calls("qdel") == []
+    assert _ledger().swarm_jobs(sid)[0]["stop"] == "qdel_due" and w.sched.calls("qdel") == []
     await swarm_nodes.tick(w.app)                                              # the server's loop sends it
     assert w.sched.calls("qdel") == [["qdel", native]]
 
@@ -322,7 +323,7 @@ async def test_a_job_that_starts_after_a_restart_is_found_by_its_new_owner(tmp_p
     try:
         await _as(w2.app, COORD, "status", id=sid)                             # any swarm call: the loop starts
         await _ticks(w2.app, 2)
-        nodes = _ledger().swarm_nodes(sid)
+        nodes = _ledger().swarm_slices(sid)
         assert {n["counterpart"] for n in nodes} == ids and {n["state"] for n in nodes} == {"free"}, nodes
         before = _renews(w)
         w.clock.advance(swarm_nodes.RENEW_S)
@@ -465,7 +466,7 @@ async def test_at_its_deadline_a_running_swarm_drains_and_never_qdels_at_once(tm
         assert w.sched.calls("qdel") == []                                         # D15: never a qdel at once
         assert _settle(lambda: m.exists() and "TERM" in m.read_text())            # the checkpoint reached the command
         row = _ledger().swarm(sid)
-        assert row["state"] == "closing" and row["stop"] == "draining", row
+        assert row["state"] == "closing" and _ledger().swarm_jobs(sid)[0]["stop"] == "draining", row
         w.clock.advance(counterpart.GRACE_S + 1)
         await swarm_nodes.tick(w.app)
         w.exchange.tick()
@@ -522,8 +523,6 @@ _SLURM_STUBS = {
 @pytest.mark.parametrize("sched", ["pbs", "slurm"])
 def test_each_schedulers_job_script_parses_and_slurms_starts_its_counterparts_with_srun(tmp_path, sched):
     # found by the Linux check (stage B round 1): srun's launch line ends in `&`, and `then … &; fi` is a syntax error
-    from types import SimpleNamespace
-
     from hpc_bridge import node_install, swarm_sched
     from hpc_bridge.models import SwarmTerms
     from tests.swarm_world import BASH
@@ -532,8 +531,7 @@ def test_each_schedulers_job_script_parses_and_slurms_starts_its_counterparts_wi
            "sbatch --nodes=2 --exclusive --time=02:00:00 --partition=q")
     terms = SwarmTerms(scheduler=sched, coordinator=COORD, agents=2, jobs=1, nodes_per_job=2, walltime="02:00:00",
                        queue="q", request=req, hours_per_agent=2, deadline_hours=2, cap=4, rate=1, worst_case=4)
-    app = SimpleNamespace(facility=SimpleNamespace(profile=SimpleNamespace(scheduler_options=None)),
-                          scratch_root=str(tmp_path / "scratch"))
+    app = script_app(tmp_path, sched)
     row = {"id": "swm-0123456789ab", "terms": json.dumps(terms.model_dump(mode="json"))}
     text = swarm_sched.job_script(app, row, job_id="job-0123456789ab", envelope_id="env-0123456789ab",
                                   mailbox="0b7c9a52-1d3e-4f60-8a71-92b3c4d5e6f7", deadline_at=2e9)
@@ -600,6 +598,7 @@ async def test_a_deduplicated_retry_says_it_is_the_earlier_runs_outcome(tmp_path
     w = pbs_world(tmp_path)
     sid = (await _running(w, g, monkeypatch)).swarm.swarm_id
     got = await _assign(w, sid, "w1")
+    assert (await _on(w, W1, got.handle, "true")).phase == "complete"          # the node is w1's now
     w.exchange.lose_answer.add(w.exchange.by_node(got.node.node).id)
     m = tmp_path / "ran"
     assert (await _on(w, W1, got.handle, f"echo once >> {m}")).phase == "no_answer"

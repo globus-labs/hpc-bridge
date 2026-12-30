@@ -46,6 +46,7 @@ SWARM_MAX_HOURS = 47.0
 # A lease whose heartbeat is this old is stale: the wait before a holder whose pid proves nothing here is taken over
 # (`Ledger._free`). Tests set Ledger.lease_stale_s.
 LEASE_STALE_S = 30.0
+SWARM_STALE_S = 180.0   # a swarm's heartbeat, written once a minute (`swarm_nodes.STALE_S`)
 # How long another process's start, once read, is answered from memory (`proc_start`): every server looks at every live
 # holder on each tick, on its event loop, and on macOS each reading is a `ps` (6 ms, 40-400 ms on a loaded machine).
 START_KEPT_S = 2.0
@@ -741,6 +742,7 @@ create table if not exists job (
 create index if not exists job_by_native on job (native_id);
 create index if not exists job_by_approver on job (approved_by);
 create index if not exists job_by_state on job (state);
+create index if not exists job_by_envelope on job (envelope_id);
 create table if not exists hand (
   token text primary key,
   envelope_id text not null,
@@ -853,23 +855,40 @@ create table if not exists swarm_confirm (
   confirmed_at real not null
 );
 create table if not exists swarm_node (
+  job_id text not null,
+  node_idx integer not null,
   swarm_id text not null,
-  idx integer not null,
-  job_id text,
-  host text,
+  slices integer not null default 1,
+  state text not null,
   counterpart text,
+  host text,
+  lead integer,
+  began real,
+  timings text,
+  last_seen real,
+  said text,
+  refused text,
+  primary key (job_id, node_idx)
+);
+create table if not exists swarm_slice (
+  swarm_id text not null,
+  slice_id integer not null,
+  job_id text not null,
+  node_idx integer not null,
+  slice_idx integer not null,
   state text not null,
   handle text,
   worker text,
+  fence text,
   running integer default 0,
-  last_seen real,
   acct_at real,
   busy_s real default 0,
   held_s real default 0,
   free_s real default 0,
   starting_s real default 0,
   lost_s real default 0,
-  primary key (swarm_id, idx)
+  primary key (swarm_id, slice_id),
+  unique (job_id, node_idx, slice_idx)
 );
 create table if not exists swarm_handle (
   handle text primary key,
@@ -1125,19 +1144,21 @@ _ADDED_COLUMNS = {"batch": [("owner_start", "text"), ("want_at", "real"),
                           # first heard its node program, first offered it a chunk, and first knew that it took one;
                           # and why it came to nothing ('': it did not, though it took none; null: not known yet)
                           ("heard_at", "real"), ("offered_at", "real"), ("took_at", "real"),
-                          ("came_to_nothing", "text")],
-                  # swarm phase 3: its job ('submitting' while a process holds the submit), envelope, its mailbox on
-                  # the exchange (each counterpart's one "started" message), the owner's heartbeat, the coordinator's
-                  # last call, the job's start (stime), and where a
-                  # closing swarm's stop is (`stop`, one of swarm_sched.STOPS; `stop_at` when it was made: a drain
-                  # counts from it, and a job that ended after it reads by it,
-                  # `stop_step_at` when its last step — the TERM, the qdel — went out)
+                          ("came_to_nothing", "text"),
+                          # a swarm's job: the slices each of its nodes is cut into, the earliest word of its start
+                          # (the scheduler's, or a node's own), and where its stop is (`stop`, one of
+                          # swarm_sched.STOPS; `stop_at` when it was made: a drain counts from it, and a job that ended
+                          # after it reads by it; `stop_step_at` when its last step — the TERM, the qdel — went out)
+                          ("slices", "integer"), ("started_at", "real"), ("stop", "text default 'none'"),
+                          ("stop_at", "real"), ("stop_step_at", "real")],
+                  # swarm phase 3: its first job ('submitting' while a process holds that submit; its later ones are
+                  # the other rows of its envelope: `swarm_jobs`), envelope, its mailbox on the exchange (each
+                  # counterpart's one "started" message), the owner's heartbeat and the coordinator's last call
                   # (stage B r3) the exchange's token the user's confirmation sign-in gave, and when it expires: kept
                   # (this 0600 file) for the swarm's life, cleared when the swarm is closed
                   "swarm_confirm": [("exchange_token", "text"), ("exchange_expires", "real")],
                   "swarm": [("job_id", "text"), ("envelope_id", "text"), ("mailbox", "text"), ("heartbeat", "real"),
-                            ("coordinator_call", "real"), ("started_at", "real"), ("stop", "text default 'none'"),
-                            ("stop_at", "real"), ("stop_step_at", "real"),
+                            ("coordinator_call", "real"),
                             ("submit_task", "text"),   # the qsub's task id while the claim's submit is undecided
                             # (stage B r6) 1 when its close was decided without evidence (its qsub answered with no
                             # id and no job of its name was listed): the sweeper reads its name until its deadline
@@ -1149,9 +1170,9 @@ _ADDED_COLUMNS = {"batch": [("owner_start", "text"), ("want_at", "real"),
                             # silence counts only after one (telemetry.read_once, swarm_nodes.read_box)
                             ("read_at", "real")],
                   # (slice 7 review r3) the counterpart ids read for a node from the swarm's mailbox and not yet
-                  # confirmed (JSON [{counterpart, host, began, read_at}]): a read takes a message off the exchange, so
-                  # what it read is kept here until its counterpart answers (`swarm_nodes._adopt`); and why the node
-                  # program could not start on it (state `refused`: `swarm_nodes._mark_refused`)
+                  # confirmed (JSON [{counterpart, host, lead, began, timings, read_at}]): a read takes a message off
+                  # the exchange, so what it read is kept here until its counterpart answers (`swarm_nodes._adopt`);
+                  # and why the node program could not start on it (state `refused`: `swarm_nodes._mark_refused`)
                   "swarm_node": [("said", "text"), ("refused", "text")],
                   # (the Aurora pilot, 2026-12-08) when a command still recorded on a node — its outcome never reached
                   # its agent — was settled as ended with its swarm's job (`finish_swarm`): its poll says so, no result
@@ -1168,6 +1189,69 @@ _ADDED_COLUMNS = {"batch": [("owner_start", "text"), ("want_at", "real"),
                   # the `job` row of the block a command went to, where that is a node job, and the node's own name for
                   # the command (its ticket): how a later server asks for its answer
                   "itask": [("block_row", "text"), ("ticket", "text")]}
+
+
+def _is_unsplit(con: sqlite3.Connection) -> bool:
+    """Whether the ledger keeps a swarm's nodes as 0.2.0 and earlier did (`_split_swarm_nodes`)."""
+    return "idx" in {str(r[1]) for r in con.execute("pragma table_info(swarm_node)")}
+
+
+def _refuse_under_an_earlier_server(con: sqlite3.Connection, path: Path) -> None:
+    """LedgerError while a server of an earlier version runs a swarm on this ledger (one that `Ledger._free` would not
+    give to this process): it could not read the split tables, would renew its nodes no more, and they would end the
+    swarm's job. A swarm with no job yet has nothing to lose, and one asked for or taken over there later is refused by
+    `_NOT_BY_EARLIER`."""
+    if not _is_unsplit(con) or "job_id" not in {str(r[1]) for r in con.execute("pragma table_info(swarm)")}:
+        return   # (no `job_id`: no swarm there ever had a job)
+    here, me = Ledger(path, con), Owner.here()
+    for r in con.execute("select * from swarm where state in ('open', 'closing') and job_id is not null").fetchall():
+        held = _held(r)
+        if held.pid and not me.same_as(held.host, held.pid, held.started) and not here._free(
+                held, float(r["heartbeat"] or r["opened_at"] or 0.0), me, time.time(), SWARM_STALE_S):
+            raise LedgerError(
+                f"hpc-bridge's ledger in {path.parent} is still used by an earlier hpc-bridge (process {held.pid}), "
+                f"which runs swarm {r['id']}. This version keeps swarms in another way, and changes the ledger only "
+                "once that swarm has ended or that process has: end the swarm in the session that runs it, or restart "
+                "that session, then try again.")
+
+
+def _split_swarm_nodes(con: sqlite3.Connection, path: Path) -> None:
+    """A ledger of 0.2.0 or earlier has a swarm's node and what its holder does there in one row (`swarm_node`, by
+    `idx`), and its one job's start and stop on the swarm's: each goes where it is kept now, with nothing lost. A node
+    becomes a `swarm_node` and its one slice, whose `slice_id` is the node's old number, so every handle and every
+    number an agent was given stands. Part of the opener's one transaction: the first of two openers does it, the other
+    finds it done. Refused as `_refuse_under_an_earlier_server` says, which is asked again in that transaction."""
+    if not _is_unsplit(con):
+        return
+    _refuse_under_an_earlier_server(con, path)
+    con.execute("alter table swarm_node rename to swarm_node_before")
+    start = _SCHEMA.index("create table if not exists swarm_node (")
+    con.execute(_SCHEMA[start:_SCHEMA.index(";", start)])   # (`swarm_slice` was made with the rest of the schema)
+    job = "coalesce(n.job_id, (select job_id from swarm where id = n.swarm_id), n.swarm_id)"
+    con.execute("insert into swarm_node (job_id, node_idx, swarm_id, slices, state, counterpart, host, lead, "
+                f"last_seen, said, refused) select {job}, n.idx, n.swarm_id, 1, case when n.state in ('free', "
+                "'assigned', 'draining') then 'up' else n.state end, n.counterpart, n.host, n.idx = 0, n.last_seen, "
+                "n.said, n.refused from swarm_node_before n")
+    con.execute("insert into swarm_slice (swarm_id, slice_id, job_id, node_idx, slice_idx, state, handle, worker, "
+                f"running, acct_at, busy_s, held_s, free_s, starting_s, lost_s) select n.swarm_id, n.idx, {job}, "
+                "n.idx, 0, case when n.state in ('free', 'assigned', 'draining') then n.state when n.handle is not "
+                "null then 'assigned' when n.running > 0 then 'draining' else 'free' end, n.handle, n.worker, "
+                "n.running, n.acct_at, n.busy_s, n.held_s, n.free_s, n.starting_s, n.lost_s from swarm_node_before n")
+    con.execute("drop table swarm_node_before")
+    if "stop" in {str(r[1]) for r in con.execute("pragma table_info(swarm)")}:
+        moved = ("started_at", "stop", "stop_at", "stop_step_at")
+        con.execute("update job set " + ", ".join(f"{k} = (select s.{k} from swarm s where s.job_id = job.id)"
+                                                  for k in moved) + " where id in (select job_id from swarm)")
+
+
+# A server of 0.2.0 or earlier that is still open can neither ask for a swarm on a split ledger nor take one over: it
+# would have the job submitted, or its nodes left with no renewal, and only then find its table gone. Every write of
+# `swarm` calls a function that this version's connections have (`Ledger._open`), so an earlier one's fails before it
+# does anything, and its error ("no such function: …") says what to do. What it runs beside swarms goes on.
+_EARLIER = "a_newer_hpc_bridge_changed_this_ledger_so_start_this_session_again"
+_NOT_BY_EARLIER = "".join(
+    f"create trigger if not exists swarm_{what} before {what} on swarm begin select {_EARLIER}(); end;\n"
+    for what in ("insert", "update"))
 
 
 class Ledger:
@@ -1220,10 +1304,23 @@ class Ledger:
         os.chmod(path, 0o600)
         con = sqlite3.connect(str(path), timeout=BUSY_TIMEOUT_MS / 1000, isolation_level=None,
                               check_same_thread=False)
+        try:
+            cls._prepare(con, path)
+        except BaseException:
+            con.close()
+            raise
+        return cls(path, con)
+
+    @staticmethod
+    def _prepare(con: sqlite3.Connection, path: Path) -> None:
+        """What a new connection to the ledger sets for itself, and the ledger brought to this version's tables."""
         con.row_factory = sqlite3.Row
         con.execute(f"pragma busy_timeout = {BUSY_TIMEOUT_MS}")
         con.execute("pragma journal_mode = wal")
         con.execute("pragma synchronous = normal")
+        con.execute("pragma trusted_schema = on")   # a trigger may call this connection's own function
+        con.create_function(_EARLIER, 0, lambda: None)
+        _refuse_under_an_earlier_server(con, path)   # before anything of the ledger is changed
         con.executescript(_SCHEMA)
         # the columns a ledger of an earlier build lacks, added in ONE immediate transaction: two servers opening the
         # same old ledger at once must not both add a column (the restart block review's concurrent-open probe:
@@ -1239,15 +1336,18 @@ class Ledger:
                         except sqlite3.OperationalError as exc:
                             if "duplicate column" not in str(exc).lower():
                                 raise
+            _split_swarm_nodes(con, path)
+            for trigger in _NOT_BY_EARLIER.splitlines():
+                con.execute(trigger)
             con.execute("commit")
         except BaseException:
             con.execute("rollback")
             raise
+        con.execute("create index if not exists swarm_node_by_swarm on swarm_node (swarm_id)")   # (after the split)
         # after the columns (an earlier build's ledger gets `sent_uec` above): the block window's one scan (`_on_block`)
         con.execute("create index if not exists task_holding_by_uec on task (sent_uec, state) where state in "
                     f"({', '.join(repr(s) for s in HOLDING)})")
         con.execute("insert or ignore into meta values ('schema_version', ?)", (str(SCHEMA_VERSION),))
-        return cls(path, con)
 
     @contextlib.contextmanager
     def snapshot(self) -> Iterator[Ledger]:
@@ -2256,6 +2356,10 @@ class Ledger:
                     raise EnvelopeClosed(f"envelope {envelope_id} is past its deadline")
                 if not math.isfinite(float(e["cap"])):   # main's cap-raise yes could store inf: it bounds nothing
                     raise EnvelopeClosed(_cap_not_finite(e))
+                # (a swarm's envelope is open until the last of its jobs is gone; a closing swarm gets no other job)
+                if source == "swarm" and (sw := c.execute("select id, state from swarm where envelope_id = ? and state "
+                                                          "!= 'open'", (envelope_id,)).fetchone()) is not None:
+                    raise EnvelopeClosed(f"swarm {sw['id']} is {sw['state']}: it admits nothing more")
             accounts = json.loads(e.get("accounts") or "[]")
             partitions = json.loads(e.get("partitions") or "[]")
             if accounts and (account or "") not in accounts and not ignore_owner:
@@ -2424,9 +2528,9 @@ class Ledger:
     # answer, and a job has 67 columns: a column either reads and this lacks would count as unset there.
     # tests/test_spend_view.py bills a row of each kind and fails for such a column: a new kind of row goes there too.
     _BILL_COLUMNS = ("id", "source", "state", "meter_source", "charged", "committed", "worst_case", "blocks_held",
-                     "metered_at", "ended_at", "released_at", "run_started_at", "run_counted_s", "array_counts",
-                     "native_id", "mailbox", "clock_h", "clock_at", "rate", "min_charge_h", "walltime_s", "limit_s",
-                     "tasks", "nodes", "own_unit", "own_rate")
+                     "metered_at", "ended_at", "released_at", "started_at", "run_started_at", "run_counted_s",
+                     "array_counts", "native_id", "mailbox", "clock_h", "clock_at", "rate", "min_charge_h",
+                     "walltime_s", "limit_s", "tasks", "nodes", "own_unit", "own_rate")
 
     def session_rows(self, session: str, swarms: Iterable[str] = ()) -> list[dict[str, Any]]:
         """Every row the session's own yeses made (its compute blocks, jobs and campaigns) and those of the swarms
@@ -2439,17 +2543,15 @@ class Ledger:
             "order by job.created_at, job.rowid", ids))
 
     def swarms_of_pid(self, pid: int) -> list[dict[str, Any]]:
-        """The swarms a process `pid` runs or ran, open or closed: whose each is, its job, and when that started."""
-        return _dicts(self._con.execute("select id, owner_host, owner_start, job_id, started_at from swarm "
-                                        "where owner_pid = ?", (pid,)))
+        """The swarms a process `pid` runs or ran, open or closed: whose each is."""
+        return _dicts(self._con.execute("select id, owner_host, owner_start from swarm where owner_pid = ?", (pid,)))
 
     # a job's unit is its envelope's (billing units; node-hours on a PBS queue with no charge weights,
     # resources.node_hours)
     _JOB = "select job.*, (select unit from envelope where envelope.id = job.envelope_id) as unit from job"
 
     def job(self, job_id: str) -> dict[str, Any] | None:
-        r = self._con.execute(f"{self._JOB} where id = ?", (job_id,)).fetchone()
-        return None if r is None else dict(r)
+        return next(iter(_dicts(self._con.execute(f"{self._JOB} where id = ?", (job_id,)))), None)
 
     def jobs(self, *, envelope_id: str | None = None, envelope_ids: Iterable[str] | None = None,
              states: Iterable[str] | None = None, led: bool = False) -> list[dict[str, Any]]:
@@ -2695,22 +2797,21 @@ class Ledger:
     def _close_swarm(self, c: sqlite3.Connection, swarm_id: str, reason: str, at: float,
                      drain_at: float | None = None) -> None:
         """Close a swarm — or, while a job of it may still bill (its job id, or a submit in flight), mark it `closing`
-        with its stop owed: `qdel_due` (swarm_sched.end_job ends the job and closes the swarm once the scheduler lists
-        the job no more), or with `drain_at` (its deadline, D15) `drain_due` from then — TERM, the grace, then the job
-        ends (swarm_sched.run_stops). Either way its tokens are deleted and its handles retired. Its `swarm.close`
-        event is written once, when its close is decided (`_closes`): a later path that ends what was decided (a drain's
-        end, the user's close of a closing swarm, a qdel sent again) writes none."""
+        with the stop of each of its jobs owed (`_stop_jobs`): `qdel_due` (swarm_sched.end_job ends the job; the swarm
+        closes once the scheduler lists none of them any more), or with `drain_at` (its deadline, D15) `drain_due` from
+        then — TERM, the grace, then the job ends (swarm_sched.run_stops). Either way its tokens are deleted and its
+        handles retired. Its `swarm.close` event is written once, when its close is decided (`_closes`): a later path
+        that ends what was decided (a drain's end, the user's close of a closing swarm, a qdel sent again) writes
+        none."""
         r = c.execute("select job_id, state from swarm where id = ?", (swarm_id,)).fetchone()
         if r is None or r["state"] == "closed":
             return
         drains = False
-        if r["job_id"] and r["state"] != "closing" and drain_at is not None and r["job_id"] != "submitting":
-            c.execute("update swarm set state = 'closing', close_reason = coalesce(close_reason, ?), "
-                      "stop = 'drain_due', stop_at = ?, stop_step_at = null where id = ?", (reason, drain_at, swarm_id))
-            drains = True
-        elif r["job_id"] and r["state"] != "closing":   # its stop's time too, as a drain's (an abort's job reads by it)
-            c.execute("update swarm set state = 'closing', close_reason = coalesce(close_reason, ?), "
-                      "stop = 'qdel_due', stop_at = ? where id = ?", (reason, at, swarm_id))
+        if r["job_id"] and r["state"] != "closing":
+            drains = drain_at is not None and r["job_id"] != "submitting"
+            c.execute("update swarm set state = 'closing', close_reason = coalesce(close_reason, ?) where id = ?",
+                      (reason, swarm_id))
+            self._stop_jobs(c, swarm_id, at, drain_at=drain_at if drains else None)
         elif not r["job_id"]:
             c.execute("update swarm set state = 'closed', closed_at = ?, close_reason = coalesce(close_reason, ?) "
                       "where id = ?", (at, reason, swarm_id))
@@ -2719,6 +2820,29 @@ class Ledger:
         c.execute("update swarm_confirm set id_token = null where swarm_id = ?", (swarm_id,))
         self._retire_handles(c, swarm_id, "drained with the swarm" if drains else "ended with the swarm", at)
         self._closes(c, swarm_id, r["state"], reason, at)
+
+    # a swarm's jobs: its first, by its name, and every other row its envelope counts for it (the swarm's id, twice)
+    _ITS_JOBS = ("(job.id = (select job_id from swarm where id = ?) or (job.source = 'swarm' and job.envelope_id = "
+                 "(select envelope_id from swarm where id = ?)))")
+    # …and those that are not over: one the scheduler may still run, or whose end is not on its nodes yet
+    _JOB_LEFT = (f"(job.state in ({', '.join(repr(s) for s in JOB_LIVE)}) or exists (select 1 from swarm_node n where "
+                 "n.job_id = job.id and n.state != 'ended'))")
+
+    def _stop_jobs(self, c: sqlite3.Connection, swarm_id: str, at: float, *, drain_at: float | None = None,
+                   job_id: str | None = None) -> None:
+        """The stop of each of the swarm's jobs that are not over owed from now on (of `job_id` alone, where given): a
+        drain, counted from `drain_at`, for one with no stop yet; else an end now, which overtakes a drain, but never
+        an end the scheduler has taken already. One still being submitted is asked to give up (`cancel_requested`)."""
+        its, of = f"where {self._ITS_JOBS} and {self._JOB_LEFT}", [swarm_id, swarm_id]
+        if job_id is not None:
+            its, of = f"{its} and job.id = ?", [*of, job_id]
+        c.execute(f"update job set cancel_requested = 1 {its} and native_id is null", of)
+        if drain_at is not None:
+            c.execute(f"update job set stop = 'drain_due', stop_at = ?, stop_step_at = null {its} and "
+                      "coalesce(stop, 'none') = 'none'", (drain_at, *of))
+        else:
+            c.execute(f"update job set stop = 'qdel_due', stop_at = coalesce(stop_at, ?) {its} and "
+                      "coalesce(stop, 'none') != 'qdel_sent'", (at, *of))
 
     @staticmethod
     def _closes(c: sqlite3.Connection, swarm_id: str, was: str | None, reason: str, at: float) -> None:
@@ -2737,10 +2861,15 @@ class Ledger:
                   (at, h["swarm_id"], "swarm.release",
                    json.dumps({"handle": h["handle"], "node": h["idx"], "worker": h["worker"], "why": why})))
 
-    def _retire_handles(self, c: sqlite3.Connection, swarm_id: str, why: str, at: float) -> None:
-        """Every handle of the swarm still live, retired with it (`why`: what retired it), each logged."""
-        for h in c.execute("select * from swarm_handle where swarm_id = ? and released_at is null",
-                           (swarm_id,)).fetchall():
+    def _retire_handles(self, c: sqlite3.Connection, swarm_id: str, why: str, at: float,
+                        job_id: str | None = None) -> None:
+        """Every handle of the swarm still live, retired with it (`why`: what retired it), each logged. With `job_id`:
+        those on that job's nodes alone."""
+        q, of = "select * from swarm_handle where swarm_id = ? and released_at is null", [swarm_id]
+        if job_id is not None:
+            q += " and idx in (select slice_id from swarm_slice where swarm_id = ? and job_id = ?)"
+            of += [swarm_id, job_id]
+        for h in c.execute(q, of).fetchall():
             c.execute("update swarm_handle set released_at = ?, released_why = ? where handle = ?",
                       (at, why, h["handle"]))
             self._release_event(c, h, why, at)
@@ -2783,9 +2912,38 @@ class Ledger:
             return dict(c.execute("select * from swarm where id = ?", (swarm_id,)).fetchone())
 
     def swarm_of_job(self, job_id: str) -> dict[str, Any] | None:
-        """The swarm whose job is ledger job `job_id` (its row), or None."""
-        r = self._con.execute("select * from swarm where job_id = ?", (job_id,)).fetchone()
+        """The swarm that ledger job `job_id` is a job of (its row), its first or a later one; or None."""
+        if not job_id or job_id == "submitting":   # (a swarm's `job_id` while its first job is submitted: no job's id)
+            return None
+        r = self._con.execute("select * from swarm where job_id = ? or envelope_id = (select envelope_id from job "
+                              "where id = ? and source = 'swarm')", (job_id, job_id)).fetchone()
         return None if r is None else dict(r)
+
+    def swarm_jobs(self, swarm_id: str, *, left: bool = False) -> list[dict[str, Any]]:
+        """The rows of the swarm's jobs: its first job's, then the others' as they were asked for. None that was
+        refused: no job came of it, and it bills nothing. `left`: those that are not over."""
+        which = self._JOB_LEFT if left else "job.state != 'refused'"
+        return _dicts(self._con.execute(
+            f"{self._JOB} where {self._ITS_JOBS} and {which} order by "
+            "job.id = (select job_id from swarm where id = ?) desc, job.created_at, job.rowid",
+            (swarm_id, swarm_id, swarm_id)))
+
+    def stop_swarm_job(self, swarm_id: str, job_id: str, *, why: str, drain: bool, now: float) -> None:
+        """One job of an open swarm to end, the others untouched: its stop owed (`_stop_jobs`: a drain from now, or an
+        end at once), the handles on its nodes retired (`why`), and its nodes given to nobody again — in one
+        transaction, so no node of it is given out meanwhile."""
+        with self._tx(immediate=True) as c:
+            self._stop_jobs(c, swarm_id, now, drain_at=now if drain else None, job_id=job_id)
+            self._retire_handles(c, swarm_id, why, now, job_id=job_id)
+            c.execute("update swarm_slice set handle = null, worker = null, state = 'draining' where swarm_id = ? and "
+                      "job_id = ?", (swarm_id, job_id))
+            c.execute("insert into event (at, batch_id, kind, data) values (?,?,?,?)",
+                      (now, swarm_id, "swarm.job_stop", json.dumps({"job": job_id, "drain": drain, "why": why})))
+
+    def step_stop(self, job_id: str, was: str, stop: str, now: float) -> None:
+        """The next step of a job's stop, only from the one it was read at: one asked for since (an abort's) stands."""
+        with self._tx(immediate=True) as c:
+            c.execute("update job set stop = ?, stop_step_at = ? where id = ? and stop = ?", (stop, now, job_id, was))
 
     def swarm(self, swarm_id: str) -> dict[str, Any] | None:
         r = self._con.execute("select * from swarm where id = ?", (swarm_id,)).fetchone()
@@ -2948,6 +3106,36 @@ class Ledger:
                           (now, swarm_id, "swarm.takeover", json.dumps({"pid": owner.pid})))
             return True
 
+    def _end_nodes(self, c: sqlite3.Connection, swarm_id: str, at: float, job_id: str | None = None) -> None:
+        """What ends with a swarm's jobs (with `job_id`: with that one): the handles on their nodes retired, each node
+        `ended` with nothing running, and each command whose outcome never reached its agent settled as ended with the
+        job (`swarm_request.ended_at`: a later poll says so, with no result)."""
+        self._retire_handles(c, swarm_id, "ended with the swarm's job", at, job_id=job_id)
+        one, of = ("", [swarm_id]) if job_id is None else (" and job_id = ?", [swarm_id, job_id])
+        c.execute(f"update swarm_node set state = 'ended' where swarm_id = ?{one}", of)
+        c.execute(f"update swarm_slice set running = 0 where swarm_id = ?{one}", of)
+        its = ("" if job_id is None else
+               " and idx in (select slice_id from swarm_slice s where s.swarm_id = swarm_handle.swarm_id and "
+               "s.job_id = ?)")
+        c.execute("update swarm_request set ended_at = ? where returned = 0 and ended_at is null and handle in "
+                  f"(select handle from swarm_handle where swarm_id = ?{its})", (at, *of))
+
+    def finish_swarm_job(self, swarm_id: str, job_id: str, *, reason: str, budget_reason: str, now: float) -> bool:
+        """A job of the swarm that the scheduler lists no more: what was on its nodes ended with it (`_end_nodes`), and
+        where it was the last of the swarm's jobs, the swarm with it (`finish_swarm`; its envelope for `budget_reason`).
+        In ONE transaction, so of two jobs that end at once the later one closes the swarm. True when it is closed."""
+        with self._tx(immediate=True) as c:
+            self._end_nodes(c, swarm_id, now, job_id=job_id)
+            if c.execute(f"select 1 from job where {self._ITS_JOBS} and {self._JOB_LEFT} and job.id != ?",
+                         (swarm_id, swarm_id, job_id)).fetchone() is not None:
+                c.execute("insert into event (at, batch_id, kind, data) values (?,?,?,?)",
+                          (now, swarm_id, "swarm.job_end", json.dumps({"job": job_id, "why": reason})))
+                return False
+            c.execute("update envelope set state = 'closed', closed_at = ?, close_reason = ? where id = (select "
+                      "envelope_id from swarm where id = ?)", (now, budget_reason, swarm_id))
+            self._finish_swarm(c, swarm_id, reason, now)
+            return True
+
     def finish_swarm(self, swarm_id: str, *, reason: str, now: float | None = None,
                      undecided_job: str | None = None) -> None:
         """A swarm whose job the scheduler lists no more (or that never had one): closed. Its job has ended, so what was
@@ -2962,37 +3150,36 @@ class Ledger:
         HPC_BRIDGE_ENVELOPE_MAX, admitting nothing — until the sweeper finds the job (`reopen_to_end`) or the swarm's
         deadline passes with none (swarm_sched `_end_sweeps`). (RV4 F2, 2026-12-20: refused and closed, its share was
         freed for up to 47 h while its job could be running.)"""
-        at = time.time() if now is None else now
         with self._tx(immediate=True) as c:
-            r = c.execute("select state from swarm where id = ?", (swarm_id,)).fetchone()
-            c.execute("update swarm set state = 'closed', closed_at = ?, "
-                      "close_reason = coalesce(close_reason, ?) where id = ? and state != 'closed'",
-                      (at, reason, swarm_id))
-            c.execute("update swarm_confirm set id_token = null, exchange_token = null where swarm_id = ?",
-                      (swarm_id,))
-            self._retire_handles(c, swarm_id, "ended with the swarm's job", at)
-            c.execute("update swarm_node set state = 'ended', running = 0 where swarm_id = ?", (swarm_id,))
-            c.execute("update swarm_request set ended_at = ? where returned = 0 and ended_at is null and handle in "
-                      "(select handle from swarm_handle where swarm_id = ?)", (at, swarm_id))
-            keep = None
-            if undecided_job:
-                c.execute("update job set state = 'submit_unknown' where id = ?", (undecided_job,))
-                got = c.execute("select envelope_id from job where id = ?", (undecided_job,)).fetchone()
-                keep = None if got is None else got["envelope_id"]
-                c.execute("update envelope set state = 'draining', closed_at = null, close_reason = ? where id = ?",
-                          ("its swarm's submit is undecided: its job is looked for by its name until the swarm's "
-                           "deadline", keep))
-            self._close_swarm_envelopes(c, swarm_id, at, keep=keep)
-            self._closes(c, swarm_id, None if r is None else r["state"], reason, at)
+            self._finish_swarm(c, swarm_id, reason, time.time() if now is None else now, undecided_job=undecided_job)
+
+    def _finish_swarm(self, c: sqlite3.Connection, swarm_id: str, reason: str, at: float, *,
+                      undecided_job: str | None = None) -> None:
+        r = c.execute("select state from swarm where id = ?", (swarm_id,)).fetchone()
+        c.execute("update swarm set state = 'closed', closed_at = ?, "
+                  "close_reason = coalesce(close_reason, ?) where id = ? and state != 'closed'",
+                  (at, reason, swarm_id))
+        c.execute("update swarm_confirm set id_token = null, exchange_token = null where swarm_id = ?", (swarm_id,))
+        self._end_nodes(c, swarm_id, at)
+        keep = None
+        if undecided_job:
+            c.execute("update job set state = 'submit_unknown' where id = ?", (undecided_job,))
+            got = c.execute("select envelope_id from job where id = ?", (undecided_job,)).fetchone()
+            keep = None if got is None else got["envelope_id"]
+            c.execute("update envelope set state = 'draining', closed_at = null, close_reason = ? where id = ?",
+                      ("its swarm's submit is undecided: its job is looked for by its name until the swarm's "
+                       "deadline", keep))
+        self._close_swarm_envelopes(c, swarm_id, at, keep=keep)
+        self._closes(c, swarm_id, None if r is None else r["state"], reason, at)
 
     @staticmethod
     def _close_swarm_envelopes(c: sqlite3.Connection, swarm_id: str, at: float, keep: str | None = None) -> None:
         """A closed swarm's budget closes with it: every envelope it opened (`approved_by` the swarm), whether its row
         names it or not (one opened just as another path closed the swarm: live, Aurora, 2026-12-02) — but `keep`, the
         envelope of a job whose submit is undecided (`finish_swarm`'s `undecided_job`)."""
-        c.execute("update envelope set state = 'closed', closed_at = ?, close_reason = coalesce(close_reason, ?) "
-                  "where approved_by = ? and state != 'closed' and id is not ?", (at, "its swarm closed", swarm_id,
-                                                                                  keep))
+        c.execute("update envelope set state = 'closed', closed_at = ?, "
+                  "close_reason = coalesce(close_reason, 'its swarm closed') "
+                  "where approved_by = ? and state != 'closed' and id is not ?", (at, swarm_id, keep))
 
     def end_sweep(self, swarm_id: str, *, reason: str, now: float | None = None) -> bool:
         """The sweep of a closed swarm whose submit was decided without evidence, ended at its deadline with no job of
@@ -3020,79 +3207,150 @@ class Ledger:
         `draining` — so its job is ended by its id, with evidence, and accounted, and the envelope admits nothing and
         counts against HPC_BRIDGE_ENVELOPE_MAX (RV4 F2: it had reopened `open`, with no check against the ceiling)."""
         with self._tx(immediate=True) as c:
-            c.execute("update swarm set state = 'closing', stop = 'qdel_due', closed_at = null where id = ? and "
+            c.execute("update swarm set state = 'closing', closed_at = null where id = ? and "
                       "job_id is not null and job_id != 'submitting' and state = 'closed'", (swarm_id,))
+            if c.execute("select 1 from swarm where id = ? and state = 'closing'", (swarm_id,)).fetchone() is not None:
+                self._stop_jobs(c, swarm_id, time.time())
+                c.execute("update swarm_node set state = 'starting' where swarm_id = ? and state = 'ended' and exists "
+                          "(select 1 from job where job.id = swarm_node.job_id and job.state in "
+                          f"({', '.join('?' * len(JOB_LIVE))}))", (swarm_id, *JOB_LIVE))   # their job has not ended
             c.execute("update envelope set state = 'draining', closed_at = null where id = (select envelope_id from "
                       "swarm where id = ? and state = 'closing')", (swarm_id,))
 
-    def add_swarm_nodes(self, swarm_id: str, job_id: str, n: int) -> None:
+    # A swarm's nodes and what is given of them are two things. `swarm_node`: a node of one of its jobs, and the node
+    # program that runs there (starting, up, lost, refused or ended). `swarm_slice`: a share of a node that one worker
+    # holds at a time, the whole node where it is not cut (free, assigned or draining). A slice's number (`slice_id`)
+    # is the swarm's own, across its jobs, and is the `idx` of its handles: the "node" an agent is told of.
+    def add_swarm_nodes(self, swarm_id: str, job_id: str, n: int, slices: int = 1) -> None:
+        """The `n` nodes of a job of the swarm, each cut into `slices`, starting. Once for each job; none of a job that
+        is over, and those of one that a stop came for while its id was not known are given to nobody."""
         with self._tx(immediate=True) as c:
-            for i in range(n):
-                c.execute("insert or ignore into swarm_node (swarm_id, idx, job_id, state) values (?,?,?,'starting')",
-                          (swarm_id, i, job_id))
+            job = c.execute("select state, stop from job where id = ?", (job_id,)).fetchone()
+            if job is None or job["state"] not in JOB_LIVE or c.execute(
+                    "select 1 from swarm_node where job_id = ?", (job_id,)).fetchone() is not None:
+                return
+            state = "free" if job["stop"] in (None, "none") else "draining"
+            first = c.execute("select coalesce(max(slice_id) + 1, 0) from swarm_slice where swarm_id = ?",
+                              (swarm_id,)).fetchone()[0]
+            c.executemany("insert into swarm_node (job_id, node_idx, swarm_id, slices, state) values "
+                          "(?,?,?,?,'starting')", [(job_id, i, swarm_id, slices) for i in range(n)])
+            c.executemany("insert into swarm_slice (swarm_id, slice_id, job_id, node_idx, slice_idx, state) values "
+                          "(?,?,?,?,?,?)", [(swarm_id, first + i * slices + k, job_id, i, k, state)
+                                            for i in range(n) for k in range(slices)])
 
     def swarm_nodes(self, swarm_id: str) -> list[dict[str, Any]]:
-        return [dict(r) for r in self._con.execute("select * from swarm_node where swarm_id = ? order by idx",
-                                                   (swarm_id,))]
+        """The nodes of the swarm's jobs, in the order of their slices."""
+        return _dicts(self._con.execute(
+            "select n.* from swarm_node n join (select job_id, node_idx, min(slice_id) as first from swarm_slice where "
+            "swarm_id = ? group by job_id, node_idx) s on s.job_id = n.job_id and s.node_idx = n.node_idx order by "
+            "s.first", (swarm_id,)))
 
-    def swarm_node(self, swarm_id: str, idx: int) -> dict[str, Any] | None:
-        r = self._con.execute("select * from swarm_node where swarm_id = ? and idx = ?", (swarm_id, idx)).fetchone()
+    def swarm_node(self, job_id: str, node_idx: int) -> dict[str, Any] | None:
+        r = self._con.execute("select * from swarm_node where job_id = ? and node_idx = ?",
+                              (job_id, node_idx)).fetchone()
         return None if r is None else dict(r)
 
-    def swarm_node_states(self, swarm_id: str, agent: str | None = None) -> dict[str, int]:
-        """How many of a swarm's nodes are in each state; with `agent`, of those it was given. (Every wait on the swarm
+    # A slice as it is read: its own row, and what its reader needs of its node. Its `state` is its node's while that
+    # takes no command (starting, lost, refused, ended), and its own on one that is up
+    _SHOWN = "case when n.state = 'up' then s.state else n.state end"
+    _SLICE = (f"select s.swarm_id, s.slice_id, s.job_id, s.node_idx, s.slice_idx, {_SHOWN} as state, s.handle, "
+              "s.worker, s.fence, s.running, s.acct_at, s.busy_s, s.held_s, s.free_s, s.starting_s, s.lost_s, "
+              "n.slices, n.counterpart, n.host, n.last_seen, n.refused from swarm_slice s join swarm_node n on "
+              "n.job_id = s.job_id and n.node_idx = s.node_idx")
+
+    def swarm_slices(self, swarm_id: str) -> list[dict[str, Any]]:
+        """What the swarm gives out, by number."""
+        return _dicts(self._con.execute(f"{self._SLICE} where s.swarm_id = ? order by s.slice_id", (swarm_id,)))
+
+    def swarm_slice(self, swarm_id: str, slice_id: int) -> dict[str, Any] | None:
+        r = self._con.execute(f"{self._SLICE} where s.swarm_id = ? and s.slice_id = ?",
+                              (swarm_id, slice_id)).fetchone()
+        return None if r is None else dict(r)
+
+    def swarm_slice_states(self, swarm_id: str, agent: str | None = None) -> dict[str, int]:
+        """How many of a swarm's slices are in each state; with `agent`, of those it was given. (Every wait on the swarm
         reads this at each look: not a row of its own for each of 200 nodes.)"""
-        q, of = "select state, count(*) from swarm_node where swarm_id = ?", [swarm_id]
+        q, of = (f"select {self._SHOWN}, count(*) from swarm_slice s join swarm_node n on n.job_id = s.job_id and "
+                 "n.node_idx = s.node_idx where s.swarm_id = ?"), [swarm_id]
         if agent is not None:
-            q += " and handle in (select handle from swarm_handle where swarm_id = ? and agent_id = ?)"
+            q += " and s.handle in (select handle from swarm_handle where swarm_id = ? and agent_id = ?)"
             of += [swarm_id, agent]
-        return dict(self._con.execute(q + " group by state", of).fetchall())
+        return dict(self._con.execute(q + " group by 1", of).fetchall())
 
-    def swarm_unknown_nodes(self, swarm_id: str) -> set[int]:
-        """The nodes whose counterpart may still come up: none known, and not refused."""
-        return {int(i) for i, in self._con.execute("select idx from swarm_node where swarm_id = ? and "
-                                                   "coalesce(counterpart, '') = '' and state != 'refused'",
-                                                   (swarm_id,))}
+    def swarm_unknown_nodes(self, swarm_id: str) -> set[tuple[str, int]]:
+        """The nodes whose counterpart may still come up: none known, and neither refused nor ended. Each as its job
+        and its index there."""
+        return {(str(j), int(i)) for j, i in self._con.execute(
+            "select job_id, node_idx from swarm_node where swarm_id = ? and coalesce(counterpart, '') = '' and "
+            "state not in ('refused', 'ended')", (swarm_id,))}
 
-    def update_swarm_node(self, swarm_id: str, idx: int, **fields: Any) -> None:
-        self.update_swarm_nodes(swarm_id, {idx: fields})
-
-    def update_swarm_nodes(self, swarm_id: str, nodes: Mapping[int, Mapping[str, Any]]) -> None:
-        """The fields of several nodes, by index, in ONE transaction: a look at a swarm changes all 200 of them."""
-        if any(nodes.values()):
+    def update_swarm_nodes(self, swarm_id: str, nodes: Mapping[tuple[str, int], Mapping[str, Any]],
+                           slices: Mapping[int, Mapping[str, Any]] | None = None) -> None:
+        """The fields of several nodes, by job and index, and of several slices, by number, in ONE transaction: a look
+        at a swarm changes all 200 of them."""
+        alike: _Alike = {}
+        for (job, idx), fields in nodes.items():
+            if fields:
+                alike.setdefault((f"update swarm_node set {', '.join(f'{k} = ?' for k in fields)} where swarm_id = ? "
+                                  "and job_id = ? and node_idx", (*fields.values(), swarm_id, job)), []).append(idx)
+        for sl, fields in (slices or {}).items():
+            if fields:
+                alike.setdefault((f"update swarm_slice set {', '.join(f'{k} = ?' for k in fields)} where swarm_id = ? "
+                                  "and slice_id", (*fields.values(), swarm_id)), []).append(sl)
+        if alike:
             with self._tx(immediate=True) as c:
-                for idx, fields in nodes.items():
-                    if fields:
-                        c.execute(f"update swarm_node set {', '.join(f'{k} = ?' for k in fields)} where swarm_id = ? "
-                                  "and idx = ?", (*fields.values(), swarm_id, idx))
+                _write_alike(c, alike)
 
-    def say_swarm_node(self, swarm_id: str, idx: int, said: dict[str, Any]) -> None:
-        """A counterpart id read for node `idx` (its "started" message), kept until it is confirmed or disowned —
-        never for a node that has its counterpart, never twice."""
+    def update_swarm_slice(self, swarm_id: str, slice_id: int, **fields: Any) -> None:
+        self.update_swarm_nodes(swarm_id, {}, {slice_id: fields})
+
+    def start_swarm_job(self, job_id: str, begun: float) -> None:
+        """The start of a swarm's job, the earliest word of it: a later one changes nothing.
+        The account of each of its slices runs from the first start known; the time an earlier one adds counts as
+        `starting`."""
         with self._tx(immediate=True) as c:
-            r = c.execute("select counterpart, said from swarm_node where swarm_id = ? and idx = ?",
-                          (swarm_id, idx)).fetchone()
+            r = c.execute("select started_at from job where id = ?", (job_id,)).fetchone()
+            if r is None or (r["started_at"] is not None and begun >= float(r["started_at"])):
+                return
+            c.execute("update job set started_at = ? where id = ?", (begun, job_id))
+            if r["started_at"] is None:   # a renewal just now is the newer sign of life
+                c.execute("update swarm_slice set acct_at = ? where job_id = ?", (begun, job_id))
+                c.execute("update swarm_node set last_seen = max(coalesce(last_seen, 0), ?) where job_id = ?",
+                          (begun, job_id))
+                return
+            for n in c.execute("select node_idx, slices from swarm_node where job_id = ? and state != 'ended'",
+                               (job_id,)).fetchall():
+                c.execute("update swarm_slice set starting_s = coalesce(starting_s, 0) + ? where job_id = ? and "
+                          "node_idx = ?", ((float(r["started_at"]) - begun) / n["slices"], job_id, n["node_idx"]))
+
+    def say_swarm_node(self, job_id: str, node_idx: int, said: dict[str, Any]) -> None:
+        """A counterpart id read for a node (its "started" message), kept until it is confirmed or disowned — never for
+        a node that has its counterpart, never twice."""
+        with self._tx(immediate=True) as c:
+            r = c.execute("select counterpart, said from swarm_node where job_id = ? and node_idx = ?",
+                          (job_id, node_idx)).fetchone()
             if r is None or r["counterpart"]:
                 return
             have = json.loads(r["said"] or "[]")
             if all(s.get("counterpart") != said.get("counterpart") for s in have):
-                c.execute("update swarm_node set said = ? where swarm_id = ? and idx = ?",
-                          (json.dumps([*have, said]), swarm_id, idx))
+                c.execute("update swarm_node set said = ? where job_id = ? and node_idx = ?",
+                          (json.dumps([*have, said]), job_id, node_idx))
 
-    def unsay_swarm_node(self, swarm_id: str, idx: int, counterpart: str) -> None:
-        """A kept counterpart id dropped: it answered that it is not this node of this swarm."""
+    def unsay_swarm_node(self, job_id: str, node_idx: int, counterpart: str) -> None:
+        """A kept counterpart id dropped: it answered that it is not this node of this job."""
         with self._tx(immediate=True) as c:
-            r = c.execute("select said from swarm_node where swarm_id = ? and idx = ?", (swarm_id, idx)).fetchone()
+            r = c.execute("select said from swarm_node where job_id = ? and node_idx = ?",
+                          (job_id, node_idx)).fetchone()
             if r is not None:
                 left = [s for s in json.loads(r["said"] or "[]") if s.get("counterpart") != counterpart]
-                c.execute("update swarm_node set said = ? where swarm_id = ? and idx = ?",
-                          (json.dumps(left) if left else None, swarm_id, idx))
+                c.execute("update swarm_node set said = ? where job_id = ? and node_idx = ?",
+                          (json.dumps(left) if left else None, job_id, node_idx))
 
-    def assign_swarm_node(self, swarm_id: str, worker: str, handle: str, *, per_agent: int, agents: int,
-                          now: float) -> tuple[str, dict[str, Any]]:
+    def assign_swarm_slice(self, swarm_id: str, worker: str, handle: str, *, per_agent: int, agents: int,
+                           now: float) -> tuple[str, dict[str, Any]]:
         """One assignment, in ONE BEGIN IMMEDIATE transaction: ("per_agent_max", the worker's latest live handle, with
-        every live handle it holds under `held`, oldest first) | ("swarm_full", {}) | ("assigned", the node). Any free
-        node: the lowest index."""
+        every live handle it holds under `held`, oldest first) | ("swarm_full", {}) | ("assigned", the slice). Any free
+        one of a node that is up or starting: the lowest number."""
         with self._tx(immediate=True) as c:
             live = [dict(r) for r in c.execute("select * from swarm_handle where swarm_id = ? and released_at is null "
                                                "order by assigned_at", (swarm_id,))]
@@ -3101,18 +3359,18 @@ class Ledger:
                 return "per_agent_max", {**mine[-1], "held": mine}
             if not mine and len({h["worker"] for h in live}) >= agents:
                 return "swarm_full", {}
-            free = c.execute("select * from swarm_node where swarm_id = ? and handle is null and state in "
-                             "('starting', 'free') order by idx limit 1", (swarm_id,)).fetchone()
+            free = c.execute(f"{self._SLICE} where s.swarm_id = ? and s.handle is null and s.state = 'free' and "
+                             "n.state in ('starting', 'up') order by s.slice_id limit 1", (swarm_id,)).fetchone()
             if free is None:
                 return "swarm_full", {}
-            idx = int(free["idx"])
+            idx = int(free["slice_id"])
             c.execute("insert into swarm_handle (handle, swarm_id, idx, worker, assigned_at) values (?,?,?,?,?)",
                       (handle, swarm_id, idx, worker, now))
-            c.execute("update swarm_node set handle = ?, worker = ?, state = case when state = 'free' then 'assigned' "
-                      "else state end where swarm_id = ? and idx = ?", (handle, worker, swarm_id, idx))
+            c.execute("update swarm_slice set handle = ?, worker = ?, state = 'assigned' where swarm_id = ? and "
+                      "slice_id = ?", (handle, worker, swarm_id, idx))
             c.execute("insert into event (at, batch_id, kind, data) values (?,?,?,?)",
                       (now, swarm_id, "swarm.assign", json.dumps({"handle": handle, "node": idx, "worker": worker})))
-            r = c.execute("select * from swarm_node where swarm_id = ? and idx = ?", (swarm_id, idx)).fetchone()
+            r = c.execute(f"{self._SLICE} where s.swarm_id = ? and s.slice_id = ?", (swarm_id, idx)).fetchone()
             return "assigned", dict(r)
 
     def bind_handle(self, handle: str, agent_id: str, *, per_agent: int) -> str:
@@ -3133,13 +3391,17 @@ class Ledger:
             c.execute("update swarm_handle set agent_id = ? where handle = ?", (agent_id, handle))
             return "ok"
 
+    # a handle, and where the slice it is for is: which job's node, and which of that node's slices
+    _HANDLE = ("select h.*, s.job_id, s.node_idx, s.slice_idx from swarm_handle h left join swarm_slice s on "
+               "s.swarm_id = h.swarm_id and s.slice_id = h.idx")
+
     def swarm_handle(self, handle: str) -> dict[str, Any] | None:
-        r = self._con.execute("select * from swarm_handle where handle = ?", (handle,)).fetchone()
+        r = self._con.execute(f"{self._HANDLE} where h.handle = ?", (handle,)).fetchone()
         return None if r is None else dict(r)
 
     def swarm_handles(self, swarm_id: str, *, live: bool = False) -> list[dict[str, Any]]:
-        q = "select * from swarm_handle where swarm_id = ?" + (" and released_at is null" if live else "")
-        return [dict(r) for r in self._con.execute(q + " order by assigned_at", (swarm_id,))]
+        q = f"{self._HANDLE} where h.swarm_id = ?" + (" and h.released_at is null" if live else "")
+        return _dicts(self._con.execute(q + " order by h.assigned_at", (swarm_id,)))
 
     def was_given_a_node(self, swarm_id: str, agent: str, *, live: bool = False) -> bool:
         """Whether `agent` ever held a node of the swarm; `live`: whether it holds one now."""
@@ -3153,10 +3415,10 @@ class Ledger:
                 c.execute(f"update swarm_handle set {', '.join(f'{k} = ?' for k in fields)} where handle = ?",
                           (*fields.values(), handle))
 
-    def release_swarm_handle(self, handle: str, *, why: str, now: float, node_state: str = "free",
+    def release_swarm_handle(self, handle: str, *, why: str, now: float, slice_state: str = "free",
                              running: int = 0) -> bool:
-        """A handle given back (`why`: by whom): retired (a later call with it is refused), its node back to the pool
-        with its `node_state` and `running` count (a draining node's commands still run until the grace) — in ONE
+        """A handle given back (`why`: by whom): retired (a later call with it is refused), its slice back to the pool
+        with its `slice_state` and `running` count (a draining one's commands still run until the grace) — in ONE
         transaction, so another process's close never finds the count half-written (review round 2) —, logged
         (`swarm.release`). True when this call retired it; False for one already retired — by a close, the swarm's job
         ending, or another give-back, while this one was on its way — which is left as it is."""
@@ -3165,48 +3427,66 @@ class Ledger:
             if h is None or h["released_at"] is not None:
                 return False
             c.execute("update swarm_handle set released_at = ?, released_why = ? where handle = ?", (now, why, handle))
-            c.execute("update swarm_node set handle = null, worker = null, running = ?, state = case when state in "
-                      "('assigned', 'draining') then ? else state end where swarm_id = ? and idx = ? and handle = ?",
-                      (running, node_state, h["swarm_id"], h["idx"], handle))
+            c.execute("update swarm_slice set handle = null, worker = null, running = ?, state = ? where swarm_id = ? "
+                      "and slice_id = ? and handle = ?", (running, slice_state, h["swarm_id"], h["idx"], handle))
             c.execute("update swarm_request set returned = 1 where handle = ?", (handle,))
             self._release_event(c, h, why, now)
             return True
 
-    def free_drained_node(self, swarm_id: str, idx: int) -> None:
-        """A draining node free (its grace over, its commands killed) — only while it is still draining, in ONE
-        statement: never over a close (`finish_swarm`: `ended`) that landed while it was reset (the reviews of
-        2026-12-08)."""
-        with self._tx(immediate=True) as c:
-            c.execute("update swarm_node set state = 'free', running = 0 where swarm_id = ? and idx = ? and "
-                      "state = 'draining'", (swarm_id, idx))
+    # a slice whose job goes on: one of a job that is being ended stays `draining`, and is given to nobody again
+    _JOB_GOES_ON = ("not exists (select 1 from job where job.id = swarm_slice.job_id and "
+                    "coalesce(job.stop, 'none') != 'none')")
 
-    def note_swarm_running(self, swarm_id: str, idx: int, running: int) -> None:
-        """A node's `running` count as its counterpart said — never on a node the swarm's end marked `ended` (its
-        commands ended with the job): a poll's answer can land just after another process's `finish_swarm` (the
+    def free_swarm_slices(self, swarm_id: str, slices: Iterable[int]) -> None:
+        """Draining slices free (nothing of their last holders' runs) — only those still draining, of a job that is not
+        being ended, in ONE transaction (the reviews of 2026-12-08: a close landed while one was reset)."""
+        if ids := list(slices):
+            with self._tx(immediate=True) as c:
+                c.executemany("update swarm_slice set state = 'free', running = 0 where swarm_id = ? and slice_id = ? "
+                              f"and state = 'draining' and {self._JOB_GOES_ON}", [(swarm_id, i) for i in ids])
+
+    def note_swarm_running(self, swarm_id: str, slice_id: int, running: int) -> None:
+        """A slice's `running` count as its counterpart said — never on a node that the end of its job marked `ended`
+        (its commands ended with the job): a poll's answer can land just after another process's `finish_swarm` (the
         reviews of 2026-12-08)."""
         with self._tx(immediate=True) as c:
-            c.execute("update swarm_node set running = ? where swarm_id = ? and idx = ? and state != 'ended'",
-                      (running, swarm_id, idx))
+            c.execute("update swarm_slice set running = ? where swarm_id = ? and slice_id = ? and not exists (select 1 "
+                      "from swarm_node n where n.job_id = swarm_slice.job_id and n.node_idx = swarm_slice.node_idx and "
+                      "n.state = 'ended')", (running, swarm_id, slice_id))
 
     def accrue_swarm(self, swarm_id: str, now: float) -> None:
-        """The swarm's node-seconds since the last look, each into one bucket of its node by the node's state (and into
-        its handle's, for a node an agent holds): `swarm_nodes.accrue`. ONE transaction for all the nodes, which it
-        reads itself: each tick does this on the event loop, and one transaction a node took 400 for 200 nodes. A node
-        whose job has not started (no `acct_at`) or that has ended is left as it is. Where the clock was set back,
-        `acct_at` goes back with it: what passes from then on is counted, not only what passes the old time."""
+        """The swarm's node-seconds since the last look, each into one bucket of its slice by the slice's state (and
+        into its handle's, for one an agent holds): `swarm_nodes.accrue`. The slices of a node share its seconds, so
+        they add up to what the node bills, however it is cut. ONE transaction for all the slices, which it reads
+        itself: each tick does this on the event loop, and one transaction a node took 400 for 200 nodes. A slice whose
+        job has not started (no `acct_at`) or that has ended is left as it is. Where the clock was set back, `acct_at`
+        goes back with it: what passes from then on is counted, not only what passes the old time."""
         buckets = {"free": "free_s", "starting": "starting_s", "lost": "lost_s", "refused": "lost_s"}
+        alike: _Alike = {}
         with self._tx(immediate=True) as c:
-            for n in c.execute("select idx, state, running, handle, acct_at from swarm_node where swarm_id = ? and "
-                               "acct_at is not null and state != 'ended'", (swarm_id,)).fetchall():
-                dt = max(0.0, now - float(n["acct_at"]))
-                if n["state"] in ("assigned", "draining"):
-                    bucket = "busy_s" if int(n["running"] or 0) > 0 else "held_s"
-                    c.execute(f"update swarm_handle set {bucket} = coalesce({bucket}, 0) + ? where handle = ?",
-                              (dt, n["handle"]))
+            for idx, state, handle, running, at, cut in c.execute(
+                    f"select s.slice_id, {self._SHOWN}, s.handle, s.running, s.acct_at, n.slices from swarm_slice s "
+                    "join swarm_node n on n.job_id = s.job_id and n.node_idx = s.node_idx where s.swarm_id = ? and "
+                    "s.acct_at is not null and n.state != 'ended'", (swarm_id,)):
+                dt = max(0.0, now - float(at)) / max(1, int(cut or 1))
+                if state in ("assigned", "draining"):
+                    bucket = "busy_s" if int(running or 0) > 0 else "held_s"
+                    if handle:   # (a draining slice has none)
+                        alike.setdefault((f"update swarm_handle set {bucket} = coalesce({bucket}, 0) + ? where handle",
+                                          (dt,)), []).append(handle)
                 else:
-                    bucket = buckets[n["state"]]
-                c.execute(f"update swarm_node set acct_at = ?, {bucket} = coalesce({bucket}, 0) + ? where swarm_id = ? "
-                          "and idx = ?", (now, dt, swarm_id, n["idx"]))
+                    bucket = buckets[state]
+                alike.setdefault((f"update swarm_slice set acct_at = ?, {bucket} = coalesce({bucket}, 0) + ? where "
+                                  "swarm_id = ? and slice_id", (now, dt, swarm_id)), []).append(idx)
+            _write_alike(c, alike)
+
+    def ran_unnamed(self, handle: str) -> bool:
+        """Whether a command was sent with `handle` though its slice was never handed over to it by name: 0.2.0 and
+        earlier gave their nodes out so. The slice must not be reset for it now (`swarm_nodes._take`)."""
+        return self._con.execute(
+            "select 1 from swarm_request r join swarm_handle h on h.handle = r.handle join swarm_slice s on "
+            "s.swarm_id = h.swarm_id and s.slice_id = h.idx where h.handle = ? and s.fence is not h.handle limit 1",
+            (handle,)).fetchone() is not None
 
     def pending_request(self, handle: str, session: str, command: str) -> dict[str, Any] | None:
         """The command's request still waiting for its outcome to reach the agent (the dedup window)."""
@@ -3224,6 +3504,20 @@ class Ledger:
             with self._tx(immediate=True) as c:
                 c.execute(f"update swarm_request set {', '.join(f'{k} = ?' for k in fields)} where request = ?",
                           (*fields.values(), request))
+
+    def note_ticket(self, handle: str, session: str, ticket: str) -> None:
+        """The number of the command that `session` runs, as its counterpart says it, for the last one sent there whose
+        own answer was lost: its agent can then ask for it (`request_by_ticket`)."""
+        with self._tx(immediate=True) as c:
+            c.execute("update swarm_request set ticket = ?1 where request = (select request from swarm_request where "
+                      "handle = ?2 and session = ?3 and ticket is null and returned = 0 order by sent_at desc limit 1) "
+                      "and not exists (select 1 from swarm_request where handle = ?2 and ticket = ?1)",
+                      (ticket, handle, session))
+
+    def first_sent(self, handle: str) -> float | None:
+        """When the first command was sent with `handle`. None: none was."""
+        at = self._con.execute("select min(sent_at) from swarm_request where handle = ?", (handle,)).fetchone()[0]
+        return None if at is None else float(at)
 
     def request_by_ticket(self, handle: str, ticket: str) -> dict[str, Any] | None:
         r = self._con.execute("select * from swarm_request where handle = ? and ticket = ? order by sent_at desc "
@@ -3572,6 +3866,19 @@ class Ledger:
             else:
                 c.execute("update steward_box set read_error = ? where kind = ? and ref = ?",
                           ((error or "the read failed")[:300], kind, ref))
+
+
+# rows that get the same values: {(the update up to its last column, its values): that column's, one a row}
+_Alike = dict[tuple[str, tuple[Any, ...]], list[Any]]
+
+
+def _write_alike(c: sqlite3.Connection, alike: _Alike) -> None:
+    """Each update in one statement for all its rows, 500 at most (an older SQLite takes 999 values). A look at a swarm
+    changes 200 nodes on the event loop, most of them alike, and after each statement another thread may go first."""
+    for (update, values), of in alike.items():
+        for i in range(0, len(of), 500):
+            some = of[i:i + 500]
+            c.execute(f"{update} in ({','.join('?' * len(some))})", (*values, *some))
 
 
 def _dicts(rows: sqlite3.Cursor) -> list[dict[str, Any]]:

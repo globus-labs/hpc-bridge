@@ -99,7 +99,10 @@ class _Scope:
 
     `only`: these records, each shown whatever its state. None: all that `facilities` hold, less the swarms in `hidden`.
     `nodes`: of a swarm's job, by its ref, only the nodes with these indices, and nothing of the whole job's bill.
+    `slices`: of those nodes ((ref, index)), only what is these slices' own (a whole node is its slice 0).
     `given`: the caller is a worker, and each of its nodes ((ref, index)) was given to it then: nothing older is shown.
+    `used`: … and it sent its first command to each of its slices ((ref, index, slice)) then, which cleared the slice:
+    services said before are its last holder's, and one it sent nothing to has none of its own.
     `boxes`: the mailboxes to read first (None: every one this process may read). `empty`: what to say when there is
     nothing to show."""
 
@@ -107,7 +110,9 @@ class _Scope:
     facilities: frozenset[str] = frozenset()
     hidden: frozenset[str] = frozenset()
     nodes: Mapping[str, frozenset[int]] = field(default_factory=dict)
+    slices: Mapping[tuple[str, int], frozenset[int]] = field(default_factory=dict)
     given: Mapping[tuple[str, int], float] | None = None
+    used: Mapping[tuple[str, int, int], float] | None = None
     boxes: frozenset[_Key] | None = None
     notes: tuple[str, ...] = ()
     empty: str = ""
@@ -260,8 +265,7 @@ class _Look:
                 if self.agent.name and h.get("agent_id") == self.agent.name]
         if not ever and (role is None or role[0] != "swarm_worker"):
             return None
-        return [h for h in ever if h.get("released_at") is None
-                and h["sw"].get("job_id") not in (None, "", "submitting")]
+        return [h for h in ever if h.get("released_at") is None]
 
     def _workers(self, held: Sequence[dict[str, Any]]) -> _Scope:
         """A worker's: the nodes it holds — all of them, those of one swarm, or one — and nothing else."""
@@ -280,13 +284,14 @@ class _Look:
         if name is not None:
             names = self._names(name)
             held = [h for h in held if h["sw"].get("facility") in names]
-        nodes: dict[str, set[int]] = {}
-        for h in held:
-            nodes.setdefault(str(h["sw"]["job_id"]), set()).add(int(h["idx"]))
+        nodes, slices = _nodes_of(held)
+        given: dict[tuple[str, int], float] = {}
+        for h in held:   # (of a node it holds more than one slice of: since the last was given)
+            at = str(h["job_id"]), int(h["node_idx"])
+            given[at] = max(float(h["assigned_at"]), given.get(at, 0.0))
         return _Scope(only=frozenset(("job", ref) for ref in nodes),
-                      boxes=frozenset(("swarm", str(h["sw"]["id"])) for h in held),
-                      nodes={ref: frozenset(idx) for ref, idx in nodes.items()},
-                      given={(str(h["sw"]["job_id"]), int(h["idx"])): float(h["assigned_at"]) for h in held},
+                      boxes=frozenset(("swarm", str(h["sw"]["id"])) for h in held), nodes=nodes, slices=slices,
+                      given=given, used=_used_since(self.led, held),
                       empty=f"You hold no node{'' if name is None else f' at {_echo(name)}'} now. {_BINDS}")
 
     # -- any other agent: what an id names
@@ -332,7 +337,7 @@ class _Look:
         if job is None:
             self._unknown(ident)
         if (sw := self.led.swarm_of_job(ident)) is not None:
-            return self._swarm(ident, sw)
+            return self._swarm(ident, sw, job=ident)
         camp = self.led.campaign_of_block(job) or next(
             (m for m in self.led.campaigns() if m.get("job_id") == ident), None)
         if camp is not None:
@@ -346,17 +351,19 @@ class _Look:
                 return self._blocks(blocks[-1:])
         return _Scope(only=frozenset({("job", ident)}), boxes=frozenset({("job", ident)}))
 
-    def _swarm(self, ident: str, sw: Mapping[str, Any] | None, handle: Mapping[str, Any] | None = None) -> _Scope:
-        """A swarm's job, or the one node of it that `handle` is for."""
+    def _swarm(self, ident: str, sw: Mapping[str, Any] | None, handle: Mapping[str, Any] | None = None,
+               job: str | None = None) -> _Scope:
+        """A swarm's jobs, the one of them that `job` names, or the one node that `handle` is for."""
         if sw is None or not self._mine(sw):
             self._unknown(ident)
         self._at(ident, sw.get("facility"))
-        ref = str(sw.get("job_id") or "")
-        if ref in ("", "submitting"):
+        if sw.get("job_id") in (None, "", "submitting"):
             return _Scope(only=frozenset(), empty=f"{sw['id']} has no job yet, so it holds no node.")
+        nodes, slices = _nodes_of([] if handle is None else [handle])
+        refs = nodes or ([job] if job is not None else [str(j["id"]) for j in self.led.swarm_jobs(str(sw["id"]))])
         back = handle is not None and handle.get("released_at") is not None
-        return _Scope(only=frozenset({("job", ref)}), boxes=frozenset({("swarm", str(sw["id"]))}),
-                      nodes={} if handle is None else {ref: frozenset({int(handle["idx"])})},
+        return _Scope(only=frozenset(("job", ref) for ref in refs), boxes=frozenset({("swarm", str(sw["id"]))}),
+                      nodes=nodes, slices=slices,
                       notes=(f"{ident} is given back: this is its node as it is now, for whoever holds it.",)
                       if back else ())
 
@@ -437,6 +444,24 @@ class _Look:
             [_block_key(b) for b in blocks] + [("job", str(b["row"])) for b in blocks if b.get("row")]))
 
 
+def _nodes_of(handles: Iterable[Mapping[str, Any]]) -> tuple[dict[str, frozenset[int]],
+                                                             dict[tuple[str, int], frozenset[int]]]:
+    """The nodes these handles are for, by their swarm's job, and the slices of each (`_Scope.nodes`, `.slices`)."""
+    nodes: dict[str, set[int]] = {}
+    slices: dict[tuple[str, int], set[int]] = {}
+    for h in handles:
+        ref, idx = str(h["job_id"]), int(h["node_idx"])
+        nodes.setdefault(ref, set()).add(idx)
+        slices.setdefault((ref, idx), set()).add(int(h["slice_idx"]))
+    return {ref: frozenset(i) for ref, i in nodes.items()}, {at: frozenset(i) for at, i in slices.items()}
+
+
+def _used_since(led: Ledger, handles: Iterable[Mapping[str, Any]]) -> dict[tuple[str, int, int], float]:
+    """When the first command was sent with each of these handles, by its slice (`_Scope.used`)."""
+    return {(str(h["job_id"]), int(h["node_idx"]), int(h["slice_idx"])): at for h in handles
+            if (at := led.first_sent(str(h["handle"]))) is not None}
+
+
 def _block_key(b: Mapping[str, Any]) -> _Key:
     return "block", f"{b['endpoint_id']}/{b['request']}"
 
@@ -479,7 +504,8 @@ def _view(led: Ledger, ask: _Ask, scope: _Scope, unread: str, now: float,
     shown = _holders_shown(holders, rows, page)
     names = _names_of(holders, shown, scope, named)
     whole = len(page) <= CUSTOM_WHOLE_NODES
-    nodes = [_node(r.h, now, holder=names[r.holder] if len(shown) > 1 else None, most=None if whole else CUSTOM_EACH,
+    nodes = [_node(r.h, now, scope, holder=names[r.holder] if len(shown) > 1 else None,
+                   most=None if whole else CUSTOM_EACH,
                    series=_full(led, scope, r.h, start, now) if ask.series else None) for r in page]
     said = services.known(led, now, [(holders[i]["kind"], holders[i]["ref"]) for i in shown], sampled=sampled)
     summaries = [_holder(holders[i], names[i], [r.h for r in rows if r.holder == i], scope, now, said) for i in shown]
@@ -562,7 +588,8 @@ def _killed_around(led: Ledger, scope: _Scope, h: Holding) -> bool:
     idx = int((h.node or {}).get("idx") or 0)
     at = (scope.given or {}).get((h.ref, idx))
     if at is None or (sw := led.swarm_of_job(h.ref)) is None or not any(
-            x["idx"] == idx and x["assigned_at"] < at for x in led.swarm_handles(str(sw["id"]))):
+            (x["job_id"], x["node_idx"]) == (h.ref, idx) and x["assigned_at"] < at
+            for x in led.swarm_handles(str(sw["id"]))):
         return False
     return _kills(led.sample_from(str(h.agent), at)) > _kills(led.sample_before(str(h.agent), at))
 
@@ -582,6 +609,8 @@ def _since(led: Ledger, h: Holding, given: float, now: float) -> Holding | None:
         if not telemetry._real(age) or _taken(p) - age < given:
             raw.pop("custom", None)
             raw.pop("custom_age_s", None)
+        if isinstance(rows := raw.get("custom_slices"), list):
+            raw["custom_slices"] = [r for r in rows if _taken(p) - r["custom_age_s"] >= given]
         points.append(replace(p, raw=raw))
     if not points:
         return None
@@ -688,7 +717,7 @@ def _holder(hd: Mapping[str, Any], name: str, nodes: Sequence[Holding], scope: _
         cpu_pct_mean=_pct1(sum(cpu) / len(cpu)) if cpu else None, mem_pct_max=_pct1(max(mem, default=None)),
         gpu_pct_mean=_pct1(sum(gpu) / len(gpu)) if gpu else None,
         gpus=sum(h.points[-1].gpus for h in reporting) or None, walltime_left_s=_walltime_left(hd, now),
-        services=services.of_record(said, (hd["kind"], hd["ref"]), part))
+        services=services.of_record(services.within(said, scope), (hd["kind"], hd["ref"])))
     if part is not None:   # nothing of the whole job's: neither its bill nor, to a worker, which job it is
         if not worker:
             out.swarm, out.scheduler_id = hd["swarm"]["id"], _known(hd["native"])
@@ -712,12 +741,18 @@ def _walltime_left(hd: Mapping[str, Any], now: float) -> int | None:
     return max(0, round(float(hd["walltime"]) - (now - float(hd["since"]))))
 
 
-def _node(h: Holding, now: float, *, holder: str | None, most: int | None, series: Holding | None) -> TelemetryNode:
+def _node(h: Holding, now: float, scope: _Scope, *, holder: str | None, most: int | None,
+          series: Holding | None) -> TelemetryNode:
     """A node's row: its newest sample (with `series`, its samples over the window too); of one that sent none yet, only
-    which node it is and the flag that says so."""
+    which node it is and the flag that says so. Of a node cut into slices, where the call may see some of them only:
+    their worker, state and own numbers, never another's; what is measured is the whole node's."""
     node = h.node or {}
+    part = scope.slices.get((h.ref, int(node.get("idx") or 0)))
+    if part is not None and node.get("slices"):
+        its = [s for s in node["slices"] if s["idx"] in part]
+        node = {**node, **telemetry.held_as(its), "number": min((s["number"] for s in its), default=None)}
     row = TelemetryNode(
-        holder=holder, host=h.host, node=node.get("idx"), worker=node.get("worker"), state=node.get("state"),
+        holder=holder, host=h.host, node=node.get("number"), worker=node.get("worker"), state=node.get("state"),
         flags=[f.key for f in sorted(h.flags, key=lambda f: telemetry.LEVELS.index(f.level))],
         ended=None if h.live else True)
     if not h.points:
@@ -728,10 +763,9 @@ def _node(h: Holding, now: float, *, holder: str | None, most: int | None, serie
     gpus = [g for g in last.raw.get("gpus") or [] if isinstance(g, dict)]
     kills = last.raw.get("job_oom_kills")
     used = last.raw.get("job_mem_mb")
-    said = last.raw.get("custom")
-    custom = {k: v for k, v in sorted(said.items()) if telemetry._real(v)} if isinstance(said, dict) else {}
+    said, age = telemetry.own_numbers(last.raw, part)
+    custom = {k: v for k, v in sorted(said.items()) if telemetry._real(v)}
     kept = dict(list(custom.items())[:most])
-    age = last.raw.get("custom_age_s")
     unread = last.raw.get("unknown")
     row.age_s = max(0, round(now - _taken(last)))
     row.cpu_pct, row.node_cpu_pct = (_pct1(cpu), None) if own_cpu else (None, _pct1(cpu))
@@ -742,7 +776,7 @@ def _node(h: Holding, now: float, *, holder: str | None, most: int | None, serie
     row.oom_kills = int(kills) if telemetry._real(kills) and kills > 0 else None
     row.unread = [str(u) for u in unread] if isinstance(unread, list) else []
     row.custom, row.custom_omitted = kept, len(custom) - len(kept) or None
-    row.custom_age_s = age if kept and telemetry._real(age) else None
+    row.custom_age_s = age if kept else None
     row.series = _series(full, now) if series is not None else None
     return row
 

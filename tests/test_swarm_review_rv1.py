@@ -19,6 +19,7 @@ ids of the fake schedulers, made-up agent ids.
 """
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 from pathlib import Path
@@ -154,7 +155,7 @@ async def test_one_failed_qstat_does_not_close_an_open_swarm_whose_job_still_run
     row = led.swarm(sid)
     assert row["state"] == "open", (row["state"], row["close_reason"])
     assert led.envelope(row["envelope_id"])["state"] == "open"
-    assert not any(n.get("state") == "ended" for n in led.swarm_nodes(sid)), led.swarm_nodes(sid)
+    assert not any(n.get("state") == "ended" for n in led.swarm_slices(sid)), led.swarm_slices(sid)
     w.clock.advance(60)
     await swarm_nodes.tick(w.app)                         # PBS answers again: still open, the job still its own
     assert _ledger().swarm(sid)["state"] == "open"
@@ -193,7 +194,7 @@ async def test_an_abort_during_a_pbs_outage_never_says_down(tmp_path, monkeypatc
     assert got.status == "draining", got.notice
     assert f"`qdel {native}` failed (qdel: {PBS_DOWN})" in got.notice and "sends it again" in got.notice, got.notice
     assert "Nothing of it bills" not in got.notice and "sent," not in got.notice, got.notice
-    assert _ledger().swarm(sid)["stop"] == "qdel_due"
+    assert _ledger().swarm_jobs(sid)[0]["stop"] == "qdel_due"
     flag.unlink()
     w.clock.advance(60)
     await swarm_nodes.tick(w.app)                         # the loop sends it again
@@ -296,13 +297,13 @@ async def test_a_qdel_that_failed_is_sent_again_by_the_loop(tmp_path, monkeypatc
     first = await _as(w.app, COORD, "cancel", id=sid, mode="abort")
     assert first.status == "draining", first.notice
     assert f"`qdel {native}` failed (qdel: Server busy); hpc-bridge sends it again" in first.notice, first.notice
-    assert _ledger().swarm(sid)["stop"] == "qdel_due"                         # owed again
+    assert _ledger().swarm_jobs(sid)[0]["stop"] == "qdel_due"                         # owed again
     flag.unlink()                             # PBS answers again
     w.clock.advance(60)
     await swarm_nodes.tick(w.app)
     assert w.sched.calls("qdel") == [["qdel", native]]                        # the loop sent it (the first never got in)
     assert swarm_job(w)["state"] != "RUNNING"
-    assert _ledger().swarm(sid)["stop"] == "qdel_sent" or _ledger().swarm(sid)["state"] == "closed"
+    assert _ledger().swarm_jobs(sid)[0]["stop"] == "qdel_sent" or _ledger().swarm(sid)["state"] == "closed"
 
 
 async def test_a_qdel_that_failed_is_sent_again_by_the_next_cancel(tmp_path, monkeypatch):
@@ -334,7 +335,7 @@ async def test_the_users_close_after_a_failed_qdel_says_so_and_the_loop_sends_it
     text = "\n".join(said)
     assert ok is False and f"`qdel {native}` failed (qdel: Server busy)" in text, text
     assert f"End its job yourself on the facility: qdel {native}" in text and "Sent" not in text, text
-    assert _ledger().swarm(sid)["stop"] == "qdel_due"
+    assert _ledger().swarm_jobs(sid)[0]["stop"] == "qdel_due"
     flag.unlink()
     w.clock.advance(60)
     await swarm_nodes.tick(w.app)                         # "Otherwise hpc-bridge sends it on its next look": it does
@@ -358,7 +359,7 @@ async def test_a_refused_qdel_of_a_job_already_ending_is_not_sent_again(tmp_path
                  'echo "qdel: Request invalid for state of job $1" >&2; exit 168\n')
     p.chmod(0o755)
     first = await _as(w.app, COORD, "cancel", id=sid, mode="abort")
-    assert _ledger().swarm(sid)["stop"] == "qdel_sent", first.notice
+    assert _ledger().swarm_jobs(sid)[0]["stop"] == "qdel_sent", first.notice
     assert f"`qdel {native}` sent" in first.notice, first.notice
     w.clock.advance(60)
     await swarm_nodes.tick(w.app)
@@ -376,7 +377,7 @@ async def test_a_stop_whose_qdel_failed_never_says_the_swarm_ended(tmp_path, mon
     _outage(w, "qdel", words="qdel: Server busy").write_text("")
     st = await _as(w.app, COORD, "stop_endpoint", swarms="cancel")
     assert swarm_job(w)["state"] == "RUNNING"                   # nothing ended it
-    assert _ledger().swarm(sid)["stop"] == "qdel_due"
+    assert _ledger().swarm_jobs(sid)[0]["stop"] == "qdel_due"
     notice = st.notice or ""
     assert "ended (qdel of the job)" not in notice and st.status != "down", (st.status, notice)
     # in the scheduler's own words (round 2 of the PR's review: end_job's line carried into the stop's answer)
@@ -412,9 +413,7 @@ def test_a_stop_with_no_word_of_the_qdel_says_it_was_not_taken(monkeypatch):
     from hpc_bridge import server, swarm_sched
 
     monkeypatch.setattr(swarm_sched, "_terms", lambda row: SimpleNamespace(scheduler="pbs"))
-    row = {"id": "swm-0000000000aa"}
-    swarm_sched.QDEL_SAID.pop(row["id"], None)
-    words = server._qdel_owed(row, "1001.pbsserver")
+    words = server._qdel_owed({"id": "swm-0000000000aa"}, {"id": "job-0000000000aa", "native_id": "1001.pbsserver"})
     assert words.startswith("Not ended: swarm swm-0000000000aa — `qdel 1001.pbsserver` was not taken by the scheduler "
                             "(it failed, or no answer of it came back), so its job can still bill."), words
 
@@ -510,7 +509,7 @@ async def test_a_teardown_whose_tries_never_reach_the_login_node_quotes_no_earli
     monkeypatch.setattr("hpc_bridge.stopping._teardown_endpoint_rest", delete)
     st = await server._teardown_endpoint(w.app, swarms="cancel")
     notice = st.notice or ""
-    assert tries and _ledger().swarm(sid)["stop"] == "qdel_due"
+    assert tries and _ledger().swarm_jobs(sid)[0]["stop"] == "qdel_due"
     assert "Server busy" not in notice, notice
     assert f"Not ended: swarm {sid} — `qdel {native}` was not taken by the scheduler" in notice, notice
 
@@ -519,6 +518,7 @@ async def test_a_stop_on_a_mix_of_swarms_names_each_as_it_is(tmp_path, monkeypat
     """Review round 3 of the PR: one answer for A ended (closed), B's qdel taken but still listed, C's qdel refused
     (this process has its words), D's qdel owed with no word of it here, E's submit not decided yet."""
     from hpc_bridge import ledger_session, server, swarm_sched
+    from hpc_bridge.ledger import Owner
     from hpc_bridge.models import EndpointStatus
 
     g = _fake_globus(monkeypatch)
@@ -527,12 +527,24 @@ async def test_a_stop_on_a_mix_of_swarms_names_each_as_it_is(tmp_path, monkeypat
     sid, native = out.swarm.swarm_id, out.job.native_id
     _outage(w, "qdel", words="qdel: Server busy").write_text("")
     await _as(w.app, COORD, "cancel", id=sid, mode="abort")
-    real = ledger_session.ledger_of(w.app).swarm(sid)
-    assert real["stop"] == "qdel_due" and swarm_sched.QDEL_SAID.get(sid), real
-    a = dict(real, id="swm-aaaaaaaaaaaa", state="closed", stop="qdel_sent")
-    b = dict(real, id="swm-bbbbbbbbbbbb", state="closing", stop="qdel_sent")
-    d = dict(real, id="swm-dddddddddddd", state="closing", stop="qdel_due")
-    e = dict(real, id="swm-eeeeeeeeeeee", state="closing", stop="qdel_due", job_id="submitting")
+    led = ledger_session.ledger_of(w.app)
+    real, job = led.swarm(sid), led.swarm_jobs(sid)[0]
+    assert job["stop"] == "qdel_due" and swarm_sched.QDEL_SAID.get(job["id"]), job
+
+    def another(x: str, state: str, stop: str, *, submitted: bool = True) -> dict:
+        its = f"swm-{x * 12}"
+        led.ask_swarm(its, facility=real["facility"], endpoint_id=real["endpoint_id"], root_id=None, coordinator=x,
+                      identity="i", terms=json.loads(real["terms"]), digest=x, owner=Owner.here())
+        env, jid = f"env-{x * 12}", f"job-{x * 12}"
+        led.add_envelope(env, facility=real["facility"], account=None, unit="node-hours", cap=100.0, deadline=4e9,
+                         approved_by=its, owner=Owner.here())
+        led.reserve_job(env, jid, session=its, worst_case=1.0, source="swarm", walltime_s=60.0)
+        led.update_job(jid, stop=stop, **({"native_id": native, "state": "queued"} if submitted else {}))
+        led.update_swarm(its, state=state, envelope_id=env, job_id=jid if submitted else "submitting")
+        return led.swarm(its)
+
+    a, b = another("a", "closed", "qdel_sent"), another("b", "closing", "qdel_sent")
+    d, e = another("d", "closing", "qdel_due"), another("e", "closing", "qdel_due", submitted=False)
     st = server._after_swarms(w.app, EndpointStatus(status="down", block_state="cold"), [], [a, b, real, d, e])
     notice = st.notice or ""
     assert st.status == "draining", st.status
@@ -619,7 +631,7 @@ def test_an_undecided_slurm_submit_is_worded_in_slurms_own_commands():
     terms = SwarmTerms(scheduler="slurm", agents=1, jobs=1, nodes_per_job=1, walltime="00:10:00", request="sbatch",
                        hours_per_agent=0.2, deadline_hours=1.0, cap=1.0, rate=1.0, worst_case=1.0)
     row = {"id": "swm-00000000abcd", "terms": terms.model_dump_json(), "job_id": "submitting"}
-    words = server._submit_undecided(row)
+    words = server._submit_undecided(row, f"hpcb-{row['id']}")
     assert "no job id has come back from its sbatch" in words and "reads its sbatch's answer" in words, words
     assert "no scancel can be sent without its id" in words, words
     assert "`squeue -h -n hpcb-swm-00000000abcd -o %i`" in words and "`scancel` what it lists" in words, words
@@ -637,8 +649,8 @@ async def test_a_stop_whose_qdel_was_taken_with_its_listing_unread_never_says_st
     _outage(w, "qstat", words="qstat: Server busy").write_text("")
     st = await _as(w.app, COORD, "stop_endpoint", swarms="cancel")
     notice = st.notice or ""
-    row = _ledger().swarm(sid)
-    assert row["stop"] == "qdel_sent" and row["state"] == "closing", row
+    row, job = _ledger().swarm(sid), _ledger().swarm_jobs(sid)[0]
+    assert job["stop"] == "qdel_sent" and row["state"] == "closing", (row, job)
     assert st.status != "down", st.status
     assert f"still listed: {sid}" not in notice, notice
     assert f"still listed, or not read yet: {sid} — call again to confirm." in notice, notice

@@ -28,6 +28,7 @@ from hpc_bridge.profile import Profile
 from hpc_bridge.server import AppCtx
 from tests.fake_sched import FakeSched
 from tests.fakes import FakeFacility
+from tests.support.swarm_rows import script_app
 from tests.test_batch_phase2a import _app, _confirmed, _submit
 
 _BASH = shutil.which("bash")
@@ -120,8 +121,7 @@ def test_a_swarms_pbs_job_asks_one_whole_host_per_chunk(tmp_path):
     terms = SwarmTerms(scheduler="pbs", coordinator="agent-a", agents=10, jobs=1, nodes_per_job=10,
                        walltime="01:00:00", queue="debug-scaling", request=req, hours_per_agent=1, deadline_hours=1,
                        cap=10, rate=1, worst_case=10)
-    app = SimpleNamespace(facility=SimpleNamespace(profile=SimpleNamespace(scheduler_options="#PBS -l filesystems=home")),
-                          scratch_root=str(tmp_path / "scratch"))
+    app = script_app(tmp_path, "pbs", "#PBS -l filesystems=home")
     row = {"id": "swm-0123456789ab", "terms": json.dumps(terms.model_dump(mode="json"))}
     heads = _pbs_heads(swarm_sched.job_script(app, row, job_id="job-0123456789ab", envelope_id="env-0123456789ab",
                                               mailbox="0b7c9a52-1d3e-4f60-8a71-92b3c4d5e6f7", deadline_at=2e9))

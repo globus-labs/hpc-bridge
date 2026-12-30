@@ -19,6 +19,7 @@ import types
 import uuid
 from pathlib import Path
 
+from tests.support.swarm_rows import renew_nodes, set_node
 from tests.swarm_world import new_server, pbs_world, swarm_job
 from tests.test_swarm_phase2 import COORD, _fake_globus, _ledger, _user_confirms
 from tests.test_swarm_phase3 import _as, _ask, _clocked, _node_env, _open, _running
@@ -152,9 +153,9 @@ async def test_a_big_swarms_renewals_go_a_bounded_number_at_a_time(tmp_path, mon
     sid = (await _open(w, g)).swarm.swarm_id
     led, now = _ledger(), w.clock()
     n = 3 * swarm_nodes.RENEW_AT_ONCE + 1
-    led.add_swarm_nodes(sid, led.swarm(sid)["job_id"], n)
+    renew_nodes(led, sid, n)
     for i in range(n):
-        led.update_swarm_node(sid, i, counterpart=str(uuid.uuid4()), state="free", last_seen=now)
+        set_node(led, sid, i, counterpart=str(uuid.uuid4()), state="free", last_seen=now)
     flight: list[int] = []
 
     class Counting:
@@ -171,7 +172,7 @@ async def test_a_big_swarms_renewals_go_a_bounded_number_at_a_time(tmp_path, mon
     monkeypatch.setattr(swarm_nodes, "exchange_of", lambda app: ex)
     await swarm_nodes._renew(w.app, led.swarm(sid), now + 60)
     assert len(flight) == n and max(flight) == swarm_nodes.RENEW_AT_ONCE
-    assert [r["last_seen"] for r in led.swarm_nodes(sid)] == [now + 60] * n    # and every one of them renewed
+    assert [r["last_seen"] for r in led.swarm_slices(sid)] == [now + 60] * n    # and every one of them renewed
 
 
 async def test_a_node_given_back_while_its_renewal_is_out_can_be_given_out_again(tmp_path, monkeypatch):
@@ -184,22 +185,22 @@ async def test_a_node_given_back_while_its_renewal_is_out_can_be_given_out_again
     _node_env(w, monkeypatch)
     sid = (await _open(w, g)).swarm.swarm_id
     led, now = _ledger(), w.clock()
-    led.add_swarm_nodes(sid, led.swarm(sid)["job_id"], 1)
-    held = led.assign_swarm_node(sid, "w1", "hnd-000000000001", per_agent=1, agents=2, now=now)
+    renew_nodes(led, sid, 1)
+    held = led.assign_swarm_slice(sid, "w1", "hnd-000000000001", per_agent=1, agents=2, now=now)
     assert held[0] == "assigned"
-    led.update_swarm_node(sid, 0, state="lost", counterpart=str(uuid.uuid4()), last_seen=now)
+    set_node(led, sid, 0, state="lost", counterpart=str(uuid.uuid4()), last_seen=now)
 
     class GivenBack:
         async def call(self, counterpart, action, args, *, timeout):
-            led.release_swarm_handle("hnd-000000000001", why="its worker", now=now)
+            led.release_swarm_handle("hnd-000000000001", why="its worker", now=now, slice_state="draining")
             return {"lease_until": now + 900, "running": 0}
 
     monkeypatch.setattr(swarm_nodes, "exchange_of", lambda app: GivenBack())
     await swarm_nodes._renew(w.app, led.swarm(sid), now)
-    assert led.swarm_nodes(sid)[0]["state"] == "lost"
+    assert led.swarm_slices(sid)[0]["state"] == "draining"
     await swarm_nodes._renew(w.app, led.swarm(sid), now)
-    assert led.swarm_nodes(sid)[0]["state"] == "free"
-    assert led.assign_swarm_node(sid, "w2", "hnd-000000000002", per_agent=1, agents=2, now=now)[0] == "assigned"
+    assert led.swarm_slices(sid)[0]["state"] == "free"
+    assert led.assign_swarm_slice(sid, "w2", "hnd-000000000002", per_agent=1, agents=2, now=now)[0] == "assigned"
 
 
 async def test_an_answer_from_before_a_command_ran_does_not_free_its_node(tmp_path, monkeypatch):
@@ -213,11 +214,11 @@ async def test_an_answer_from_before_a_command_ran_does_not_free_its_node(tmp_pa
     _node_env(w, monkeypatch)
     sid = (await _open(w, g)).swarm.swarm_id
     led, now = _ledger(), w.clock()
-    led.add_swarm_nodes(sid, led.swarm(sid)["job_id"], 2)
-    assert led.assign_swarm_node(sid, "w1", "hnd-000000000001", per_agent=1, agents=2, now=now)[0] == "assigned"
+    renew_nodes(led, sid, 2)
+    assert led.assign_swarm_slice(sid, "w1", "hnd-000000000001", per_agent=1, agents=2, now=now)[0] == "assigned"
     quick, silent = str(uuid.uuid4()), str(uuid.uuid4())
-    led.update_swarm_node(sid, 0, state="assigned", counterpart=quick, last_seen=now - 60)
-    led.update_swarm_node(sid, 1, state="free", counterpart=silent, last_seen=now)
+    set_node(led, sid, 0, state="assigned", counterpart=quick, last_seen=now - 60)
+    set_node(led, sid, 1, state="free", counterpart=silent, last_seen=now)
     answered, given_back = asyncio.Event(), asyncio.Event()
 
     class OneSilent:
@@ -232,12 +233,12 @@ async def test_an_answer_from_before_a_command_ran_does_not_free_its_node(tmp_pa
     look = asyncio.create_task(swarm_nodes._renew(w.app, led.swarm(sid), now))
     await answered.wait()
     led.note_swarm_running(sid, 0, 1)
-    assert led.release_swarm_handle("hnd-000000000001", why="its worker", now=now, node_state="draining", running=1)
+    assert led.release_swarm_handle("hnd-000000000001", why="its worker", now=now, slice_state="draining", running=1)
     given_back.set()
     await look
-    node = led.swarm_nodes(sid)[0]
+    node = led.swarm_slices(sid)[0]
     assert (node["state"], node["running"], node["last_seen"]) == ("draining", 1, now)
-    assert led.assign_swarm_node(sid, "w2", "hnd-000000000002", per_agent=1, agents=2, now=now)[1]["idx"] == 1
+    assert led.assign_swarm_slice(sid, "w2", "hnd-000000000002", per_agent=1, agents=2, now=now)[1]["slice_id"] == 1
 
 
 async def test_a_look_that_was_slow_counts_no_node_second_twice(tmp_path, monkeypatch):
@@ -250,8 +251,8 @@ async def test_a_look_that_was_slow_counts_no_node_second_twice(tmp_path, monkey
     _node_env(w, monkeypatch)
     sid, clock = (await _open(w, g)).swarm.swarm_id, w.clock
     led, began = _ledger(), clock()
-    led.add_swarm_nodes(sid, led.swarm(sid)["job_id"], 1)
-    led.update_swarm_node(sid, 0, state="free", acct_at=began)
+    renew_nodes(led, sid, 1)
+    set_node(led, sid, 0, state="free", acct_at=began)
 
     async def slow_renew(app, row, now):
         clock.advance(10)
@@ -260,7 +261,7 @@ async def test_a_look_that_was_slow_counts_no_node_second_twice(tmp_path, monkey
     monkeypatch.setattr(swarm_nodes, "_renew", slow_renew)
     await swarm_nodes._tick_one(w.app, led.swarm(sid), began)
     swarm_nodes.accrue(led, sid, clock())
-    assert led.swarm_nodes(sid)[0]["free_s"] == clock() - began
+    assert led.swarm_slices(sid)[0]["free_s"] == clock() - began
 
 
 async def test_a_new_tokens_client_closes_the_old_ones_listener(monkeypatch):
@@ -316,11 +317,11 @@ async def test_a_counterpart_id_in_the_job_dir_is_taken_only_when_that_counterpa
     w.clock.advance(swarm_nodes.STALE_S + 1)
     made = {n.node: n for n in w.exchange.start(w, skip=(3,))}                 # node 3's counterpart never came up
     await swarm_nodes.tick(w2.app)                                             # 0, 1, 2 found in the job's dir
-    by = {n["idx"]: n for n in _ledger().swarm_nodes(sid)}
+    by = {n["slice_id"]: n for n in _ledger().swarm_slices(sid)}
     assert [by[i]["counterpart"] for i in (0, 1, 2)] == [made[i].id for i in (0, 1, 2)], by
     forged = Path(swarm_job(w)["script_path"]).parent / "counterparts" / "node3.json"
     for fake in (made[1].id, "6b1f0a52-9d3e-4f60-8a71-000000000003"):          # a worker's rewrite: its own node's id,
         forged.write_text(json.dumps({"node": 3, "host": "x", "counterpart": fake}) + "\n")   # or one no one answers
         await swarm_nodes.tick(w2.app)
-        assert _ledger().swarm_nodes(sid)[3]["counterpart"] is None, fake      # never taken unconfirmed
+        assert _ledger().swarm_slices(sid)[3]["counterpart"] is None, fake      # never taken unconfirmed
     _reset_all(w)

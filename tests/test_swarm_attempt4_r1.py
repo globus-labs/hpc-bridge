@@ -53,7 +53,7 @@ async def test_a_job_read_long_after_its_end_bills_to_its_end_not_to_the_read(tm
     w = pbs_world(tmp_path)
     out = await _running(w, g, monkeypatch, walltime="01:00:00")
     sid = out.swarm.swarm_id
-    started = float(_ledger().swarm(sid)["started_at"])
+    started = float(_ledger().swarm_jobs(sid)[0]["started_at"])
     w.sched.set(str(swarm_job(w)["id"]), state="CANCELLED", end_time=started + 3600)   # PBS ended it at 1 h
     w.clock.t = started + 20 * 3600                                                     # read the next morning
     await swarm_nodes.tick(w.app)
@@ -222,10 +222,10 @@ async def test_an_unread_end_holds_its_whole_worst_case_and_reads_not_known(tmp_
     for mod in (swarm_sched, swarm_nodes):   # swarm_sched's, imported by swarm_nodes (the tick reads it there)
         monkeypatch.setattr(mod, "_read_job", read_job)
     await swarm_nodes._tick_one(w.app, led.swarm(sid), w.clock.t)
-    assert not led.swarm(sid).get("started_at")
+    assert led.swarm_jobs(sid)[0]["started_at"] is None
     w.clock.t = t0 + 600
     await swarm_nodes._tick_one(w.app, led.swarm(sid), w.clock.t)
-    assert led.swarm(sid)["started_at"] == pytest.approx(t0 + 300)
+    assert led.swarm_jobs(sid)[0]["started_at"] == pytest.approx(t0 + 300)
     w.clock.t = t0 + 20 * 3600                                                 # seen gone the next morning
     await swarm_nodes._tick_one(w.app, led.swarm(sid), w.clock.t)
     j = _job_of(sid)
@@ -296,9 +296,9 @@ async def _ended(w, g, monkeypatch, *, exit_status: int, ended: float, stop_at: 
 
     sid = (await _running(w, g, monkeypatch)).swarm.swarm_id
     led = _ledger()
-    led.update_swarm(sid, state="closing", stop="qdel_sent", stop_at=stop_at, close_reason="drained by its "
-                     "coordinator (cancel)")
+    led.update_swarm(sid, state="closing", close_reason="drained by its coordinator (cancel)")
     row = led.swarm(sid)
+    led.update_job(row["job_id"], stop="qdel_sent", stop_at=stop_at)
     swarm_sched._finished(led, row, led.job(row["job_id"]),
                           swarm_sched.Listed("GONE", None, exit_status, 400.0, None, listed=True, end=ended))
     return led.job(row["job_id"])
@@ -334,9 +334,8 @@ async def test_an_abort_records_its_stops_time_so_its_143_reads_cancelled(tmp_pa
     monkeypatch.setattr(swarm_sched, "_parse_listing", parse)
     w.clock.advance(60)
     assert (await _as(w.app, COORD, "cancel", id=sid, mode="abort")).status == "down"
-    row = _ledger().swarm(sid)
-    assert row["stop_at"] == pytest.approx(w.clock.t), row                    # when the abort's stop was made
     j = _job_of(sid)
+    assert j["stop_at"] == pytest.approx(w.clock.t), j                        # when the abort's stop was made
     assert j["sched_state"] == "CANCELLED" and j["exit_code"] == 143, j
 
 
@@ -371,7 +370,7 @@ async def test_no_answer_on_a_closing_swarm_says_nothing_more_runs_there(tmp_pat
     sid = (await _running(w, g, monkeypatch)).swarm.swarm_id
     h = (await _assign(w, sid, "w1")).handle
     led = _ledger()
-    node = next(n for n in led.swarm_nodes(sid) if n["idx"] == led.swarm_handle(h)["idx"])
+    node = next(n for n in led.swarm_slices(sid) if n["slice_id"] == led.swarm_handle(h)["idx"])
     led.close_swarm(sid, reason="drained by its coordinator (cancel)", drain_at=w.clock.t)
     got = swarm_nodes._no_answer(led, led.swarm(sid), node, h, 30.0, TimeoutError(), ticket="3")
     notice = got.notice or ""

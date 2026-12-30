@@ -335,7 +335,7 @@ async def test_a_block_that_may_have_been_a_job_is_over_at_its_worst_case(pbs, m
     row = _row(pbs)
     assert (st.status, len(_submits(pbs))) == ("needs_confirmation" if call == "look" else "down", 1), st
     assert (row["state"], row["native_id"], job_hold(row)) == ("ended", None, 1.05) and governance.maybe_made(row), row
-    billed = governance.row_billed(ledger_of(pbs.app), row)
+    billed = governance.row_billed(row)
     assert (billed.amount, billed.basis) == (1.05, meter.WORST_CASE)
     assert box in pbs.exchange.ended and not pbs.exchange.boxes
     if call == "look":
@@ -869,7 +869,7 @@ async def test_a_wait_ends_when_the_node_says_it_started(w, monkeypatch):
 async def test_a_node_that_cannot_run_the_program_is_said_and_its_block_is_over(w, monkeypatch):
     st = await _yes(w)
     job = w.sched.job(st.block_job_id)
-    rec = {"refused": "no_python", "host": HOSTS[0], "machine": "riscv64"}
+    rec = {"refused": "no_python", "host": HOSTS[0], "node": 0, "machine": "riscv64"}
     with open(os.path.join(os.path.dirname(job["script_path"]), f"refused.{HOSTS[0]}.0.json"), "w") as fh:
         json.dump(rec, fh)
     w.sched.set(st.block_job_id, state="FAILED")

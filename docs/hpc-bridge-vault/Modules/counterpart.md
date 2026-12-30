@@ -43,7 +43,7 @@
 
 ## A node cut into slices
 
-(Wave 3C-2a, 2026-12-29.) A node of 64 cores and 4 GPUs is often more than one agent needs. With `--slices N` the node's program cuts it into N fixed shares, each the shell of an agent of its own. **Nothing in hpc-bridge asks for this yet:** the job script that does, and the assignment of slices to agents, come next (Wave 3C-2b). Without `--slices`, a node is one slice and works exactly as described above: the same files, marker, answers and events.
+(Wave 3C-2a, 2026-12-29.) A node of 64 cores and 4 GPUs is often more than one agent needs. With `--slices N` the node's program cuts it into N fixed shares, each the shell of an agent of its own. **No tool asks for this yet** (Wave 3C-2c): hpc-bridge can submit a swarm job cut so, and give its slices to agents ([[swarm_nodes]]). Without `--slices`, a node is one slice and works exactly as described above: the same files, marker, answers and events.
 
 - **What each slice has** (`slice_layout`, settled once as the program starts; `Slice`):
   - **CPUs** (`slice_cpus`): the ones the program itself may use, dealt out in order by whole cores, so two slices never share a core's hardware threads (`thread_siblings_list`) unless there are fewer cores than slices. Cores that do not divide evenly go one each to the first slices.
@@ -68,7 +68,7 @@
 
 > [!note] What is not done here
 > - **On Intel, a program that uses Level Zero directly still sees the node's GPUs from a slice with none.** The slice's `ZE_AFFINITY_MASK` is empty, which Intel's driver reads as no mask at all (`isAffinityMaskSet`, read in its source on 2026-12-29). `ONEAPI_DEVICE_SELECTOR` hides them from SYCL programs only: Intel documents it for SYCL, and names other variables for OpenMP offload (`LIBOMPTARGET_DEVICETYPE`, `OMP_TARGET_OFFLOAD`), so OpenMP programs may see them too. Not tried on a real node.
-> - hpc-bridge does not read `custom_slices` or a service's `slice` yet, and keeps at most 8 services of a node (`services.SERVICES_A_NODE`), however many slices it has; more are said to be left out (`unread`).
+> - hpc-bridge keeps at most 8 services a slice and 64 in a node's list ([[services]]); more are said to be left out (`unread`).
 > - A program may set its own affinity, thread counts or GPU variables: slices keep agents out of each other's way, not from each other's reach. They are all the same user.
 > - The program must be started with all the CPUs of its node: one that `srun` binds to a core has only that core to cut.
 

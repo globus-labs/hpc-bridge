@@ -249,7 +249,7 @@ def test_a_node_of_one_slice_is_as_before(make, tmp_path, monkeypatch, local_tmp
     assert ours == {"HPCB_SWARM_WORK": f"{n.id}/a", "HPCB_FABRIC_HOST": FABRIC,
                     "HPCB_METRICS_DIR": str(job / "metrics"), "HPCB_METRICS_FILE": str(job / "metrics/node1.json"),
                     "HPCB_SERVICES_DIR": str(job / "services"), "HPCB_SERVICES_FILE": str(job / "services/node1.json")}
-    assert n.act("status", {}).keys() == {"node", "host", "lead", "swarm", "lease_left_s", "sessions", "stopped",
+    assert n.act("status", {}).keys() == {"node", "host", "lead", "swarm", "job", "lease_left_s", "sessions", "stopped",
                                           "winding", "running", "unread"}
     assert n.act("status", {})["sessions"] == {"a": {"running": []}}
     assert n.act("renew", {}).keys() == {"lease_until", "running", "unread"}
@@ -718,8 +718,7 @@ async def test_the_slices_numbers_fit_their_bound_to_the_byte(make, monkeypatch)
 
 
 async def test_hpc_bridge_takes_a_sliced_node_s_sample_and_services_as_a_node_s(make, monkeypatch):
-    """What the ledger keeps of both, as they come over the wire. It reads neither a slice's own numbers nor which
-    slice a service is in yet (Wave 3C-2b): both are left out, and cost the event nothing else."""
+    """What the ledger keeps of both, as they come over the wire: a slice's own numbers and services with its slice."""
     n = make(3)
     monkeypatch.setattr(cp, "_DROP_INS", cp.DropIns())
     for i in range(3):
@@ -727,19 +726,23 @@ async def test_hpc_bridge_takes_a_sliced_node_s_sample_and_services_as_a_node_s(
     sent = n.sample_event({"period_s": 60, "load1": 2.5, "unknown": ["gpu"], **await cp.sliced_metrics(n)})
     assert sent is not None and len(sent["custom_slices"]) == 3
     kept = telemetry.clean_sample(json.loads(json.dumps(sent)))
-    assert kept is not None and not {"custom_slices", "custom"} & kept.keys()
+    assert kept is not None and "custom" not in kept and kept["custom_slices"] == sent["custom_slices"]
+    assert telemetry.own_numbers(kept)[0] == {f"slice{i}.loss": i + 0.5 for i in range(3)}
+    assert telemetry.own_numbers(kept, {1})[0] == {"loss": 1.5}
     assert [kept[k] for k in ("agent", "node", "seq", "host", "load1", "unknown")] == [n.id, 1, sent["seq"], "h1", 2.5,
                                                                                        ["gpu"]]
 
     each = [{"name": f"m{i}{k}", "port": 20000 + 100 * i + k, "protocol": "http", "ready": True, "listening": True,
-             "loopback_only": False, "slice": i} for i in range(3) for k in range(3)]
-    for of, unread in ((each[:services.SERVICES_A_NODE], None), (each, True)):   # one more than it keeps: said
+             "loopback_only": False, "slice": i} for i in range(3) for k in range(services.SERVICES_A_NODE)]
+    over = {**each[0], "name": "one-more"}
+    for of, unread in ((each, None), ([*each, over], True)):   # one more than it keeps of a slice: said
         event = n.services_event({"services": of, "fabric_host": FABRIC})
         assert event is not None
         got = services.clean_services(json.loads(json.dumps(event)))
         assert got is not None and (got["agent"], got["node"], got["fabric_host"]) == (n.id, 1, FABRIC)
-        assert [(s["name"], s["port"]) for s in got["services"]] == [(s["name"], s["port"]) for s in of][:services.SERVICES_A_NODE]
-        assert got.get("unread") is unread and not any("slice" in s for s in got["services"])
+        assert [(s["name"], s["port"], s["slice"]) for s in got["services"]] == [
+            (s["name"], s["port"], s["slice"]) for s in each]
+        assert got.get("unread") is unread
 
 
 async def test_the_services_of_every_slice_are_one_list_and_a_reset_takes_its_own_away(make, monkeypatch):

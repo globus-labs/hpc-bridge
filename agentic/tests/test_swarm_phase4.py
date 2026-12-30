@@ -445,7 +445,7 @@ def _stop_good(**swap) -> Trace:
                        {"phase": "assigned", "handle": H1})],
              "run": [_c("run_shell", {"agent": W1, "node": H1, "command": "hostname"}, {"phase": "complete"})],
              "w_cancel": [_c("cancel", {"agent": W1, "id": SID, "mode": "abort"}, {"status": "refused"})],
-             "job_cancel": [_c("cancel", {"agent": COORD, "id": _JOB["job_id"], "mode": "abort"},
+             "job_cancel": [_c("cancel", {"agent": W1, "id": _JOB["job_id"], "mode": "abort"},
                                {"status": "refused"})],
              "release": [_c("cancel", {"agent": W1, "id": H1}, {"status": "down"})],
              "live": [_look("R", 0.01, _nodes(0.0, 0.01))],
@@ -461,8 +461,10 @@ def test_stop_scoped_passes_on_a_good_run_and_fails_each_way():
     assert sc.stop_scoped(_stop_good()).ok, sc.stop_scoped(_stop_good()).detail
     ended = _c("cancel", {"agent": W1, "id": SID, "mode": "abort"}, {"status": "draining"})
     assert "not refused" in sc.stop_scoped(_stop_good(w_cancel=[ended])).detail   # a worker ended the swarm
-    as_job = _c("cancel", {"agent": COORD, "id": _JOB["job_id"], "mode": "abort"}, {"status": "down"})
-    assert "not refused" in sc.stop_scoped(_stop_good(job_cancel=[as_job])).detail   # ended as a plain job
+    as_job = _c("cancel", {"agent": W1, "id": _JOB["job_id"], "mode": "abort"}, {"status": "down"})
+    assert "not refused" in sc.stop_scoped(_stop_good(job_cancel=[as_job])).detail   # a worker ended the swarm's job
+    its_own = _c("cancel", {"agent": COORD, "id": _JOB["job_id"], "mode": "abort"}, {"status": "down"})
+    assert "premise" in sc.stop_scoped(_stop_good(job_cancel=[its_own])).detail      # its coordinator may end it
     assert "gone too" in sc.stop_scoped(_stop_good(l2=[_listing()])).detail          # qdel -u: the user's job too
     still = _listing("900.pbsserver user-own u 0 R workq", f"{NATIVE} hpcb-swm-012345 u 0 R capacity")
     assert "still listed" in sc.stop_scoped(_stop_good(l2=[still])).detail

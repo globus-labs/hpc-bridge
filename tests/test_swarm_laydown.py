@@ -313,7 +313,7 @@ async def test_a_swarm_whose_nodes_have_no_python_closes_saying_what_to_do(tmp_p
     assert p.returncode == node_install.NO_PYTHON_EXIT, (p.returncode, p.stderr[-400:])   # the job ends: nothing bills on
     assert not (w.home / "counterparts.started").exists()                      # the other's Python was not tried
     till = time.monotonic() + 20                                               # (node 0 ends the job; the others are nohup'd)
-    while len(left := list(script.parent.glob(swarm_nodes.REFUSED))) < len(HOSTS) and time.monotonic() < till:
+    while len(left := list(script.parent.glob("refused.*.json"))) < len(HOSTS) and time.monotonic() < till:
         time.sleep(0.05)
     said = [json.loads(f.read_text()) for f in left]
     assert sorted(r["node"] for r in said) == list(range(len(HOSTS)))          # (here all of them run on one host)
@@ -396,7 +396,7 @@ async def test_nodes_that_could_not_start_are_no_sign_that_hpc_bridge_hears_noth
     for _ in range(3):
         await swarm_nodes.tick(w.app)
         w.clock.advance(swarm_nodes.CONFIRM_GRACE_S)
-    assert {n["state"] for n in _ledger().swarm_nodes(sid)} == {"refused"} and _ledger().swarm(sid)["started_at"]
+    assert {n["state"] for n in _ledger().swarm_slices(sid)} == {"refused"} and _ledger().swarm_jobs(sid)[0]["started_at"]
     assert w.exchange.reconnects == 0
     assert not [c for c in w.exchange.calls if c[1] == "renew"]
 
@@ -412,7 +412,7 @@ async def test_a_swarm_whose_lead_node_could_not_start_closes_with_why_though_it
     sid = (await _open(w, g)).swarm.swarm_id
     w.exchange.start(w, skip=(0,))
     await swarm_nodes.tick(w.app)
-    assert [bool(n["counterpart"]) for n in _ledger().swarm_nodes(sid)] == [False, True, True, True]
+    assert [bool(n["counterpart"]) for n in _ledger().swarm_slices(sid)] == [False, True, True, True]
     _refused(w, 0)
     w.sched.set(str(swarm_job(w)["id"]), state="FAILED", end_time=w.clock.t + 2)
     w.clock.advance(60)
@@ -420,7 +420,7 @@ async def test_a_swarm_whose_lead_node_could_not_start_closes_with_why_though_it
     row = _ledger().swarm(sid)
     assert row["state"] == "closed" and HOSTS[0] in row["close_reason"], row
     assert "lead node" in row["close_reason"] and "no Python 3.10 or later" in row["close_reason"], row
-    assert _ledger().swarm_nodes(sid)[0]["host"] == HOSTS[0]   # the close names it: an issue report knows it from here
+    assert _ledger().swarm_slices(sid)[0]["host"] == HOSTS[0]   # the close names it: an issue report knows it from here
 
 
 # ---- (f): the credential, and its rotation while the swarm runs ----------------------------------------------------------

@@ -82,16 +82,16 @@ def _swarm(app: AppCtx) -> None:
                      approved_by=SID, owner=me, endpoint_id="ep-alpha")
     led.reserve_job("env-swarm", "job-swarm", session=SID, source="swarm", worst_case=400.0, walltime_s=7200.0,
                     rate=float(NODES), scheduler="slurm", nodes=NODES, deadline=now + 86400)
-    led.update_job("job-swarm", native_id="999", state="running", sched_state="RUNNING", metered_at=now)
-    led.update_swarm(SID, job_id="job-swarm", heartbeat=now, started_at=now - 600)
+    led.update_job("job-swarm", native_id="999", state="running", started_at=now - 600, sched_state="RUNNING", metered_at=now)
+    led.update_swarm(SID, job_id="job-swarm", envelope_id="env-swarm", heartbeat=now)
     led.add_swarm_nodes(SID, "job-swarm", NODES)
     for i in range(CLIENTS):
         handle = f"hnd-{i:012x}"
-        assert led.assign_swarm_node(SID, f"w{i}", handle, per_agent=1, agents=NODES, now=now)[0] == "assigned"
+        assert led.assign_swarm_slice(SID, f"w{i}", handle, per_agent=1, agents=NODES, now=now)[0] == "assigned"
         assert led.bind_handle(handle, f"worker-{i}", per_agent=1) == "ok"
     with led._tx(immediate=True) as c:
-        c.execute("update swarm_node set state = case when handle is null then 'free' else 'assigned' end, "
-                  "acct_at = ?, last_seen = ?, counterpart = 'cp-' || idx", (now, now))
+        c.execute("update swarm_node set state = 'up', last_seen = ?, counterpart = 'cp-' || node_idx", (now,))
+        c.execute("update swarm_slice set acct_at = ?", (now,))
     led.add_samples("job", "job-swarm", [
         ({"agent": f"cp-{i}", "seq": m, "t": now - 60 * m, "host": f"n{i}", "period_s": 60.0, "job_cpus": 64,
           "job_cpu_used": 32.0, "job_mem_mb": 8000.0, "job_mem_limit_mb": 16000.0, "unknown": []}, now - 60 * m)
@@ -193,7 +193,9 @@ async def test_a_swarms_look_at_200_nodes_writes_once_for_their_leases_and_once_
     await _tick(world.app)
     led._con.set_trace_callback(None)
     assert [s for s in said if s.startswith(("begin", "commit"))] == ["begin immediate", "commit"] * 2
-    nodes = led.swarm_nodes(SID)
+    # ... and what 200 of them get alike in one statement: between two of them another thread may run for milliseconds
+    assert 0 < len([s for s in said if s.startswith("update")]) < 12, len(said)
+    nodes = led.swarm_slices(SID)
     assert [n["running"] for n in nodes] == [i % 2 for i in range(NODES)]
     assert all(n["free_s"] + n["busy_s"] + n["held_s"] > 0 for n in nodes)
 

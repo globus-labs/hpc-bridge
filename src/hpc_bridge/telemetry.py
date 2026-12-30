@@ -67,6 +67,7 @@ MEM_NEAR = 0.9           # a job using this share of its memory limit is near it
 SILENT_PERIODS = 3       # no sample for this many periods, after a read of ours that succeeded: unknown
 GAP_PERIODS = 2.5        # samples further apart than this many periods are not one stretch (a chart breaks its line)
 GPUS_MAX = 16            # as the node program's
+SLICES_MAX = 256         # the slices a node is cut into, at most, as a sample or a service names one
 NODES_MAX = 100_000      # a swarm node's index, at most (a sample naming another is kept without it)
 
 _HOST = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -120,7 +121,8 @@ def clean_sample(ev: Any) -> dict[str, Any] | None:
     """A steward's `sample` as the ledger keeps it, or None when it is not one (schema v1: `v`, `kind` sample, `agent`
     a UUID, `seq` an int >= 1). Every number typed and bounded (`_NUMS`), at most GPUS_MAX GPUs, `unknown` only the
     parts the node program names, a host that does not look like one dropped. `custom` (the metrics the job wrote
-    itself, `clean_metrics`) and `custom_age_s` are there together or not at all."""
+    itself, `clean_metrics`) and `custom_age_s` are there together or not at all; so in each row of `custom_slices`, a
+    node's that is cut into slices: one for each slice that wrote some."""
     if not isinstance(ev, dict) or ev.get("v") != 1 or ev.get("kind") != "sample":
         return None
     seq = ev.get("seq")
@@ -149,6 +151,12 @@ def clean_sample(ev: Any) -> dict[str, Any] | None:
             out["custom"], out["custom_age_s"] = custom, age
         if dropped or age is None:
             parts.add("custom")
+    if "custom_slices" in ev:
+        rows, whole = _slice_metrics(ev["custom_slices"])
+        if rows:
+            out["custom_slices"] = rows
+        if not whole:
+            parts.add("custom")
     out["unknown"] = sorted(parts)
     node = ev.get("node")   # a swarm counterpart's: its node's index in the swarm's job (the page joins by its agent)
     if isinstance(node, int) and not isinstance(node, bool) and 0 <= node <= NODES_MAX:
@@ -160,6 +168,39 @@ def clean_sample(ev: Any) -> dict[str, Any] | None:
         except ValueError:
             pass
     return out
+
+
+def _slice_metrics(raw: Any) -> tuple[list[dict[str, Any]], bool]:
+    """A sample's `custom_slices`, checked, and whether all of it was of use: the first row of each slice."""
+    if not isinstance(raw, list):
+        return [], False
+    rows: dict[int, dict[str, Any]] = {}
+    whole = len(raw) <= SLICES_MAX
+    for r in raw[:SLICES_MAX]:
+        of = r.get("slice") if isinstance(r, dict) else None
+        if not isinstance(of, int) or isinstance(of, bool) or not 0 <= of < SLICES_MAX or of in rows:
+            whole = False
+            continue
+        custom, dropped = clean_metrics(r.get("custom"))
+        age = _bounded(r.get("custom_age_s"), 1e10)
+        whole = whole and not dropped and age is not None
+        if custom and age is not None:
+            rows[of] = {"slice": of, "custom": custom, "custom_age_s": age}
+    return [rows[i] for i in sorted(rows)], whole
+
+
+def own_numbers(raw: Mapping[str, Any], of: Collection[int] | None = None) -> tuple[dict[str, Any], float | None]:
+    """The numbers a sample's own programs wrote, and how old they are: a whole node's `custom`; of a node cut into
+    slices, those of the slices `of` (None: all), each name after its slice's (`slice1.loss`), and the oldest file's
+    age. One slice's alone have their own names."""
+    if not isinstance(rows := raw.get("custom_slices"), list):
+        said, age = raw.get("custom"), raw.get("custom_age_s")
+        return (said if isinstance(said, dict) else {}), (age if _real(age) else None)
+    rows = [r for r in rows if of is None or r["slice"] in of]
+    ages = [r["custom_age_s"] for r in rows]
+    alone = of is not None and len(of) == 1
+    return {k if alone else f"slice{r['slice']}.{k}": v for r in rows for k, v in r["custom"].items()}, \
+        max(ages, default=None)
 
 
 def sample_of(app: AppCtx, ev: Any) -> dict[str, Any] | None:
@@ -859,14 +900,28 @@ def page_ran_out_at(j: Mapping[str, Any]) -> float | None:
 
 
 def _node_word(n: Mapping[str, Any]) -> str:
-    """A swarm node's state in the page's words (the ledger's `swarm_node.state` and its `running` count, as its last
-    renewal said): busy (held, a command running), held (assigned, nothing running), free (in the job, billed, held by
-    no worker), being given back, starting, not answering (no renewal answered lately: never "lost" or "down" on the
-    page), refused (the node program could not start there), ended."""
+    """A swarm node's state, or its slice's, in the page's words (the ledger's `swarm_slice` as `Ledger.swarm_slices`
+    reads it, and its `running` count, as its last renewal said): busy (held, a command running), held (assigned,
+    nothing running), free (in the job, billed, held by no worker), being given back, starting, not answering (no
+    renewal answered lately: never "lost" or "down" on the page), refused (the node program could not start there),
+    ended."""
     st = str(n.get("state") or "")
     if st == "assigned":
         return "busy" if int(n.get("running") or 0) > 0 else "held"
     return {"draining": "being given back", "lost": "not answering"}.get(st, st or "unknown")
+
+
+# what a node cut into slices is said to be, where they are not all alike: the first of these that one of them is
+_OF_SLICES = ("busy", "held", "being given back", "free")
+
+
+def held_as(slices: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """The worker and the state of a node by its slices' (`_swarm_facts`): a whole node's own, a cut node's together."""
+    if len(slices) == 1:
+        return {"worker": slices[0]["worker"] or None, "state": slices[0]["state"]}
+    words = {str(s["state"]) for s in slices}
+    return {"worker": ", ".join(dict.fromkeys(str(s["worker"]) for s in slices if s["worker"])) or None,
+            "state": next((w for w in _OF_SLICES if w in words), next(iter(words), "unknown"))}
 
 
 def _by(column: str, rows: Iterable[dict[str, Any]]) -> dict[Any, list[dict[str, Any]]]:
@@ -890,19 +945,30 @@ class _Rows:
         campaigns = led.rows_among("campaign", "id", refs["campaign"])
         jobs = led.rows_among("job", "id", [*refs["job"], *(b["row"] for b in blocks),
                                             *(m["job_id"] for m in campaigns)])
-        swarms = led.rows_among("swarm", "job_id", [j["id"] for j in jobs if j["source"] == "swarm"])
+        of_swarms = {j["id"]: j["envelope_id"] for j in jobs if j["source"] == "swarm"}
+        swarms = {s["envelope_id"]: s for s in led.rows_among("swarm", "envelope_id", of_swarms.values())}
+        ids = [s["id"] for s in swarms.values()]
         envelopes = led.rows_among("envelope", "id", [r["envelope_id"] for r in (*jobs, *campaigns)])
         self.job = {j["id"]: j for j in jobs}.get
         self.envelope = {e["id"]: e for e in envelopes}.get
         self.block_record = {f"{b['endpoint_id']}/{b['request']}": b for b in blocks}.get
         self.campaign = {m["id"]: m for m in campaigns}.get
-        self.swarm_of_job = {s["job_id"]: s for s in swarms}.get
+        self.swarm_of_job = {job: swarms[env] for job, env in of_swarms.items() if env in swarms}.get
         self.envelope_held = led.envelopes_held(m["envelope_id"] for m in campaigns).__getitem__
-        self._nodes = _by("swarm_id", led.rows_among("swarm_node", "swarm_id", [s["id"] for s in swarms], order="idx"))
+        self._nodes = _by("swarm_id", led.rows_among("swarm_node", "swarm_id", ids, order="job_id, node_idx"))
+        up = {(n["job_id"], n["node_idx"]): n["state"] for nodes in self._nodes.values() for n in nodes}
+        slices = led.rows_among("swarm_slice", "swarm_id", ids, order="slice_id")
+        for s in slices:   # (each shown as `Ledger.swarm_slices` shows it)
+            if (at := up.get((s["job_id"], s["node_idx"]))) != "up":
+                s["state"] = at
+        self._slices = _by("swarm_id", slices)
         self._blocks = _campaign_blocks(led, campaigns)
 
     def swarm_nodes(self, swarm_id: str) -> list[dict[str, Any]]:
         return self._nodes.get(swarm_id, [])
+
+    def swarm_slices(self, swarm_id: str) -> list[dict[str, Any]]:
+        return self._slices.get(swarm_id, [])
 
     def campaign_blocks(self, campaign_id: str, *, states: Collection[str]) -> list[dict[str, Any]]:
         return [j for j in self._blocks[campaign_id] if j["state"] in states]
@@ -915,25 +981,31 @@ def _campaign_blocks(led: Ledger, campaigns: Iterable[Mapping[str, Any]]) -> dic
     return {str(m["id"]): rows.get(m["job_id"], []) for m in untied}
 
 
-def _swarm_facts(led: Ledger | _Rows, sw: Mapping[str, Any] | None) -> dict[str, Any] | None:
-    """What the page says of swarm `sw`, a job's (`swarm_of_job`): its id, state, queue, the nodes its job asked,
-    its agents (how many may hold nodes at once), and each node of its job (`swarm_node`, by index) — its host, the
-    worker holding it (the swarm's assignment: its handle's worker; none while it is free), its state (`_node_word`)
-    and its counterpart's agent id (whose samples are that node's: `view`). None when no swarm has that job."""
+def _swarm_facts(led: Ledger | _Rows, sw: Mapping[str, Any] | None, job: Mapping[str, Any]) -> dict[str, Any] | None:
+    """What the page says of swarm `sw`, a job's (`swarm_of_job`): its id, state, queue, the nodes `job` asked, its
+    agents (how many may hold nodes at once), and each node of that job (`swarm_node`, by index) — its host, the
+    worker holding it (the swarm's assignment: its handle's worker; none while it is free), its state (`_node_word`;
+    of a node cut into slices, both by its slices: `held_as`, and each slice's own in `slices`), its `number` in the
+    swarm, as its agents are told it (a cut node's: its first slice's), and its counterpart's agent id (whose samples
+    are that node's: `view`). None when no swarm has that job."""
     if sw is None:
         return None
     try:
         terms = json.loads(sw.get("terms") or "{}")
     except (TypeError, ValueError):
         terms = {}
-    rows = led.swarm_nodes(str(sw["id"]))
+    rows = sorted((n for n in led.swarm_nodes(str(sw["id"])) if n["job_id"] == job["id"]), key=lambda n: n["node_idx"])
+    slices = _by("node_idx", [{"node_idx": s["node_idx"], "idx": int(s["slice_idx"]), "state": _node_word(s),
+                               "number": int(s["slice_id"]), "worker": s["worker"] if s["handle"] else None}
+                              for s in led.swarm_slices(str(sw["id"])) if s["job_id"] == job["id"]])
     asked = terms.get("nodes_per_job") if isinstance(terms.get("nodes_per_job"), int) else len(rows)
     return {"id": str(sw["id"]), "state": str(sw.get("state") or ""), "queue": terms.get("queue"),
             "requested": int(asked or 0), "agents": terms.get("agents"), "read_at": sw.get("read_at"),
-            "started_at": sw.get("started_at"), "closed_at": sw.get("closed_at"),
-            "nodes": [{"idx": int(n["idx"]), "host": n.get("host"),
-                       "worker": n.get("worker") if n.get("handle") else None, "state": _node_word(n),
-                       "agent": n.get("counterpart")} for n in rows]}
+            "started_at": job.get("started_at"), "closed_at": sw.get("closed_at"),
+            "nodes": [{"idx": int(n["node_idx"]), "host": n["host"], **held_as(slices.get(n["node_idx"], [])),
+                       "number": next((s["number"] for s in slices.get(n["node_idx"], ())), None),
+                       "agent": n["counterpart"], **({"slices": slices[n["node_idx"]]} if n["slices"] > 1 else {})}
+                      for n in rows]}
 
 
 def _record(led: Ledger | _Rows, kind: str, ref: str, now: float) -> dict[str, Any]:
@@ -980,7 +1052,7 @@ def _record(led: Ledger | _Rows, kind: str, ref: str, now: float) -> dict[str, A
         sw = led.swarm_of_job(ref) if j.get("source") == "swarm" else None
         # its ONE billed figure, as its envelope's `spent` counts it (governance.row_billed; step 1 of the one
         # spend system)
-        bill = governance.billed_of(j, sw, now) if j else None
+        bill = governance.row_billed(j, now) if j else None
         return {"unit": unit, "rate": rate, "per_task": per_task,
                 "per_node": None if per_task is None else per_task / max(1, int(j.get("nodes") or 1)),
                 "rate_words": "" if rate is None else (f"{_num(rate)} {unit} an hour now" + (
@@ -1013,7 +1085,7 @@ def _record(led: Ledger | _Rows, kind: str, ref: str, now: float) -> dict[str, A
                 "whole_node": bool(j.get("whole_node")), "tasks": max(1, int(j.get("tasks") or 1)),
                 "node_gpus": int(j["node_gpus"]) if isinstance(j.get("node_gpus"), int) else None,
                 "node_samplers": bool(j.get("node_samplers")),
-                "swarm": _swarm_facts(led, sw)}
+                "swarm": _swarm_facts(led, sw, j)}
     if kind == "block":
         k = led.block_record(ref) or {}
         j = (led.job(str(k["row"])) if k.get("row") else None) or {}   # (its job, where that is a node job)
@@ -1155,7 +1227,7 @@ def view(led: Ledger, now: float, *, hours: float = 6.0, only: Collection[tuple[
 def _swarm_holdings(led: Ledger, now: float, since: float,
                     by_agent: Mapping[tuple[str, str, str], list[dict[str, Any]]],
                     only: Collection[tuple[str, str]] | None = None) -> list[Holding]:
-    """A swarm's job on the page, as a swarm: one `Holding` per node of its job whose counterpart sampled in the
+    """A swarm's jobs on the page, as a swarm's: one `Holding` per node of each job whose counterpart sampled in the
     window (counterpart.swarm_samples; kept keyed to the job record and the counterpart's agent id, joined to its node
     by `swarm_node.counterpart` — a sample whose agent is no node's confirmed counterpart is never shown), each
     carrying its node's index, host, worker and state (`Holding.node`); or, the swarm open (its job running or still
@@ -1164,22 +1236,22 @@ def _swarm_holdings(led: Ledger, now: float, since: float,
     from the ledger only."""
     out: list[Holding] = []
     sampled = {(k, r) for (k, r, _a) in by_agent}
-    swarms = [sw for sw in led.swarms() if sw.get("job_id")
-              and (only is None or ("job", sw["job_id"]) in only)
-              and (sw.get("state") in ("open", "closing") or ("job", sw["job_id"]) in sampled)]
-    records = _Rows(led, [("job", sw["job_id"]) for sw in swarms])
-    for sw in swarms:
-        jid = str(sw["job_id"])
-        open_ = sw.get("state") in ("open", "closing")
-        if records.job(jid) is None:   # (its job is only being submitted: "submitting")
-            continue
+    by_envelope = {sw["envelope_id"]: sw for sw in led.swarms() if sw.get("job_id") not in (None, "", "submitting")}
+    jobs = [(by_envelope[j["envelope_id"]], str(j["id"]))
+            for j in led.rows_among("job", "envelope_id", by_envelope, order="created_at, rowid")
+            if j["source"] == "swarm"]
+    jobs = [(sw, jid) for sw, jid in jobs if (only is None or ("job", jid) in only)
+            and (sw["state"] in ("open", "closing") or ("job", jid) in sampled)]
+    records = _Rows(led, [("job", jid) for _sw, jid in jobs])
+    for sw, jid in jobs:
+        open_ = sw["state"] in ("open", "closing")
         rec = _record(records, "job", jid, now)
         facts = rec.get("swarm") or {}
         heard = [(n, by_agent[("job", jid, str(n["agent"]))]) for n in facts.get("nodes", [])
                  if n.get("agent") and ("job", jid, str(n["agent"])) in by_agent]
         if not heard and not (open_ and (rec["live"] or rec.get("phase") in ("queued", *NOT_NOW))):
             continue
-        began = sw.get("started_at")
+        began = facts.get("started_at")
         ended = rec.get("ended_at") or sw.get("closed_at")
         for n, samples in (heard or [(None, [])]):
             pts = [point(float(s["at"]), s.get("t"), s.get("body") or {}) for s in samples]
@@ -1384,6 +1456,9 @@ def _node_series(h: Holding, start: float, minutes: int) -> dict[str, Any] | Non
             prev_kills = float(kills)
         last = r
     last = finite(last)
+    if "custom_slices" in last:   # (the page shows one list of a node's own numbers)
+        last["custom"], last["custom_age_s"] = own_numbers(last)
+        del last["custom_slices"]
 
     def num(key: str) -> float | None:
         v = last.get(key)

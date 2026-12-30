@@ -631,10 +631,9 @@ async def test_terms_changed_while_the_user_signed_in_confirm_nothing(tmp_path, 
     inner = g.sign_in()
 
     def sign(**kw):     # while the browser is open, the swarm's terms change under the command
-        con = sqlite3.connect(_ledger().path)
-        con.execute("update swarm set digest = ? where id = ?", ("f" * 64, sid))
-        con.commit()
-        con.close()
+        led = _ledger()
+        led._con.execute("update swarm set digest = ? where id = ?", ("f" * 64, sid))
+        led.close()
         return inner(**kw)
 
     from hpc_bridge import confirm

@@ -216,7 +216,7 @@ def _stop_by(t0: float, step: str) -> float:
 def _swarm_question(app: AppCtx, rows: list[dict], op: str, agent: Agent) -> EndpointStatus:
     """A stop or teardown while a swarm's job can bill: it asks and changes nothing (swarm phase 3, D15), naming each
     swarm's facility, and a swarm that is not the caller's (`swarm_sched.callers`) as another session's."""
-    named = ", ".join(f"{r['id']} (job {(_swarm_native(app, r) or 'being submitted')} on {r.get('facility')}"
+    named = ", ".join(f"{r['id']} ({_swarm_jobs_words(app, r)} on {r.get('facility')}"
                       + ("" if swarm_sched.callers(agent, r) else
                          f"; another hpc-bridge session's, coordinator {swarm_sched._coordinator(r) or '?'}") + ")"
                       for r in rows)
@@ -235,10 +235,11 @@ def _swarm_question(app: AppCtx, rows: list[dict], op: str, agent: Agent) -> End
     return st
 
 
-def _swarm_native(app: AppCtx, row: dict) -> str | None:
-    led = ledger_session.ledger_of(app)
-    j = led.job(row["job_id"]) if row.get("job_id") and row["job_id"] != "submitting" else None
-    return str(j["native_id"]) if j and j.get("native_id") else None
+def _swarm_jobs_words(app: AppCtx, row: dict) -> str:
+    """The jobs of swarm `row` that are not over, by the scheduler's ids: `job 12`, `jobs 12, 13`."""
+    ids = [str(j.get("native_id") or "being submitted")
+           for j in ledger_session.ledger_of(app).swarm_jobs(row["id"], left=True)] or ["being submitted"]
+    return f"job{'s' if len(ids) > 1 else ''} {', '.join(ids)}"
 
 
 async def _swarms_for_stop(app: AppCtx, swarms: str | None, op: str, agent: Agent, *, rows: list[dict] | None = None,
@@ -293,25 +294,24 @@ def _short_swarms(rows: list[dict], agent: Agent, why: str) -> str:
             + 'stop_endpoint(swarms="cancel") ends it.')
 
 
-def _qdel_owed(row: dict, native: str) -> str:
-    """The words for a swarm a stop or teardown asked to end whose qdel the scheduler did not take — it failed, or no
-    answer of it came back (`swarm_sched.after_end` left it owed; PR #414's review round 1: the answer had said
-    "ended"): in the scheduler's own words where this process's last try had them (`swarm_sched.QDEL_SAID`)."""
-    q = f"`{adapter_for(swarm_sched._terms(row).scheduler).cancel} {native}`"
-    said = swarm_sched.QDEL_SAID.get(row["id"]) or (f"{q} was not taken by the scheduler (it failed, or no answer of "
+def _qdel_owed(row: dict, job: dict) -> str:
+    """The words for a job of a swarm a stop or teardown asked to end whose qdel the scheduler did not take: it failed,
+    or no answer of it came back (`swarm_sched.after_end` left it owed; PR #414's review round 1: the answer had said
+    "ended"). In the scheduler's own words where this process's last try had them (`swarm_sched.QDEL_SAID`)."""
+    q = f"`{adapter_for(swarm_sched._terms(row).scheduler).cancel} {job['native_id']}`"
+    said = swarm_sched.QDEL_SAID.get(job["id"]) or (f"{q} was not taken by the scheduler (it failed, or no answer of "
                                                    "it came back)")
     return (f"Not ended: swarm {row['id']} — {said}, so its job can still bill. hpc-bridge sends it on its next look "
             f"while its endpoint can be reached; else run {q} on the facility. ")
 
 
-def _submit_undecided(row: dict) -> str:
-    """The words for a swarm a stop or teardown asked to end whose submit is not decided yet (`job_id` "submitting":
-    no job id has come back from its qsub — its task still on its way, held by Globus Compute's rate limit, or its
+def _submit_undecided(row: dict, name: str) -> str:
+    """The words for a swarm a stop or teardown asked to end the submit of a job of which, named `name`, is not decided
+    yet: no job id has come back from its qsub — its task still on its way, held by Globus Compute's rate limit, or its
     answer lost): no qdel can go without its job's id; the loop reads its qsub's answer when it comes
     (`swarm_sched.settle_claim`), or finds a job of its name (`sweep`), and ends it by its id (PR #414's review round
     2: it had said a qdel "was not taken" when none was sent; round 3: never "its answer was lost" of a task on its
     way). In the scheduler's own commands: sbatch and scancel on Slurm (round 4, W1)."""
-    name = f"hpcb-{row['id']}"
     ad = adapter_for(swarm_sched._terms(row).scheduler)
     match ad.name:
         case "pbs":
@@ -349,11 +349,14 @@ def _after_swarms(app: AppCtx, st: EndpointStatus, kept: list[dict], cancelled: 
         # failed, or no answer of it came back: still owed)
         not_ended: dict[str, str] = {}
         for r in (r for r in rows if r["state"] != "closed"):
-            nid = _swarm_native(app, r)
-            if nid is None:
-                not_ended[r["id"]] = _submit_undecided(r)
-            elif r.get("stop") == "qdel_due":
-                not_ended[r["id"]] = _qdel_owed(r, nid)
+            words = [_submit_undecided(r, f"hpcb-{r['id']}")] if swarm_sched.first_job(led, r) is None else []
+            for j in led.swarm_jobs(r["id"], left=True) if not words else ():
+                if not j.get("native_id"):
+                    words.append(_submit_undecided(r, f"hpcb-{r['id'] if j['id'] == r['job_id'] else j['id']}"))
+                elif j.get("stop") == "qdel_due":
+                    words.append(_qdel_owed(r, j))
+            if words:
+                not_ended[r["id"]] = "".join(words)
         sent = [r for r in rows if r["id"] not in not_ended]
         left = [r["id"] for r in sent if r["state"] != "closed"]   # listed after the qdel, or its listing unread
         if (not_ended or left) and st.status == "down":
@@ -1430,7 +1433,7 @@ def _teardown_unbound(app: AppCtx, st: EndpointStatus, agent: Agent) -> Endpoint
     blocks, kept, problem = earlier.on_record(app)
     if rows:
         st.swarms = [swarm_sched.info_of(r) for r in rows]
-        named = ", ".join(f"{r['id']} (job {_swarm_native(app, r) or 'being submitted'} on {r.get('facility')})"
+        named = ", ".join(f"{r['id']} ({_swarm_jobs_words(app, r)} on {r.get('facility')})"
                           for r in rows)
         ends = [f'cancel("{r["id"]}")' for r in rows if agent.name and swarm_sched._coordinator(r) == agent.name]
         words.append(f"A swarm of yours can still bill: {named}. A teardown with nothing bound ends none: "

@@ -318,7 +318,7 @@ def test_a_running_job_s_record_carries_its_one_billed_figure_and_its_basis(tmp_
     led.add_steward_box("job", "job-eeeeeeeeeeee", mailbox=None, why_none="unreachable", exchange=None, now=now - HOUR)
     [h] = telemetry.timeline(led, now)["holders"]
     assert h["billedBasis"] == "clock" and h["billed"] == pytest.approx(2.0), h     # 1.0 read + 2.0/h × 30 min
-    e = governance.row_billed(led, led.job("job-eeeeeeeeeeee"), now)
+    e = governance.row_billed(led.job("job-eeeeeeeeeeee"), now)
     assert h["billed"] == pytest.approx(e.amount), (h, e)                            # the envelope's own figure
     assert "billed 2 node-hours so far, by its own clock" in h["billing"], h["billing"]
 
