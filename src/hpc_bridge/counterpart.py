@@ -327,6 +327,28 @@ def _stat(proc: str, pid: int) -> list[str]:
         return fh.read().rsplit(")", 1)[1].split()
 
 
+def _began(proc: str, pid: int) -> str | None:
+    """When process `pid` started, by its stat: what tells it from a later one with its number. None: it is gone, or
+    could not be read."""
+    try:
+        return _stat(proc, pid)[19]
+    except (OSError, IndexError):
+        return None
+
+
+def _over(proc: str, pid: int, began: str) -> bool:
+    """Whether the process `pid` that started at `began` has let go of all it had: it is gone (or its number is now
+    another's), or only waits to be collected. One just killed loses its memory first, and its marker with it, and
+    closes its files after that: until then it may hold a port or a GPU. Not known is False."""
+    try:
+        stat = _stat(proc, pid)
+        return stat[19] != began or (stat[0] in "ZX" and int(stat[17]) <= 1)   # (its first thread may end first)
+    except (FileNotFoundError, ProcessLookupError, PermissionError):   # (the last: another user's, on a node that
+        return True                                                    # hides them)
+    except (OSError, ValueError, IndexError):
+        return False
+
+
 def _all_over(proc: str, group: int) -> bool:
     """Whether every process of `group` has ended and only waits to be collected: by two readings that agree, since
     one misses a process forked while it is taken. Not known (no /proc, or a process of it not to be read) is False."""
@@ -629,6 +651,8 @@ class Node:
         self.read_environ: Callable[[str], bytes] = read_environ
         self._stuck: set[int] = set()
         self._stuck_lock = threading.Lock()
+        self._killed: dict[tuple[int, str], int] = {}   # what a command detached and it SIGKILLed, until that is over
+        #                                                 (`_going`): (its pid, when it started) → its slice
         # the telemetry role (`swarm_samples`): its period (counterpart.json's: `telemetry_period`), or none; its
         # messages' seq (its `started` is 1); whose cgroup is its job's — its own process's (the lead runs in job.sh's
         # foreground, the others under the launcher); and whether its job holds its nodes whole (as every swarm's does:
@@ -1116,8 +1140,10 @@ class Node:
                        fence: str | None = None) -> int:
         """What the commands detached: found with no lock held, signalled under it, each group read again there (a
         command started meanwhile is never hit). A slice given to another since the call was let in, when its holder
-        was `fence`, is let be: what was found may be the next holder's. Never called with the lock held."""
+        was `fence`, is let be: what was found may be the next holder's. What gets a SIGKILL is counted until it is over
+        (`work`). Never called with the lock held."""
         scan = self._marked(session, slice_idx=slice_idx)
+        began = {pid: _began(self.proc, pid) for pid in scan.pids} if sig == signal.SIGKILL else {}
         n = 0
         if scan.pids:
             with self._lock:
@@ -1131,7 +1157,9 @@ class Node:
                         os.kill(pid, sig)
                         n += 1
                     except OSError:
-                        pass
+                        continue
+                    if (start := began.get(pid)) is not None:
+                        self._killed[pid, start] = slice_idx or 0
         return n
 
     def _reset(self, session: str | None, slice_idx: int | None = None) -> dict[str, Any]:
@@ -1168,19 +1196,32 @@ class Node:
     def work(self, slice_idx: int | None = None, by: list[int] | None = None) -> tuple[int, int]:
         """(live groups + what they detached, the processes not read in time: unknown, any slice's). Never with the
         lock held. Those it was refused are not said: nothing tells them from another job's, and hpc-bridge would hold
-        the node for them (`_idle`, which would end the job over them, counts them). `by` gets the slice of each."""
+        the node for them (`_idle`, which would end the job over them, counts them). But one of them that it killed
+        itself is known, and counts until it is over (`_going`). `by` gets the slice of each."""
         with self._lock:
             live = self._groups()
         scan = self._marked(None, {c.proc.pid for c in live}, slice_idx, by)
         mine = [c.slice for c in live if slice_idx is None or c.slice == slice_idx]
+        mine += self._going(slice_idx, scan.pids)   # after the scan: one killed meanwhile is in one of the two
         if by is not None:
             by += mine
         return len(mine) + len(scan.pids), scan.unread
 
+    def _going(self, slice_idx: int | None, seen: list[int]) -> list[int]:
+        """The slice of each detached process that it killed and that is not over yet, but for those a scan has `seen`.
+        One that is over is forgotten. Never with the lock held."""
+        with self._lock:
+            killed = dict(self._killed)
+        over = [k for k in killed if _over(self.proc, *k)]
+        with self._lock:
+            for k in over:
+                self._killed.pop(k, None)
+        return [at for k, at in killed.items() if k not in over and k[0] not in seen and slice_idx in (None, at)]
+
     def settled_work(self, slice_idx: int | None = None, again: Callable[[], Any] = lambda: None) -> tuple[int, int]:
         """`work()` just after a kill, taken again for up to SETTLE_S while something runs: a process just killed is
-        counted until it is torn down and reaped (a give-back read it as work left). `again` is called before each
-        further look. Never with the lock held."""
+        counted until it is over (a give-back read it as work left). `again` is called before each further look. Never
+        with the lock held."""
         end = time.monotonic() + SETTLE_S
         running, unread = self.work(slice_idx)
         while running and time.monotonic() < end:
