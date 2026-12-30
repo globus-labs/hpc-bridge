@@ -3,7 +3,7 @@
 All notable changes to hpc-bridge. The plugin version lives in `.claude-plugin/plugin.json` (Claude Code updates an
 installed plugin only when that version changes); git tags mark releases.
 
-## After 0.3.0 (unreleased)
+## Unreleased
 
 ### Before you upgrade
 
@@ -35,7 +35,36 @@ installed plugin only when that version changes); git tags mark releases.
   `Ledger.swarm_jobs` lists them all, and `Ledger.swarm_of_job` finds the swarm of any of them.
 - **The node program's `status` names the job it runs for**, so a node is taken only for its own job.
 
-## Unreleased
+## 0.3.0 — 2026-12-30 — one wait for several things; see how busy your nodes are; services and small files without SSH; a node needs only a Python; one session holds up for 100 clients
+
+### In short
+
+- **Three new tools, always there.** `wait_for` waits for several jobs, batches and commands at once. `node_telemetry`
+  shows how busy your nodes are and what looks wrong. `transfer_file` moves one small file (1 MiB at most) without SSH.
+- **A job can say where its server listens**, and `status(detail="services")` tells another job, or you, how to reach it.
+- **The program hpc-bridge runs on your nodes needs only a Python 3.10 or later.** No environment is built in your home on
+  a facility any more.
+- **Waits end as soon as hpc-bridge knows**, a node that has started is seen within seconds, and nothing waits behind a block
+  that is starting except work for that block.
+- **A yes covers the block it was asked for.** A bigger one is asked about again. SDSC Expanse's minimum charge of 1 SU is in
+  the terms and the budgets.
+- **A worker of a swarm sees, ends and stops only what is its own.**
+- **Command output no longer goes missing** in the cases listed under "Running commands".
+
+### Before you upgrade
+
+- **There is nothing to stop first.** What 0.2.0 started keeps running with the program it started with: jobs, their
+  stewards, and compute blocks. If you come from 0.1.x, read "Before you upgrade" under 0.2.0 as well.
+- **Start your open sessions again after the upgrade.** One that stays open runs the old version until it ends. Upgrade
+  every computer that shares an endpoint too, so that all of them install the same node program there.
+- **If you allow hpc-bridge's tools one by one**, add `wait_for`, `node_telemetry` and `transfer_file`. None of the three
+  starts a billed block.
+- **Compute nodes need a Python 3.10 or later, their own or one in your home.** The first install on a facility looks for one
+  and fetches it with `uv` where the login node has none. A node that finds none starts nothing, and says what to run.
+- **Your next sign-in with the sign-in command stays open for 8 hours without use**, no longer 1. "Signing in to a facility"
+  says how to close it sooner.
+- **An agent that asks for a bigger block than you agreed to is told to ask you again**, so expect that question where 0.2.0
+  started the block.
 
 ### Spend
 
