@@ -14,7 +14,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -87,7 +87,7 @@ def _runs(n: cp.Node, ticket: str) -> bool:
 
 # ---- the layout: what each slice has -------------------------------------------------------------------------------
 
-def _sys(tmp_path: Path, cores: list[str] = (), kfd: list[int] = (), intel: int = 0) -> str:   # type: ignore[assignment]
+def _sys(tmp_path: Path, cores: Sequence[str] = (), kfd: Sequence[int] = (), intel: int = 0) -> str:
     """A /sys: the CPUs of each core (as `thread_siblings_list` writes them), KFD's nodes by gpu_id, Intel's cards."""
     root = tmp_path / "sys"
     root.mkdir(exist_ok=True)
