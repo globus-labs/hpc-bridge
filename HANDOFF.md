@@ -1,32 +1,32 @@
 # hpc-bridge: handoff
 
-_Snapshot: 2026-12-26, `main` after 0.2.0 and the seven `agentic/` stages. The repository is `globus-labs/hpc-bridge`._
+_Snapshot: 2026-12-30, `main` at the 0.3.0 release. The repository is `globus-labs/hpc-bridge`._
 
 The vault (`docs/hpc-bridge-vault/`) holds the why. This file holds the now. History is in git,
 [`CHANGELOG.md`](CHANGELOG.md) and the vault.
 
 ## Where things stand
 
-- **The latest release is 0.2.0** (tag `v0.2.0`, on the release commit). The CHANGELOG's "In short" sums it up, and its
+- **The latest release is 0.3.0** (tag `v0.3.0`, on the release commit). The CHANGELOG's "In short" sums it up, and its
   "Before you upgrade" list is what users must be told.
-- **It carries all 11 consolidation stages** (#423 to #442) and Stage 11's small follow-ups (#443). The plan of
-  record is vault `Planned/Consolidation blueprint 2026-12.md`.
-- **Since then:** the consolidation of `agentic/`, in seven stages, all merged. Stage 1 removed the scripts `live/` replaced, the REPL
-  latency benchmark, the sweep dashboard and the two old operators (`hermes`, `claude-acp`). Stage 2 made `agentic/` a
-  package: `agentic/harness/{operators,world,checks}`, its tests in `agentic/tests`. Stage 3 made
-  `run.py` a list of named steps and a scenario's settings one typed record. Stage 4 put every command under `python -m
-  agentic`. Stage 5 added the free operator `alcf` and lets the ALCF model play the simulated user. Stage 6 added
-  the Antigravity CLI, `agy`, billed to the Google account that signs in. Stage 7 lets one
-  scenario run against a real facility (`--target facility:<id>`), behind a spend guard.
-- **Stage 7 has run live on Crux** (2026-12-26, ALCF's own endpoint, the ALCF model as operator): `spend_refusal`,
-  `happy_path` and `gated_provision`. Nothing was approved in the first; the other two cost about 0.07 node-hours each. All
-  three grade `OK` since the stop grader takes the final `draining` of a facility's own endpoint, which has no cancel.
-- **Unreleased:** a yes to a block bigger than the terms last stated is asked again (vault `Concepts/Resource shapes & the
-  spend floor.md`), and the fixes from the first runs with a real model (CHANGELOG, "Unreleased").
-- **Next:** a run on a facility's own endpoint with the ssh sign-in open, which would be the first to book its actual cost
-  (`agentic/README.md`, "The bill"). Every live run needs its own `--dry-run`, cap and approval.
+- **What it carries:** the consolidation of `agentic/` in seven stages (#446 to #453, #457, #458), node telemetry, services
+  and waits (Wave 3A, #460 to #467), a node program on the standard library alone (Wave 3B, #465, #469), `transfer_file`
+  (#470), Expanse's minimum charge (#473, #475), and one session for many clients (Wave 3C, #477, #478).
+- **Built, and used by nothing yet:** the node program can cut its node into slices (`counterpart.py --slices N`, #479).
+- **Next:** Wave 3C-2b, the ledger and the swarm code for several jobs a swarm and several slices a node. After it come
+  elastic swarms (3C-2c) and the local daemon (3C-3).
 - **What 0.2.0 changed most:** on a personal route, compute blocks are now batch jobs of hpc-bridge's own. The Parsl pilot
   path, `export_handoff` and the two trial flags are gone.
+
+### Live checks for 0.3.0
+
+| Facility | Date | Result |
+|---|---|---|
+| Anvil, over SSH and on Purdue's endpoint | 2026-12-30 | Passed on the release's base commit: every critical check, 0.096 SU in all, one job each. |
+| Expanse, over SSH | 2026-12-28 | Passed. It showed the minimum charge and the shared CPU accounting that #473 handles. |
+| Crux | 2026-12-26 and 2026-12-27 | Passed, before the node program lost its environment (#469). |
+
+Not checked live: slices, GPUs, and more than one node on this release; an upgrade over a block that 0.2.0 started.
 
 ### Live checks of Stage 11 (2026-12-25, one small block each)
 
@@ -100,8 +100,8 @@ scripts/fresh_user_session.sh                  # as a brand-new user (scratch to
 
 | What | Count |
 |---|---|
-| Unit tests | 10,860 passed, 63 skipped (10,923 collected: 10,024 not marked `slow`, 899 marked) |
-| `agentic/tests` | 3,688 passed, 1 skipped |
+| Unit tests | 12,403 collected: 11,455 not marked `slow`, 948 marked |
+| `agentic/tests` | 4,083 passed |
 | Live-agent tier (`agentic/scenarios/`) | 152 scenarios in eight folders by domain, of which 80 define a script (no model); `python -m agentic sweep --tier smoke` runs a dozen of them on two clusters |
 | Fake cluster | 18 profiles (`agentic/fakecluster/profiles/`); 4 network topologies |
 
@@ -155,6 +155,15 @@ python -m live.run --only crux --level runs --dry-run     # show partition, size
 - **Releases** are annotated tags on the release commit.
 
 ## Open limits and follow-ups
+
+### Found by the Anvil check (2026-12-30), not fixed
+
+- **A stop of the personal endpoint can give up a moment too early.** Globus Compute's `stop` (4.16.0) waits 10 s for the
+  manager, and the manager waits 10 s for its own child, which hung at `Shutting down EndpointInterchange` each time. The
+  login worker then outlives the endpoint, and the harness's check for leftovers looks for managers only.
+- **An approval is dropped when the login node does not answer a submit's first step in time**
+  (`counterpart_driver._submit_with`: `login_unanswered`). Nothing is submitted, and the user is asked again. `submit_job`
+  answers `busy` there instead.
 
 ### Stage 11 and personal-route blocks
 
@@ -292,5 +301,5 @@ sources across a fleet), #343 to #347 and #353 (Academy upstream), #357 (data sh
 - [`docs/hpc-bridge-vault/Home.md`](docs/hpc-bridge-vault/Home.md): the map and reading order. `Modules/<name>.md`
   documents each module; keep it in step with the code.
 - [`docs/user/README.md`](docs/user/README.md): the user guide.
-- [`CHANGELOG.md`](CHANGELOG.md): what 0.2.0 changes.
+- [`CHANGELOG.md`](CHANGELOG.md): what 0.3.0 changes.
 - `skills/driving-hpc/SKILL.md`: what an agent is told. It and `Happy path.md` change together.
