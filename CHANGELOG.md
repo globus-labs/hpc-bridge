@@ -26,6 +26,12 @@ installed plugin only when that version changes); git tags mark releases.
   as the next one's either.
 - **`node_telemetry` gives a swarm's node the number that `status` and `assign_node` give it.**
 
+### Batches
+
+- **A task with a memory limit is no longer killed for memory that it does not have**, on Linux. Worker processes that share
+  memory and end together could be counted at several times what they had, just as they ended. The task then failed with
+  `memory`, though its work could be done.
+
 ### For people who work on hpc-bridge
 
 - **A swarm can hold several jobs, and a node of it can be cut into slices, inside hpc-bridge.** No tool asks for either yet.

@@ -321,14 +321,24 @@ def _slow_app(timeout=0.3) -> tuple[AppCtx, list[_SlowRunner]]:
     return app, runners
 
 
-async def test_18_two_commands_sent_together_on_one_session_run_one_at_a_time():
+async def test_18_two_commands_sent_together_on_one_session_run_one_at_a_time(monkeypatch):
     """The review's probe (slice 2 C1): parallel tool calls on session 'default' both dispatched, and raced on its cwd
     and env. The busy check saw only poll handles, not a call still inside its sync-wait."""
+    from hpc_bridge import commands
     from hpc_bridge.server import _run_shell
 
     app, runners = _slow_app()
-    outs = await asyncio.gather(_run_shell(app, "cd /a && make", "default", agent_call=True),
-                                _run_shell(app, "cd /b && make", "default", agent_call=True))
+    wait_result, answered = commands.wait_result, asyncio.Event()
+
+    async def until_the_other_is_answered(fut, _timeout):   # the sync-wait of the one that runs, however late the other
+        await answered.wait()
+        return await wait_result(fut, 0)
+
+    monkeypatch.setattr(commands, "wait_result", until_the_other_is_answered)
+    calls = [asyncio.ensure_future(_run_shell(app, f"cd {d} && make", "default", agent_call=True)) for d in ("/a", "/b")]
+    await asyncio.wait(calls, timeout=20, return_when=asyncio.FIRST_COMPLETED)
+    answered.set()
+    outs = await asyncio.gather(*calls)
     assert len(runners[0].commands) == 1, runners[0].commands
     ran, refused = sorted(outs, key=lambda o: o.phase != "running")
     assert ran.phase == "running" and ran.task_id, ran

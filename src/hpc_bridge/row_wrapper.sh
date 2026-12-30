@@ -232,9 +232,20 @@ __hb_tree() {
     case "$__hb_n" in *[0-9]*) __hb_q=$__hb_n;; *) __hb_q="";; esac
   done
 }
-# The row's memory now and its threads: Linux sums each process's Pss (/proc/<pid>/smaps_rollup: a page shared
-# copy-on-write by a forked pool counts once, split among its sharers), elsewhere — or where that file is unreadable —
-# its RSS, which counts a shared page once per process. The command's own shell (it waits for the command) is no
+# awk's kb(pid), Linux: a process's memory as it is read, in kB. Its Pss (/proc/<pid>/smaps_rollup: a page shared
+# copy-on-write by a forked pool counts once, split among its sharers); its RSS (/proc/<pid>/status), which counts a
+# shared page once per process, where that file is unreadable; 0 for a process that has ended. Never the RSS that `ps`
+# listed: of a pool whose workers ended between the two, it was several times what the row had, and the row was killed.
+__hb_kb='function kb(p,  f, l, x, m) {
+    f = "/proc/" p "/smaps_rollup"
+    while ((getline l < f) > 0) if (l ~ /^Pss:/) { split(l, x, " "); m = x[2] }
+    close(f)
+    if (!m) { f = "/proc/" p "/status"
+      while ((getline l < f) > 0) if (l ~ /^VmRSS:/) { split(l, x, " "); m = x[2] }
+      close(f) }
+    return m + 0 }'
+# The row's memory now and its threads: Linux sums each process's kb(), elsewhere its RSS as `ps` lists it, which
+# counts a shared page once per process. The command's own shell (it waits for the command) is no
 # thread of the row's. Then, on Linux, how many of its threads are RUNNABLE — state R in /proc/<pid>/task/<tid>/stat:
 # running, or waiting for a CPU; an idle shell, `timeout` or a sleeping interpreter is not (the Anvil live test, F1)
 # — or -1 where that cannot be read; and whether a process of it is `srun` (a step of the row's own: it runs where
@@ -258,12 +269,10 @@ __hb_sample() {
       done <<__HB_EOF
 $__hb_ms
 __HB_EOF
-    fi; } | awk -v g="$__hb_c" '
+    fi; } | awk -v g="$__hb_c" -v px="$([ -r /proc/self/stat ] && echo 1)" "$__hb_kb"'
     /^\// { lx = 1; if ((getline l < $0) > 0) { sub(/^.*\) /, "", l); if (substr(l, 1, 1) == "R") rn++ }
       close($0); next }
-    NF >= 4 { m = $2; f = "/proc/" $1 "/smaps_rollup"
-      while ((getline l < f) > 0) if (l ~ /^Pss:/) { split(l, x, " "); m = x[2] }
-      close(f); mem += m
+    NF >= 4 { mem += px ? kb($1) : $2
       if (!($1 == g && $4 ~ /(^|\/)-?(ba|da|k)?sh$/)) thr += $3
       if ($4 ~ /(^|\/)srun$/) sr = 1 }
     END { printf "%d %d %d %d\n", mem, thr, (lx ? rn : -1), sr }'
@@ -273,15 +282,8 @@ __HB_EOF
 # left the tree (setsid, reparented) is the full look's, once a second.
 __hb_quick() {
   __hb_tree
-  awk -v p="$__hb_all" 'BEGIN { n = split(p, P, " ")
-    for (i = 1; i <= n; i++) { m = 0; f = "/proc/" P[i] "/smaps_rollup"
-      while ((getline l < f) > 0) if (l ~ /^Pss:/) { split(l, x, " "); m = x[2] }
-      close(f)
-      if (!m) { f = "/proc/" P[i] "/status"
-        while ((getline l < f) > 0) if (l ~ /^VmRSS:/) { split(l, x, " "); m = x[2] }
-        close(f) }
-      mem += m }
-    printf "%d\n", mem }'
+  awk -v p="$__hb_all" "$__hb_kb"'
+    BEGIN { n = split(p, P, " "); for (i = 1; i <= n; i++) mem += kb(P[i]); printf "%d\n", mem }'
 }
 # A signal to the row: its process group and every process __hb_members finds (the ones killed are the ones measured).
 # The members are listed BEFORE the group is signalled: listed after, the group's signal had often ended the row's

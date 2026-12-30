@@ -371,6 +371,25 @@ def test_w10_the_memory_watch_does_not_kill_a_forked_pool_for_pages_it_shares(tm
     assert rep.why != "memory" and rep.tail.strip() == "fine", f"killed at 400 MB: peak_rss_kb={rep.peak_rss_kb}"
 
 
+@pytest.mark.skipif(_BASH is None or not _PSS, reason="Linux: /proc/<pid>")
+def test_w10_the_memory_watch_counts_nothing_for_a_process_that_ended_after_ps_listed_it(tmp_path):
+    """CI of 0.3.0, 2026-12-30: the test above was killed at 525 MB of 400 as its workers ended, `fine` already said.
+    Each that ended between `ps` and the read of its Pss was counted at the RSS `ps` had listed, its shared pages too.
+    Here `ps` lists three such workers in every look (their pids are above Linux's highest)."""
+    group, looks = tmp_path / "group", tmp_path / "looks"
+    looks.touch()
+    _fake_tool(tmp_path, "taskset", "true")
+    _fake_tool(tmp_path, "ps", f"""{shutil.which("ps") or "true"} "$@"; rc=$?
+case "$*" in *-A*) ;; *) exit $rc;; esac
+read -r g < {group} || exit 0
+case "$*" in *nlwp=*) n="1 ";; *) n="";; esac
+for i in 1 2 3; do echo "500000$i 1 $g 158000 ${{n}}python3"; done; echo x >> {looks}""")
+    row = f'cut -d" " -f5 /proc/self/stat > {group}; while [ "$(wc -l < {looks})" -lt 2 ]; do sleep 0.1; done; echo fine'
+    rep = _result(_spawn(_script(row, tmp_path / "rd", 0, _slot(memory_mb=400, pin=False)), _wrapper_env(tmp_path)))
+    assert (rep.why, rep.rc, rep.tail.strip()) == (None, 0, "fine"), rep
+    assert (rep.peak_rss_kb or 0) < 100_000, rep.peak_rss_kb
+
+
 @needs_bash
 def test_w11_a_row_that_execs_its_program_still_reports_its_cpu_seconds(tmp_path):
     """cpu_s came only from the command shell's EXIT trap: an `exec` (or the row's own trap) lost it, and the pilot read

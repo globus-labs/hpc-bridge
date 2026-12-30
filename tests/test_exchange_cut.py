@@ -598,6 +598,7 @@ async def test_a_client_replaced_under_a_call_is_closed_once_that_call_is_answer
     await asyncio.wait_for(shared.begun.wait(), 20)
     old = hb._client
     its_stream = str(old.client_id.uid)
+    await _until(lambda: server.streams(its_stream) == 1, what="the old client never listened")   # (later than its call)
     if by == "a new token":
         hb.adopt_token("tok-2")
     else:
