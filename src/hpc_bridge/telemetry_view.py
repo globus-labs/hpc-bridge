@@ -717,7 +717,7 @@ def _holder(hd: Mapping[str, Any], name: str, nodes: Sequence[Holding], scope: _
         cpu_pct_mean=_pct1(sum(cpu) / len(cpu)) if cpu else None, mem_pct_max=_pct1(max(mem, default=None)),
         gpu_pct_mean=_pct1(sum(gpu) / len(gpu)) if gpu else None,
         gpus=sum(h.points[-1].gpus for h in reporting) or None, walltime_left_s=_walltime_left(hd, now),
-        services=services.of_record(services.within(said, scope, now), (hd["kind"], hd["ref"])))
+        services=services.of_record(services.within(said, scope), (hd["kind"], hd["ref"])))
     if part is not None:   # nothing of the whole job's: neither its bill nor, to a worker, which job it is
         if not worker:
             out.swarm, out.scheduler_id = hd["swarm"]["id"], _known(hd["native"])

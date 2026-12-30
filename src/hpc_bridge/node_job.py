@@ -208,8 +208,9 @@ class NodeJob:
 
     A swarm's jobs say more. `dead_man_s`: its nodes' lease, which the swarm's owner renews (None: the job's walltime,
     with nobody to renew it). `slices_per_node`: each node cut into so many shares, `gpus_per_slice` GPUs in each (None:
-    as many as divide evenly). `request`: the lines the scheduler reads, below the facility's own, where the user
-    confirmed them word for word (empty: written from `spec`). `comment`: what the script says it is.
+    as many as divide evenly). `scheduler`: the one its script is for, which the terms the user confirmed name (None:
+    the bound facility's). `request`: the lines the scheduler reads, below the facility's own, where the user confirmed
+    them word for word (empty: written from `spec`). `comment`: what the script says it is.
 
     ValueError where one of them could not go into a script."""
     job_id: str
@@ -226,6 +227,7 @@ class NodeJob:
     dead_man_s: int | None = None
     slices_per_node: int = 1
     gpus_per_slice: int | None = None
+    scheduler: str | None = None
     request: tuple[str, ...] = ()
     comment: str = ""
 
@@ -250,9 +252,9 @@ _HOLDER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\Z")
 def script(app: AppCtx, job: NodeJob) -> str:
     """The job's frozen script. Its lease is its walltime, unless its owner renews one (`dead_man_s`): a job whose
     server is gone then finishes what it runs. Its walltime, its deadline and `idle_s` end it."""
-    sched = sched_jobs.scheduler_of(app)
+    sched = sched_jobs.scheduler_of(app) if job.scheduler is None else job.scheduler
     head = (["#!/bin/bash", *sched_channel.facility_directives(app, sched), *job.request] if job.request else
-            sched_jobs.job_header(app, job_id=job.job_id, spec=job.spec))
+            sched_jobs.job_header(app, job_id=job.job_id, spec=job.spec, scheduler=sched))
     return "\n".join([*head, *body(
         app, sched=sched, holder=job.holder, job_id=job.job_id, mailbox=job.mailbox, deadline_at=job.deadline_at,
         dead_man_s=math.ceil(job.spec.walltime_s) if job.dead_man_s is None else job.dead_man_s,
@@ -328,8 +330,14 @@ class Refused:
     host: str
 
 
+def _is_index(v: Any) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
 def started(rec: Mapping[str, Any]) -> Started | None:
     """What a node program said as it started. None for anything else: a record is data, whoever wrote it."""
+    if not _is_index(rec.get("node")):
+        return None
     try:
         timings = rec.get("timings") if isinstance(rec.get("timings"), dict) else None
         return Started(str(uuid.UUID(str(rec["counterpart"]))), int(rec["node"]), str(rec["host"]), rec["lead"] is True,
@@ -431,12 +439,13 @@ async def look(app: AppCtx, job_id: str) -> Started | Refused | None:
 
 
 async def look_nodes(app: AppCtx, job_id: str, *, only: int | None = None,
-                     read: Callable[[str], Awaitable[str]] | None = None) -> dict[int, Started | Refused]:
+                     read: Callable[[str], Awaitable[str]] | None = None, endpoint_id: str | None = None
+                     ) -> dict[int, Started | Refused]:
     """What each node of the job left in the job's directory, by its index: that its program started, or why it could
     not. A node that said neither yet is not there. `only`: that node alone. Read over the login shape, by `read` where
-    the caller has a way of its own to the job's facility (a swarm's, connected here or not). NoAnswer where the
-    directory could not be read. After a refusal the next job's install runs again (stewards.make_ready): the user may
-    have put in place what was missing."""
+    the caller has a way of its own to the job's facility (a swarm's, connected here or not), through the endpoint
+    `endpoint_id` (None: the bound one). NoAnswer where the directory could not be read. After a refusal the next job's
+    install there runs again (stewards.make_ready): the user may have put in place what was missing."""
     where = _directory(app, job_id)
     if where is None:
         return {}
@@ -460,8 +469,8 @@ async def look_nodes(app: AppCtx, job_id: str, *, only: int | None = None,
             continue
         if (up := started(rec)) is not None:
             out[up.node] = up
-        elif (why := node_install.refusal(rec)) is not None and isinstance(rec.get("node"), int):
-            stewards.local(app).ready.discard(app.state.endpoint_id or "")
+        elif (why := node_install.refusal(rec)) is not None and _is_index(rec.get("node")):
+            stewards.local(app).ready.discard(endpoint_id or app.state.endpoint_id or "")
             out.setdefault(rec["node"], Refused(why, str(rec.get("host"))))
     return {n: got for n, got in out.items() if only in (None, n)}
 

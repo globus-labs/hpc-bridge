@@ -465,9 +465,9 @@ def close(swarm_id: str, *, state_dir: str | Path | None = None, say: Callable[[
     every close path ends them (swarm_sched.begin_end/after_end): `qdel <its id>` over its endpoint's login shape,
     printed. When that cannot run (the endpoint offline), the swarm stays `closing` and the command prints the qdel for
     the user to run, and the dead-man bound; so does a qdel the scheduler did not take (it failed: hpc-bridge's loop
-    sends it again), and a job whose submit had no answer yet is named. True once it is closed or the scheduler took
-    each qdel (`swarm_sched.after_end`): its one line starts ✔, else ✘. `say`: where that line goes, as plain text;
-    None, this terminal."""
+    sends it again), and a job whose submit had no answer yet is named. True once it is closed (at once where none of
+    its jobs is left) or the scheduler took each qdel (`swarm_sched.after_end`): its one line starts ✔, else ✘. `say`:
+    where that line goes, as plain text; None, this terminal."""
     def done(ok: bool, message: str) -> bool:
         _put(_result(ok, "", message), say)
         return ok
@@ -484,10 +484,15 @@ def close(swarm_id: str, *, state_dir: str | Path | None = None, say: Callable[[
             return done(True, f"Closed swarm {swarm_id}: nothing of it was submitted, and its other agents are no "
                         "longer refused.")
         ends = swarm_sched.begin_end(led, swarm_id, "closed by the user (hpc-bridge close)")
-        if not ends:
+        row = led.swarm(swarm_id) or row
+        if row["state"] != "closed" and swarm_sched.first_job(led, row) is None:
             return done(False, f"Swarm {swarm_id} is closing: its job is still being submitted, and the server that "
                         "submits it ends it. Run `hpc-bridge close` again shortly.")
-        unsent = [j["id"] for j in led.swarm_jobs(swarm_id, left=True) if not swarm_sched._native(j)]
+        left = led.swarm_jobs(swarm_id, left=True)
+        if not left:
+            led.finish_swarm(swarm_id, reason="its jobs ended")
+            return done(True, f"Closed swarm {swarm_id}: none of its jobs is left, and nothing of it bills.")
+        unsent = [j["id"] for j in left if not swarm_sched._native(j)]
         said = [_end_job(led, row, end, run_login) for end in ends]
         said += [(False, f"The submit of its job {j} had no answer yet, so it may be queued or running: hpc-bridge "
                          f"looks for it by its name (hpcb-{j}) and ends it.") for j in unsent]

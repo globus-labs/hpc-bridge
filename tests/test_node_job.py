@@ -210,6 +210,16 @@ def test_a_node_job_asks_for_its_size_as_a_job_of_that_size_does(tmp_path, sched
     assert [ln for ln in text if ln.startswith(mark)] == [ln for ln in job if ln.startswith(mark)] == head[1:]
 
 
+def test_a_job_whose_owner_names_its_scheduler_is_written_for_that_one(tmp_path):
+    """Whatever the server is bound to; with none named, for the bound facility's."""
+    on_pbs, on_slurm = script_app(tmp_path, "pbs"), script_app(tmp_path, "slurm")
+    for said in ({}, {"request": ("#PBS -N hpcb-x",)}):
+        text = node_job.script(on_slurm, _job(scheduler="pbs", deadline_at=2e9, **said))
+        assert text == node_job.script(on_pbs, _job(deadline_at=2e9, **said))
+        assert "#PBS -N" in text and "#SBATCH" not in text
+    assert "#SBATCH" in node_job.script(on_slurm, _job(scheduler=None))
+
+
 @pytest.mark.parametrize("scheduler", ["pbs", "slurm"])
 def test_below_its_directives_a_node_job_is_a_swarms_job(tmp_path, scheduler):
     """The same lines but for whose it is and its directory's owner: what starts a program on every node is written
@@ -537,6 +547,27 @@ async def test_the_jobs_directory_says_why_its_node_could_not_run_the_program(w)
     got = await node_job.look(w.app, JOB)
     assert isinstance(got, node_job.Refused) and got.host == host
     assert got.why == node_install.refusal({"refused": "no_python", "host": host, "machine": "riscv64"})
+
+
+async def test_a_refusal_has_the_install_run_again_on_the_endpoint_it_was_read_through(pbs):
+    """A swarm's directory is read through the swarm's own endpoint, whatever is bound. A node's number is a number."""
+    await _submitted(pbs)
+    ready, elsewhere = stewards.local(pbs.app).ready, str(uuid.uuid4())
+
+    def read(*nodes):
+        lines = [json.dumps({"refused": "no_python", "host": "n0", "node": n, "machine": "riscv64"}) for n in nodes]
+
+        async def cat(_cmd):
+            return "\n".join(["HPCB_NODE_BEGIN", *lines, "HPCB_NODE_END"])
+        return cat
+
+    ready |= {EID, elsewhere}
+    assert await node_job.look_nodes(pbs.app, JOB, read=read(True, "1"), endpoint_id=elsewhere) == {}
+    assert ready == {EID, elsewhere}
+    assert set(await node_job.look_nodes(pbs.app, JOB, read=read(1), endpoint_id=elsewhere)) == {1}
+    assert ready == {EID}
+    assert set(await node_job.look_nodes(pbs.app, JOB, read=read(0))) == {0} and ready == set()
+    assert node_job.started({"counterpart": str(uuid.uuid4()), "node": True, "host": "n0", "lead": False, "began": 1}) is None
 
 
 async def test_a_directory_that_cannot_be_read_is_no_answer(pbs, monkeypatch):

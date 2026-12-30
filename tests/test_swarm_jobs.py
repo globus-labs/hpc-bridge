@@ -22,13 +22,14 @@ import sqlite3
 import subprocess
 import sys
 import threading
+import uuid
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from hpc_bridge import confirm, node_job, sched_jobs, swarm, swarm_nodes, swarm_sched, telemetry
+from hpc_bridge import confirm, node_job, sched_channel, sched_jobs, swarm, swarm_nodes, swarm_sched, telemetry
 from hpc_bridge import counterpart as cp
 from hpc_bridge.ledger import Ledger, LedgerError, Owner, proc_start
 from tests.swarm_world import BASH, pbs_world
@@ -50,6 +51,7 @@ def _before(state: Path) -> dict[str, list[dict[str, Any]]]:
     state.mkdir(parents=True, exist_ok=True)
     con = sqlite3.connect(state / "ledger.sqlite3", isolation_level=None)
     con.row_factory = sqlite3.Row
+    con.execute("pragma journal_mode = wal")   # (as that version left it)
     con.executescript(BEFORE.read_text())
     return _all(con)
 
@@ -124,8 +126,9 @@ def test_the_split_is_made_once_whoever_opens_and_however_often(tmp_path):
 
 
 @pytest.mark.parametrize("host", ["this one", "the name it had on another network"])
-def test_a_ledger_that_an_earlier_server_runs_a_swarm_on_is_left_as_it_is(tmp_path, host):
-    """It reads the old table: split under it, its nodes would be renewed no more and would end the job."""
+def test_a_ledger_that_an_earlier_server_runs_a_swarm_on_is_left_as_it_is(tmp_path, monkeypatch, host):
+    """It reads the old table: split under it, its nodes would be renewed no more and would end the job. Nothing at all
+    is changed in the ledger, and no connection to it is left open."""
     _before(tmp_path)
     server = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
     try:
@@ -133,10 +136,17 @@ def test_a_ledger_that_an_earlier_server_runs_a_swarm_on_is_left_as_it_is(tmp_pa
         con.row_factory = sqlite3.Row
         con.execute("update swarm set owner_pid = ?, owner_start = ?, owner_host = ?", (
             server.pid, proc_start(server.pid), Owner.here().host if host == "this one" else host))
-        was = _all(con)["swarm_node"]
-        with pytest.raises(LedgerError, match=f"process {server.pid}.*runs swarm {OPEN}.*end the swarm.*or restart"):
-            Ledger.open(tmp_path)
-        assert _all(con)["swarm_node"] == was
+        made = "select type, name, sql from sqlite_master order by type, name"
+        was, schema = _all(con), [tuple(r) for r in con.execute(made)]
+        connect, theirs = sqlite3.connect, []
+        with monkeypatch.context() as m:
+            m.setattr(sqlite3, "connect", lambda *a, **kw: theirs.append(connect(*a, **kw)) or theirs[-1])
+            with pytest.raises(LedgerError, match=f"process {server.pid}.*runs swarm {OPEN}.*end the swarm.*or restart"):
+                Ledger.open(tmp_path)
+        assert _all(con) == was and [tuple(r) for r in con.execute(made)] == schema
+        assert len(theirs) == 1
+        with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+            theirs[0].execute("select 1")
     finally:
         server.kill()
         server.wait()
@@ -161,6 +171,9 @@ def test_an_earlier_server_left_open_can_start_and_take_over_no_swarm_on_a_split
     earlier.close()
     assert led.take_swarm(OPEN, Owner.here(), now=2e9, stale_s=1.0)      # its owner is gone
     led.update_swarm(OPEN, heartbeat=2e9)
+    led.update_swarm(WAITING, job_id="submitting")                       # a word of the submit's, and no job's id
+    assert [led.swarm_of_job(j) for j in ("submitting", "", "job-ffffffffffff")] == [None] * 3
+    led.update_swarm(WAITING, job_id=None)
     again = Ledger.open(tmp_path)
     assert (again.swarm(OPEN) or {})["heartbeat"] == 2e9 and (again.swarm(WAITING) or {})["job_id"] is None
     again.close()
@@ -377,6 +390,95 @@ async def test_a_cancelled_job_that_no_qdel_reaches_is_ended_by_its_own_nodes(tm
     assert _row(sid)["state"] == "open"
 
 
+@needs_bash
+async def test_a_job_that_ended_says_nothing_of_whether_the_others_are_heard(tmp_path, monkeypatch):
+    """The second job runs, and none of its nodes is confirmed: this process's listener may be dead, whatever the first
+    job's nodes said before they ended. Its client is rebuilt, once."""
+    w, sid = await _swarm(tmp_path, monkeypatch)
+    j1 = _row(sid)["job_id"]
+    j2 = await _add(w, sid, start=False)
+    w.sched.set(_native(j1).split(".")[0], state="COMPLETED", end_time=w.clock.t)
+    await swarm_nodes.tick(w.app)
+    w.exchange.start(w, hosts=("m0", "m1"), native=_native(j2).split(".")[0], skip=(0, 1))
+    await swarm_nodes.tick(w.app)
+    assert w.exchange.reconnects == 0
+    w.clock.advance(swarm_nodes.CONFIRM_GRACE_S + 1)
+    await swarm_nodes.tick(w.app)
+    assert w.exchange.reconnects == 1
+    w.clock.advance(60)
+    await swarm_nodes.tick(w.app)
+    assert w.exchange.reconnects == 1
+
+
+@needs_bash
+async def test_a_job_that_has_just_started_is_not_as_old_as_one_that_ended(tmp_path, monkeypatch):
+    """The first job ended with none of its nodes ever heard: how long ago it started is nothing to the second's."""
+    w, sid = await _swarm(tmp_path, monkeypatch, start=False)
+    j1 = _row(sid)["job_id"]
+    j2 = await _add(w, sid, start=False)
+    w.exchange.start(w, hosts=("n0", "n1"), skip=(0, 1), native=_native(j1).split(".")[0])
+    await swarm_nodes.tick(w.app)
+    w.sched.set(_native(j1).split(".")[0], state="COMPLETED", end_time=w.clock.t)
+    await swarm_nodes.tick(w.app)
+    w.clock.advance(swarm_nodes.CONFIRM_GRACE_S + 1)
+    w.exchange.start(w, hosts=("m0", "m1"), native=_native(j2).split(".")[0], skip=(0, 1))
+    for _ in range(2):
+        await swarm_nodes.tick(w.app)
+    assert _row(sid)["state"] == "open" and w.exchange.reconnects == 0
+
+
+@needs_bash
+async def test_status_never_says_unheard_for_the_nodes_of_a_job_that_is_being_ended(tmp_path, monkeypatch):
+    """They are renewed no more on purpose; the other job's have not come up yet."""
+    w, sid = await _swarm(tmp_path, monkeypatch)
+    j1 = _row(sid)["job_id"]
+    await _add(w, sid, start=False)
+    _no_login(monkeypatch)
+    await _as(w.app, COORD, "cancel", id=j1, mode="abort")
+    for _ in range(json.loads(_row(sid)["terms"])["dead_man_minutes"] + 2):
+        w.clock.advance(60)
+        await _as(w.app, COORD, "status", id=sid)
+        await swarm_nodes.tick(w.app)
+    st = await _as(w.app, COORD, "status", id=sid)
+    assert "heard none of its counterparts" not in (st.notice or ""), st.notice
+
+
+@needs_bash
+async def test_a_job_the_scheduler_refused_is_none_of_the_swarms(tmp_path, monkeypatch):
+    """What it bills, how sure that is, the listing, and a node of 0.2.0, which names no job: as if it had never been
+    asked for."""
+    w, sid = await _swarm(tmp_path, monkeypatch, start=False)
+    j1 = _row(sid)["job_id"]
+    w.sched.knob(refuse=True)
+    got = await swarm_sched.add_job(w.app, _row(sid))
+    assert got.job is None and "qsub refused it" in got.notice and "its other jobs go on" in got.notice, got
+    [refused] = [j["id"] for j in _ledger().jobs() if j["state"] == "refused"]
+    assert [j["id"] for j in _ledger().swarm_jobs(sid)] == [j1] and (_ledger().swarm_of_job(refused) or {})["id"] == sid
+    w.exchange.start(w, hosts=("n0", "n1"))
+    for n in w.exchange.nodes.values():
+        status = n.status
+        monkeypatch.setattr(n, "status", lambda status=status: {k: v for k, v in status().items() if k != "job"})
+    await swarm_nodes.tick(w.app)
+    assert {n["state"] for n in _ledger().swarm_nodes(sid)} == {"up"}
+    w.clock.advance(1800)
+    st = await _as(w.app, COORD, "status", id=sid)
+    assert st.swarm.billed_basis != "worst_case" and st.swarm.billed_node_hours == pytest.approx(1.0, rel=0.05), st
+    assert "jobs" not in (st.notice or "").split("node-hours billed")[1], st.notice
+    [entry] = [e for e in (await _as(w.app, COORD, "status")).entries if e.id == sid]
+    assert f"job {j1}," in (entry.command or "") and refused not in (entry.command or ""), entry
+
+
+@needs_bash
+async def test_a_jobs_script_is_for_the_scheduler_the_user_confirmed(tmp_path, monkeypatch):
+    """Whatever the server takes its facility's to be as it is written."""
+    w, sid = await _swarm(tmp_path, monkeypatch, start=False)
+    said = {"job_id": "job-0123456789ab", "envelope_id": "env-1", "mailbox": str(uuid.uuid4()), "deadline_at": 2e9}
+    text = swarm_sched.job_script(w.app, _row(sid), **said)
+    assert "$PBS_NODEFILE" in text and "--scheduler pbs" in text
+    monkeypatch.setattr(sched_jobs, "scheduler_of", lambda _app: "slurm")
+    assert swarm_sched.job_script(w.app, _row(sid), **said) == text
+
+
 def _no_login(monkeypatch) -> None:
     async def out_of_reach(app: Any, cmd: str, *a: Any, **kw: Any) -> Any:
         raise TimeoutError("the login node is out of reach")
@@ -413,6 +515,47 @@ async def test_a_job_whose_qdel_fails_keeps_no_other_job_from_its_drain(tmp_path
     assert out.status == "draining", out
     assert [(_ledger().job(j) or {})["stop"] for j in (j1, j2)] == ["qdel_due", "draining"]
     assert [args["sig"] for action, args in _acts(w) if action == "signal"] == ["TERM"] * 2   # job 2's two nodes
+
+
+@needs_bash
+async def test_a_job_whose_qdel_raises_keeps_no_other_job_from_its_end(tmp_path, monkeypatch):
+    """An abort of the swarm: the first job's qdel gets no answer, the second's goes, and the answer says both. Where
+    none could be sent, the caller is told why."""
+    w, sid = await _swarm(tmp_path, monkeypatch)
+    j1 = _row(sid)["job_id"]
+    j2 = await _add(w, sid)
+    real, out = swarm_sched._login_run, {_native(j1)}
+
+    async def login(app: Any, cmd: str, *a: Any, **kw: Any) -> Any:
+        if any(n in cmd for n in out):
+            raise ConnectionError("the login node is out of reach")
+        return await real(app, cmd, *a, **kw)
+
+    monkeypatch.setattr(swarm_sched, "_login_run", login)
+    said = await _as(w.app, COORD, "cancel", id=sid, mode="abort")
+    assert said.status == "draining" and f"`qdel {_native(j1)}` could not be sent yet" in (said.notice or ""), said
+    assert f"`qdel {_native(j2)}` sent" in (said.notice or "") and _qdels(w) == [_native(j2)], said
+    assert (_ledger().job(j1) or {})["stop"] == "qdel_due"
+    with pytest.raises(ConnectionError):
+        await swarm_sched.end_job(w.app, sid, "again")                   # one job is left, and it is the one
+    out.clear()
+    await swarm_nodes.tick(w.app)
+    assert _row(sid)["state"] == "closed"
+
+
+@needs_bash
+async def test_a_job_cancelled_again_is_stopped_once(tmp_path, monkeypatch):
+    """An agent asks again until it is down: one stop on record, or two where an abort overtakes a drain."""
+    w, sid = await _swarm(tmp_path, monkeypatch)
+    j2 = await _add(w, sid)
+    held = await _given(w, sid, W1, W2, W3)
+    await _on(w, W3, held[W3], "sleep 300", session_id="long", wait_s=0)
+    w.sched.knob(cancel_lag=4)
+    for mode in ("drain", "drain", "abort", "abort", "abort"):
+        await _as(w.app, COORD, "cancel", id=j2, mode=mode)
+    asked = [json.loads(r[0])["drain"] for r in _ledger()._con.execute(
+        "select data from event where kind = 'swarm.job_stop' order by rowid")]
+    assert asked == [True, False]
 
 
 @needs_bash
@@ -557,6 +700,33 @@ async def test_a_close_names_a_job_whose_submit_had_no_answer(tmp_path, monkeypa
 
 
 @needs_bash
+@pytest.mark.parametrize("left", ["one whose submit had no answer", "none"])
+async def test_a_close_with_no_job_to_end_by_its_id_says_what_is_left(tmp_path, monkeypatch, left):
+    """The first job has ended by itself. It is never said to be still on its way in."""
+    w, sid = await _swarm(tmp_path, monkeypatch)
+    j2 = await _lost_submit(w, sid, monkeypatch)
+    led = _ledger()
+    led.finish_swarm_job(sid, _row(sid)["job_id"], reason="its job ended", budget_reason="its job ended", now=w.clock.t)
+    led.update_job(_row(sid)["job_id"], state="done", ended_at=w.clock.t)
+    if left == "none":
+        led.update_job(j2, state="refused")                              # as a look settles a submit that never ran
+    assert _row(sid)["state"] == "open"
+    said: list[str] = []
+    ok = confirm.close(sid, say=said.append, run_login=lambda c: w.login.submit(c).result().stdout)
+    assert "still being submitted" not in said[0], said
+    if left == "none":
+        assert ok and "none of its jobs is left" in said[0], said
+        assert (led.envelope(_row(sid)["envelope_id"]) or {})["state"] == "closed"
+    else:
+        assert not ok and f"hpcb-{j2}" in said[0] and _row(sid)["state"] == "closing", said
+        w.clock.advance(120)
+        for _ in range(3):
+            await swarm_nodes.tick(w.app)
+        assert _native(j2) in _qdels(w)
+    assert _row(sid)["state"] == "closed"
+
+
+@needs_bash
 async def test_an_abort_as_a_drain_tells_the_commands_is_not_undone_by_it(tmp_path, monkeypatch):
     """The drain's TERM is on its way when the abort's qdel fails: the qdel stays owed, and the next look sends it."""
     w, sid = await _swarm(tmp_path, monkeypatch)
@@ -598,7 +768,7 @@ async def test_a_job_cancelled_before_its_id_was_known_gives_out_no_node(tmp_pat
     await _as(w.app, COORD, "cancel", id=j2, mode=mode)
     w.clock.advance(120)
     await swarm_nodes._look_at_job(w.app, _row(sid), _ledger().job(j2) or {}, w.clock.t)
-    assert _native(j2) and [s["state"] for s in _ledger().swarm_slices(sid) if s["job_id"] == j2] == ["starting"] * 2
+    assert _native(j2) and not [s for s in _ledger().swarm_slices(sid) if s["job_id"] == j2]   # it is being ended
     out = await _assign(w, sid, "w3")
     assert (out.phase, out.reason) == ("refused", "swarm_full"), out
     for _ in range(3):
@@ -606,7 +776,64 @@ async def test_a_job_cancelled_before_its_id_was_known_gives_out_no_node(tmp_pat
         w.exchange.tick()
         await swarm_nodes.tick(w.app)
     assert _native(j2) in _qdels(w) and _row(sid)["state"] == "open"
-    assert _ledger().swarm_slices(sid)[-1]["state"] == "ended"
+    assert [s["state"] for s in _ledger().swarm_slices(sid)] == ["assigned"] * 2   # the first job's, held as before
+
+
+@needs_bash
+@pytest.mark.parametrize("qdel", ["taken", "failed"])
+@pytest.mark.parametrize("what", ["the job", "the swarm"])
+async def test_a_job_ended_while_its_submit_was_in_flight_is_said_to_be(tmp_path, monkeypatch, what, qdel):
+    """Its answer says so, no node of it is given out, and its qdel goes once: the submit's own, or, where the scheduler
+    did not take that one, the next look's."""
+    w, sid = await _swarm(tmp_path, monkeypatch)
+    w.sched.knob(cancel_lag=3)                                           # both are listed for a while yet
+    submit, scancel = sched_jobs._submit_script, sched_channel._scancel
+
+    async def meanwhile(app: Any, job_id: str, *a: Any) -> Any:
+        got = await submit(app, job_id, *a)
+        await _as(w.app, COORD, "cancel", id=job_id if what == "the job" else sid, mode="abort")
+        return got
+
+    async def failed(_app: Any, natives: list[str], **_kw: Any) -> Any:
+        return sched_channel.Cancelled(failed=dict.fromkeys(natives, "the server is busy"), text="HPCB_CANCEL_END")
+
+    monkeypatch.setattr(sched_jobs, "_submit_script", meanwhile)
+    monkeypatch.setattr(sched_channel, "_scancel", scancel if qdel == "taken" else failed)
+    got = await swarm_sched.add_job(w.app, _row(sid))
+    j2 = _ledger().swarm_jobs(sid)[-1]
+    assert got.reason == ("cancelled" if what == "the job" else "closed") and got.job.job_id == j2["id"], got
+    assert _native(j2["id"]) in got.notice and ("on its next look" in got.notice) == (qdel == "failed"), got.notice
+    assert j2["stop"] == ("qdel_sent" if qdel == "taken" else "qdel_due") and j2["stop_at"] and j2["stop_step_at"] is (
+        None if qdel == "failed" else j2["stop_step_at"])
+    for _ in range(5):
+        await swarm_nodes.tick(w.app)
+        assert [n for n in _ledger().swarm_nodes(sid) if n["job_id"] == j2["id"]] == []
+    assert _qdels(w).count(_native(j2["id"])) == 1
+    assert _ledger().swarm_jobs(sid, left=True) == ([] if what == "the swarm" else [_ledger().job(_row(sid)["job_id"])])
+    assert _row(sid)["state"] == ("open" if what == "the job" else "closed")
+
+
+@needs_bash
+async def test_a_job_cancelled_whose_submit_had_no_answer_is_said_to_be(tmp_path, monkeypatch):
+    """Nobody knows its id, so nothing says that it was ended: its end stays owed, and a look that finds it sends it."""
+    w, sid = await _swarm(tmp_path, monkeypatch)
+    real = node_job.submit
+
+    async def lost(app: Any, job: Any) -> Any:
+        got = await real(app, job)
+        _ledger().update_job(job.job_id, native_id=None, state="submit_unknown")
+        await _as(w.app, COORD, "cancel", id=job.job_id, mode="abort")
+        return replace(got, fate="unknown", native=None, cancelled=sched_channel.Cancelled(text="HPCB_CANCEL_END"))
+
+    with monkeypatch.context() as m:
+        m.setattr(node_job, "submit", lost)
+        got = await swarm_sched.add_job(w.app, _row(sid))
+    assert got.reason == "cancelled" and f"hpcb-{got.job.job_id}" in got.notice and "ends it" in got.notice, got.notice
+    assert (_ledger().job(got.job.job_id) or {})["stop"] == "qdel_due"
+    w.clock.advance(120)
+    for _ in range(3):
+        await swarm_nodes.tick(w.app)
+    assert _qdels(w) == [_native(got.job.job_id)] and _row(sid)["state"] == "open"
 
 
 @needs_bash
@@ -727,6 +954,64 @@ async def test_a_hand_over_whose_answer_was_lost_is_made_good_by_the_next_call(t
     assert (out.phase, out.stdout.split()) == ("complete", ["two"]), out
     cut = _ledger().swarm_slice(sid, 0)
     assert cut is not None and cut["fence"] == h
+
+
+@needs_bash
+@pytest.mark.parametrize("mode", ["abort", "drain"])
+async def test_a_slice_whose_reset_is_refused_is_given_to_nobody_until_one_clears_it(tmp_path, monkeypatch, mode):
+    """A node that could not do it (its disk is full, say) says so in an answer. That is no word that nothing runs."""
+    w, sid = await _swarm(tmp_path, monkeypatch, jobs=1)
+    held = await _given(w, sid, W1, W2)
+    n0 = next(n for n in w.exchange.nodes.values() if n.host == "n0")
+    on = await _on(w, W1, held[W1], "trap '' TERM; echo up; while :; do sleep 0.1; done", wait_s=1)
+    assert on.phase == "running", on
+    act, full = n0.act, [True]
+    monkeypatch.setattr(n0, "act", lambda action, args: {"refused": "OSError: No space left on device"} if (
+        action == "reset" and full) else act(action, args))
+    out = await _as(w.app, W1, "cancel", id=held[W1], mode=mode)
+    assert out.status == "draining", out
+    for _ in range(3):
+        w.clock.advance(cp.GRACE_S)
+        await swarm_nodes.tick(w.app)
+        first = _ledger().swarm_slice(sid, 0) or {}
+        assert (first["state"], n0.work()[0] > 0) == ("draining", True), first
+        assert (await _assign(w, sid, "w3")).reason == "swarm_full"
+    full.clear()
+    await swarm_nodes.tick(w.app)
+    assert (_ledger().swarm_slice(sid, 0) or {})["state"] == "free" and n0.work() == (0, 0)
+
+
+@needs_bash
+async def test_a_holders_name_that_could_not_be_read_back_is_not_taken_for_none(tmp_path, monkeypatch):
+    """A call that names nobody is let in whoever holds the slice: none is sent, and the ledger keeps the name it has."""
+    w, sid = await _swarm(tmp_path, monkeypatch, jobs=1)
+    held = await _given(w, sid, W1)
+    n0 = next(n for n in w.exchange.nodes.values() if n.host == "n0")
+    n0.slices[0].fence = "hnd-another"
+    act = n0.act
+    monkeypatch.setattr(n0, "act", lambda action, args: {"refused": "OSError: Too many open files"} if (
+        action == "status") else act(action, args))
+    del w.exchange.calls[:]
+    with pytest.raises(RuntimeError, match="Too many open files"):
+        await swarm_nodes._to_holder(w.app, _ledger().swarm_slice(sid, 0) or {}, "reset", lambda: True)
+    assert [args.get("fence") for action, args in _acts(w) if action == "reset"] == [held[W1]]
+    assert (_ledger().swarm_slice(sid, 0) or {})["fence"] == held[W1]
+
+
+@needs_bash
+async def test_the_accounting_takes_a_row_as_it_finds_it(tmp_path, monkeypatch):
+    """A draining slice has no holder to count for, and a node's cut that was never written is a whole node's."""
+    w, sid = await _swarm(tmp_path, monkeypatch, jobs=1)
+    led, sent = w.app.ledger, []
+    led.update_swarm_nodes(sid, {(_row(sid)["job_id"], 0): {"slices": 0}}, {0: {"state": "draining", "running": 1}})
+    was = led.swarm_slice(sid, 0)
+    led._con.set_trace_callback(sent.append)
+    try:
+        led.accrue_swarm(sid, float(was["acct_at"]) + 60)
+    finally:
+        led._con.set_trace_callback(None)
+    assert led.swarm_slice(sid, 0)["busy_s"] == pytest.approx(float(was["busy_s"] or 0) + 60)
+    assert [q for q in sent if q.startswith("update swarm_handle")] == []
 
 
 @needs_bash

@@ -374,15 +374,23 @@ async def _ask(app: AppCtx, n: Mapping[str, Any], action: str, **args: Any) -> d
     return dict(await exchange_of(app).call(str(n["counterpart"]), action, args, timeout=CALL_TIMEOUT_S))
 
 
+def _done(got: dict[str, Any]) -> dict[str, Any]:
+    """A counterpart's answer to what it did. One that refuses did not do it, and says nothing of what runs there:
+    raised, as no answer is, so that nobody reads it as "nothing runs"."""
+    if "refused" in got:
+        raise RuntimeError(f"its counterpart refused: {got['refused']}")
+    return got
+
+
 async def _to_holder(app: AppCtx, n: Mapping[str, Any], action: str, still: Callable[[], bool],
                      **args: Any) -> dict[str, Any]:
-    """`action` for slice `n`, by its holder's name (`_named`). Where the counterpart has another name for it, the
-    ledger missed a hand-over whose answer was lost: the name is read there and the call made once more, while `still`
-    says that it is wanted. NotItsHolder: it is not, or the name changed again; nothing was done."""
+    """`action` for slice `n`, by its holder's name (`_named`): done, or this raises. Where the counterpart has another
+    name for it, the ledger missed a hand-over whose answer was lost: the name is read there and the call made once
+    more, while `still` says that it is wanted. NotItsHolder: it is not, or the name changed again; nothing was done."""
     got = await _ask(app, n, action, **args, **_named(n))
     if got.get("refused") != "stale_fence":
-        return got
-    said = _slice_said(await _ask(app, n, "status"), n["slice_idx"])
+        return _done(got)
+    said = _slice_said(_done(await _ask(app, n, "status")), n["slice_idx"])
     if still():
         n = {**n, "fence": said.get("fence")}
         _led(app).update_swarm_slice(str(n["swarm_id"]), int(n["slice_id"]), fence=n["fence"])
@@ -390,7 +398,7 @@ async def _to_holder(app: AppCtx, n: Mapping[str, Any], action: str, still: Call
             return dict(said)
         got = await _ask(app, n, action, **args, **_named(n))
         if got.get("refused") != "stale_fence":
-            return got
+            return _done(got)
     raise NotItsHolder("its counterpart has another holder for it")
 
 
@@ -411,11 +419,9 @@ async def _take(app: AppCtx, h: dict[str, Any]) -> None:
     if on is None:
         async def take() -> Exception | None:
             try:
-                got = await _to_holder(app, n, "reset", lambda: _holds(led, h), next_fence=h["handle"])
-            except Exception as exc:  # noqa: BLE001 - no answer, whatever the reason: each caller's to say
+                await _to_holder(app, n, "reset", lambda: _holds(led, h), next_fence=h["handle"])
+            except Exception as exc:  # noqa: BLE001 - not done, whatever the reason: each caller's to say
                 return exc
-            if "refused" in got:
-                return RuntimeError(f"its counterpart refused: {got['refused']}")
             if _holds(led, h):
                 led.update_swarm_slice(str(h["swarm_id"]), int(h["idx"]), fence=h["handle"])
             return None
@@ -754,22 +760,22 @@ async def _end_its_commands(app: AppCtx, led: Ledger, h: dict[str, Any], node: d
     once it holds the handle no more: another give-back took it off, and the node may be the next worker's (the
     reviews of 2026-12-08). What is sent names its holder (`_to_holder`), so one that arrives after the node was handed
     on does nothing there. (Why the node is left draining, "" when it is not: "term" — TERM sent; "left" — a reset left
-    work the node could not read in time, which it never kills blind (`_work`); "silent" — no answer. Unsent: the node
-    left this give-back meanwhile, and nothing was done to it.)"""
+    work the node could not read in time, which it never kills blind (`_work`); "silent" — no answer, or one that it
+    could not be done. Unsent: the node left this give-back meanwhile, and nothing was done to it.)"""
     if not node.get("counterpart") or node.get("state") in ("starting", "ended"):
         return "", False
     if node.get("fence") != h["handle"] and not led.ran_unnamed(h["handle"]):
         return "", False   # it ran nothing there: the slice was never handed over to it (`_take`)
     at = int(node["slice_idx"])
     try:
-        running = 0 if mode == "abort" else _work(await _ask(app, node, "status"), at)
+        running = 0 if mode == "abort" else _work(_done(await _ask(app, node, "status")), at)
         if not _holds(led, h):
             return "", True
         if running > 0:
             await _to_holder(app, node, "signal", lambda: _holds(led, h), sig="TERM")
             return "term", False
         return ("left" if _work(await _to_holder(app, node, "reset", lambda: _holds(led, h)), at) else ""), False
-    except Exception as exc:  # noqa: BLE001 - no answer, whatever the reason
+    except Exception as exc:  # noqa: BLE001 - not known to be done, whatever the reason
         return "silent", isinstance(exc, NotItsHolder) and not _holds(led, h)
 
 
@@ -778,8 +784,8 @@ _DRAINING_WHY = {
     "term": "its commands got TERM, and what still runs after the grace ({grace} s) is killed",
     "left": "its commands were killed, but work the node could not read in time is left, never killed blind: it is "
             "ended once it can be read, or with the swarm",
-    "silent": "its node gave no answer, so its commands may still run; hpc-bridge tries again to end them after the "
-              "grace ({grace} s)",
+    "silent": "its node did not say that they ended, so its commands may still run; hpc-bridge tries again to end them "
+              "after the grace ({grace} s)",
 }
 
 
@@ -913,7 +919,7 @@ async def cancel_job(app: AppCtx, agent: Agent, job_id: str, mode: str) -> Cance
     touch(app, agent, row)
     accrue(led, sid, _now())
     held = [h["handle"] for h in led.swarm_handles(sid, live=True) if h["job_id"] == job_id]
-    if not stopping(j) or m == "abort":
+    if not stopping(j) or (m == "abort" and j.get("stop") not in ("qdel_due", "qdel_sent")):   # (asked again: once)
         led.stop_swarm_job(sid, job_id, why="its job was cancelled by the coordinator", drain=m == "drain", now=_now())
     line = await _stop_step(app, row, led.job(job_id) or j)
     if not line:   # (else its listing was read just now, with its qdel)
@@ -993,7 +999,7 @@ async def status(app: AppCtx, agent: Agent, swarm_id: str) -> BatchStatus:
                            + (f" Its mailbox on the exchange ({row['mailbox']}) is not removed yet: it holds nothing "
                               "that bills." if row["state"] == "closed" and row.get("mailbox") else "")
                            + _refused_words(nodes)
-                           + _unheard_words(row, led.swarm_nodes(swarm_id), t) if coord else
+                           + _unheard_words(row, _renewed(led, swarm_id)[1], t) if coord else
                            f"Swarm {swarm_id}: your node(s) only.{queued}"))
 
 
@@ -1159,6 +1165,13 @@ RENEW_AT_ONCE = 32   # renewals in flight at once: 200 nodes, all silent, take 7
 _RENEWED = (None, "none", "drain_due", "draining")   # a job's `stop` while its counterparts' leases are renewed
 
 
+def _renewed(led: Ledger, sid: str) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]:
+    """The swarm's jobs whose counterparts' leases are renewed, by their ids, and the nodes of those jobs. None that is
+    over, whose nodes say nothing of whether this process hears the others'; and none whose qdel is owed or sent."""
+    jobs = {j["id"]: j for j in led.swarm_jobs(sid, left=True) if j.get("stop") in _RENEWED}
+    return jobs, [n for n in led.swarm_nodes(sid) if n["job_id"] in jobs and n["state"] != "ended"]
+
+
 def _none_confirmed(nodes: list[dict[str, Any]], jobs: Iterable[Mapping[str, Any]], now: float) -> bool:
     """A job of the swarm has run CONFIRM_GRACE_S — its start read, or a "started" message kept (`_hear_started`) — and
     none of the swarm's counterparts is confirmed: every confirm's answer may be lost to this process's dead listener. A
@@ -1180,9 +1193,8 @@ async def _renew(app: AppCtx, row: dict[str, Any], now: float) -> None:
     it, the job would else go on for as long as its swarm does."""
     led, sid = _led(app), row["id"]
     ex = exchange_of(app)
-    jobs = {j["id"]: j for j in led.swarm_jobs(sid) if j.get("stop") in _RENEWED}
-    every = [n for n in led.swarm_nodes(sid) if n["job_id"] in jobs]
-    nodes = [n for n in every if n.get("counterpart") and n["state"] != "ended"]
+    jobs, every = _renewed(led, sid)
+    nodes = [n for n in every if n.get("counterpart")]
     if not (_unheard(row, nodes, now) or _none_confirmed(every, jobs.values(), now)):
         REBUILT.discard(sid)
     elif sid in REBUILT:
@@ -1319,7 +1331,7 @@ async def _look_at_job(app: AppCtx, row: dict[str, Any], j: dict[str, Any], now:
                 _unconfirmed(led, row, j)
         if not _native(j):
             return
-    if led.swarm_node(j["id"], 0) is None:
+    if led.swarm_node(j["id"], 0) is None and not stopping(j):   # (one that is being ended gives out none)
         _add_nodes(led, sid, j)
     try:
         got = await _read_job(app, _terms(row).scheduler, _native(j), row, j)
@@ -1525,7 +1537,8 @@ async def _discover(app: AppCtx, row: dict[str, Any], now: float) -> None:
 
 async def _looked(app: AppCtx, row: dict[str, Any], job_id: str) -> dict[int, node_job.Started | node_job.Refused]:
     """What the nodes of one of the swarm's jobs left in its directory, read through the swarm's own endpoint."""
-    return await node_job.look_nodes(app, job_id, read=lambda cmd: _login_run(app, cmd, row))
+    return await node_job.look_nodes(app, job_id, read=lambda cmd: _login_run(app, cmd, row),
+                                     endpoint_id=row.get("endpoint_id"))
 
 
 def _mark_refused(led: Ledger, sid: str, job_id: str, said: Mapping[int, node_job.Started | node_job.Refused]) -> None:
@@ -1620,7 +1633,7 @@ async def _drained_nodes(app: AppCtx, row: dict[str, Any], now: float) -> None:
 
     free = []
     for n, got in zip(due, await _each(due, lambda n: _to_holder(app, n, "reset", lambda: still(n))), strict=True):
-        if isinstance(got, BaseException):   # the next tick tries again
+        if isinstance(got, BaseException):   # no answer, or refused: the next tick tries again
             continue
         if left := _work(got, n["slice_idx"]):
             led.note_swarm_running(sid, n["slice_id"], left)

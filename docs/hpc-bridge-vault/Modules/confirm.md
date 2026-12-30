@@ -1,7 +1,7 @@
 # confirm.py
 
 > [!abstract] Role
-> The user's two swarm commands, run in their own terminal. `hpc-bridge confirm <swarm_id>` shows the terms, asks, then opens a fresh Globus sign-in in their browser, bound to this swarm and these terms; on a sign-in that proves the user's fresh yes it writes a confirmation, with Globus's signed id_token, to the [[ledger]]. The coordinator's next `open_swarm(swarm_id=…)` opens the swarm ([[swarm]]). `hpc-bridge close <swarm_id>` ends a swarm when its coordinator is gone or it was opened by mistake. Swarm phase 2 (D16, D18).
+> The user's two swarm commands, run in their own terminal. `hpc-bridge confirm <swarm_id>` shows the terms, asks, then opens a fresh Globus sign-in in their browser, bound to this swarm and these terms; on a sign-in that proves the user's fresh yes it writes a confirmation, with Globus's signed id_token, to the [[ledger]]. The coordinator's next `open_swarm(swarm_id=…)` opens the swarm ([[swarm]]). `hpc-bridge close <swarm_id>` ends a swarm when its coordinator is gone or it was opened by mistake; it names each job whose submit had no answer yet, and closes at once a swarm with no job left. Swarm phase 2 (D16, D18).
 
 ## What it does
 

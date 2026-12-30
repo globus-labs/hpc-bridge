@@ -328,8 +328,8 @@ def _node_job(app: AppCtx, row: dict[str, Any], *, job_id: str, envelope_id: str
         raise ValueError(f"lead_only: this job's {t.nodes_per_job} nodes are not one agent's")
     return node_job.NodeJob(
         job_id, sid, _spec(app, t), mailbox, deadline_at, dead_man_s=int(t.dead_man_minutes) * 60,
-        request=(adapter_for(t.scheduler).job_name_directive(f"hpcb-{name or sid}"),
-                 *_directives(t.scheduler, t.request)),
+        scheduler=t.scheduler, request=(adapter_for(t.scheduler).job_name_directive(f"hpcb-{name or sid}"),
+                                        *_directives(t.scheduler, t.request)),
         comment=f"hpc-bridge swarm {sid} (job {job_id}, envelope {envelope_id})", **program)
 
 
@@ -961,16 +961,43 @@ async def add_job(app: AppCtx, row: dict[str, Any], *, slices_per_node: int = 1,
     except (EnvelopeError, ValueError) as exc:
         return no(str(exc))
     got = await node_job.submit(app, job)
+    if got.fate in ("refused", "not_sent"):
+        return no(f"{adapter_for(t.scheduler).submit} refused it: {got.why}" if got.fate == "refused" else got.why)
+    if (ended := _ended_meanwhile(led, sid, job_id, got)) is not None:
+        return ended
     j = led.job(job_id) or {}
-    if got.fate == "submitted":
-        _add_nodes(led, sid, j)
-    elif got.fate == "unknown":
+    if got.fate == "unknown":
         return SubmitResult(governance.job_info(j), None, (
             f"Job {job_id} of swarm {sid}: its submit had no answer, so it may be queued or running. hpc-bridge looks "
             f"for it by its name (hpcb-{job_id}) and never sends it again; its worst case stays held until then."))
-    else:
-        return no(f"{adapter_for(t.scheduler).submit} refused it: {got.why}" if got.fate == "refused" else got.why)
+    _add_nodes(led, sid, j)
     return SubmitResult(governance.job_info(j))
+
+
+def _ended_meanwhile(led: Ledger, sid: str, job_id: str, got: sched_jobs.JobSubmit) -> SubmitResult | None:
+    """The answer for a job added to the swarm that a cancel, or the swarm's close, reached while its submit was in
+    flight: no node of it is given out. The submit has sent its cancel already (`JobSubmit.cancelled`): where the
+    scheduler took it, the job's qdel counts as sent, else it stays owed (`run_stops`). None: nothing ended it."""
+    state = (led.swarm(sid) or {}).get("state")
+    if state == "closed":   # (its last job was gone before this one's row was there)
+        led.reopen_to_end(sid)
+    j = led.job(job_id) or {}
+    if got.cancelled is None and not stopping(j) and state == "open":
+        return None
+    word = adapter_for(j.get("scheduler")).cancel
+    if got.native is None:
+        then = (f"its submit had no answer, so it may be queued or running: hpc-bridge looks for it by its name "
+                f"(hpcb-{job_id}) and ends it")
+    elif got.cancelled is not None and got.cancelled.took(got.native):
+        now = _now()
+        led.update_job(job_id, stop="qdel_sent", stop_at=j.get("stop_at") or now, stop_step_at=now)
+        then = f"it is job {got.native}, and `{word} {got.native}` was sent at once"
+    else:
+        then = f"it is job {got.native}, and hpc-bridge sends `{word} {got.native}` on its next look"
+    closed = state != "open"
+    return SubmitResult(governance.job_info(led.job(job_id) or j), "closed" if closed else "cancelled", (
+        f"Job {job_id} was not added: " + (f"swarm {sid} was closed" if closed else "it was cancelled")
+        + f" while it was being submitted. {then[:1].upper()}{then[1:]}."))
 
 
 async def settle_added(app: AppCtx, row: dict[str, Any], j: dict[str, Any]) -> None:
@@ -1265,10 +1292,21 @@ async def end_job(app: AppCtx, sid: str, why: str) -> str:
     """THE way a swarm's jobs end, whichever path closes the swarm: each by `qdel <its id>` over the swarm's own
     endpoint's login shape (never `-u`), until the scheduler took one (`after_end`), then the scheduler's listing; the
     swarm `closing` until none of them is listed. Returns what an answer says of the qdels (`end_words`; "" when none
-    was sent by this call)."""
+    was sent by this call). One that raises keeps none of the others from theirs, and stays owed; where each did, the
+    first's error is raised."""
     led = _led(app)
+    said, failed = list[str](), list[Exception]()
     ends = begin_end(led, sid, why)
-    return "; ".join([said for end in ends if (said := await _end_one(app, sid, end))])
+    for end in ends:
+        try:
+            said.append(await _end_one(app, sid, end))
+        except Exception as exc:  # noqa: BLE001 - said in the answer, and raised where no job's end went out
+            failed.append(exc)
+            word = adapter_for(_terms(led.swarm(sid) or {}).scheduler).cancel
+            said.append(end_words(word, end.native, end.qdel, None, owed=True))
+    if failed and len(failed) == len(ends):
+        raise failed[0]
+    return "; ".join(filter(None, said))
 
 
 async def _end_one(app: AppCtx, sid: str, end: Ending) -> str:

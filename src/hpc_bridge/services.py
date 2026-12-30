@@ -194,7 +194,8 @@ class Node:
     unread: bool
     ended: bool
     stale: bool
-    age_s: int
+    said_at: float   # when it said it (`_said_at`)…
+    age_s: int       # …and how long ago that is, in whole seconds
     left_s: int | None
 
 
@@ -233,13 +234,13 @@ def _recorded(led: Ledger, kind: str, ref: str) -> bool:
 
 
 def _node(key: _Key, r: Mapping[str, Any], rec: Mapping[str, Any], now: float, **of: Any) -> Node:
-    body = r.get("body") or {}
+    body, said_at = r.get("body") or {}, _said_at(r)
     return Node(**{"key": key, "facility": rec.get("facility"), "job": key[1] if key[0] == "job" else None,
                    "swarm": None, "idx": body.get("node"), "name": r.get("host"),
                    # (its own name stands in for an address it could not say, where that name leads to it)
                    "address": r.get("fabric_host") or _address(r.get("host")),
                    "services": tuple(body.get("services") or ()), "unread": bool(body.get("unread")),
-                   "age_s": max(0, round(now - _said_at(r))), **of})
+                   "said_at": said_at, "age_s": max(0, round(now - said_at)), **of})
 
 
 def _said_at(r: Mapping[str, Any]) -> float:
@@ -460,16 +461,16 @@ def _seen(app: AppCtx, led: Ledger, scope: _Scope, now: float) -> list[Node]:
     out = known(led, now, scope.only, sampled=telemetry.on(app))
     if scope.only is None:
         out = [n for n in out if n.facility in scope.facilities and n.swarm not in scope.hidden]
-    return within(out, scope, now)
+    return within(out, scope)
 
 
-def within(nodes: Iterable[Node], scope: _Scope, now: float) -> list[Node]:
+def within(nodes: Iterable[Node], scope: _Scope) -> list[Node]:
     """Of these nodes, what `scope` may see: its own, with their slices' own services, and of a slice that a worker
     holds (`_Scope.used`) only what was said since it began there. What was said before is the last holder's."""
     def seen(n: Node, slice_idx: int) -> bool:
         at = n.key[1], n.idx or 0
         since = None if scope.used is None else scope.used.get((*at, slice_idx), math.inf)
-        return slice_idx in scope.slices.get(at, {slice_idx}) and (since is None or n.age_s <= now - since)
+        return slice_idx in scope.slices.get(at, {slice_idx}) and (since is None or n.said_at >= since)
 
     return [replace(n, services=tuple(s for s in n.services if seen(n, int(s.get("slice") or 0))))
             for n in nodes if n.key[1] not in scope.nodes or n.idx in scope.nodes[n.key[1]]]

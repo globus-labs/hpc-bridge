@@ -420,12 +420,13 @@ def node_gpus(spec: Spec) -> int | None:
     return int(spec.shape.gpus)
 
 
-def job_header(app: AppCtx, *, job_id: str, spec: Spec) -> list[str]:
+def job_header(app: AppCtx, *, job_id: str, spec: Spec, scheduler: str | None = None) -> list[str]:
     """The first lines of a job's script: `#!/bin/bash`, the facility's own directives (`facility_directives`) and the
     scheduler's from the terms — its name (`hpcb-<job id>`, which the meter finds it by), its size, walltime, queue and
     account, and no rerun. Every value was checked when the spec was made: none can become code. A Slurm job's
-    `--deadline` is DEADLINE_MARK here (`write_job_script` says it in the cluster's own time)."""
-    sched = scheduler_of(app)
+    `--deadline` is DEADLINE_MARK here (`write_job_script` says it in the cluster's own time). `scheduler`: whose
+    directives (None: the bound facility's)."""
+    sched = scheduler or scheduler_of(app)
     lines = ["#!/bin/bash", *facility_directives(app, sched)]
     ad = adapter_for(sched)
     match ad.name:
