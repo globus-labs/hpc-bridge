@@ -441,7 +441,7 @@ def _closed(led, cid):
 
 
 def _spent(led, env):
-    return sum(float(governance.row_billed(led, j).amount or 0.0) for j in led.jobs(envelope_id=env))
+    return sum(float(governance.row_billed(j).amount or 0.0) for j in led.jobs(envelope_id=env))
 
 
 def test_a_campaign_no_block_of_which_was_submitted_bills_nothing(tmp_path):
@@ -452,7 +452,7 @@ def test_a_campaign_no_block_of_which_was_submitted_bills_nothing(tmp_path):
     _closed(led, cid)
     assert led.job(res)["state"] == "done" and led.job(res)["ended_at"]
     assert led.envelope_held(env) == 0.0 == _spent(led, env) and led.envelope(env)["state"] == "closed"
-    b = governance.row_billed(led, led.job(res))
+    b = governance.row_billed(led.job(res))
     assert (b.amount, b.basis, b.final) == (0.0, meter.SCHEDULER, True)
 
 
@@ -480,7 +480,7 @@ def test_a_block_no_reading_ever_read_keeps_its_worst_case_past_the_close(tmp_pa
     _closed(led, cid)
     s = governance.campaign_spend(led, led.campaign(cid))
     assert led.envelope_held(env) == pytest.approx(5.2) == pytest.approx(s.held)
-    b = governance.row_billed(led, led.job(jid))
+    b = governance.row_billed(led.job(jid))
     assert (b.amount, b.basis) == (pytest.approx(4.2), meter.WORST_CASE)
     assert (s.spent, s.worst) == (pytest.approx(5.2), pytest.approx(4.2))
 

@@ -203,7 +203,7 @@ async def test_a_send_whose_answer_is_missed_is_no_answer(tmp_path, monkeypatch)
     sid = (await _running(w, g, monkeypatch)).swarm.swarm_id
     h = (await _assign(w, sid, "w1")).handle
     led = _ledger()
-    node = next(n for n in led.swarm_nodes(sid) if n["idx"] == led.swarm_handle(h)["idx"])
+    node = next(n for n in led.swarm_slices(sid) if n["slice_id"] == led.swarm_handle(h)["idx"])
     got = swarm_nodes._no_answer(led, led.swarm(sid), node, h, 70.0, TimeoutError())
     assert got.phase == "no_answer" and "may or may not have run" in (got.notice or ""), got
 

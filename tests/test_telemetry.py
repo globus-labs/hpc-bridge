@@ -43,6 +43,7 @@ from hpc_bridge.profile import Profile
 from hpc_bridge.server import AppCtx
 from hpc_bridge.telemetry import Flag, Holding, Point
 from tests.fakes import FakeFacility
+from tests.support.swarm_rows import set_node
 from tests.test_stewards import HOUR, TOKEN, _world, no_login  # noqa: F401 - no_login: a fixture
 from tests.test_telemetry_node import METRICS
 
@@ -1234,8 +1235,8 @@ def _fleet(led: Ledger, now: float, n: int, nodes: int) -> None:
         led.add_envelope(f"env-{unit}", facility="alpha", account=None, unit=unit, cap=1e6, deadline=now + HOUR,
                          approved_by="s1", owner=owner, now=began)
 
-    def job(ref: str, unit: str = "node-hours", *, up: dict | None = None, **given) -> str:
-        led.reserve_job(f"env-{unit}", ref, now=began, **{
+    def job(ref: str, unit: str = "node-hours", *, up: dict | None = None, envelope: str | None = None, **given) -> str:
+        led.reserve_job(envelope or f"env-{unit}", ref, now=began, **{
             "session": "s1", "worst_case": 8.0, "state": "running", "scheduler": "slurm", "partition": "cpu",
             "walltime_s": 8 * HOUR, "native_id": ref[-3:], "rate": 1.0, **given})
         led.update_job(ref, **{"meter_source": "sacct", "charged": 2.0, "committed": 6.0, "metered_at": now - 60,
@@ -1259,12 +1260,15 @@ def _fleet(led: Ledger, now: float, n: int, nodes: int) -> None:
         led.ask_swarm(sid, facility="alpha", endpoint_id="ep", root_id=None, coordinator="c", identity="i", terms={},
                       digest=sid, owner=owner, now=began)
         led.open_swarm(sid, now=began)
-        ref = job(f"job-{sid}", source="swarm", nodes=count, rate=float(count), up=up)
+        env = led.add_envelope(f"env-{sid}", facility="alpha", account=None, unit="node-hours", cap=1e6,
+                               deadline=now + HOUR, approved_by="s1", owner=owner, now=began)
+        ref = job(f"job-{sid}", source="swarm", nodes=count, rate=float(count), envelope=env)
         led.add_swarm_nodes(sid, ref, count)
         for i in range(count):
             agent = sampled("job", ref, f"{sid}-n{i}", steward=False)
-            led.update_swarm_node(sid, i, counterpart=agent, host=f"{sid}-n{i}", state="free")
-        led.update_swarm(sid, job_id=ref, started_at=began + HOUR, read_at=now - 5, **row)
+            set_node(led, sid, i, counterpart=agent, host=f"{sid}-n{i}", state="free")
+        led.update_job(ref, started_at=began + HOUR, **(up or {}))
+        led.update_swarm(sid, job_id=ref, envelope_id=env, read_at=now - 5, **row)
 
     swarm("open", nodes)
     for i in range(n):

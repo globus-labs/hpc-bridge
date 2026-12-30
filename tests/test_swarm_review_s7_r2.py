@@ -222,8 +222,8 @@ async def test_a_swarms_job_is_never_cancelled_through_jobs_mode(tmp_path, monke
     w = pbs_world(tmp_path)
     sid = (await _running(w, g, monkeypatch, agents=2)).swarm.swarm_id
     row = Ledger.open().swarm(sid)
-    for who, ident, way in ((W1, row["job_id"], "Ask its coordinator"), (COORD, row["job_id"], f'cancel("{sid}")'),
-                            (W1, row["envelope_id"], "Ask its coordinator"), (COORD, row["envelope_id"], f'cancel("{sid}")')):
+    # (its coordinator may end one job of it: tests/test_swarm_jobs.py)
+    for who, ident, way in ((W1, row["job_id"], "Ask its coordinator"), (W1, row["envelope_id"], "Ask its coordinator"), (COORD, row["envelope_id"], f'cancel("{sid}")')):
         res = await _as(w.app, who, "cancel", id=ident, mode="abort")
         assert res.status == "refused" and way in (res.notice or ""), (who, ident, res)
     assert swarm_job(w)["state"] == "RUNNING" and w.sched.calls("qdel") == []

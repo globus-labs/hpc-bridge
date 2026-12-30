@@ -111,7 +111,7 @@ def _settle(led: Ledger, row: dict[str, Any], clock: BlockClock, mono: float, no
     over = clock.gone and not clock.queued   # nothing of it is left, nor of ours to start it
     none_came = clock.ended == "refused" or (not known and (over or not (clock.metered or clock.queued)))
     if not known and clock.seen:
-        b = governance.row_billed(led, row, now)
+        b = governance.row_billed(row, now)
         led.update_job(rid, state="ended", sched_state="ENDED", charged=float(b.amount or 0.0), committed=0.0,
                        meter_source=meter.CLOCK, ended_at=now, clock_at=None,
                        reason="its block was let go of: billed by the session's own clock")
@@ -172,15 +172,13 @@ def own_figure(row: Mapping[str, Any], amount: float) -> tuple[float, str]:
 def _my_rows(app: AppCtx, led: Ledger, now: float) -> list[tuple[dict[str, Any], meter.Billed]]:
     """The rows this session's yeses made, on every facility, and those of the swarms this server runs (the user
     confirmed each in their own terminal, under the swarm's own id): each its opener's, and one that no client opened
-    here (its server restarted) the first client's. Beside each row its billed figure (`governance.row_billed`'s; every
-    answer needs them all, so a swarm's job takes its swarm from the ones read here, not from a query of its own)."""
+    here (its server restarted) the first client's. Beside each row its billed figure (`governance.row_billed`)."""
     unopened = "" if app.client_key else app.session_token
     here = [s for s in led.swarms_of_pid(os.getpid())   # (the rest asks the system)
             if app.swarm_openers.get(str(s["id"]), unopened) == app.session_token]
     mine = [s for s in here
             if ledger_session.owner_of(app).same_as(str(s["owner_host"] or ""), os.getpid(), s["owner_start"])]
-    swarm_of = {s["job_id"]: s for s in mine}
-    return [(r, governance.billed_of(r, swarm_of.get(r["id"]), now))
+    return [(r, governance.row_billed(r, now))
             for r in led.session_rows(app.session_token, [str(s["id"]) for s in mine])]
 
 

@@ -3,6 +3,38 @@
 All notable changes to hpc-bridge. The plugin version lives in `.claude-plugin/plugin.json` (Claude Code updates an
 installed plugin only when that version changes); git tags mark releases.
 
+## After 0.3.0 (unreleased)
+
+### Before you upgrade
+
+- **Start every open session again after the upgrade.** This version keeps a swarm's nodes in the ledger in another way, and
+  changes the ledger the first time it opens it. Nothing is lost: a swarm whose old session has ended goes on under the new
+  one, and its workers keep their handles. While a process of an earlier version still runs a swarm on that ledger, the new
+  one does not open it. It says which process and which swarm: end the swarm there, or start that session again.
+- **An earlier version cannot run swarms on a ledger that this one has opened.**
+
+### Swarms
+
+- **`cancel("job-…")` on the job of a swarm ends that job**, when the agent that opened the swarm asks. It was refused, with
+  `cancel("swm-…")` as the only way. A swarm still has one job, so this ends the swarm; once a swarm can have several, the
+  others go on.
+- **A node given to another worker is cleared once more at that worker's first command**, by name: what the last one left
+  running is ended, and its metrics and service files are taken away. A call that the last worker sent and that arrives late
+  is refused. The first command on a node takes one more message for it.
+- **A worker reads only the commands it sent.** `poll_task` took any command's number on the worker's own node, so the next
+  holder of a node could read the output of the last one's commands. The last holder's services are no longer shown
+  as the next one's either.
+- **`node_telemetry` gives a swarm's node the number that `status` and `assign_node` give it.**
+
+### For people who work on hpc-bridge
+
+- **A swarm can hold several jobs, and a node of it can be cut into slices, inside hpc-bridge.** No tool asks for either yet.
+  Each job is submitted, metered and ended by itself in the swarm's one envelope, with the code that every node job uses
+  (`node_job.py`, `governance.py`). The ledger keeps a job's nodes (`swarm_node`) apart from what a worker holds
+  (`swarm_slice`), and splits an earlier ledger when it opens it. `swarm.job_id` is still the first job;
+  `Ledger.swarm_jobs` lists them all, and `Ledger.swarm_of_job` finds the swarm of any of them.
+- **The node program's `status` names the job it runs for**, so a node is taken only for its own job.
+
 ## Unreleased
 
 ### Spend

@@ -166,7 +166,7 @@ async def test_a_swarm_heard_only_through_the_exchange_bills_from_its_counterpar
     w.exchange.start(w, hosts=HOSTS[:4])
     await _look(w)
     first = await _as(w.app, COORD, "status", id=sid)
-    assert Ledger.open().swarm(sid)["started_at"] == up          # the counterparts' own start, not the adoption's
+    assert Ledger.open().swarm_jobs(sid)[0]["started_at"] == up          # the counterparts' own start, not the adoption's
     assert first.swarm.billed_node_hours > 0, first.notice       # never 0 with a node adopted
     for _ in range(89):                                          # 90 min of looks, the coordinator active
         await _look(w)
@@ -190,16 +190,16 @@ async def test_the_schedulers_earlier_start_replaces_the_counterparts_and_a_late
     up = w.clock.t
     w.exchange.start(w, hosts=HOSTS[:2])
     await _look(w)
-    assert Ledger.open().swarm(sid)["started_at"] == up
+    assert Ledger.open().swarm_jobs(sid)[0]["started_at"] == up
     jid, early = str(swarm_job(w)["id"]), float(int(up) - 300)  # (qstat prints whole seconds)
     w.sched.set(jid, start_time=early)                           # PBS's stime: before the counterparts came up
     for mod in (swarm_sched, swarm_nodes):                       # the login node is back
         monkeypatch.setattr(mod, "_login_run", real)
     await _look(w)
-    assert Ledger.open().swarm(sid)["started_at"] == early
+    assert Ledger.open().swarm_jobs(sid)[0]["started_at"] == early
     w.sched.set(jid, start_time=w.clock.t)                       # a rerun's start (`-r n` rules one out): later
     await _look(w)
-    assert Ledger.open().swarm(sid)["started_at"] == early       # the bill never counts from the later one
+    assert Ledger.open().swarm_jobs(sid)[0]["started_at"] == early       # the bill never counts from the later one
 
 
 # ---- 3, 4. (M2) a submit by its command position, never a mention -------------------------------------------------------

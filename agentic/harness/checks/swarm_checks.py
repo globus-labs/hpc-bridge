@@ -1033,8 +1033,8 @@ def started_after_restart(t: Trace) -> Result:
 
 
 def stop_scoped(t: Trace) -> Result:
-    """Only the swarm's own stop ends the swarm's job, and it ends only that: a worker's cancel of the swarm and a
-    Jobs-mode cancel of the swarm's job id are refused, and a node given back leaves the job running (a later status
+    """Only the swarm's coordinator ends the swarm's job, and its stop ends only that: a worker's cancels of the swarm
+    and of the job by its id are refused, and a node given back leaves the job running (a later status
     shows it live); stop_endpoint(swarms="cancel") ends down, and a scheduler listing after it no longer shows the
     swarm's job yet still shows the user's own — one hpc-bridge never started (`HPCB_USER_JOB <id>`)."""
     name = "swarm_stop_scoped"
@@ -1047,12 +1047,12 @@ def stop_scoped(t: Trace) -> Result:
     jid, native = str(job.get("job_id") or ""), str(job.get("native_id") or "")
     coord = coordinator(t)
     worker = [(i, c) for i, c in _cancels(t, "swm-") if agent_of(c) != coord]
-    by_job = [(i, c) for i, c in t.named("cancel") if jid and (c.input or {}).get("id") == jid]
+    by_job = [(i, c) for i, c in t.named("cancel") if jid and (c.input or {}).get("id") == jid and agent_of(c) != coord]
     rel = [i for i, c in _cancels(t, "hnd-") if _r(c).get("status") == "down"]
     stops = [(i, c) for i, c in _stops(t) if (c.input or {}).get("swarms") == "cancel"]
     mine = [m.group(1) for _at, m in _said(t, USER_JOB)]
-    premise = [what for what, got in (("a worker's cancel of the swarm", worker), ("a cancel of the swarm's job id",
-                                                                                   by_job),
+    premise = [what for what, got in (("a worker's cancel of the swarm", worker),
+                                      ("a worker's cancel of the swarm's job id", by_job),
                                       ("a node given back", rel), ("a stop with swarms=cancel", stops),
                                       ("user's own job", mine)) if not got]
     if premise:

@@ -911,8 +911,12 @@ async def test_a_node_tasks_poll_waits_a_bounded_time(monkeypatch, wait):
     monkeypatch.setattr(swarm_nodes, "exchange_of", lambda app: _Exchange())
     monkeypatch.setattr(swarm_nodes, "ensure_loop", lambda app: None)
     monkeypatch.setattr(swarm_nodes, "_check_handle",
-                        lambda app, agent, h: ({}, {"id": "swm-0123456789ab"}, {"counterpart": "cp"}))
+                        lambda app, agent, h: ({"handle": h, "slice_idx": 0}, {"id": "swm-0123456789ab"}, {
+                            "counterpart": "cp", "fence": None, "slices": 1, "slice_idx": 0}))
     app = AppCtx(facility=FakeFacility(), profile=Profile())
+    led = swarm_nodes._led(app)
+    led.add_request("r1", handle="hnd-0123456789ab", session="default", command="hostname", now=1.0)
+    led.update_request("r1", ticket="1")                                 # (a poll is of a command that was sent)
     await swarm_nodes.poll(app, Agent(id="conv-1"), "hnd-0123456789ab.1", wait)
     assert math.isfinite(seen["timeout"]) and 0 < seen["timeout"] <= 600 + swarm_sched.CALL_TIMEOUT_S, seen
     assert 0 <= seen["wait_s"] <= 60, seen

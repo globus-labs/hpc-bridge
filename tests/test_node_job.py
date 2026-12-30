@@ -35,10 +35,8 @@ from hpc_bridge import (
 )
 from hpc_bridge.ledger import Owner
 from hpc_bridge.ledger_session import ledger_of
-from hpc_bridge.profile import Profile
-from hpc_bridge.server import AppCtx
-from tests.fakes import FakeFacility
 from tests.support import node_home
+from tests.support.swarm_rows import script_app
 from tests.swarm_world import BASH, EID, HOSTS, counterpart_dir, pbs_world, slurm_world
 from tests.test_node_roles import _node_args, _swarm_script
 
@@ -177,7 +175,7 @@ async def test_a_block_is_told_its_least_life_and_an_earlier_builds_program_idle
 @pytest.mark.parametrize("limits", [{}, {"min_life_s": 3600.0}, {"idle_s": 600.0}, {"idle_s": 600.0, "min_life_s": 600.0}])
 def test_a_least_life_is_in_the_script_only_where_it_outlasts_the_idle_time(tmp_path, limits):
     """A job idle for `idle_s` has lived that long, and one that never ends for idleness needs no least life."""
-    app, idle = _app(tmp_path, "slurm"), {k: v for k, v in limits.items() if k == "idle_s"}
+    app, idle = script_app(tmp_path, "slurm"), {k: v for k, v in limits.items() if k == "idle_s"}
     assert node_job.script(app, _job(deadline_at=2e9, **limits)) == node_job.script(app, _job(deadline_at=2e9, **idle))
 
 
@@ -200,18 +198,10 @@ SIZES = {"whole": {}, "two nodes": {"nodes": 2}, "slice": {"whole_node": False, 
          "gpu": {"whole_node": False, "cores": 1, "gpus": 1}, "account": {"account": "MyProject"}}
 
 
-def _app(tmp_path, scheduler: str) -> AppCtx:
-    f = FakeFacility()
-    f.profile = SimpleNamespace(scheduler=scheduler, scheduler_options=None)
-    app = AppCtx(facility=f, profile=Profile())
-    app.scratch_root = str(tmp_path / "scratch")
-    return app
-
-
 @pytest.mark.parametrize("size", SIZES)
 @pytest.mark.parametrize("scheduler", ["pbs", "slurm"])
 def test_a_node_job_asks_for_its_size_as_a_job_of_that_size_does(tmp_path, scheduler, size):
-    app, spec = _app(tmp_path, scheduler), _spec(command="true", **SIZES[size])
+    app, spec = script_app(tmp_path, scheduler), _spec(command="true", **SIZES[size])
     text = node_job.script(app, _job(spec=spec, lead_only=True)).splitlines()
     job = sched_jobs.job_script(app, job_id=JOB, envelope_id=ENV, spec=spec, deadline=2e9).splitlines()
     head = sched_jobs.job_header(app, job_id=JOB, spec=spec)
@@ -224,7 +214,7 @@ def test_a_node_job_asks_for_its_size_as_a_job_of_that_size_does(tmp_path, sched
 def test_below_its_directives_a_node_job_is_a_swarms_job(tmp_path, scheduler):
     """The same lines but for whose it is and its directory's owner: what starts a program on every node is written
     once."""
-    app = _app(tmp_path, scheduler)
+    app = script_app(tmp_path, scheduler)
 
     def below(text: str) -> list[str]:
         lines = text.splitlines()
@@ -235,7 +225,7 @@ def test_below_its_directives_a_node_job_is_a_swarms_job(tmp_path, scheduler):
 
 
 def test_a_node_jobs_program_is_told_what_kind_of_job_it_is_in(tmp_path):
-    app = _app(tmp_path, "pbs")
+    app = script_app(tmp_path, "pbs")
     text = node_job.script(app, _job(spec=_spec(nodes=2, walltime_s=1799.5), deadline_at=2e9, idle_s=300,
                                      lead_only=True, whole_node=False, results_in_scratch=True))
     (cmd,) = re.findall(r'^__hpcb_cmd="(.*)"$', text, re.M)
@@ -273,7 +263,7 @@ sys.exit(int(os.environ.get("LEAVES", 0)))
 def _ran(tmp_path, setup: str, *rows: str, rc: int = 0) -> tuple[list[str], str]:
     """A node job with `setup` run by bash as its scheduler would, `rows` on its node: what each printed, and the job's
     own log. The node program's interpreter is this one, started as the installed launcher starts it."""
-    app, home = _app(tmp_path, "pbs"), tmp_path / "home"
+    app, home = script_app(tmp_path, "pbs"), tmp_path / "home"
     cp, job = home / node_install.COUNTERPART_DIR, Path(sched_jobs.job_dir(app, JOB))
     python = node_home.recorded(home)
     for d in (python.parent, job):
@@ -342,7 +332,7 @@ def test_a_python_the_setup_sets_up_is_the_commands_and_not_the_programs(tmp_pat
 
 @pytest.mark.parametrize("scheduler", ["pbs", "slurm"])
 def test_a_job_with_no_setup_has_no_line_for_one(tmp_path, scheduler):
-    app = _app(tmp_path, scheduler)
+    app = script_app(tmp_path, scheduler)
     plain, has = (node_job.script(app, _job(deadline_at=2e9, setup=s)).splitlines() for s in ("", "module load x"))
     assert node_job.script(app, _job(deadline_at=2e9)).splitlines() == plain
     assert not [ln for ln in plain if ln.startswith("eval '") or " -E " in ln]
@@ -543,7 +533,7 @@ async def test_the_jobs_directory_says_why_its_node_could_not_run_the_program(w)
     d = os.path.dirname(w.sched.job(native)["script_path"])
     host = HOSTS[0]
     with open(os.path.join(d, f"refused.{host}.0.json"), "w") as fh:
-        json.dump({"refused": "no_python", "host": host, "machine": "riscv64"}, fh)
+        json.dump({"refused": "no_python", "host": host, "node": 0, "machine": "riscv64"}, fh)
     got = await node_job.look(w.app, JOB)
     assert isinstance(got, node_job.Refused) and got.host == host
     assert got.why == node_install.refusal({"refused": "no_python", "host": host, "machine": "riscv64"})

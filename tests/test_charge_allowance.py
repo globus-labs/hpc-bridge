@@ -476,7 +476,10 @@ def test_a_job_and_a_swarms_job_bill_until_their_deadline_and_the_allowance(tmp_
                      deadline=deadline, approved_by="s1", owner=Owner.here())
     led.reserve_job("env-0123456789ab", "job-bbbbbbbbbbbb", session="s1", worst_case=1.0, native_id="88",
                     deadline=deadline, source="swarm")
-    (sw,) = swarm_nodes._left(led, {"id": "swm-0123456789ab", "job_id": "job-bbbbbbbbbbbb"})
+    sid = led.ask_swarm("swm-0123456789ab", facility="f", endpoint_id="ep", root_id=None, coordinator="c", identity="i",
+                        terms={}, digest="d", owner=Owner.here())["id"]
+    led.update_swarm(sid, job_id="job-bbbbbbbbbbbb")
+    (sw,) = swarm_nodes._left(led, led.swarm(sid))
     assert sw.bill_until == sched_channel.iso_utc(deadline + 180), sw
 
 

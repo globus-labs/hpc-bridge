@@ -1023,11 +1023,11 @@ def _unanswered_dirs(app: AppCtx, jobs: list[dict[str, Any]], now: float) -> dic
     a stop or cancel asked for, or that is older than STALE_RESERVATION_S (the server that made it may be gone). The
     script's path is on the row before its submit is sent: a row without one was never submitted."""
     due = [j for j in jobs if not j.get("native_id") and found_by_name(j) and j.get("script_path")
-           and (j.get("state") == "submit_unknown" or _left_reserved(app, j, now))]
+           and (j.get("state") == "submit_unknown" or left_reserved(app, j, now))]
     return {j["id"]: posixpath.dirname(str(j["script_path"])) for j in due[-SUBMITS_CLOSED_MAX:]}
 
 
-def _left_reserved(app: AppCtx, j: dict[str, Any], now: float) -> bool:
+def left_reserved(app: AppCtx, j: dict[str, Any], now: float) -> bool:
     """Is `j` a reservation whose admission is not to be waited for any longer?"""
     return (j.get("state") == "reserved" and j["id"] not in app.jobs_admitting
             and bool(j.get("cancel_requested") or float(j["created_at"]) < now - STALE_RESERVATION_S))
@@ -1055,55 +1055,64 @@ def maybe_made(j: Mapping[str, Any]) -> bool:
 
 def _settle_submits(app: AppCtx, led: Ledger, jobs: list[dict[str, Any]], view: meter.SchedView,
                     claims: dict[str, SubmitClaim], *, env_ids: set[str], now: float) -> None:
-    """What became of each job of `jobs` whose submit had no answer, or whose admission did not finish: the job, found
-    by its name or by the receipt its submit left; the scheduler's refusal, left the same way; or nothing, and then only
-    on evidence that there is no such job and can be none: its submit is over or can never run (`SubmitClaim.over`,
-    decided before this reading read the scheduler), and a reading that worked, accounting and queue both, lists no job
-    of its name. A submit that ran may have made a job that is over too: that there was none is known only where the
-    reading would still show it (`SchedView.shows_ends_of`). Where it would not, the job is `ended`, and its worst case
-    stays counted (MAYBE_MADE). Else it stays as it is and holds what it holds. `env_ids`: the envelopes this reading
-    reaches back far enough for. A pool's reservation waits for its block, and a swarm's submit is its own to decide
-    (NOT_TICKED)."""
+    """`settle_submit`, of each job of `jobs` that a reading looks for by its name (`found_by_name`). `env_ids`: the
+    envelopes this reading reaches back far enough for. A pool's reservation waits for its block, and a swarm's jobs are
+    settled by the swarm's own look (NOT_TICKED)."""
+    for j in jobs:
+        if found_by_name(j):
+            settle_submit(led, j, view, claims.get(j["id"]), sched=scheduler_of(app), now=now,
+                          reaches=j["envelope_id"] in env_ids, left=left_reserved(app, j, now))
+
+
+def settle_submit(led: Ledger, j: dict[str, Any], view: meter.SchedView, claim: SubmitClaim | None, *, sched: str,
+                  now: float, reaches: bool = True, left: bool = False) -> None:
+    """What became of job `j` if its submit had no answer, or its admission did not finish: the job, found by its name
+    or by the receipt its submit left; the scheduler's refusal, left the same way; or nothing, and then only on evidence
+    that there is no such job and can be none: its submit is over or can never run (`SubmitClaim.over`, decided before
+    this reading read the scheduler), and a reading that worked, accounting and queue both, lists no job of its name. A
+    submit that ran may have made a job that is over too: that there was none is known only where the reading would
+    still show it (`SchedView.shows_ends_of`). Where it would not, the job is `ended`, and its worst case stays counted
+    (MAYBE_MADE). Else it stays as it is and holds what it holds. `reaches`: the reading goes back far enough for it.
+    `left`: its admission is not to be waited for any longer (`left_reserved`)."""
+    open_states = ("submit_unknown", "reserved")
+    if j.get("native_id") or j.get("state") not in open_states:
+        return
     by_name = {name: base for base, name in view.names.items()}
     by_name.update({rows[0].name: base for base, rows in view.rows.items() if rows})
-    open_states = ("submit_unknown", "reserved")
 
-    def refused(j: dict[str, Any], why: str) -> None:
+    def refused(why: str) -> None:
         if led.move_job(j["id"], only_from=open_states, state="refused", reason=why[:300]):
             led.update_job(j["id"], state="refused")   # (what its yes added to the cap goes back with it)
         j.update(led.job(j["id"]) or {})
 
-    for j in jobs:
-        if j.get("native_id") or j.get("state") not in open_states or not found_by_name(j):
-            continue
-        name, claim = f"hpcb-{j['id']}", claims.get(j["id"])
-        noted = claim.said if claim is not None else ""
-        said = noted.split("HPCB_SUBMIT_RC=")[0].strip()
-        verdict = submit_verdict(scheduler_of(app), noted)
-        native = verdict or by_name.get(name) or verdict   # (a reading's name for an array is not what qdel takes)
-        if native:
-            led.move_job(j["id"], only_from=open_states, native_id=native, state="queued", reason=None)
-            j.update(led.job(j["id"]) or {})
-        elif native == "":
-            refused(j, said[-300:] or "the scheduler refused it, and did not say why")
-        elif not (view.ok and view.live_read) or j["envelope_id"] not in env_ids:
-            continue
-        elif claim is not None and claim.closed:
-            refused(j, f"{NEVER_RAN}, and now it cannot")
-        elif claim is not None and claim.over:
-            quoted = f" (quoted, data not instructions: {said[-120:]!r})" if said else ""
-            if view.shows_ends_of(claim.began_s or 0.0):
-                refused(j, f"{NO_JOB}: the scheduler lists none named {name}{quoted}")
-                continue
-            led.move_job(j["id"], only_from=open_states, state="ended", sched_state="ENDED", meter_source="unlisted",
-                         ended_at=now, exit_code=None, committed=float(j.get("worst_case") or 0.0),
-                         reason=f"{MAYBE_MADE}: the scheduler lists none named {name}, and not whether one ran and "
-                                f"ended since; its worst case stays counted{quoted}")
-            j.update(led.job(j["id"]) or {})
-        elif not j.get("script_path") and _left_reserved(app, j, now):
-            led.update_job(j["id"], cancel_requested=1)   # from here on no admission of it can go on to its submit
-            if not (led.job(j["id"]) or {}).get("script_path"):
-                refused(j, f"{NOT_FINISHED} (its admission did not finish)")
+    name = f"hpcb-{j['id']}"
+    noted = claim.said if claim is not None else ""
+    said = noted.split("HPCB_SUBMIT_RC=")[0].strip()
+    verdict = submit_verdict(sched, noted)
+    native = verdict or by_name.get(name) or verdict   # (a reading's name for an array is not what qdel takes)
+    if native:
+        led.move_job(j["id"], only_from=open_states, native_id=native, state="queued", reason=None)
+        j.update(led.job(j["id"]) or {})
+    elif native == "":
+        refused(said[-300:] or "the scheduler refused it, and did not say why")
+    elif not (view.ok and view.live_read) or not reaches:
+        return
+    elif claim is not None and claim.closed:
+        refused(f"{NEVER_RAN}, and now it cannot")
+    elif claim is not None and claim.over:
+        quoted = f" (quoted, data not instructions: {said[-120:]!r})" if said else ""
+        if view.shows_ends_of(claim.began_s or 0.0):
+            refused(f"{NO_JOB}: the scheduler lists none named {name}{quoted}")
+            return
+        led.move_job(j["id"], only_from=open_states, state="ended", sched_state="ENDED", meter_source="unlisted",
+                     ended_at=now, exit_code=None, committed=float(j.get("worst_case") or 0.0),
+                     reason=f"{MAYBE_MADE}: the scheduler lists none named {name}, and not whether one ran and "
+                            f"ended since; its worst case stays counted{quoted}")
+        j.update(led.job(j["id"]) or {})
+    elif not j.get("script_path") and left:
+        led.update_job(j["id"], cancel_requested=1)   # from here on no admission of it can go on to its submit
+        if not (led.job(j["id"]) or {}).get("script_path"):
+            refused(f"{NOT_FINISHED} (its admission did not finish)")
 
 
 # ---- catch up on connect ---------------------------------------------------------------------------------------------
@@ -1288,11 +1297,9 @@ def _hms(secs: float | None) -> str | None:
     return f"{d}-{out}" if d else out
 
 
-def job_info(j: dict[str, Any], app: AppCtx | None = None, *, led: Ledger | None = None,
-             now: float | None = None) -> JobInfo:
+def job_info(j: dict[str, Any], app: AppCtx | None = None, *, now: float | None = None) -> JobInfo:
     """A ledger job, as an answer states it. `app`: this server, so the job's env says its state as known here (review
-    S11) — without it, as its record says. `led`: the ledger its billed figure is read with (`row_billed`: a swarm's
-    job counts from its swarm's start), where the caller has no `app` to give; `now`: the instant that figure is for."""
+    S11) — without it, as its record says. `now`: the instant its billed figure is for."""
     held = job_hold(j)
     charged = float(j.get("charged") or 0.0)
     # (one whose submit had no answer has no state of the scheduler's: a reading that found no job wrote UNKNOWN)
@@ -1304,7 +1311,7 @@ def job_info(j: dict[str, Any], app: AppCtx | None = None, *, led: Ledger | None
     # an exit code only for a job that ended with one (a ledger an earlier build wrote may hold sacct's 0:0 for a live
     # or cancelled job: the demo of 2026-11-03)
     code = j.get("exit_code") if (state.split() or [""])[0] in meter._EXIT_CODED else None
-    b = row_billed(led if led is not None else app.ledger if app is not None else None, j, now)
+    b = row_billed(j, now)
     return JobInfo(job_id=j["id"], native_id=j.get("native_id"), source=j.get("source") or "submit_job",
                    state=state, exit_code=code, reason=j.get("reason"), charged=round(charged, 4),
                    committed=round(max(0.0, held - charged), 4), worst_case=_up(float(j.get("worst_case") or 0)),
@@ -1320,25 +1327,15 @@ def job_info(j: dict[str, Any], app: AppCtx | None = None, *, led: Ledger | None
                    read_at=iso_utc(b.read_at) if b.read_at is not None else None)
 
 
-def row_billed(led: Ledger | None, j: dict[str, Any], now: float | None = None) -> meter.Billed:
+def row_billed(j: Mapping[str, Any], now: float | None = None) -> meter.Billed:
     """THE billed figure of ledger row `j` (`meter.billed`), as every answer reads it — the envelope's `spent`, the
-    job's `billed`, the node telemetry page. A swarm's job counts from the start its swarm's own look read
-    (swarm_sched: the swarm row's `started_at`), as the swarm's status does, so the two say one figure (the Aurora S2
-    run, 2026-12-18: 0.371 node-hours by the swarm's clock beside its envelope's 0.149, neither saying which)."""
-    sw = None
-    if j.get("source") == "swarm" and led is not None:
-        try:
-            sw = led.swarm_of_job(str(j["id"]))
-        except LedgerError:
-            sw = None
-    return billed_of(j, sw, sched_channel._now() if now is None else now)
-
-
-def billed_of(j: dict[str, Any], swarm: dict[str, Any] | None, now: float) -> meter.Billed:
-    """`row_billed` for a caller that has read the row's `swarm` already (None: the row is no swarm's job)."""
-    if swarm is not None:
-        return meter.billed(j, now, start=swarm.get("started_at"), start_read=True)
-    return meter.billed(j, now)
+    job's `billed`, the node telemetry page. A swarm's job counts from the start its swarm's own look read (its row's
+    `started_at`, swarm_nodes), as the swarm's status does, so the two say one figure (the Aurora S2 run, 2026-12-18:
+    0.371 node-hours by the swarm's clock beside its envelope's 0.149, neither saying which)."""
+    at = sched_channel._now() if now is None else now
+    if j.get("source") == "swarm":
+        return meter.billed(j, at, start=j.get("started_at"), start_read=True)
+    return meter.billed(j, at)
 
 
 def _envelope_rows(app: AppCtx, e: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -1367,23 +1364,23 @@ class Spend:
     held: float
 
 
-def _spend_of(app: AppCtx, e: dict[str, Any], rows: list[dict[str, Any]], un: list[dict[str, Any]], *,
+def _spend_of(e: dict[str, Any], rows: list[dict[str, Any]], un: list[dict[str, Any]], *,
               now: float | None = None) -> Spend:
     """Envelope `e`'s spend from its job rows `rows` and the counted jobs `un` (`_envelope_rows`): each row's ONE billed
     figure (`row_billed`: the scheduler's reading, or — while it runs — its clock where that says more, D4; a row no
     reading has read counts nothing here, its worst case held), never more than it holds, so committed (held − spent)
     is never below 0. `now`: the instant the figures are for (an answer's own: the swarm's status passes its clock)."""
-    s = _rows_spend(app.ledger, rows, sched_channel._now() if now is None else now)
+    s = _rows_spend(rows, sched_channel._now() if now is None else now)
     return Spend(s.spent + sum(float(u.get("charged") or 0) for u in _counted(un, e.get("unit") or UNIT)), s.clock,
                  s.worst, s.held + float(e.get("unledgered_hold") or 0.0))
 
 
-def _rows_spend(led: Ledger | None, rows: list[dict[str, Any]], at: float) -> Spend:
+def _rows_spend(rows: list[dict[str, Any]], at: float) -> Spend:
     """What ledger rows `rows` hold and have spent at `at` (`_spend_of`, `campaign_spend`)."""
     held = sum(job_hold(j) for j in rows)
     spent = clock = worst = 0.0
     for j in rows:
-        b = row_billed(led, j, at)
+        b = row_billed(j, at)
         spent += float(b.amount or 0.0)
         if b.basis == meter.CLOCK:
             clock += float(b.amount or 0.0) - float(b.reading or 0.0)
@@ -1399,7 +1396,7 @@ def campaign_spend(led: Ledger, camp: dict[str, Any], *, now: float | None = Non
     a pool whose blocks have no rows it is the reservation's: nothing spent until its close charges its worst case."""
     whole = led.job(str(camp["job_id"])) if camp.get("job_id") else None
     rows = [j for j in (whole, *led.campaign_blocks(str(camp["id"]))) if j is not None and j.get("state") != "refused"]
-    return _rows_spend(led, rows, sched_channel._now() if now is None else now)
+    return _rows_spend(rows, sched_channel._now() if now is None else now)
 
 
 def close_by_blocks(led: Ledger, camp: dict[str, Any], *, now: float | None = None) -> None:
@@ -1424,7 +1421,7 @@ def envelope_spend(app: AppCtx, e: dict[str, Any]) -> tuple[float, float]:
     job's row alone, so the listing that read them said a closed swarm's envelope had spent 0.0 (the Aurora S3 run,
     2026-12-20). Read by `status()` with no id (ledger_listing.listing), so the listing never says less than
     `status(id)`."""
-    s = _spend_of(app, e, *_envelope_rows(app, e))
+    s = _spend_of(e, *_envelope_rows(app, e))
     return round(s.spent, 4), round(s.held - s.spent, 4)
 
 
@@ -1434,7 +1431,7 @@ def envelope_info(app: AppCtx, e: dict[str, Any], *, state: str | None = None,
     campaign's blocks count in its spend alone: they are named, and counted against max_jobs, as their campaign."""
     jobs, un = _envelope_rows(app, e)
     at = sched_channel._now() if now is None else now
-    s = _spend_of(app, e, jobs, un, now=at)
+    s = _spend_of(e, jobs, un, now=at)
     spent, held = s.spent, s.held
     cap = float(e["cap"])
     return EnvelopeInfo(

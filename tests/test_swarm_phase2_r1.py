@@ -42,10 +42,9 @@ from tests.test_swarm_phase2 import (
 
 
 def _sql(q: str, *args) -> None:
-    con = sqlite3.connect(_ledger().path)
-    con.execute(q, args)
-    con.commit()
-    con.close()
+    led = _ledger()
+    led._con.execute(q, args)
+    led.close()
 
 
 def _refused_role(out) -> bool:

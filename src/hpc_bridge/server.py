@@ -1241,8 +1241,9 @@ async def cancel_tool(ctx: Context, id: str, mode: str = "drain",  # noqa: A002
     the scheduler lists nothing of its pool); abort retires its config, drops its backlog and ends ITS pool — its user
     endpoint and its blocks only, never another campaign's, a job's or the session's block ("down" once nothing of it
     is listed or running). A `swm-…` id (open_swarm): its coordinator ends the swarm — abort: `qdel` of its job now;
-    drain: its commands get TERM, then the job ends ("down" once the scheduler lists it no more). An `hnd-…` id (a
-    node handle): the node given back — free, still billed, given again with assign_node."""
+    drain: its commands get TERM, then the job ends ("down" once the scheduler lists it no more); the `job-…` id of
+    one of its jobs ends that job alone. An `hnd-…` id (a node handle): the node given back — free, still billed,
+    given again with assign_node."""
     return await _heartbeat(ctx, _call(ctx, facility).cancel(id, mode), "cancel")
 
 

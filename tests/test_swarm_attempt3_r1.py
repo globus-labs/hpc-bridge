@@ -102,12 +102,13 @@ async def test_a_lost_node_whose_answer_is_lost_may_have_run_the_command(tmp_pat
     w = pbs_world(tmp_path)
     sid = (await _running(w, g, monkeypatch)).swarm.swarm_id
     h = (await _assign(w, sid, "w1")).handle
+    assert (await _on(w, W1, h, "true")).phase == "complete"                  # the node is w1's now
     for mod in (swarm_sched, swarm_nodes):
         monkeypatch.setattr(mod, "CALL_TIMEOUT_S", 0.05)
     w.exchange.deaf = True                                                    # sends arrive, nothing comes back
     w.clock.advance(swarm_nodes.SILENT_S + 1)
     await swarm_nodes.tick(w.app)
-    assert {n["state"] for n in _ledger().swarm_nodes(sid)} == {"lost"}
+    assert {n["state"] for n in _ledger().swarm_slices(sid)} == {"lost"}
     marker = tmp_path / "it-ran.txt"
     got = await _on(w, W1, h, f"echo ran > {marker}")
     notice = got.notice or ""
@@ -284,9 +285,9 @@ async def test_an_ended_job_names_its_cause_only_when_known(tmp_path, monkeypatc
     out = await _running(w, g, monkeypatch, walltime="01:00:00")
     sid = out.swarm.swarm_id
     led = _ledger()
-    row = led.swarm(sid)
-    w.clock.t = float(row["started_at"]) + 3600
-    swarm_sched._finished(led, row, _job_of(sid), swarm_sched.Listed("GONE", None, 271, 3600.0, None, listed=True))
+    row, job = led.swarm(sid), _job_of(sid)
+    w.clock.t = float(job["started_at"]) + 3600
+    swarm_sched._finished(led, row, job, swarm_sched.Listed("GONE", None, 271, 3600.0, None, listed=True))
     why = led.swarm(sid)["close_reason"]
     assert "walltime" in why and "exit 271" in why and "lead counterpart" not in why, why
 
@@ -298,7 +299,7 @@ async def test_a_bill_not_known_never_says_the_job_ran(tmp_path, monkeypatch):
     w = pbs_world(tmp_path)
     out = await _running(w, g, monkeypatch)
     sid = out.swarm.swarm_id
-    _ledger().update_swarm(sid, started_at=None)
+    _ledger().update_job(_ledger().swarm(sid)["job_id"], started_at=None)
     w.sched.knob(hide_sacct=[str(swarm_job(w)["id"])])                         # its end is not listed: nothing read
     w.exchange.dead.update(w.exchange.nodes)
     await swarm_nodes.tick(w.app)

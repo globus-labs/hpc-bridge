@@ -23,8 +23,9 @@ import shlex
 import sqlite3
 import time
 import uuid
+from collections import Counter
 from collections.abc import Collection, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
 from . import config, ledger_session
@@ -39,7 +40,8 @@ if TYPE_CHECKING:
 # what a node may advertise (the node program's own bounds, checked again here)
 NAME = re.compile(r"[A-Za-z0-9_.-]{1,48}")   # a service's name, and a `meta` key
 PROTOCOLS = ("tcp", "http", "grpc")
-SERVICES_A_NODE = 8
+SERVICES_A_NODE = 8       # …or, of a node cut into slices, each slice
+SERVICES_KEPT = 64        # …and one list, whoever's its entries are
 META_KEYS = 8
 _WHOLE_MAX = 2 ** 53      # an integer past this is not the same number in JSON's readers
 
@@ -67,12 +69,18 @@ def clean_services(ev: Any) -> dict[str, Any] | None:
         return None
     from .telemetry import NODES_MAX, _bounded
 
-    unread = ev.get("unread") is True or len(said) > SERVICES_A_NODE
+    unread = ev.get("unread") is True or len(said) > SERVICES_KEPT
     services = []
-    for entry in said[:SERVICES_A_NODE]:
+    of: Counter[int] = Counter()   # how many each slice has here (a whole node is its slice 0)
+    for entry in said[:SERVICES_KEPT]:
         one, whole = _entry(entry)
         unread = unread or not whole
-        if one is not None:
+        if one is None:
+            continue
+        of[one.get("slice", 0)] += 1
+        if of[one.get("slice", 0)] > SERVICES_A_NODE:
+            unread = True
+        else:
             services.append(one)
     host = _host(ev.get("host"))
     out: dict[str, Any] = {"agent": agent, "seq": seq, "t": _bounded(ev.get("t"), 1e12), "host": host,
@@ -121,17 +129,23 @@ def _address(v: Any) -> str | None:
 
 
 def _entry(raw: Any) -> tuple[dict[str, Any] | None, bool]:
-    """One service, checked, and whether all of it was of use. None: it is no service, or names a host."""
+    """One service, checked, and whether all of it was of use (`slice`: whose it is, on a node cut into slices). None:
+    it is no service, or names a host."""
+    from .telemetry import SLICES_MAX
+
     if not isinstance(raw, dict) or "host" in raw:
         return None, False
     name, listening = raw.get("name"), raw.get("listening")
+    of = raw.get("slice")
     if not (isinstance(name, str) and NAME.fullmatch(name) and _whole(raw.get("port"), 1, 65535)
+            and (of is None or _whole(of, 0, SLICES_MAX - 1))
             and raw.get("protocol") in PROTOCOLS and isinstance(raw.get("ready"), bool)
             and (listening is None or isinstance(listening, bool)) and isinstance(raw.get("loopback_only"), bool)):
         return None, False
     meta, whole = _meta(raw.get("meta", {}))
     return {"name": name, "port": raw["port"], "protocol": raw["protocol"], "ready": raw["ready"],
-            "listening": listening, "loopback_only": raw["loopback_only"], "meta": meta}, whole
+            "listening": listening, "loopback_only": raw["loopback_only"], "meta": meta,
+            **({} if of is None else {"slice": of})}, whole
 
 
 def _meta(raw: Any) -> tuple[dict[str, bool | int | float], bool]:
@@ -308,7 +322,8 @@ def _of_stewards(led: Ledger, key: _Key, rec: Mapping[str, Any], rows: Iterable[
 
 def _of_swarm(led: Ledger, ref: str, rec: Mapping[str, Any], rows: Iterable[dict[str, Any]], now: float,
               sampled: bool) -> list[Node]:
-    """A swarm's nodes: those whose node program is the one the swarm took for its node (`swarm_node.counterpart`)."""
+    """The nodes of a swarm's job `ref`: those whose node program is the one the swarm took for its node
+    (`swarm_node.counterpart`)."""
     sw = rec["swarm"]
     nodes = {str(n["agent"]): n for n in sw["nodes"] if n.get("agent")}
     out = []
@@ -365,9 +380,9 @@ def compact(nodes: Iterable[Node]) -> list[ServiceInfo]:
     return [_info(n, s) for n in nodes if not n.ended for s in n.services]
 
 
-def of_record(nodes: Iterable[Node], key: _Key, idx: Collection[int] | None = None) -> list[ServiceInfo]:
-    """`compact` of one record's nodes (`idx`: those with these indices)."""
-    return compact(n for n in nodes if n.key == key and (idx is None or n.idx in idx))
+def of_record(nodes: Iterable[Node], key: _Key) -> list[ServiceInfo]:
+    """`compact` of one record's nodes."""
+    return compact(n for n in nodes if n.key == key)
 
 
 def few(names: Sequence[str], most: int = 3) -> str:
@@ -410,12 +425,16 @@ def _workers_scope(look: _Look, held: Sequence[dict[str, Any]]) -> _Scope:
     # by the nodes it holds, never by its role: every agent of this server but the coordinator has a worker's role while
     # a swarm is open, one of another conversation too, and may learn nothing of that swarm
     mine = {str(h["sw"]["id"]): h["sw"] for h in held}
+    own = None
     nodes: dict[str, frozenset[int]] = {}
+    slices: dict[tuple[str, int], frozenset[int]] = {}
+    used = None
     if (ident := look.ask.id) is not None:
         own = next((h for h in held if h["handle"] == ident.partition(".")[0]), None)
         if own is not None:
             mine = {str(own["sw"]["id"]): own["sw"]}
-            nodes = {str(own["sw"]["job_id"]): frozenset({int(own["idx"])})}
+            nodes, slices = telemetry_view._nodes_of([own])
+            used = telemetry_view._used_since(look.led, [own])
         elif ident in mine:
             mine = {ident: mine[ident]}
         else:
@@ -428,8 +447,9 @@ def _workers_scope(look: _Look, held: Sequence[dict[str, Any]]) -> _Scope:
         at = f" at {telemetry_view._echo(look.ask.facility)}"
         names = look._names(look.ask.facility)
         mine = {sid: sw for sid, sw in mine.items() if sw.get("facility") in names}
-    return telemetry_view._Scope(only=frozenset(("job", str(sw["job_id"])) for sw in mine.values()), nodes=nodes,
-                                 boxes=frozenset(("swarm", sid) for sid in mine),
+    jobs = {str(j["id"]) for sid in mine for j in look.led.swarm_jobs(sid)}   # (by a handle: its node's job alone)
+    return telemetry_view._Scope(only=frozenset(("job", j) for j in jobs if own is None or j in nodes), nodes=nodes,
+                                 slices=slices, used=used, boxes=frozenset(("swarm", sid) for sid in mine),
                                  empty=f"You hold no node{at} now. {telemetry_view._BINDS}")
 
 
@@ -440,7 +460,19 @@ def _seen(app: AppCtx, led: Ledger, scope: _Scope, now: float) -> list[Node]:
     out = known(led, now, scope.only, sampled=telemetry.on(app))
     if scope.only is None:
         out = [n for n in out if n.facility in scope.facilities and n.swarm not in scope.hidden]
-    return [n for n in out if n.key[1] not in scope.nodes or n.idx in scope.nodes[n.key[1]]]
+    return within(out, scope, now)
+
+
+def within(nodes: Iterable[Node], scope: _Scope, now: float) -> list[Node]:
+    """Of these nodes, what `scope` may see: its own, with their slices' own services, and of a slice that a worker
+    holds (`_Scope.used`) only what was said since it began there. What was said before is the last holder's."""
+    def seen(n: Node, slice_idx: int) -> bool:
+        at = n.key[1], n.idx or 0
+        since = None if scope.used is None else scope.used.get((*at, slice_idx), math.inf)
+        return slice_idx in scope.slices.get(at, {slice_idx}) and (since is None or n.age_s <= now - since)
+
+    return [replace(n, services=tuple(s for s in n.services if seen(n, int(s.get("slice") or 0))))
+            for n in nodes if n.key[1] not in scope.nodes or n.idx in scope.nodes[n.key[1]]]
 
 
 # ---- status(detail="services") ---------------------------------------------------------------------------------------

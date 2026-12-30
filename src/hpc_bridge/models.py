@@ -1961,7 +1961,7 @@ class TelemetryNode(_OmitsEmpty):
 
     holder: str | None = Field(default=None, description="its holder's id; left out when there is one holder")
     host: str | None = None
-    node: int | None = Field(default=None, description="a swarm node's index")
+    node: int | None = Field(default=None, description="a swarm node's number, as status and assign_node say it")
     worker: str | None = None
     state: str | None = Field(default=None, description="a swarm node's state")
     flags: list[str] = Field(default_factory=list, description=(

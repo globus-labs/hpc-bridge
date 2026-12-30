@@ -125,7 +125,7 @@ async def test_the_status_names_both_spend_figures_each_with_its_source(tmp_path
         sid = (await _running(w, g, monkeypatch)).swarm.swarm_id
         led = _ledger()
         job = led.job(led.swarm(sid)["job_id"])
-        nodes = len(led.swarm_nodes(sid))
+        nodes = len(led.swarm_slices(sid))
         read_at = w.clock.t                                                   # the scheduler's accounting, read now
         led.update_job(job["id"], charged=0.15 * float(job["rate"]) / nodes, meter_source="qstat", metered_at=read_at)
         w.clock.advance(0.1 * 3600)                                           # its clock runs on: 4 nodes × 6 min
@@ -168,11 +168,11 @@ def test_a_swarms_clock_times_name_their_zone_and_the_date_of_another_day(monkey
         monkeypatch.setattr(time, "localtime", lambda t=None: real(now if t is None else t))
         env = {"unit": "node-hours"}
         for at, said in ((now - 300, "15:55 UTC"), (now - 86400, "Dec 20 16:00 UTC")):
-            words = sn._bill_words(sn.Bill(0.5, 0.5, 0.1, at), {"charged": 0.1}, env)
+            words = sn._bill_words(sn.Bill(0.5, 0.5, 0.1, at), [{"charged": 0.1}], env)
             assert f"accounting, read {said}, says 0.1 so far" in words, words
         monkeypatch.setattr(sn, "_now", lambda: now)
         terms = SwarmTerms.model_construct(walltime="02:00:00")
-        words = sn._queued_words({"state": "open"}, {"state": "queued"}, terms, now + 3600)
+        words = sn._queued_words({"state": "open"}, [{"state": "queued"}], terms, now + 3600)
         assert "its deadline is 17:00 UTC (it counts" in words, words
     finally:
         monkeypatch.undo()
@@ -184,19 +184,19 @@ def test_the_bill_s_words_never_give_two_unexplained_numbers():
 
     t = 1797800000.0
     env = {"unit": "node-hours"}
-    both = sn._bill_words(sn.Bill(0.371, 0.371, 0.1489, t), {"charged": 0.1489}, env)
+    both = sn._bill_words(sn.Bill(0.371, 0.371, 0.1489, t), [{"charged": 0.1489}], env)
     assert both.startswith("0.371 node-hours billed by its own clock since the job started"), both
     assert f"the scheduler's accounting, read {_hhmm(t)}, says 0.149 so far" in both, both
     assert both.endswith("and the billed figure is the larger (its envelope's `spent`)."), both   # the one it counts
-    ended = sn._bill_words(sn.Bill(0.88, None, 0.88, t), {"charged": 0.88, "ended_at": t}, env)
+    ended = sn._bill_words(sn.Bill(0.88, None, 0.88, t), [{"charged": 0.88, "ended_at": t}], env)
     assert ended == f"0.88 node-hours billed, by the scheduler's accounting (read {_hhmm(t)}: its envelope's `spent`).", \
         ended
-    same = sn._bill_words(sn.Bill(0.5, 0.5, 0.5, t), {"charged": 0.5}, env)
+    same = sn._bill_words(sn.Bill(0.5, 0.5, 0.5, t), [{"charged": 0.5}], env)
     assert f"the scheduler's accounting, read {_hhmm(t)}, says the same" in same, same
-    unread = sn._bill_words(sn.Bill(0.2, 0.2, None, None), {}, env)
+    unread = sn._bill_words(sn.Bill(0.2, 0.2, None, None), [{}], env)
     assert unread.endswith("the scheduler's accounting has not read it yet."), unread
-    assert sn._bill_words(sn.Bill(0.0), {"state": "queued"}, env) == "nothing billed yet: its job has not started."
-    other = sn._bill_words(sn.Bill(0.4, 0.4, 0.15, t), {"charged": 0.6}, {"unit": "billing units"})
+    assert sn._bill_words(sn.Bill(0.0), [{"state": "queued"}], env) == "nothing billed yet: its job has not started."
+    other = sn._bill_words(sn.Bill(0.4, 0.4, 0.15, t), [{"charged": 0.6}], {"unit": "billing units"})
     assert "(its envelope's `spent`: 0.6 billing units)" in other, other     # another unit: its own figure, named
 
 
@@ -467,7 +467,7 @@ async def test_a_give_back_never_frees_a_node_whose_work_could_not_be_read(tmp_p
         d, gate = _hung_work(tmp_path, w.exchange.by_node(idx), monkeypatch)
 
         def node() -> dict:
-            return next(x for x in _ledger().swarm_nodes(sid) if x["idx"] == idx)
+            return next(x for x in _ledger().swarm_slices(sid) if x["slice_id"] == idx)
 
         out = await _as(w.app, W1, "cancel", id=a.handle)
         assert out.status == "draining", out                                  # never `down` with work that may run
@@ -502,9 +502,9 @@ async def test_a_swarm_s_drain_never_ends_its_job_at_once_while_a_node_s_work_co
         _patient(monkeypatch)
         d, gate = _hung_work(tmp_path, w.exchange.by_node(0), monkeypatch)
         await swarm_nodes.tick(w.app)                                         # the renewals read it: node 0 unread
-        assert next(x for x in _ledger().swarm_nodes(sid) if x["idx"] == 0)["running"] >= 1
+        assert next(x for x in _ledger().swarm_slices(sid) if x["slice_id"] == 0)["running"] >= 1
         out = await _as(w.app, COORD, "cancel", id=sid, mode="drain")
-        assert out.status == "draining" and _ledger().swarm(sid)["stop"] == "draining", (out, _ledger().swarm(sid))
+        assert out.status == "draining" and _ledger().swarm_jobs(sid)[0]["stop"] == "draining", (out, _ledger().swarm(sid))
         assert w.sched.calls("qdel") == [], w.sched.calls("qdel")
         shutil.rmtree(d)
     finally:
@@ -556,7 +556,7 @@ async def test_a_lost_node_heard_again_is_free_only_with_nothing_of_it_running(t
         assert (await _as(w.app, W1, "cancel", id=a.handle)).status == "draining"
 
         def node() -> dict:
-            return next(x for x in _ledger().swarm_nodes(sid) if x["idx"] == idx)
+            return next(x for x in _ledger().swarm_slices(sid) if x["slice_id"] == idx)
 
         cp = w.exchange.by_node(idx)
         w.exchange.dead.add(cp.id)                                            # silent: three renewals missed

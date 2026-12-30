@@ -1317,7 +1317,7 @@ class Node:
                               for said, s in zip(self._slices_said(), self.slices, strict=True)]}
         elif self.slices[0].fence is not None:
             cut = {"fence": self.slices[0].fence, "cleared": self.slices[0].ready()}
-        return {"node": self.node, "host": self.host, "lead": self.lead, "swarm": self.swarm_id,
+        return {"node": self.node, "host": self.host, "lead": self.lead, "swarm": self.swarm_id, "job": self.job_id,
                 "lease_left_s": round(self.last_heard + self.dead_man_s - now, 3),
                 "sessions": sessions, "stopped": self.stopped, "winding": self._ends_for(),
                 **({"sessions_left_out": len(over)} if over else {}), **({} if self.shell else {"shell": False}),

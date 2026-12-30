@@ -46,7 +46,7 @@ from rich.rule import Rule
 from rich.table import Table
 from rich.text import Text
 
-from . import swarm
+from . import swarm, swarm_sched
 from .ledger import Ledger, SwarmTermsChanged
 from .sched_adapter import adapter_for
 
@@ -461,14 +461,13 @@ def _login_runner_for(row: dict[str, Any]) -> Callable[[str], str]:   # pragma: 
 def close(swarm_id: str, *, state_dir: str | Path | None = None, say: Callable[[str], None] | None = None,
           run_login: Callable[[str], str] | None = None) -> bool:
     """`hpc-bridge close <swarm_id>`: the user ends a swarm (its coordinator gone, or a swarm opened by mistake): its
-    confirmations' tokens deleted, every server's roles for it lift, and its job — if it has one — is ended the way
-    every close path ends it (swarm_sched.begin_end/after_end): `qdel <its id>` over its endpoint's login shape,
+    confirmations' tokens deleted, every server's roles for it lift, and its jobs — if it has any — are ended the way
+    every close path ends them (swarm_sched.begin_end/after_end): `qdel <its id>` over its endpoint's login shape,
     printed. When that cannot run (the endpoint offline), the swarm stays `closing` and the command prints the qdel for
     the user to run, and the dead-man bound; so does a qdel the scheduler did not take (it failed: hpc-bridge's loop
-    sends it again). True once it is closed or the scheduler took its qdel (`swarm_sched.after_end`): its one line
-    starts ✔, else ✘. `say`: where that line goes, as plain text; None, this terminal."""
-    from . import swarm_sched
-
+    sends it again), and a job whose submit had no answer yet is named. True once it is closed or the scheduler took
+    each qdel (`swarm_sched.after_end`): its one line starts ✔, else ✘. `say`: where that line goes, as plain text;
+    None, this terminal."""
     def done(ok: bool, message: str) -> bool:
         _put(_result(ok, "", message), say)
         return ok
@@ -484,32 +483,45 @@ def close(swarm_id: str, *, state_dir: str | Path | None = None, say: Callable[[
             led.close_swarm(swarm_id, reason="closed by the user (hpc-bridge close)")
             return done(True, f"Closed swarm {swarm_id}: nothing of it was submitted, and its other agents are no "
                         "longer refused.")
-        cmd, native, sent = swarm_sched.begin_end(led, swarm_id, "closed by the user (hpc-bridge close)")
-        if cmd is None:
+        ends = swarm_sched.begin_end(led, swarm_id, "closed by the user (hpc-bridge close)")
+        if not ends:
             return done(False, f"Swarm {swarm_id} is closing: its job is still being submitted, and the server that "
                         "submits it ends it. Run `hpc-bridge close` again shortly.")
-        word = adapter_for(json.loads(row["terms"]).get("scheduler")).cancel
-        dead_man = int(json.loads(row["terms"]).get("dead_man_minutes") or 60)
-        yourself = (f"End its job yourself on the facility: {word} {native}. Otherwise hpc-bridge sends it on its next "
-                    f"look, or its counterparts end it within {dead_man} minutes (its dead-man time) of hpc-bridge's "
-                    "last renewal, and its walltime at the latest.")
-        try:
-            out = (run_login or _login_runner_for(row))(cmd)
-        except Exception as exc:  # noqa: BLE001 - the user is told what to run instead
-            return done(False, f"Swarm {swarm_id} is closing, but its endpoint could not be reached "
-                        f"({type(exc).__name__}: {exc}). " + yourself)
-        gone = swarm_sched.after_end(led, swarm_id, out, sent=sent)
-        if sent and (led.swarm(swarm_id) or {}).get("stop") == "qdel_due":   # the scheduler did not take it
-            return done(False, f"Swarm {swarm_id} is closing, but {swarm_sched.qdel_failed(word, str(native), out)}. "
-                        + yourself)
-        head = f"Sent `{word} {native}` for swarm {swarm_id}: " if sent else f"Swarm {swarm_id}: "
-        if gone is None:      # the qdel was taken (now or before); the listing after it was not read
-            return done(True, head + "the scheduler's listing could not be read yet; the swarm is closing until it "
-                        "lists its job no more.")
-        return done(True, head + ("the scheduler lists its job no more; the swarm is closed." if gone else
-                                  "the scheduler still lists its job (ending); the swarm is closing until it is gone."))
+        unsent = [j["id"] for j in led.swarm_jobs(swarm_id, left=True) if not swarm_sched._native(j)]
+        said = [_end_job(led, row, end, run_login) for end in ends]
+        said += [(False, f"The submit of its job {j} had no answer yet, so it may be queued or running: hpc-bridge "
+                         f"looks for it by its name (hpcb-{j}) and ends it.") for j in unsent]
+        return done(all(ok for ok, _ in said), " ".join(message for _, message in said))
     finally:
         led.close()
+
+
+def _end_job(led: Ledger, row: dict[str, Any], end: swarm_sched.Ending,
+             run_login: Callable[[str], str] | None) -> tuple[bool, str]:
+    """One job of swarm `row` ended, for `close`: whether the scheduler took its qdel, and what the user is told."""
+    sid, native = row["id"], end.native
+    word = adapter_for(json.loads(row["terms"]).get("scheduler")).cancel
+    dead_man = int(json.loads(row["terms"]).get("dead_man_minutes") or 60)
+    yourself = (f"End its job yourself on the facility: {word} {native}. Otherwise hpc-bridge sends it on its next "
+                f"look, or its counterparts end it within {dead_man} minutes (its dead-man time) of hpc-bridge's "
+                "last renewal, and its walltime at the latest.")
+    try:
+        out = (run_login or _login_runner_for(row))(end.cmd)
+    except Exception as exc:  # noqa: BLE001 - the user is told what to run instead
+        return False, (f"Swarm {sid} is closing, but its endpoint could not be reached ({type(exc).__name__}: {exc}). "
+                       + yourself)
+    gone = swarm_sched.after_end(led, sid, end, out)
+    if end.qdel and (led.job(end.job) or {}).get("stop") == "qdel_due":   # the scheduler did not take it
+        return False, f"Swarm {sid} is closing, but {swarm_sched.qdel_failed(word, native, out)}. " + yourself
+    head = f"Sent `{word} {native}` for swarm {sid}: " if end.qdel else f"Swarm {sid}: "
+    if gone is None:      # the qdel was taken (now or before); the listing after it was not read
+        return True, head + ("the scheduler's listing could not be read yet; the swarm is closing until it lists its "
+                             "job no more.")
+    if gone:
+        closed = (led.swarm(sid) or {}).get("state") == "closed"
+        return True, head + ("the scheduler lists its job no more; the swarm is "
+                             + ("closed." if closed else "closing until its other jobs are gone."))
+    return True, head + "the scheduler still lists its job (ending); the swarm is closing until it is gone."
 
 
 def _args(prog: str, what: str, argv: list[str] | None) -> argparse.Namespace | None:

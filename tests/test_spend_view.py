@@ -915,7 +915,7 @@ def _swarm(app, n: int, *, owner: Owner | None = None, opener: str | None = None
     led, sid = ledger_session.ledger_of(app), f"swarm-{n}"
     led.ask_swarm(sid, facility=app.machine, endpoint_id="ep", root_id=None, coordinator="c", identity="i", terms={},
                   digest=sid, owner=owner or ledger_session.owner_of(app))
-    led.update_swarm(sid, job_id=_job(app, n, session=sid, source="swarm", **_UNREAD), started_at=_AT - 1800)
+    led.update_swarm(sid, job_id=_job(app, n, session=sid, source="swarm", started_at=_AT - 1800, **_UNREAD))
     app.swarm_openers[sid] = opener or app.session_token
 
 

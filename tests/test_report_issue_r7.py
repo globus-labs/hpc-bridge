@@ -21,6 +21,7 @@ from hpc_bridge import issue_report as report
 from hpc_bridge.core import Core
 from hpc_bridge.issue_report import Known, Scrubber, clean
 from hpc_bridge.ledger import Ledger, Owner
+from tests.support.swarm_rows import job_row, set_node
 
 
 @pytest.fixture
@@ -87,8 +88,8 @@ def test_a_swarm_node_host_in_the_ledger_is_known(fake_machine, tmp_path):
     led = Ledger.open(tmp_path / "led")
     led.ask_swarm("swm-0001", facility="delta", endpoint_id="ep", root_id=None, coordinator="c", identity="i",
                   terms={}, digest="d", owner=Owner(host="h", pid=1, started="s"))
-    led.add_swarm_nodes("swm-0001", "job-0001", 1)
-    led.update_swarm_node("swm-0001", 0, host="fakegpu042")                # what status(swm) shows the agent
+    led.add_swarm_nodes("swm-0001", job_row(led, "job-0001"), 1)
+    set_node(led, "swm-0001", 0, host="fakegpu042")                # what status(swm) shows the agent
     known = report.known_values(_app_with(led), report.Setting(facility="delta", public=True))
     d = report.draft(None, doing="run_shell(node=0)", expected="ok", happened="node 0 (fakegpu042) shows phase failed",
                      known=known, recent=[])
@@ -240,7 +241,8 @@ _NOT_PRIVATE: dict[str, str] = {
         "job.envelope_id job.session_id job.approved_by job.hand job.depends_on job.campaign_job meter_reading.envelope_id "
         "slot_token.token swarm.id "
         "swarm.job_id swarm.envelope_id swarm.submit_task swarm_confirm.swarm_id swarm_handle.handle "
-        "swarm_handle.swarm_id swarm_node.swarm_id swarm_node.job_id swarm_node.handle swarm_request.request "
+        "swarm_handle.swarm_id swarm_node.swarm_id swarm_node.job_id swarm_slice.swarm_id swarm_slice.job_id "
+        "swarm_slice.handle swarm_slice.fence swarm_request.request "
         "swarm_request.handle swarm_request.session swarm_request.ticket task.batch_id task.chunk tgroup.batch_id "
         "steward.ref steward_box.ref node_sample.ref node_service.ref meta.key"),
     "Globus, Academy and harness UUIDs (the uuid rule scrubs any UUID; the bound endpoint's is a known value)": (
@@ -267,8 +269,8 @@ _NOT_PRIVATE: dict[str, str] = {
         "job.source job.scheduler job.state job.sched_state job.reason job.came_to_nothing job.meter_source "
         "meter_reading.source "
         "retired.why steward.kind steward.state steward.reason steward_box.kind steward_box.why_none "
-        "steward_box.read_error swarm.state swarm.close_reason swarm.stop swarm_handle.worker swarm_handle.released_why "
-        "swarm_node.state swarm_node.worker task.state task.settled_by task.unheld task.why "
+        "steward_box.read_error swarm.state swarm.close_reason job.stop swarm_handle.worker swarm_handle.released_why "
+        "swarm_node.state swarm_slice.state swarm_slice.worker task.state task.settled_by task.unheld task.why "
         "node_sample.kind node_service.kind"),
     "hpc-bridge's own words, naming a host that `swarm_node.host` holds too (swarm_nodes._mark_refused)": (
         "swarm_node.refused"),
@@ -277,8 +279,8 @@ _NOT_PRIVATE: dict[str, str] = {
         "envelope.owner_start swarm.owner_start task.sent_start"),
     "a facility's public vocabulary: partitions, an array's spec, the exchange's URL": (
         "block.partition envelope.partitions job.partition job.array_spec steward_box.exchange"),
-    "numbers and sizes as JSON (cores, memory, GPUs, counts, walls, the agents' count)": (
-        "batch.proposal block_measure.measure campaign.pool campaign.walls envelope.agents job.array_counts "
+    "numbers and sizes as JSON (cores, memory, GPUs, counts, walls, times, the agents' count)": (
+        "swarm_node.timings batch.proposal block_measure.measure campaign.pool campaign.walls envelope.agents job.array_counts "
         "task.cpus task.gpu_ids meta.value"),
     "paths on the facility (the path rule replaces every segment after the first)": (
         "batch.results_dir hand.mark_path hand.shim_dir itask.state_dir job.script_path swarm.session_root "

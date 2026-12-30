@@ -41,7 +41,7 @@ pytestmark = _phase3_marks
 def _node_of(sid: str, handle: str) -> dict:
     led = _ledger()
     idx = led.swarm_handle(handle)["idx"]
-    return next(n for n in led.swarm_nodes(sid) if n["idx"] == idx)
+    return next(n for n in led.swarm_slices(sid) if n["slice_id"] == idx)
 
 
 def _gated_status(w, monkeypatch) -> asyncio.Event:
@@ -286,7 +286,7 @@ async def test_a_drained_nodes_free_never_reopens_a_node_its_swarms_end_closed(t
         sid = (await _running(w, g, monkeypatch)).swarm.swarm_id
         h = (await _assign(w, sid, "w1")).handle
         assert (await _on(w, W1, h, "trap '' TERM; sleep 600")).phase == "running"     # ignores TERM: still runs
-        idx = _node_of(sid, h)["idx"]
+        idx = _node_of(sid, h)["slice_id"]
         assert (await _as(w.app, W1, "cancel", id=h)).status == "draining"
         real = w.exchange.call
 
@@ -301,7 +301,7 @@ async def test_a_drained_nodes_free_never_reopens_a_node_its_swarms_end_closed(t
         monkeypatch.setattr(w.exchange, "call", call)
         w.clock.advance(swarm_sched._grace() + 1)
         await swarm_nodes.tick(w.app)
-        n = next(x for x in _ledger().swarm_nodes(sid) if x["idx"] == idx)
+        n = next(x for x in _ledger().swarm_slices(sid) if x["slice_id"] == idx)
         assert (n["state"], n["running"]) == ("ended", 0), n
     finally:
         _reset_all(w)
@@ -330,7 +330,7 @@ async def test_a_closing_polls_answer_racing_the_jobs_end_never_leaves_an_ended_
 
         monkeypatch.setattr(w.exchange, "call", call)
         await _as(w.app, W1, "poll_task", task_id=run.task_id)
-        nodes = [(n["state"], n["running"]) for n in _ledger().swarm_nodes(sid)]
+        nodes = [(n["state"], n["running"]) for n in _ledger().swarm_slices(sid)]
         assert nodes == [("ended", 0)] * len(nodes), nodes
     finally:
         _reset_all(w)
