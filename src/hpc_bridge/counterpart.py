@@ -19,6 +19,8 @@ commands in sessions that keep their working directory and environment, reports 
 (but a command's full output, in a file on the shared filesystem, where its `run` asks: `result`, `keep_output`).
 (In a job whose one agent works from the lead, `--lead-only`, the other nodes' programs have no shell: they keep their
 leases and sample their nodes, which the agent reaches from the lead by srun or mpiexec.)
+Started with `--slices N`, it cuts its node into N fixed shares, each the shell of an agent of its own, with CPUs, GPUs,
+files and commands of its own (`slice_layout`, `Slice`); nothing in hpc-bridge asks for that yet.
 It hears a lease renewal from hpc-bridge every minute or so; when none has come for the swarm's dead-man time (or the
 swarm's deadline passes), it sends its commands TERM, waits a grace, kills them and stops: on a clock of its own
 (`keep_time`), whatever its agent is doing. The lead stopping ends the job: the job script exits. Told to (`--idle-s`;
@@ -70,6 +72,7 @@ import base64
 import contextlib
 import copy
 import errno
+import functools
 import glob
 import hashlib
 import io
@@ -88,11 +91,12 @@ import ssl
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
 from collections import deque
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
 from urllib.parse import SplitResult, unquote, urlsplit
 
@@ -124,7 +128,8 @@ RESULT_NAME_BYTES = 250   # the file's name, at most (a filesystem's 255, less `
 RESULT_DEPTH = 64         # …and the directories its path may name
 RESULT_SETTLE_S = 1.0     # what an ended command left running may still write its output for this long (`settled`)
 IDLE_CANCEL_S = 60.0      # and its job, if it is still there this long after it stopped, is cancelled (> SHUTDOWN_S)
-WORK_MARKER = "HPCB_SWARM_WORK"   # every command runs with it: "<counterpart id>/<session>"
+WORK_MARKER = "HPCB_SWARM_WORK"   # every command runs with it: "<counterpart id>/<session>"; on a node cut into
+#                                   slices, "<counterpart id>/<slice>/<session>"
 SESSION = re.compile(r"^[A-Za-z0-9_-]{1,64}$")   # a session id: a plain name (run_shell's own rule)
 _OWN_VARS = ("HPCB_COUNTERPART_",)   # the counterpart's own settings: never a command's
 _SIGNALS = {"TERM": signal.SIGTERM, "INT": signal.SIGINT, "USR1": signal.SIGUSR1, "USR2": signal.SIGUSR2,
@@ -137,6 +142,23 @@ _SKIP_ENV = ("PWD|OLDPWD|SHLVL|_|SHELLOPTS|BASHOPTS|BASH_*|__hpcb_*|HPCB_METRICS
 # the job's own scheduler variables (job.env, written by the job script): the only names read from that file
 JOB_VARS = ("PBS_JOBID", "PBS_NODEFILE", "SLURM_JOB_ID", "SLURM_JOBID", "SLURM_JOB_NODELIST", "SLURM_NODELIST",
             "SLURM_JOB_NUM_NODES", "SLURM_NNODES")
+
+# ---- a node cut into slices (`slice_layout`): fixed shares of it, each for an agent of its own ----
+THREAD_VARS = ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS",
+               "RAYON_NUM_THREADS", "PYTHON_CPU_COUNT")   # a slice's commands start as many threads as it has CPUs
+SLICE_PORT = 20000         # HPCB_PORT_BASE, the first port of a slice's own: this, and…
+SLICE_PORTS = 100          # …this many more for each slice before it
+# the variable each maker's own driver goes by, so a program sees those GPUs and no other…
+GPU_VARS = {"nvidia": "CUDA_VISIBLE_DEVICES", "amd": "ROCR_VISIBLE_DEVICES", "intel": "ZE_AFFINITY_MASK"}
+# …and those AMD's HIP then applies to what ROCR_VISIBLE_DEVICES left, counting from 0 again: never beside it
+HIP_VARS = ("HIP_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES", "GPU_DEVICE_ORDINAL")
+# before a slice's command: when the node runs out of memory, the kernel kills it rather than the node's own program
+# (a kernel or a container that does not take it costs nothing). Every process it starts has it too
+OOM_FIRST = "{ echo 500 > /proc/$$/oom_score_adj; } 2>/dev/null || true; "
+TMP_WIPE_S = 1.0           # a slice's old TMPDIR, out of the way at once, is waited for this long as it is deleted
+CUSTOM_SLICES_BYTES = 16384   # what a sample carries of its slices' own numbers, at most, as JSON
+SLICE_ACTIONS = ("status", "renew", "run", "signal", "reset")   # the calls that may name a slice…
+FENCED_ACTIONS = ("run", "signal", "reset")                     # …and those that may say whose it is (`fence`)
 
 # ---- the steward role's ----
 HB_S = 30.0                # its heartbeat (--hb-s)
@@ -243,8 +265,9 @@ class Place(NamedTuple):
 
 class _Command:
     def __init__(self, ticket: str, session: str, request: str | None, proc: subprocess.Popen[bytes], out: str,
-                 err: str | None = None, keep: Mapping[str, tuple[str, Place]] | None = None):
+                 err: str | None = None, keep: Mapping[str, tuple[str, Place]] | None = None, slice_idx: int = 0):
         self.ticket, self.session, self.request, self.proc = ticket, session, request, proc
+        self.slice = slice_idx   # the slice of the node it runs in
         self.out, self.err = out, err   # its output's file, and its stderr's own where it asked for one (`separate`)
         self.keep = dict(keep or {})    # poll's field (`result`, `stderr_result`): the file, and where it is kept
         self.kept: dict[str, dict[str, Any]] = {}   # …and what it says there, once the command has ended (`_keep`)
@@ -407,16 +430,162 @@ def _put(new: str, dest: str) -> None:
         os.close(fd)
 
 
+def wipe(path: str) -> None:
+    """The directory `path` taken away: out of the way at once, under another name beside it, then deleted, by a thread
+    waited on for TMP_WIPE_S. What cannot be deleted stays under that name. A link a command put in its place goes
+    alone, never what it names."""
+    old = f"{path}.{uuid.uuid4().hex[:8]}.old"
+    try:
+        os.rename(path, old)
+        if os.path.islink(old) or not os.path.isdir(old):
+            os.unlink(old)
+            return
+    except OSError:   # there is none
+        return
+
+    def delete() -> None:
+        with contextlib.suppress(OSError):
+            os.chmod(old, 0o700)
+            for at, dirs, _ in os.walk(old):   # a directory its owner may not write in keeps its files
+                for d in [os.path.join(at, d) for d in dirs]:
+                    if not os.path.islink(d):
+                        os.chmod(d, 0o700)
+        shutil.rmtree(old, ignore_errors=True)
+
+    t = threading.Thread(target=delete, name="hpcb-wipe")   # no daemon: this process ends once it is deleted (or
+    #                                                         SHUTDOWN_S after the node stopped)
+    with contextlib.suppress(RuntimeError):   # no thread to be had
+        t.start()
+        t.join(TMP_WIPE_S)
+
+
+class Slice:
+    """One fixed share of a node (`slice_layout`), and who holds it now."""
+
+    def __init__(self, index: int, cpus: tuple[int, ...] = (), gpus: tuple[str, ...] = (),
+                 env: Mapping[str, str | None] | None = None) -> None:
+        self.index = index
+        self.cpus = cpus   # its CPUs; none said: a node of one slice, whose commands run where its program does
+        self.gpus = gpus   # its GPUs, as its variable names them (GPU_VARS)
+        self.env = dict(env or {})   # what its commands are told of both; None: a variable they are not to have
+        self.fence: str | None = None   # its holder's name, which the holder's calls carry (`Node._stale`)
+        # no command starts in it from the start of a reset for its next holder until one has cleared it, and none is
+        # still at it (`Node._clear`)
+        self.cleared = True
+        self.clearing = 0
+
+    def ready(self) -> bool:
+        return self.cleared and not self.clearing
+
+
+def usable_cpus() -> list[int]:
+    """The CPUs the calling thread may run on: the job's own, where the scheduler binds it to them."""
+    ask = getattr(os, "sched_getaffinity", None)   # (Linux's)
+    return sorted(ask(0)) if ask else list(range(os.cpu_count() or 1))
+
+
+def slice_cpus(n: int, usable: Sequence[int], sys: str = "/sys") -> list[tuple[int, ...]]:
+    """`usable` dealt to `n` slices, no CPU to two of them, in order. Whole cores, so that two slices never share one
+    (its hardware threads: `thread_siblings_list`), unless there are fewer cores than slices. What does not divide goes
+    to the first slices, one core each. ValueError: fewer CPUs than slices."""
+    if len(usable) < n:
+        raise ValueError(f"{n} slices need {n} CPUs or more: this node's program may use {len(usable)}")
+    left, cores = set(usable), []
+    for cpu in sorted(usable):
+        if cpu in left:
+            same = _text(f"{sys}/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list")
+            cores.append(sorted(left & {cpu, *(cpu_ids(same) or ())}))
+            left -= set(cores[-1])
+    if len(cores) < n:
+        cores = [[cpu] for core in cores for cpu in core]
+    each, more = divmod(len(cores), n)
+    dealt = iter(cores)
+    return [tuple(sorted(cpu for core in itertools.islice(dealt, each + (i < more)) for cpu in core))
+            for i in range(n)]
+
+
+def gpus_given(env: Mapping[str, str], names: Sequence[str]) -> list[str] | None:
+    """The GPUs the scheduler gave the job, by the first of the variables `names` that lists any: indices or UUIDs, as
+    it has them. []: it holds none (empty, or `-1`). None: not told; `NoDevFiles` is no list, and on Slurm
+    (`SLURM_JOB_ID` set) a list counts only where Slurm gave this job GPUs (`SLURM_JOB_GPUS` or `SLURM_GPUS_ON_NODE`
+    set): another may be the submitter's, inherited."""
+    if env.get("SLURM_JOB_ID") and env.get("SLURM_JOB_GPUS") is None and env.get("SLURM_GPUS_ON_NODE") is None:
+        return None
+    for name in names:
+        ids = [x.strip() for x in env.get(name, "NoDevFiles").split(",") if x.strip()]
+        if ids != ["NoDevFiles"]:
+            return [] if ids == ["-1"] else ids
+    return None
+
+
+def node_gpus(whole_node: bool, env: Mapping[str, str], sys: str = "/sys",
+              dev: str = "/dev") -> tuple[str, list[str], bool]:
+    """(the maker of this node's GPUs, the job's own GPUs as that maker's variable names them, whether they were counted
+    here). The maker by the devices the node has; the GPUs by what the scheduler told the job, else, on a node the job
+    holds whole, by counting them. On a node it shares they are then none: they may be another job's."""
+    if os.path.exists(f"{dev}/nvidiactl"):
+        maker, there = "nvidia", sum(bool(re.fullmatch(r"nvidia[0-9]+", name)) for name in os.listdir(dev))
+    elif os.path.exists(f"{dev}/kfd"):   # (its own list has the CPUs too, with a gpu_id of 0)
+        nodes = glob.glob(f"{sys}/class/kfd/kfd/topology/nodes/*/gpu_id")
+        maker, there = "amd", sum(bool(_num(path)) for path in nodes)
+    else:
+        sampler = NodeSampler(env=env, sys=sys)
+        if sampler.gpu_makers() != {"intel"}:
+            return "", [], False
+        maker, there = "intel", sampler.intel_cards
+    given = gpus_given(env, (GPU_VARS[maker], *(HIP_VARS[:1] if maker == "amd" else ())))
+    if given is None and whole_node:
+        return maker, [str(i) for i in range(there)], True
+    return maker, list(dict.fromkeys(given or ())), False
+
+
+def slice_layout(n: int, gpus_each: int | None, *, whole_node: bool, env: Mapping[str, str], sys: str = "/sys",
+                 dev: str = "/dev") -> list[Slice]:
+    """A node's `n` slices, settled once, as its program starts: its CPUs (`slice_cpus`) and the job's GPUs there
+    (`node_gpus`) dealt out, none to two slices. `gpus_each`: the GPUs of each; not said, as many as divide evenly.
+    ValueError: the node has too few. One slice with no word of GPUs is the node as it is: nothing is read or set."""
+    if n < 1 or (gpus_each is not None and gpus_each < 0):
+        raise ValueError(f"no node has {n} slices of {gpus_each} GPUs each")
+    if n == 1 and gpus_each is None:
+        return [Slice(0)]
+    cpus = slice_cpus(n, usable_cpus(), sys) if n > 1 else [()]
+    maker, gpus, counted = node_gpus(whole_node, env, sys, dev)
+    each = len(gpus) // n if gpus_each is None else gpus_each
+    if n * each > len(gpus):
+        raise ValueError(f"{n} slices of {each} GPUs each: this job has {len(gpus)} on this node")
+    slices = []
+    for i in range(n):
+        own = tuple(gpus[i * each:(i + 1) * each])
+        told: dict[str, str | None] = {}
+        if own:
+            told[GPU_VARS[maker]] = ",".join(own)
+            if maker == "amd":
+                told.update(dict.fromkeys(HIP_VARS))
+            elif maker == "intel" and counted:   # an index then is a whole GPU, never one of its tiles
+                told["ZE_FLAT_DEVICE_HIERARCHY"] = "COMPOSITE"
+        else:   # none: said to every maker's driver, or its commands would have the node's. (Intel's reads an empty
+            #     mask as no mask, so there its commands still see the node's GPUs)
+            told.update({**dict.fromkeys(HIP_VARS), **dict.fromkeys(GPU_VARS.values(), "")})
+        if n > 1:
+            told.update({**dict.fromkeys(THREAD_VARS, str(len(cpus[i]))),
+                         "HPCB_PORT_BASE": str(SLICE_PORT + i * SLICE_PORTS)})
+        slices.append(Slice(i, cpus[i], own, told))
+    return slices
+
+
 class Node:
     """One node's counterpart. `act(action, args)` is every call the exchange delivers (JSON in, JSON out);
-    `tick()` is its own timer (the deadline, the dead-man switch)."""
+    `tick()` is its own timer (the deadline, the dead-man switch). It may be cut into slices (`slices`), each the shell
+    of another agent: a slice's commands, sessions, files and holder are its own, the lease and the node's end are the
+    node's. By default it is one, whole."""
 
     def __init__(self, *, swarm_id: str, job_id: str, node: int, dir: str, dead_man_s: float,  # noqa: A002
                  deadline: float, native: str, scheduler: str = "pbs", lead: bool = False, host: str = "",
                  proxy: str | None = None, clock: Callable[[], float] = time.time, grace_s: float = GRACE_S,
                  mailbox: str | None = None, idle_s: float = 0.0, min_life_s: float = 0.0, whole_node: bool = True,
                  lead_only: bool = False, scratch: str | None = None, interface: str | None = None,
-                 t0: float | None = None, t_proc: float = T_PROC) -> None:
+                 t0: float | None = None, t_proc: float = T_PROC, slices_per_node: int = 1,
+                 gpus_per_slice: int | None = None) -> None:
         self.id = str(uuid.uuid4())
         self.mailbox = mailbox   # the swarm's own, on the exchange: its one "started" message goes there (`started`)
         self.swarm_id, self.job_id, self.node, self.dir = swarm_id, job_id, int(node), dir
@@ -445,8 +614,11 @@ class Node:
         self.winding: tuple[str, float] | None = None   # (why, when the TERM went out)
         self.cancelled = threading.Event()   # its job was: a SIGTERM reached this process (`end_when_cancelled`)
         self.started_late = self.last_heard >= self.deadline   # it came up past the swarm's deadline
+        self.slices = slice_layout(slices_per_node, gpus_per_slice, whole_node=whole_node, env=os.environ)
+        self.sliced = len(self.slices) > 1
+        self._tmp_root: str | None = None   # the directory its slices' own TMPDIRs are in, once one is (`_tmp`)
         self.commands: dict[str, _Command] = {}
-        self.requests: dict[str, str] = {}
+        self.requests: dict[tuple[int, str | None, str], str] = {}   # (slice, its holder, the request) → its ticket
         self.n = 0
         self._lock = threading.RLock()   # calls run in threads (serve), the timer too: one at a time on the state
         # the marker's scan (`_marked`): where it reads, the read that can block, the pids still blocked
@@ -487,14 +659,23 @@ class Node:
             self.timings["t_running"] = self.clock()
         return {"kind": "started", "swarm": self.swarm_id, "job": self.job_id, "node": self.node, "host": self.host,
                 "counterpart": self.id, "lead": self.lead, "seq": 1, "began": self.began,
-                "timings": dict(self.timings)}
+                "timings": dict(self.timings),
+                **({"slices_per_node": len(self.slices), "slices": self._slices_said()} if self.sliced else {})}
+
+    def _slices_said(self) -> list[dict[str, Any]]:
+        """Each slice: how many CPUs it has, its GPUs, and whether a command runs in it. (It takes no lock: `started`
+        runs on the event loop.)"""
+        busy = {c.slice for c in list(self.commands.values()) if c.proc.poll() is None}
+        return [{"slice": s.index, "cpus": len(s.cpus), "gpus": list(s.gpus), "busy": s.index in busy}
+                for s in self.slices]
 
     def sample_event(self, body: Mapping[str, Any]) -> dict[str, Any] | None:
         """A `sample` of its node (the telemetry role: `NodeSampler.sample`'s numbers, only SAMPLE_FIELDS), in a
         steward's sample's shape (v1; `record` hpc-bridge's job id, `job` the scheduler's) plus the swarm and its node
         index, with the next `seq` — so hpc-bridge keeps it as a steward's (telemetry.clean_sample), keyed to the
-        swarm's job record and this node. None once it is stopping or stopped: nothing is sampled past its wind-down."""
-        return self._event("sample", {k: v for k, v in body.items() if k in SAMPLE_FIELDS})
+        swarm's job record and this node. None once it is stopping or stopped: nothing is sampled past its wind-down.
+        Its slices' own numbers go in `custom_slices` (`sliced_metrics`)."""
+        return self._event("sample", {k: v for k, v in body.items() if k in SAMPLE_FIELDS or k == "custom_slices"})
 
     def services_event(self, body: Mapping[str, Any]) -> dict[str, Any] | None:
         """The services its commands say they run on this node (`Advertiser`'s body, only SERVICES_FIELDS), as a sample
@@ -535,10 +716,26 @@ class Node:
             pass
 
     # ---- the session shell --------------------------------------------------------------------------------------
-    def _session_dir(self, session: str) -> str:
-        d = os.path.join(self.dir, f"node{self.node}", session)
+    def _home(self, slice_idx: int) -> str:
+        """The directory of a slice's sessions, in the job's: the node's own where it is one slice."""
+        return os.path.join(self.dir, f"node{self.node}", *([f"slice{slice_idx}"] if self.sliced else []))
+
+    def _session_dir(self, session: str, slice_idx: int = 0) -> str:
+        d = os.path.join(self._home(slice_idx), session)
         os.makedirs(d, exist_ok=True)
         return d
+
+    def _tmp(self, slice_idx: int) -> str:
+        """A slice's own TMPDIR, 0700: under this program's own (TMPDIR, else /tmp), or in the job's directory where
+        that takes none. Made when a command first needs it, and again when a command removed it."""
+        if self._tmp_root is None:
+            try:
+                self._tmp_root = tempfile.mkdtemp(prefix=f"hpcb-node{self.node}-")
+            except OSError:
+                self._tmp_root = os.path.join(self.dir, f"node{self.node}", ".tmp")   # (no session has a dot)
+        path = os.path.join(self._tmp_root, f"slice{slice_idx}")
+        make_dirs(path)
+        return path
 
     def _job_vars(self) -> dict[str, str]:
         """The job's own scheduler variables, from the job script's job.env (only the names in JOB_VARS)."""
@@ -556,13 +753,23 @@ class Node:
     @property
     def metrics_at(self) -> tuple[str, str]:
         """Where its commands may write their own numbers (`read_metrics`), one file a node: (the directory, the file's
-        name). Every session of the node, and every row of a campaign's chunk running on it, is told this same file."""
-        return os.path.join(self.dir, METRICS_DIR), f"node{self.node}.json"
+        name). Every session of the node, and every row of a campaign's chunk running on it, is told this same file. On
+        a node cut into slices, the first one's: each has its own (`metrics_of`)."""
+        return self.metrics_of(0)
 
     @property
     def services_at(self) -> tuple[str, str]:
         """Where its commands may name the services they run on this node (`read_services`), as `metrics_at`."""
-        return os.path.join(self.dir, SERVICES_DIR), f"node{self.node}.json"
+        return self.services_of(0)
+
+    def metrics_of(self, slice_idx: int) -> tuple[str, str]:
+        return os.path.join(self.dir, METRICS_DIR), self._own_file(slice_idx)
+
+    def services_of(self, slice_idx: int) -> tuple[str, str]:
+        return os.path.join(self.dir, SERVICES_DIR), self._own_file(slice_idx)
+
+    def _own_file(self, slice_idx: int) -> str:
+        return f"node{self.node}.slice{slice_idx}.json" if self.sliced else f"node{self.node}.json"
 
     def _env(self, session: str) -> dict[str, str]:
         env = {k: v for k, v in os.environ.items() if not k.startswith(_OWN_VARS)}
@@ -574,6 +781,42 @@ class Node:
         env["HPCB_SERVICES_FILE"] = os.path.join(*self.services_at)
         env["HPCB_FABRIC_HOST"] = this_fabric(self.interface)
         return env
+
+    def _slice_env(self, s: Slice, session: str) -> dict[str, str]:
+        """The node's environment for a command (`_env`), with what is the slice's own in it."""
+        env = self._env(session)
+        if self.sliced:
+            env[WORK_MARKER] = f"{self.id}/{s.index}/{session}"
+            env["HPCB_METRICS_FILE"] = os.path.join(*self.metrics_of(s.index))
+            env["HPCB_SERVICES_FILE"] = os.path.join(*self.services_of(s.index))
+            env.update(dict.fromkeys(("TMPDIR", "TEMP", "TMP"), self._tmp(s.index)))
+        for name, value in s.env.items():
+            if value is None:
+                env.pop(name, None)
+            else:
+                env[name] = value
+        return env
+
+    @contextlib.contextmanager
+    def _on_cpus(self, s: Slice) -> Iterator[None]:
+        """The calling thread on the slice's CPUs, and back: a command it starts meanwhile is on them from its first
+        instruction, and so is all it starts (Linux: an affinity is a thread's own, and is inherited). Never a
+        `preexec_fn`: Python run between the fork and the exec of a program with threads can wait for ever for a lock
+        that one of them held."""
+        put = getattr(os, "sched_setaffinity", None)
+        if not s.cpus or put is None:
+            yield
+            return
+        was = usable_cpus()
+        try:
+            put(0, s.cpus)
+        except OSError as exc:   # (a CPU taken away since the node started)
+            log.warning("slice %d is not held to its CPUs: %s", s.index, _errname(exc))
+        try:
+            yield
+        finally:
+            with contextlib.suppress(OSError):
+                put(0, was)
 
     def _place(self, asked: Any, separate: bool) -> Place | str:
         """Where a `run`'s `result` is: relative to the job's directory, or absolute, under it or the scratch root the
@@ -601,17 +844,22 @@ class Node:
             return "exists"
         return place
 
-    def _run(self, session: str, command: str, request: str | None, *, wrapped: bool = False,
+    def _run(self, s: Slice, session: str, command: str, request: str | None, *, wrapped: bool = False,
              separate: bool = False, result: Any = None, place: Place | str | None = None) -> dict[str, Any]:
-        """A command started in `session`. `wrapped`: the server composed it with run_shell's own session wrapper
-        (hpc_bridge.node_install.shell_command: the working directory, the kept environment, the session's env), so it
-        runs as it is, and its session's state is run_shell's (`<scratch>/sessions/<id>`), not this node's.
+        """A command started in `session` of the slice `s`. `wrapped`: the server composed it with run_shell's own
+        session wrapper (hpc_bridge.node_install.shell_command: the working directory, the kept environment, the
+        session's env), so it runs as it is, and its session's state is run_shell's (`<scratch>/sessions/<id>`), not
+        this node's.
         `separate`: its stderr in a file of its own; else the two are one stream, as they were written. `result`: its
         full output kept in a file as well, at the `place` that names (`_place`'s answer), and a separate stderr beside
         it (`.err`), once it has ended (`_keep`)."""
-        if request and request in self.requests:
-            return {"ticket": self.requests[request]}
-        busy = next((c.ticket for c in self.commands.values() if c.session == session and c.proc.poll() is None), None)
+        key = (s.index, s.fence, request or "")
+        if request and key in self.requests:
+            return {"ticket": self.requests[key]}
+        if not s.ready():
+            return {"refused": "not_cleared", "slice": s.index}
+        busy = next((c.ticket for c in self.commands.values()
+                     if (c.slice, c.session) == (s.index, session) and c.proc.poll() is None), None)
         if busy is not None:   # one command at a time in a session: two would race on its cwd and env files
             return {"refused": "busy", "ticket": busy}
         places: dict[str, Place] = {}   # poll's field: where that stream is kept
@@ -624,7 +872,7 @@ class Node:
             place = "exists"
         if isinstance(place, str):
             return {"refused": "result_path", "why": place, "path": str(result)[:300]}
-        sd = self._session_dir(session)
+        sd = self._session_dir(session, s.index)
         self.n += 1
         ticket = str(self.n)
         cmd_file = os.path.join(sd, f"{ticket}.sh")
@@ -634,14 +882,17 @@ class Node:
         err = os.path.join(sd, f"{ticket}.err") if separate else None
         bash = shutil.which("bash") or "/bin/bash"
         argv = [bash, cmd_file] if wrapped else [bash, "-c", self._wrapper(sd, cmd_file)]
-        with open(out, "wb") as fh, (open(err, "wb") if err else contextlib.nullcontext()) as efh:
+        if self.sliced:
+            argv = [bash, "-c", OOM_FIRST + (f"exec {_q(bash)} {_q(cmd_file)}" if wrapped else argv[2])]
+        env = self._slice_env(s, session)
+        with open(out, "wb") as fh, (open(err, "wb") if err else contextlib.nullcontext()) as efh, self._on_cpus(s):
             proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=fh, stderr=efh or subprocess.STDOUT,
-                                    env=self._env(session), start_new_session=True)
+                                    env=env, start_new_session=True)
         keep = {k: (err if err and k == "stderr_result" else out, p) for k, p in places.items()}
-        c = self.commands[ticket] = _Command(ticket, session, request, proc, out, err, keep)
+        c = self.commands[ticket] = _Command(ticket, session, request, proc, out, err, keep, s.index)
         self._busy_at = self.clock()
         if request:
-            self.requests[request] = ticket
+            self.requests[key] = ticket
         if keep:
             try:   # no daemon: the process ends once its files are written (or SHUTDOWN_S after the node stopped)
                 threading.Thread(target=self._keep, args=(c,), name=f"keep-{ticket}").start()
@@ -723,27 +974,33 @@ class Node:
             rc = c.proc.poll() if over else None
             state = "running" if rc is None else ("killed" if c.killed else "exited")
         tail, cut = self._tail(c.out)
-        running, unread = self.work()   # the node's own count (every session's)
+        running, unread = self.work(c.slice)   # its slice's count (every session's): the node's own, where it is one
         got = {"ticket": c.ticket, "session": c.session, "request": c.request, "state": state, "rc": rc,
                "tail": tail, "truncated": cut, "running": running, "unread": unread}
+        if self.sliced:
+            got["slice"] = c.slice
         if c.err is not None:   # `tail` is then the stdout alone
             got["stderr_tail"], got["stderr_truncated"] = self._tail(c.err)
         return {**got, **(c.kept if over else {})}
 
     # ---- the node's work: its commands' process groups, and what they detached (Linux: by the marker) ------------
-    def _groups(self, session: str | None = None) -> list[_Command]:
+    # `slice_idx`, in each of these: the work of that slice alone. None: the whole node's.
+    def _of(self, session: str | None, slice_idx: int | None) -> list[_Command]:
+        return [c for c in self.commands.values() if (session is None or c.session == session)
+                and (slice_idx is None or c.slice == slice_idx)]
+
+    def _groups(self, session: str | None = None, slice_idx: int | None = None) -> list[_Command]:
         """The commands (of `session`, or every one) whose process group still has a process (`_Command.live`). A group
         once seen gone is never probed again: its pid may since be another process's."""
-        return [c for c in self.commands.values() if (session is None or c.session == session)
-                and c.live(self.proc)]
+        return [c for c in self._of(session, slice_idx) if c.live(self.proc)]
 
-    def _marked(self, session: str | None = None, groups: set[int] | None = None) -> Scan:
+    def _marked(self, session: str | None = None, groups: set[int] | None = None, slice_idx: int | None = None,
+                by: list[int] | None = None) -> Scan:
         """The processes carrying this counterpart's marker (of `session`) outside its commands' live groups: what a
         command detached. Read through /proc (Linux); none elsewhere. Never anything by uid alone. Never called with
         the lock held: only this user's processes outside the live groups are read, in a thread bounded by SCAN_S
-        (`_scan`)."""
+        (`_scan`). `by` gets the slice of each one found."""
         prefix = f"{WORK_MARKER}={self.id}/".encode()
-        exact = f"{WORK_MARKER}={self.id}/{session}".encode() if session is not None else None
         if groups is None:
             with self._lock:
                 groups = {c.proc.pid for c in self._groups()}
@@ -758,7 +1015,15 @@ class Node:
         groups = groups | {os.getpgrp()}   # its own group too: its children (the sampler's nvidia-smi) are never read
 
         def carries(e: bytes) -> bool:
-            return e == exact if exact is not None else e.startswith(prefix)
+            if not e.startswith(prefix):
+                return False
+            name = e[len(prefix):].decode("utf-8", "replace")
+            at, _, name = name.partition("/") if self.sliced else ("0", "", name)
+            if (slice_idx is not None and at != str(slice_idx)) or (session is not None and name != session):
+                return False
+            if by is not None:
+                by.append(int(at) if at.isdecimal() else -1)
+            return True
 
         return self._scan(todo, groups, carries, len(stuck))
 
@@ -829,10 +1094,10 @@ class Node:
                     self._stuck.add(at[0])
             return Scan(list(found), len(todo) - done[0] + skipped, refused[0])
 
-    def _signal(self, sig: int, session: str | None = None) -> int:
+    def _signal(self, sig: int, session: str | None = None, slice_idx: int | None = None) -> int:
         """The live groups signalled, under the lock (what they detached: `_signal_marked`)."""
         n = 0
-        for c in self._groups(session):
+        for c in self._groups(session, slice_idx):
             try:
                 os.killpg(c.proc.pid, sig)
                 n += 1
@@ -842,13 +1107,17 @@ class Node:
                 c.killed = c.killed or c.proc.poll() is None
         return n
 
-    def _signal_marked(self, sig: int, session: str | None = None) -> int:
+    def _signal_marked(self, sig: int, session: str | None = None, slice_idx: int | None = None,
+                       fence: str | None = None) -> int:
         """What the commands detached: found with no lock held, signalled under it, each group read again there (a
-        command started meanwhile is never hit). Never called with the lock held."""
-        scan = self._marked(session)
+        command started meanwhile is never hit). A slice given to another since the call was let in, when its holder
+        was `fence`, is let be: what was found may be the next holder's. Never called with the lock held."""
+        scan = self._marked(session, slice_idx=slice_idx)
         n = 0
         if scan.pids:
             with self._lock:
+                if slice_idx is not None and self.slices[slice_idx].fence != fence:
+                    return 0
                 groups = {c.proc.pid for c in self._groups()}
                 for pid in scan.pids:
                     try:
@@ -860,45 +1129,61 @@ class Node:
                         pass
         return n
 
-    def _reset(self, session: str | None) -> dict[str, Any]:
-        live = [c for c in self.commands.values() if (session is None or c.session == session)
-                and c.proc.poll() is None]
-        killed = self._signal(signal.SIGKILL, session)
+    def _reset(self, session: str | None, slice_idx: int | None = None) -> dict[str, Any]:
+        live = [c for c in self._of(session, slice_idx) if c.proc.poll() is None]
+        killed = self._signal(signal.SIGKILL, session, slice_idx)
         for c in live:
             c.killed = True
             try:
                 c.proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 pass
-        sessions = {c.session for c in self.commands.values()} if session is None else {session}
-        for s in sessions:
+        sessions = {(c.slice, c.session) for c in self._of(None, slice_idx)} if session is None else {
+            (slice_idx or 0, session)}
+        for at, s in sessions:
             for name in ("cwd", "env"):
                 try:
-                    os.remove(os.path.join(self.dir, f"node{self.node}", s, name))
+                    os.remove(os.path.join(self._home(at), s, name))
                 except OSError:
                     pass
-        return {"reset": sorted(sessions), "killed": killed}
+        return {"reset": sorted({s for _, s in sessions}), "killed": killed}
+
+    def _clean(self, slice_idx: int) -> None:
+        """What the slice's holder left in its files taken away, once its processes are gone: its TMPDIR, its metrics
+        and its services. The next holder has none of it."""
+        if self._tmp_root is not None and not self.stopped:   # (a node that stops takes them all: `_sweep`)
+            wipe(os.path.join(self._tmp_root, f"slice{slice_idx}"))
+            with contextlib.suppress(OSError):   # (then its next command makes it, or is refused)
+                self._tmp(slice_idx)
+        for at in (self.metrics_of(slice_idx), self.services_of(slice_idx)):
+            with contextlib.suppress(OSError):
+                os.unlink(os.path.join(*at))
 
     def running(self) -> int:
         return self.work()[0]
 
-    def work(self) -> tuple[int, int]:
-        """(live groups + what they detached, the processes not read in time: unknown). Never with the lock held. Those
-        it was refused are not said: nothing tells them from another job's, and hpc-bridge would hold the node for them
-        (`_idle`, which would end the job over them, counts them)."""
+    def work(self, slice_idx: int | None = None, by: list[int] | None = None) -> tuple[int, int]:
+        """(live groups + what they detached, the processes not read in time: unknown, any slice's). Never with the
+        lock held. Those it was refused are not said: nothing tells them from another job's, and hpc-bridge would hold
+        the node for them (`_idle`, which would end the job over them, counts them). `by` gets the slice of each."""
         with self._lock:
-            groups = {c.proc.pid for c in self._groups()}
-        scan = self._marked(None, groups)
-        return len(groups) + len(scan.pids), scan.unread
+            live = self._groups()
+        scan = self._marked(None, {c.proc.pid for c in live}, slice_idx, by)
+        mine = [c.slice for c in live if slice_idx is None or c.slice == slice_idx]
+        if by is not None:
+            by += mine
+        return len(mine) + len(scan.pids), scan.unread
 
-    def settled_work(self) -> tuple[int, int]:
+    def settled_work(self, slice_idx: int | None = None, again: Callable[[], Any] = lambda: None) -> tuple[int, int]:
         """`work()` just after a kill, taken again for up to SETTLE_S while something runs: a process just killed is
-        counted until it is torn down and reaped (a give-back read it as work left). Never with the lock held."""
+        counted until it is torn down and reaped (a give-back read it as work left). `again` is called before each
+        further look. Never with the lock held."""
         end = time.monotonic() + SETTLE_S
-        running, unread = self.work()
+        running, unread = self.work(slice_idx)
         while running and time.monotonic() < end:
             time.sleep(0.1)
-            running, unread = self.work()
+            again()
+            running, unread = self.work(slice_idx)
         return running, unread
 
     # ---- the lease, the deadline, the dead-man switch -------------------------------------------------------------
@@ -926,7 +1211,14 @@ class Node:
         with self._lock:
             sig = self._stop()
         if sig is not None:
-            self._signal_marked(sig)
+            self._sweep(sig)
+
+    def _sweep(self, sig: int) -> None:
+        """What the commands detached signalled, with the lock released; and, once the node has stopped, its slices'
+        TMPDIRs taken away."""
+        self._signal_marked(sig)
+        if self.stopped and self._tmp_root is not None:
+            wipe(self._tmp_root)
 
     def _may_go(self, t: float) -> bool:
         """Whether both limits are over: `idle_s` since a command was last seen, `min_life_s` since the job began."""
@@ -978,7 +1270,7 @@ class Node:
         with self._lock:
             sig = self._stop() if cleared else self._tick(t, idle)
         if sig is not None:
-            self._signal_marked(sig)
+            self._sweep(sig)
 
     def _tick(self, t: float, idle: bool) -> int | None:
         if self.stopped:
@@ -1008,57 +1300,133 @@ class Node:
         now = self.clock()
         sessions: dict[str, dict[str, list[str]]] = {}
         for c in self.commands.values():
-            s = sessions[c.session] = sessions.pop(c.session, {"running": []})   # in the order of their last commands
+            name = f"{c.slice}/{c.session}" if self.sliced else c.session
+            s = sessions[name] = sessions.pop(name, {"running": []})   # in the order of their last commands
             if c.proc.poll() is None:
                 s["running"].append(c.ticket)
         over = [k for k, s in sessions.items() if not s["running"]][:-SESSIONS_SAID]
         for k in over:
             del sessions[k]
+        cut: dict[str, Any] = {}
+        if self.sliced:
+            cut = {"slices_per_node": len(self.slices),
+                   "slices": [{**said, "fence": s.fence, "cleared": s.ready()}
+                              for said, s in zip(self._slices_said(), self.slices, strict=True)]}
+        elif self.slices[0].fence is not None:
+            cut = {"fence": self.slices[0].fence, "cleared": self.slices[0].ready()}
         return {"node": self.node, "host": self.host, "lead": self.lead, "swarm": self.swarm_id,
                 "lease_left_s": round(self.last_heard + self.dead_man_s - now, 3),
                 "sessions": sessions, "stopped": self.stopped, "winding": self._ends_for(),
-                **({"sessions_left_out": len(over)} if over else {}), **({} if self.shell else {"shell": False})}
+                **({"sessions_left_out": len(over)} if over else {}), **({} if self.shell else {"shell": False}),
+                **cut}
 
     def act(self, action: Any, args: Any) -> dict[str, Any]:
         """Every call the exchange delivers: JSON in, JSON out. An unknown action, or arguments that are not an
         object, are refused, and so is what the node could not do (an OSError: a full home, a failed fork). Its /proc
-        reads run after its locked part, with the lock released (`_unlocked`)."""
+        reads run after its locked part, with the lock released (`_unlocked`).
+
+        On a node cut into slices, `slice` (0 when not said) is the slice a run, a signal or a reset is for; the
+        answers to status and renew are the node's, with a row for each slice. A slice may have a holder's name, its
+        `fence`, which only a reset gives it: `reset(fence=<its name now>, next_fence=<the next one's>)`, with no
+        `fence` the first time. A run, a signal or a reset that carries another name than the slice's is refused
+        (`stale_fence`) and does nothing, so a call of an earlier holder's that comes late cannot reach the next one's
+        work. One that carries none is taken as ever. Until a reset has cleared the slice, a run there is refused
+        (`not_cleared`)."""
         if not isinstance(args, dict):
             return {"refused": "arguments must be a JSON object"}
         try:
             if action == "poll":       # waits outside the lock (_poll)
                 return self._poll(str(args.get("ticket")), float(args.get("wait_s") or 0))
-            place = None
+            s, place = self._slice_of(action, args), None
             if action == "run" and args.get("result") is not None:   # its path looked at outside the lock too
-                no = self._no_run()   # first: `_place` makes directories (`_act` looks again, with the lock held)
+                # first: `_place` makes directories (both looked at again with the lock held)
+                no = self._stale(s, action, args) or self._no_run()
                 if no is not None:
                     return no
                 place = self._place(args["result"], args.get("separate") is True)
             with self._lock:
-                got = self._act(str(action), args, place)
-            return self._unlocked(str(action), args, got)
+                got = self._stale(s, action, args) or self._act(str(action), args, s, place)
+                fence = s.fence
+            return self._unlocked(str(action), args, got, s, fence)
         except (TypeError, ValueError, KeyError) as exc:
             return {"refused": f"{type(exc).__name__}: {exc}"[:300]}
         except OSError as exc:   # its strerror, never its path
             started = " (nothing was started)" if action == "run" else ""
             return {"refused": f"{type(exc).__name__}: {exc.strerror or exc}{started}"[:300]}
 
-    def _unlocked(self, action: str, a: dict[str, Any], got: dict[str, Any]) -> dict[str, Any]:
-        """The count for status and renew (`running`, `unread`); what the commands detached, for signal, reset, end."""
+    def _unlocked(self, action: str, a: dict[str, Any], got: dict[str, Any], s: Slice,
+                  fence: str | None) -> dict[str, Any]:
+        """The count for status and renew (`running`, `unread`, and each slice's); what the commands detached, for
+        signal, reset, end. `fence`: the slice's holder as the call was let in."""
         if "refused" in got:
             return got
         if action in ("status", "renew"):
-            got["running"], got["unread"] = self.work()
+            by: list[int] = []
+            got["running"], got["unread"] = self.work(by=by)
+            if self.sliced:
+                got["slices"] = [{**said, "running": by.count(said["slice"])}
+                                 for said in got.get("slices") or [{"slice": x.index} for x in self.slices]]
         elif action == "signal":
             sig = self._sig_of(a)
             if sig is not None:
-                got["signalled"] = int(got.get("signalled") or 0) + self._signal_marked(sig, self._session_of(a))
+                got["signalled"] = int(got.get("signalled") or 0) + self._signal_marked(sig, self._session_of(a),
+                                                                                        s.index, fence)
+        elif action == "reset" and self._clears(a):
+            self._clear(s, got, fence)
         elif action == "reset":   # and what is left: a process not read in time is never killed blind
-            got["killed"] = int(got.get("killed") or 0) + self._signal_marked(signal.SIGKILL, self._session_of(a))
-            got["running"], got["unread"] = self.settled_work()
+            got["killed"] = int(got.get("killed") or 0) + self._signal_marked(signal.SIGKILL, self._session_of(a),
+                                                                              s.index, fence)
+            got["running"], got["unread"] = self.settled_work(s.index)
         elif action == "end":
-            self._signal_marked(signal.SIGKILL)
+            self._sweep(signal.SIGKILL)
         return got
+
+    def _clears(self, a: dict[str, Any]) -> bool:
+        """Whether a reset clears a slice for its next holder (`_clear`). One of a session does not, nor one of a whole
+        node with no word of a next holder: it keeps the node's files, and a command may start meanwhile."""
+        return self._session_of(a) is None and (self.sliced or a.get("next_fence") is not None)
+
+    def _clear(self, s: Slice, got: dict[str, Any], fence: str | None) -> None:
+        """The rest of a reset that clears the slice `s`: what its commands detached is killed, and again whatever is
+        left of them (a process started as the others were killed), then its files go. Only one that finds nothing
+        running makes the slice clear: after a reset that left something, or failed on the way, it takes no command
+        until the next reset."""
+        def kill() -> int:
+            return self._signal_marked(signal.SIGKILL, None, s.index, fence)
+
+        def again() -> None:   # (no command starts there meanwhile: every one in the slice is a last holder's)
+            with self._lock:
+                self._signal(signal.SIGKILL, None, s.index)
+            kill()
+
+        try:
+            got["killed"] = int(got.get("killed") or 0) + kill()
+            got["running"], got["unread"] = self.settled_work(s.index, again)
+            self._clean(s.index)
+            if not got["running"]:
+                s.cleared = True
+        finally:
+            with self._lock:
+                s.clearing -= 1
+
+    def _slice_of(self, action: Any, a: dict[str, Any]) -> Slice:
+        """The slice a call is for: the first where it names none, or where the call is the whole node's."""
+        i = a.get("slice") if action in SLICE_ACTIONS else None
+        if i is None:
+            return self.slices[0]
+        if not isinstance(i, int) or isinstance(i, bool) or not 0 <= i < len(self.slices):
+            raise ValueError(f"slice {i!r} is not one of this node's: 0 to {len(self.slices) - 1}")
+        return self.slices[i]
+
+    def _stale(self, s: Slice, action: Any, a: dict[str, Any]) -> dict[str, Any] | None:
+        """The refusal of a call that names a holder the slice does not have. One that gives it to the next holder says
+        whose it is now, or nothing where it has had none: sent twice, or late, it does nothing."""
+        if action not in FENCED_ACTIONS:
+            return None
+        fence = self._name_of(a, "fence")
+        if fence == s.fence or (fence is None and a.get("next_fence") is None):
+            return None
+        return {"refused": "stale_fence", "slice": s.index}
 
     @staticmethod
     def _sig_of(a: dict[str, Any]) -> int | None:
@@ -1067,11 +1435,16 @@ class Node:
     @staticmethod
     def _session_of(a: dict[str, Any]) -> str | None:
         """The call's session: None when it names none; ValueError when it is not a plain name (never a path)."""
-        s = a.get("session")
-        if s is None or s == "":
+        return None if a.get("session") == "" else Node._name_of(a, "session")
+
+    @staticmethod
+    def _name_of(a: dict[str, Any], key: str) -> str | None:
+        """As `_session_of`, but an empty one is no name: refused, never read as none."""
+        s = a.get(key)
+        if s is None:
             return None
         if not isinstance(s, str) or not SESSION.match(s):
-            raise ValueError(f"session {s!r} is not a plain name (letters, digits, - and _; at most 64)")
+            raise ValueError(f"{key} {s!r} is not a plain name (letters, digits, - and _; at most 64)")
         return s
 
     def _no_run(self) -> dict[str, Any] | None:
@@ -1082,7 +1455,7 @@ class Node:
             return {"refused": "this counterpart is stopping: no new command"}
         return None
 
-    def _act(self, action: str, a: dict[str, Any], place: Place | str | None = None) -> dict[str, Any]:
+    def _act(self, action: str, a: dict[str, Any], s: Slice, place: Place | str | None = None) -> dict[str, Any]:
         if action == "status":
             return self.status()
         if action == "renew":
@@ -1098,15 +1471,24 @@ class Node:
             if session is None or not isinstance(command, str) or not command.strip():
                 return {"refused": "run needs a session and a command"}
             request = a.get("request")
-            return self._run(session, command, str(request) if request else None, wrapped=a.get("wrapped") is True,
-                             separate=a.get("separate") is True, result=a.get("result"), place=place)
+            return self._run(s, session, command, str(request) if request else None,
+                             wrapped=a.get("wrapped") is True, separate=a.get("separate") is True,
+                             result=a.get("result"), place=place)
         if action == "signal":
             sig = self._sig_of(a)
             if sig is None:
                 return {"refused": f"signal {a.get('sig')!r} is not one of {sorted(_SIGNALS)}"}
-            return {"signalled": self._signal(sig, self._session_of(a))}
+            return {"signalled": self._signal(sig, self._session_of(a), s.index)}
         if action == "reset":
-            return self._reset(self._session_of(a))
+            session, after = self._session_of(a), self._name_of(a, "next_fence")
+            if after is not None and (session is not None or after == s.fence):
+                return {"refused": "next_fence names the next holder of a whole slice: another name, and no session"}
+            s.fence = after or s.fence   # before anything of the last holder's is killed
+            if self._clears(a):
+                s.cleared = False
+            got = self._reset(session, s.index)
+            s.clearing += self._clears(a)
+            return got
         if action == "end":
             if not self.lead:
                 return {"refused": "only the lead counterpart (node 0) ends the job"}
@@ -1138,12 +1520,15 @@ def parse_args(argv: list[str]) -> dict[str, Any]:
     p.add_argument("--lead-only", action="store_true")   # the job's one shell is the lead's (every node is told)
     p.add_argument("--scratch")   # the scratch root: a command's `result` may be there too, not under --dir only
     p.add_argument("--t0", type=_lenient_time)   # the job script's start, for the timings (node_job.T0_MARK)
+    p.add_argument("--slices", type=_whole(1), default=1)   # the node cut into so many shares (`slice_layout`)
+    p.add_argument("--gpus-per-slice", type=_whole(0))   # not passed: as many as divide evenly
     a = p.parse_args(argv)
+    cut = {"slices_per_node": a.slices, "gpus_per_slice": a.gpus_per_slice}
     return {"swarm_id": a.swarm, "job_id": a.job, "node": a.node, "dir": a.dir, "dead_man_s": a.dead_man_s,
             "deadline": a.deadline, "native": a.native, "scheduler": a.scheduler, "lead": a.lead,
             "mailbox": a.mailbox, "idle_s": a.idle_s, "whole_node": a.whole_node,
             "lead_only": a.lead_only, "scratch": a.scratch, "t0": a.t0,
-            "min_life_s": a.min_life_s}
+            "min_life_s": a.min_life_s, **(cut if cut != {"slices_per_node": 1, "gpus_per_slice": None} else {})}
 
 
 # ================================================================================================================
@@ -1782,6 +2167,16 @@ def _positive(text: str) -> float:
     return v
 
 
+def _whole(least: int) -> Callable[[str], int]:
+    """An argument that is a whole number, `least` or more."""
+    def number(text: str) -> int:
+        if not text.isdecimal() or int(text) < least:
+            raise argparse.ArgumentTypeError(f"{text!r} is not a whole number, {least} or more")
+        return int(text)
+
+    return number
+
+
 def _lenient_time(text: str) -> float | None:
     """The job script's start (`date +%s.%N`): a BSD date leaves `%N` as it is, so the seconds alone are read then;
     anything else reads as none. Never a reason not to start."""
@@ -2076,18 +2471,23 @@ def _keyed(path: str, key: str) -> float | None:
     return None
 
 
-def cpus_in(spec: str | None) -> int | None:
-    """How many CPUs a cpuset list names (`0-3,8,10-11` → 7); None when it cannot be read."""
-    n = 0
+def cpu_ids(spec: str | None) -> list[int] | None:
+    """The CPUs a kernel's list names (`0-3,8,10-11`); None when it cannot be read, or names none."""
+    ids: list[int] = []
     for part in (spec or "").strip().split(","):
         if not part:
             continue
         lo, _, hi = part.partition("-")
         try:
-            n += (int(hi) - int(lo) + 1) if hi else 1
+            ids += range(int(lo), int(hi or lo) + 1)
         except ValueError:
             return None
-    return n or None
+    return ids or None
+
+
+def cpus_in(spec: str | None) -> int | None:
+    """How many CPUs a cpuset list names (`0-3,8,10-11` → 7); None when it cannot be read."""
+    return len(cpu_ids(spec) or ()) or None
 
 
 def _job_level(path: str) -> str | None:
@@ -2143,7 +2543,7 @@ class NodeSampler:
         self.proc, self.cgroup, self.popen, self.which, self.clock = proc, cgroup, popen, which, clock
         self.sys, self.xpu_paths = sys, xpu_paths
         self._makers: frozenset[str] | None = None   # `gpu_makers`: read once
-        self._intel_cards = 0                        # ... and its Intel `card<N>` entries: a dump lists them all
+        self.intel_cards = 0                        # ... and its Intel `card<N>` entries: a dump lists them all
         self._no_gpu: bool | None = None             # `no_gpu`: read once
         self._xpu_exe: str | None = None             # `xpu_smi`: found once ("" none)
         self._xpu_proc: tuple[Any, float, bool] | None = None   # a dump not yet read: (process, started, killed)
@@ -2296,7 +2696,7 @@ class NodeSampler:
                 found.add(GPU_VENDORS[vendor])
                 if GPU_VENDORS[vendor] == "intel" and name.startswith("card"):
                     cards += 1
-        self._makers, self._intel_cards = frozenset(found), cards
+        self._makers, self.intel_cards = frozenset(found), cards
         return self._makers
 
     def gpu_devices(self) -> bool:
@@ -2361,7 +2761,7 @@ class NodeSampler:
                 with contextlib.suppress(OSError, ValueError, AttributeError):
                     p.stdout.close()
             if settled:
-                ok = rows is not None and len(rows) >= self._intel_cards and all(r["util"] is not None for r in rows)
+                ok = rows is not None and len(rows) >= self.intel_cards and all(r["util"] is not None for r in rows)
                 self._xpu_read = (started, rows if ok else None)
                 if not ok:
                     self._gpu_off_until = now + GPU_BACKOFF_S
@@ -2522,31 +2922,17 @@ class NodeSampler:
     def job_gpus(self, rows: list[dict[str, Any]]) -> tuple[list[dict[str, Any]] | None, bool]:
         """The job's OWN GPUs among nvidia-smi's rows, and whether that is unknown — sent only where ownership is
         certain, never a GPU that may be another job's (where a site does not constrain devices, nvidia-smi lists
-        every GPU of the node). By the devices the scheduler gave the job: `CUDA_VISIBLE_DEVICES`, else
-        `SLURM_JOB_GPUS` (indices or UUIDs, as nvidia-smi's `index` and `uuid` name them; empty or `-1`: it holds
-        none — no GPUs, nothing unknown). On Slurm (`SLURM_JOB_ID` set) a list counts only where Slurm corroborates
-        it for this job (`SLURM_JOB_GPUS` or `SLURM_GPUS_ON_NODE` set): a bare `CUDA_VISIBLE_DEVICES` may be the
-        submitter's, inherited. `NoDevFiles` is no list. A name no row answers to (a MIG device, another numbering)
-        tells nothing. No list, or none to trust: (None, unknown) — nothing is inferred from the job's CPUs (round 3:
-        on cgroup v2 with cores unconstrained, its cpuset is the parent's, every CPU). The environment is this
-        process's — the job's whose cgroup it shares, the only one whose GPUs are ever read (`sample`)."""
-        if self.env.get("SLURM_JOB_ID") and self.env.get("SLURM_JOB_GPUS") is None and self.env.get(
-                "SLURM_GPUS_ON_NODE") is None:
-            return None, True   # Slurm gave this job no GPU list of its own: any list here is not corroborated
-        for var in ("CUDA_VISIBLE_DEVICES", "SLURM_JOB_GPUS"):
-            v = self.env.get(var)
-            if v is None:
-                continue
-            names = [x.strip() for x in v.split(",") if x.strip()]
-            if names == ["NoDevFiles"]:
-                continue   # no list (a placeholder, not "none"): the next, else unknown
-            if not names or names == ["-1"]:
-                return None, False
-            picked = [r for r in rows if r.get("index") in names or r.get("uuid") in names]
-            if len(picked) != len(set(names)):
-                return None, True
-            return picked, False
-        return None, True
+        every GPU of the node). By the devices the scheduler gave the job (`gpus_given`): `CUDA_VISIBLE_DEVICES`, else
+        `SLURM_JOB_GPUS` (indices or UUIDs, as nvidia-smi's `index` and `uuid` name them; an empty list: it holds
+        none — no GPUs, nothing unknown). A name no row answers to (a MIG device, another numbering) tells nothing. No
+        list, or none to trust: (None, unknown) — nothing is inferred from the job's CPUs (round 3: on cgroup v2 with
+        cores unconstrained, its cpuset is the parent's, every CPU). The environment is this process's — the job's
+        whose cgroup it shares, the only one whose GPUs are ever read (`sample`)."""
+        names = gpus_given(self.env, ("CUDA_VISIBLE_DEVICES", "SLURM_JOB_GPUS"))
+        if not names:
+            return None, names is None
+        picked = [r for r in rows if r.get("index") in names or r.get("uuid") in names]
+        return (None, True) if len(picked) != len(set(names)) else (picked, False)
 
 
 _SAMPLER: list[NodeSampler] = []
@@ -2864,14 +3250,37 @@ def read_metrics(directory: str, name: str) -> dict[str, Any]:
     return {"unknown": ["custom"]}
 
 
+async def sliced_metrics(node: Node) -> dict[str, Any]:
+    """What a sample says of the numbers each slice's commands wrote, each slice in its own file (`read_metrics`):
+    `custom_slices`, a row for each slice that has any. `custom` in `unknown`: one's could not be read or was no use,
+    in part or whole, or did not fit (CUSTOM_SLICES_BYTES)."""
+    files = [node.metrics_of(s.index) for s in node.slices]
+    read = await asyncio.gather(*(_DROP_INS.get(os.path.join(*at), functools.partial(read_metrics, *at))
+                                  for at in files))
+    rows: list[dict[str, Any]] = []
+    unknown, left = False, CUSTOM_SLICES_BYTES
+    for s, own in zip(node.slices, read, strict=True):
+        unknown = unknown or own is None or "unknown" in own
+        if own and "custom" in own:
+            row = {"slice": s.index, "custom": own["custom"], "custom_age_s": own["custom_age_s"]}
+            left -= len(json.dumps(row))
+            if left < 0:
+                unknown = True
+                break
+            rows.append(row)
+    return {**({"custom_slices": rows} if rows else {}), **({"unknown": ["custom"]} if unknown else {})}
+
+
 async def sampled_whole(sampler: NodeSampler, st: Sampled, period: float) -> dict[str, Any]:
-    """`sampled`, and beside it the numbers `st`'s job wrote itself (`read_metrics`): the two at once, each within its
-    own bound, so a filesystem that hangs costs `custom` (unknown) and at most DROP_IN_S, never the other numbers."""
+    """`sampled`, and beside it the numbers `st`'s job wrote itself (`read_metrics`; of a node cut into slices, each
+    slice's: `sliced_metrics`): the two at once, each within its own bound, so a filesystem that hangs costs `custom`
+    (unknown) and at most DROP_IN_S, never the other numbers."""
     at = st.metrics_at
     if at is None:   # its job was told no file
         return await sampled(sampler, st, period)
     body, own = await asyncio.gather(sampled(sampler, st, period),
-                                     _DROP_INS.get(os.path.join(*at), lambda: read_metrics(*at)))
+                                     sliced_metrics(st) if isinstance(st, Node) and st.sliced
+                                     else _DROP_INS.get(os.path.join(*at), lambda: read_metrics(*at)))
     own = {"unknown": ["custom"]} if own is None else own
     return {**body, **own, "unknown": [*body.get("unknown", []), *own.get("unknown", [])]}
 
@@ -3279,12 +3688,15 @@ class Advertiser:
     each SERVICES_PACE_S, with the list as it is by then.
 
     One per node, not per run of its agent: run again after a refused credential, it knows what it has said. `said`: the
-    same agent said services before, in another process (`Steward.said_services`)."""
+    same agent said services before, in another process (`Steward.said_services`).
+
+    A node cut into slices has a file for each: they are said as one list, each service with its `slice`."""
 
     def __init__(self, node: Served, ins: DropIns | None = None, clock: Callable[[], float] = time.monotonic,
                  said: bool = False) -> None:
         self._node, self._ins, self._clock = node, ins or _SERVICE_INS, clock
-        self._seen: Seen | None = SAID_BEFORE if said else None   # the last look that could be made; None: never a file
+        # each file's last look that could be made (its slice; None: the node's one file); not there: never a file
+        self._seen: dict[int | None, Seen] = {None: SAID_BEFORE} if said else {}
         self._said: dict[str, Any] | None = None  # what hpc-bridge was last told, as far as known; None: not known…
         self._said_at = 0.0                       # …and when
         self._pushes = float(SERVICES_BURST)      # the pushes it may make now…
@@ -3319,20 +3731,33 @@ class Advertiser:
     async def _body(self) -> dict[str, Any] | None:
         """What there is to say now; None when its commands have never written a services file, or it cannot be looked
         at now: never what an earlier look found, which would seem to be known still."""
-        at, was = self._node.services_at, self._seen
-        if at is None:
+        files = self._files()
+        looks: list[Seen | None] = await asyncio.gather(*(
+            self._ins.get(os.path.join(*at), functools.partial(see_services, at, self._seen.get(i)))
+            for i, at in files))
+        found = {i: seen for (i, _), seen in zip(files, looks, strict=True) if seen is not None}
+        # never a file, or no look could be made at one there was: what was said stands, and grows old
+        blind = self._seen.keys() - found.keys()
+        self._seen.update(found)
+        if not found or blind:
             return None
-        seen: Seen | None = await self._ins.get(os.path.join(*at), lambda: see_services(at, was))
-        if seen is None:   # never a file, or no look could be made: what was said stands, and grows old
-            return None
-        self._seen = seen
         nic = self._node.interface   # looked up only now that there is something to say, and once in a process
         fabric = _FABRIC[nic] if nic in _FABRIC else await asyncio.to_thread(this_fabric, nic)
         services = []
-        for entry in seen.entries:
-            listening, alone = heard(entry["port"], seen.ports, fabric)
-            services.append({**entry, "listening": listening, "loopback_only": alone})
-        return {"fabric_host": fabric, "services": services, **({"unread": True} if seen.unread else {})}
+        for i, seen in found.items():
+            for entry in seen.entries:
+                listening, alone = heard(entry["port"], seen.ports, fabric)
+                services.append({**({} if i is None else {"slice": i}), **entry, "listening": listening,
+                                 "loopback_only": alone})
+        unread = any(seen.unread for seen in found.values())
+        return {"fabric_host": fabric, "services": services, **({"unread": True} if unread else {})}
+
+    def _files(self) -> list[tuple[int | None, tuple[str, str]]]:
+        """The node's services files: one, or each slice's with its slice."""
+        node = self._node
+        if isinstance(node, Node) and node.sliced:
+            return [(s.index, node.services_of(s.index)) for s in node.slices]
+        return [] if node.services_at is None else [(None, node.services_at)]
 
     def _news(self, body: dict[str, Any]) -> bool:
         """`body` is to be said: not what the last one that went said, nor that with other numbers, unless that was a
@@ -4730,8 +5155,11 @@ def run_swarm(argv: list[str]) -> None:   # pragma: no cover
     catch_hangups()
     kw = parse_args(argv)
     cfg = read_config()
-    node = Node(**kw, host=socket.gethostname(), proxy=cfg.get("proxy"),
-                interface=plain_interface(os.environ.get(INTERFACE_VAR)))
+    try:
+        node = Node(**kw, host=socket.gethostname(), proxy=cfg.get("proxy"),
+                    interface=plain_interface(os.environ.get(INTERFACE_VAR)))
+    except ValueError as exc:   # it cannot be cut as its job asks (`slice_layout`)
+        raise SystemExit(f"counterpart.py: {exc}") from None
     node.telemetry_s = telemetry_period(cfg)   # the telemetry role's period (none: no samples, looked at again)
     end_when_cancelled(node)
     watch = CredentialWatch(credential_path(), {})
