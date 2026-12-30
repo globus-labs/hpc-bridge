@@ -449,7 +449,8 @@ def wipe(path: str) -> None:
             for at, dirs, _ in os.walk(old):   # a directory its owner may not write in keeps its files
                 for d in [os.path.join(at, d) for d in dirs]:
                     if not os.path.islink(d):
-                        os.chmod(d, 0o700)
+                        with contextlib.suppress(OSError):   # (the others' files go all the same)
+                            os.chmod(d, 0o700)
         shutil.rmtree(old, ignore_errors=True)
 
     t = threading.Thread(target=delete, name="hpcb-wipe")   # no daemon: this process ends once it is deleted (or
@@ -473,6 +474,7 @@ class Slice:
         # still at it (`Node._clear`)
         self.cleared = True
         self.clearing = 0
+        self.clear_gen = 0   # the resets begun to clear it: where they overlap, only the last one's word counts
 
     def ready(self) -> bool:
         return self.cleared and not self.clearing
@@ -564,8 +566,9 @@ def slice_layout(n: int, gpus_each: int | None, *, whole_node: bool, env: Mappin
             elif maker == "intel" and counted:   # an index then is a whole GPU, never one of its tiles
                 told["ZE_FLAT_DEVICE_HIERARCHY"] = "COMPOSITE"
         else:   # none: said to every maker's driver, or its commands would have the node's. (Intel's reads an empty
-            #     mask as no mask, so there its commands still see the node's GPUs)
-            told.update({**dict.fromkeys(HIP_VARS), **dict.fromkeys(GPU_VARS.values(), "")})
+            #     mask as no mask: SYCL's own variable hides them from SYCL programs, not from Level Zero's)
+            told.update({**dict.fromkeys(HIP_VARS), **dict.fromkeys(GPU_VARS.values(), ""),
+                         "ONEAPI_DEVICE_SELECTOR": "!*:gpu"})
         if n > 1:
             told.update({**dict.fromkeys(THREAD_VARS, str(len(cpus[i]))),
                          "HPCB_PORT_BASE": str(SLICE_PORT + i * SLICE_PORTS)})
@@ -727,7 +730,8 @@ class Node:
 
     def _tmp(self, slice_idx: int) -> str:
         """A slice's own TMPDIR, 0700: under this program's own (TMPDIR, else /tmp), or in the job's directory where
-        that takes none. Made when a command first needs it, and again when a command removed it."""
+        that takes none. Made as a command starts, where there is none: the first, or the next after a reset, or after
+        one that removed it. (With the lock held and the node not stopping, so none is made once `_sweep` took them.)"""
         if self._tmp_root is None:
             try:
                 self._tmp_root = tempfile.mkdtemp(prefix=f"hpcb-node{self.node}-")
@@ -856,8 +860,9 @@ class Node:
         key = (s.index, s.fence, request or "")
         if request and key in self.requests:
             return {"ticket": self.requests[key]}
-        if not s.ready():
-            return {"refused": "not_cleared", "slice": s.index}
+        no = self._not_cleared(s)
+        if no is not None:
+            return no
         busy = next((c.ticket for c in self.commands.values()
                      if (c.slice, c.session) == (s.index, session) and c.proc.poll() is None), None)
         if busy is not None:   # one command at a time in a session: two would race on its cwd and env files
@@ -1152,9 +1157,7 @@ class Node:
         """What the slice's holder left in its files taken away, once its processes are gone: its TMPDIR, its metrics
         and its services. The next holder has none of it."""
         if self._tmp_root is not None and not self.stopped:   # (a node that stops takes them all: `_sweep`)
-            wipe(os.path.join(self._tmp_root, f"slice{slice_idx}"))
-            with contextlib.suppress(OSError):   # (then its next command makes it, or is refused)
-                self._tmp(slice_idx)
+            wipe(os.path.join(self._tmp_root, f"slice{slice_idx}"))   # (its next command makes it again: `_tmp`)
         for at in (self.metrics_of(slice_idx), self.services_of(slice_idx)):
             with contextlib.suppress(OSError):
                 os.unlink(os.path.join(*at))
@@ -1340,14 +1343,15 @@ class Node:
             s, place = self._slice_of(action, args), None
             if action == "run" and args.get("result") is not None:   # its path looked at outside the lock too
                 # first: `_place` makes directories (both looked at again with the lock held)
-                no = self._stale(s, action, args) or self._no_run()
+                no = self._stale(s, action, args) or self._no_run() or self._not_cleared(s)
                 if no is not None:
                     return no
                 place = self._place(args["result"], args.get("separate") is True)
             with self._lock:
+                was = s.clear_gen
                 got = self._stale(s, action, args) or self._act(str(action), args, s, place)
-                fence = s.fence
-            return self._unlocked(str(action), args, got, s, fence)
+                fence, gen = s.fence, s.clear_gen
+            return self._unlocked(str(action), args, got, s, fence, gen if gen != was else None)
         except (TypeError, ValueError, KeyError) as exc:
             return {"refused": f"{type(exc).__name__}: {exc}"[:300]}
         except OSError as exc:   # its strerror, never its path
@@ -1355,9 +1359,10 @@ class Node:
             return {"refused": f"{type(exc).__name__}: {exc.strerror or exc}{started}"[:300]}
 
     def _unlocked(self, action: str, a: dict[str, Any], got: dict[str, Any], s: Slice,
-                  fence: str | None) -> dict[str, Any]:
+                  fence: str | None, gen: int | None) -> dict[str, Any]:
         """The count for status and renew (`running`, `unread`, and each slice's); what the commands detached, for
-        signal, reset, end. `fence`: the slice's holder as the call was let in."""
+        signal, reset, end. `fence`: the slice's holder as the call was let in. `gen`: the clearing of the slice that
+        this reset began there (`Slice.clear_gen`); None: it began none."""
         if "refused" in got:
             return got
         if action in ("status", "renew"):
@@ -1371,8 +1376,8 @@ class Node:
             if sig is not None:
                 got["signalled"] = int(got.get("signalled") or 0) + self._signal_marked(sig, self._session_of(a),
                                                                                         s.index, fence)
-        elif action == "reset" and self._clears(a):
-            self._clear(s, got, fence)
+        elif action == "reset" and gen is not None:
+            self._clear(s, got, fence, gen)
         elif action == "reset":   # and what is left: a process not read in time is never killed blind
             got["killed"] = int(got.get("killed") or 0) + self._signal_marked(signal.SIGKILL, self._session_of(a),
                                                                               s.index, fence)
@@ -1381,16 +1386,11 @@ class Node:
             self._sweep(signal.SIGKILL)
         return got
 
-    def _clears(self, a: dict[str, Any]) -> bool:
-        """Whether a reset clears a slice for its next holder (`_clear`). One of a session does not, nor one of a whole
-        node with no word of a next holder: it keeps the node's files, and a command may start meanwhile."""
-        return self._session_of(a) is None and (self.sliced or a.get("next_fence") is not None)
-
-    def _clear(self, s: Slice, got: dict[str, Any], fence: str | None) -> None:
+    def _clear(self, s: Slice, got: dict[str, Any], fence: str | None, gen: int) -> None:
         """The rest of a reset that clears the slice `s`: what its commands detached is killed, and again whatever is
         left of them (a process started as the others were killed), then its files go. Only one that finds nothing
-        running makes the slice clear: after a reset that left something, or failed on the way, it takes no command
-        until the next reset."""
+        running makes the slice clear, and only where none has begun since (`gen`): after a reset that left something,
+        or failed on the way, it takes no command until the next reset."""
         def kill() -> int:
             return self._signal_marked(signal.SIGKILL, None, s.index, fence)
 
@@ -1399,15 +1399,17 @@ class Node:
                 self._signal(signal.SIGKILL, None, s.index)
             kill()
 
+        clear = False
         try:
             got["killed"] = int(got.get("killed") or 0) + kill()
             got["running"], got["unread"] = self.settled_work(s.index, again)
             self._clean(s.index)
-            if not got["running"]:
-                s.cleared = True
+            clear = not got["running"]
         finally:
             with self._lock:
                 s.clearing -= 1
+                if clear and gen == s.clear_gen:
+                    s.cleared = True
 
     def _slice_of(self, action: Any, a: dict[str, Any]) -> Slice:
         """The slice a call is for: the first where it names none, or where the call is the whole node's."""
@@ -1447,6 +1449,10 @@ class Node:
             raise ValueError(f"{key} {s!r} is not a plain name (letters, digits, - and _; at most 64)")
         return s
 
+    @staticmethod
+    def _not_cleared(s: Slice) -> dict[str, Any] | None:
+        return None if s.ready() else {"refused": "not_cleared", "slice": s.index}
+
     def _no_run(self) -> dict[str, Any] | None:
         """Why this node runs no command at all: it has no shell, or it is stopping. None: it does."""
         if not self.shell:
@@ -1483,11 +1489,18 @@ class Node:
             session, after = self._session_of(a), self._name_of(a, "next_fence")
             if after is not None and (session is not None or after == s.fence):
                 return {"refused": "next_fence names the next holder of a whole slice: another name, and no session"}
-            s.fence = after or s.fence   # before anything of the last holder's is killed
-            if self._clears(a):
+            if after is not None:   # before anything of the last holder's is killed
+                s.fence = after
+                self.requests = {k: ticket for k, ticket in self.requests.items() if k[0] != s.index}
+            # A slice is cleared by any reset that names no session. So is a whole node for its next holder, or while an
+            # earlier reset has yet to clear it; any other reset of a whole node keeps its files, and a command may
+            # start meanwhile. Settled here once, for `_unlocked` too (`act`: the slice's new `clear_gen`)
+            clears = session is None and (self.sliced or after is not None or not s.cleared)
+            if clears:
                 s.cleared = False
+                s.clear_gen += 1
             got = self._reset(session, s.index)
-            s.clearing += self._clears(a)
+            s.clearing += clears   # (once nothing more can fail before `_clear`, which takes it off again)
             return got
         if action == "end":
             if not self.lead:
@@ -3258,12 +3271,12 @@ async def sliced_metrics(node: Node) -> dict[str, Any]:
     read = await asyncio.gather(*(_DROP_INS.get(os.path.join(*at), functools.partial(read_metrics, *at))
                                   for at in files))
     rows: list[dict[str, Any]] = []
-    unknown, left = False, CUSTOM_SLICES_BYTES
+    unknown, left = False, CUSTOM_SLICES_BYTES - len("[]")
     for s, own in zip(node.slices, read, strict=True):
         unknown = unknown or own is None or "unknown" in own
         if own and "custom" in own:
             row = {"slice": s.index, "custom": own["custom"], "custom_age_s": own["custom_age_s"]}
-            left -= len(json.dumps(row))
+            left -= len(json.dumps(row)) + (len(", ") if rows else 0)
             if left < 0:
                 unknown = True
                 break

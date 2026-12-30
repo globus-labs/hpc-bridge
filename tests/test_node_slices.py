@@ -21,6 +21,7 @@ from typing import Any
 import pytest
 
 from hpc_bridge import counterpart as cp
+from hpc_bridge import services, telemetry
 
 linux = pytest.mark.skipif(not os.path.isdir("/proc/self"), reason="reads /proc")
 FABRIC = "10.4.0.9"
@@ -56,7 +57,7 @@ def make(tmp_path) -> Iterator[Callable[..., cp.Node]]:
 
 def _start(n: cp.Node, command: str, session: str = "a", **args: Any) -> str:
     got = n.act("run", {"session": session, "command": command, **args})
-    assert "ticket" in got, got
+    assert "refused" not in got, got   # (a `busy` one has a ticket too)
     return got["ticket"]
 
 
@@ -133,7 +134,7 @@ def test_cpus_are_dealt_by_whole_cores_and_none_to_two_slices(tmp_path, cores, u
 
 NVIDIA = ("nvidiactl", "nvidia-uvm", "nvidia0", "nvidia1", "nvidia2", "nvidia3")
 NO_GPU = {"CUDA_VISIBLE_DEVICES": "", "ROCR_VISIBLE_DEVICES": "", "ZE_AFFINITY_MASK": "", "HIP_VISIBLE_DEVICES": None,
-          "GPU_DEVICE_ORDINAL": None}
+          "GPU_DEVICE_ORDINAL": None, "ONEAPI_DEVICE_SELECTOR": "!*:gpu"}
 ROCR_ONLY = {"HIP_VISIBLE_DEVICES": None, "CUDA_VISIBLE_DEVICES": None, "GPU_DEVICE_ORDINAL": None}
 
 
@@ -284,7 +285,7 @@ def test_a_slice_s_command_is_told_its_own_share_and_its_own_files(make, tmp_pat
     n = make(2, gpus_per_slice=0)
     job = tmp_path / "job"
     names = ("TMPDIR", "TEMP", "TMP", "HPCB_METRICS_FILE", "HPCB_SERVICES_FILE", "HPCB_SWARM_WORK", "HPCB_PORT_BASE",
-             "CUDA_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES", "ZE_AFFINITY_MASK", *cp.THREAD_VARS)
+             "CUDA_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES", "ZE_AFFINITY_MASK", "ONEAPI_DEVICE_SELECTOR", *cp.THREAD_VARS)
     tmps = []
     for i in range(2):
         got = _vars(n, i, *names)
@@ -294,7 +295,7 @@ def test_a_slice_s_command_is_told_its_own_share_and_its_own_files(make, tmp_pat
             "HPCB_METRICS_FILE": str(job / f"metrics/node1.slice{i}.json"),
             "HPCB_SERVICES_FILE": str(job / f"services/node1.slice{i}.json"), "HPCB_PORT_BASE": str(20000 + 100 * i),
             "CUDA_VISIBLE_DEVICES": "", "ROCR_VISIBLE_DEVICES": "", "ZE_AFFINITY_MASK": "",
-            **dict.fromkeys(cp.THREAD_VARS, str(len(n.slices[i].cpus)))}
+            "ONEAPI_DEVICE_SELECTOR": "!*:gpu", **dict.fromkeys(cp.THREAD_VARS, str(len(n.slices[i].cpus)))}
         assert Path(tmps[i]).stat().st_mode & 0o777 == 0o700 and local_tmp in Path(tmps[i]).parents
         assert (job / f"node1/slice{i}/a/env").exists()
     assert tmps[0] != tmps[1]
@@ -396,6 +397,46 @@ def test_a_large_tmpdir_is_deleted_before_the_program_ends(tmp_path):
     assert list(tmp_path.iterdir()) == [tmp_path / "local"]
 
 
+def test_one_directory_that_takes_no_mode_keeps_no_other_from_being_deleted(tmp_path, monkeypatch):
+    d = tmp_path / "tmpdir"
+    for name in ("a", "b", "c"):
+        (d / name).mkdir(parents=True)
+        (d / name / "file").touch()
+        (d / name).chmod(0o500)
+    asked: list[str] = []
+    real = os.chmod
+
+    def chmod(path: str, mode: int) -> None:
+        if os.path.basename(path) in "abc":
+            asked.append(os.path.basename(path))
+            if len(asked) == 1:
+                raise PermissionError(1, "Operation not permitted")
+        real(path, mode)
+
+    with monkeypatch.context() as m:
+        m.setattr(cp.os, "chmod", chmod)
+        cp.wipe(str(d))
+    assert sorted(asked) == ["a", "b", "c"]
+    assert {p.parent.name for p in tmp_path.rglob("file")} <= {asked[0]}
+    for p in tmp_path.glob(f"tmpdir.*/{asked[0]}"):   # (root deletes it all the same)
+        p.chmod(0o700)
+
+
+def test_a_reset_as_the_node_stops_leaves_no_tmpdir_behind(make, monkeypatch, local_tmp):
+    n = make(2)
+    _out(n, 'echo x > "$TMPDIR/left"', slice=0)
+    real = cp.wipe
+
+    def wipe(path: str) -> None:
+        real(path)
+        if path.endswith("slice0"):   # the reset has taken the slice's away: the node stops now
+            n.stop_now()
+
+    monkeypatch.setattr(cp, "wipe", wipe)
+    n.act("reset", {"slice": 0})
+    assert n.stopped and list(local_tmp.iterdir()) == []
+
+
 def test_a_slice_s_tmpdir_is_in_the_job_s_directory_where_the_local_disk_takes_none(make, monkeypatch, tmp_path):
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "nowhere"))
     n = make(2)
@@ -481,6 +522,85 @@ def test_a_slice_that_a_reset_did_not_clear_takes_no_command_until_one_has(make,
     assert _out(n, "echo x", slice=1) == "x\n"
     assert n.act("reset", {"slice": 0, "fence": "hnd-b"})["running"] == 0
     assert _out(n, 'ls "$TMPDIR"; ls "$HPCB_METRICS_DIR"', slice=0, fence="hnd-b") == ""
+
+
+def _uncleared(n: cp.Node, monkeypatch: pytest.MonkeyPatch, args: dict[str, Any]) -> None:
+    """A reset that leaves a process running (a pid no machine has), whatever else this node's other threads do."""
+    me, real = threading.current_thread(), n._marked
+    with monkeypatch.context() as m:
+        m.setattr(n, "_marked", lambda *a, **kw: cp.Scan([2**22 + 1], 0) if threading.current_thread() is me
+                  else real(*a, **kw))
+        m.setattr(cp, "SETTLE_S", 0.0)
+        assert n.act("reset", args)["running"] == 1
+
+
+@pytest.mark.parametrize("slices", [1, 2])
+def test_a_reset_that_ends_after_a_newer_one_failed_does_not_open_the_slice(make, monkeypatch, slices):
+    """Two hand-overs overlap: the first found nothing running and is at the slice's files when the second starts, and
+    leaves a process. The first one's end says nothing of what the second left: the newest holder starts nothing."""
+    n = make(slices)
+    cleaning, go = threading.Event(), threading.Event()
+    real = n._clean
+
+    def clean(slice_idx: int) -> None:
+        if threading.current_thread() is first:
+            cleaning.set()
+            assert go.wait(20)
+        real(slice_idx)
+
+    monkeypatch.setattr(n, "_clean", clean)
+    said: list[dict[str, Any]] = []
+    first = threading.Thread(target=lambda: said.append(n.act("reset", {"next_fence": "hnd-a"})))
+    first.start()
+    try:
+        assert cleaning.wait(20)
+        _uncleared(n, monkeypatch, {"fence": "hnd-a", "next_fence": "hnd-b"})
+    finally:
+        go.set()
+        first.join(20)
+    assert said[0]["running"] == 0 and n.slices[0].clearing == 0
+    run = {"session": "a", "command": "echo x", "fence": "hnd-b"}
+    assert n.act("run", run) == {"refused": "not_cleared", "slice": 0} and not n.slices[0].cleared
+    assert n.act("reset", {"fence": "hnd-b"})["running"] == 0
+    assert _out(n, "echo x", fence="hnd-b") == "x\n"
+
+
+def test_a_whole_node_whose_hand_over_failed_is_its_holder_s_after_another_reset(make, monkeypatch):
+    n = make(1)
+    Path(*n.metrics_at).write_text("[]")
+    _uncleared(n, monkeypatch, {"next_fence": "hnd-a"})
+    no = {"refused": "not_cleared", "slice": 0}
+    run = {"session": "a", "command": "echo x", "fence": "hnd-a"}
+    assert n.act("run", run) == no and n.act("status", {})["cleared"] is False
+    n.act("reset", {"fence": "hnd-a", "session": "a"})       # one session's says nothing of the rest
+    assert n.act("run", run) == no
+    assert n.act("reset", {"fence": "hnd-a"})["running"] == 0
+    assert _out(n, "echo x", fence="hnd-a") == "x\n" and n.act("status", {})["cleared"] is True
+    Path(*n.metrics_at).write_text("[]")
+    n.act("reset", {"fence": "hnd-a"})                       # clear: the reset it always was, which keeps its files
+    assert Path(*n.metrics_at).exists()
+
+
+def test_a_run_refused_for_a_slice_not_cleared_makes_no_directory(make, monkeypatch, tmp_path):
+    n = make(2)
+    _uncleared(n, monkeypatch, {"slice": 0, "next_fence": "hnd-a"})
+    got = n.act("run", {"slice": 0, "session": "a", "command": "echo x", "fence": "hnd-a", "result": "sub/dir/out"})
+    assert got == {"refused": "not_cleared", "slice": 0} and not (tmp_path / "job/sub").exists()
+
+
+@pytest.mark.parametrize("slices", [1, 2])
+def test_a_holder_that_comes_back_does_not_find_its_earlier_requests(make, slices):
+    n = make(slices)
+    n.act("reset", {"next_fence": "hnd-a"})
+    old = _start(n, "echo x", fence="hnd-a", request="r1")
+    others = [_start(n, "echo x", slice=i, request="r1") for i in range(1, slices)]
+    assert all(n.act("poll", {"ticket": ticket, "wait_s": 20})["state"] == "exited" for ticket in others)
+    n.act("reset", {"fence": "hnd-a"})
+    assert _start(n, "echo x", fence="hnd-a", request="r1") == old    # still its holder: the same request
+    n.act("reset", {"fence": "hnd-a", "next_fence": "hnd-b"})
+    n.act("reset", {"fence": "hnd-b", "next_fence": "hnd-a"})
+    assert _start(n, "echo x", fence="hnd-a", request="r1") != old
+    assert [_start(n, "echo x", slice=i, request="r1") for i in range(1, slices)] == others   # the other slice's stand
 
 
 @pytest.mark.parametrize("sent", ["signal", "reset"])
@@ -578,6 +698,48 @@ async def test_each_slice_s_own_numbers_are_in_the_node_s_sample(make, monkeypat
     assert [r["slice"] for r in body["custom_slices"]] == [2] and body["unknown"] == ["gpu", "custom"]
     monkeypatch.setattr(cp, "CUSTOM_SLICES_BYTES", 10)       # what does not fit is not sent, and said
     assert await cp.sampled_whole(sampler, n, 60) == {"period_s": 60, "unknown": ["gpu", "custom"]}
+
+
+async def test_the_slices_numbers_fit_their_bound_to_the_byte(make, monkeypatch):
+    n = make(3)
+    monkeypatch.setattr(cp, "_DROP_INS", cp.DropIns())
+    for i in range(3):
+        at = Path(*n.metrics_of(i))
+        at.write_text(json.dumps({"loss": i + 0.5}))
+        os.utime(at, (time.time() + 3600,) * 2)              # (its age is 0.0 throughout)
+    rows = (await cp.sliced_metrics(n))["custom_slices"]
+    whole = len(json.dumps(rows))
+    monkeypatch.setattr(cp, "CUSTOM_SLICES_BYTES", whole)
+    assert await cp.sliced_metrics(n) == {"custom_slices": rows}
+    monkeypatch.setattr(cp, "CUSTOM_SLICES_BYTES", whole - 1)
+    assert await cp.sliced_metrics(n) == {"custom_slices": rows[:2], "unknown": ["custom"]}
+    monkeypatch.setattr(cp, "CUSTOM_SLICES_BYTES", len(json.dumps(rows[:1])) - 1)
+    assert await cp.sliced_metrics(n) == {"unknown": ["custom"]}
+
+
+async def test_hpc_bridge_takes_a_sliced_node_s_sample_and_services_as_a_node_s(make, monkeypatch):
+    """What the ledger keeps of both, as they come over the wire. It reads neither a slice's own numbers nor which
+    slice a service is in yet (Wave 3C-2b): both are left out, and cost the event nothing else."""
+    n = make(3)
+    monkeypatch.setattr(cp, "_DROP_INS", cp.DropIns())
+    for i in range(3):
+        Path(*n.metrics_of(i)).write_text(json.dumps({"loss": i + 0.5}))
+    sent = n.sample_event({"period_s": 60, "load1": 2.5, "unknown": ["gpu"], **await cp.sliced_metrics(n)})
+    assert sent is not None and len(sent["custom_slices"]) == 3
+    kept = telemetry.clean_sample(json.loads(json.dumps(sent)))
+    assert kept is not None and not {"custom_slices", "custom"} & kept.keys()
+    assert [kept[k] for k in ("agent", "node", "seq", "host", "load1", "unknown")] == [n.id, 1, sent["seq"], "h1", 2.5,
+                                                                                       ["gpu"]]
+
+    each = [{"name": f"m{i}{k}", "port": 20000 + 100 * i + k, "protocol": "http", "ready": True, "listening": True,
+             "loopback_only": False, "slice": i} for i in range(3) for k in range(3)]
+    for of, unread in ((each[:services.SERVICES_A_NODE], None), (each, True)):   # one more than it keeps: said
+        event = n.services_event({"services": of, "fabric_host": FABRIC})
+        assert event is not None
+        got = services.clean_services(json.loads(json.dumps(event)))
+        assert got is not None and (got["agent"], got["node"], got["fabric_host"]) == (n.id, 1, FABRIC)
+        assert [(s["name"], s["port"]) for s in got["services"]] == [(s["name"], s["port"]) for s in of][:services.SERVICES_A_NODE]
+        assert got.get("unread") is unread and not any("slice" in s for s in got["services"])
 
 
 async def test_the_services_of_every_slice_are_one_list_and_a_reset_takes_its_own_away(make, monkeypatch):
