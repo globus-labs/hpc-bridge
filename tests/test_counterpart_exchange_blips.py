@@ -2077,6 +2077,16 @@ async def test_a_connection_is_used_again_and_one_that_was_closed_meanwhile_is_n
         wire.close()
 
 
+def _open_files() -> set[tuple[int, int, int]]:
+    """What this process has open: each number, with the file it stands for."""
+    found = set()
+    for fd in map(int, os.listdir("/dev/fd")):
+        with contextlib.suppress(OSError):   # (the one that listed them)
+            st = os.fstat(fd)
+            found.add((fd, st.st_dev, st.st_ino))
+    return found
+
+
 async def test_a_node_with_no_thread_to_spare_asks_again(tmp_path, monkeypatch):
     """A limit on this user's processes, met for a moment, is as good as a lost connection: never its agent's end."""
     from hpc_bridge import counterpart
@@ -2095,10 +2105,10 @@ async def test_a_node_with_no_thread_to_spare_asks_again(tmp_path, monkeypatch):
     monkeypatch.setattr(threading.Thread, "start", start)
     monkeypatch.setattr(counterpart.asyncio, "sleep", at_once)
     try:
-        before = len(os.listdir("/dev/fd"))
+        before = _open_files()
         with pytest.raises(OSError):
             await _client(tmp_path, wire.url).listen("{}", lambda text: None)
-        assert len(os.listdir("/dev/fd")) == before               # nor its pipe's ends left open
+        assert not _open_files() - before   # nor its pipe's ends left open (another test's file may close meanwhile)
         await _client(tmp_path, wire.url).call("PUT", "/message", {})
         assert wire.count("PUT", "/message") == 1 and not fails
     finally:
