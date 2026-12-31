@@ -93,6 +93,13 @@ installed plugin only when that version changes); git tags mark releases.
   sign-in for instance. It closes once its deadline and its walltime have passed, and says how to check for the job.
 - **`node_telemetry` gives a swarm's node the number that `status` and `assign_node` give it.**
 
+### Commands
+
+- **A command that was cut no longer reads as a success now and then.** On a node with bash 5.1 or later, a command that was
+  waiting for a program it had just started in the background (`prog & wait`) could leave exit code 0 when its block ended.
+- **A command that starts a program and ends it at once (`prog & kill $!`) no longer reads as finished while it still runs.**
+  `poll_task` could say that it was complete, with exit code 0, and a `cancel` then left it running.
+
 ### Batches
 
 - **A task with a memory limit is no longer killed for memory that it does not have**, on Linux. Worker processes that share
