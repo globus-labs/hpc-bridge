@@ -28,7 +28,7 @@ import sqlite3
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from pathlib import Path
@@ -175,18 +175,20 @@ def _exact(x: float) -> str:
 
 
 def unit_clash(envs: Iterable[dict[str, Any]], *, accounts: Iterable[str], unit: str, ceiling_unit: str | None,
-               except_id: str | None = None, ceiling: float | None = None) -> str | None:
+               except_id: str | None = None, ceiling: float | None = None,
+               name: str = "the operator's ceiling") -> str | None:
     """Why a cap in `unit` cannot be added to the ceiling's sum, or None: the ceiling counts another unit, or an
     envelope still open (of `envs`) on one of `accounts` does. Caps in different units are never added: an Aurora or
     Polaris envelope counts node-hours (a PBS queue with no charge weights), a ceiling set as a bare number and an
-    envelope opened before that change count billing units. The unit is never guessed: the refusal names what to write
-    for the ceiling's own figure (`ceiling`) in this envelope's unit (S1 of the Aurora scale scenarios, 2026-12-18)."""
+    envelope opened before that change count billing units. The unit is never guessed: the refusal says what to set
+    the ceiling to (`ceiling`: its figure; `name`: its variable) for it to count this envelope's unit (S1 of the Aurora
+    scale scenarios, 2026-12-18)."""
     if ceiling_unit is not None and unit != ceiling_unit:
         figure = _exact(ceiling) if ceiling is not None and math.isfinite(ceiling) else "N"
         bare = " (a bare number counts billing units)" if ceiling_unit == "billing units" else ""
-        return (f"this envelope counts {unit}, and HPC_BRIDGE_ENVELOPE_MAX counts {ceiling_unit}{bare}: caps in "
+        return (f"this envelope counts {unit}, and {name} counts {ceiling_unit}{bare}: caps in "
                 "different units are never added, and hpc-bridge never guesses which unit was meant. If the ceiling "
-                f"is meant in {unit}, the operator writes HPC_BRIDGE_ENVELOPE_MAX=\"{figure} {unit}\" where "
+                f"is meant in {unit}, the operator sets it to \"{figure} {unit}\" where "
                 "hpc-bridge's server gets its environment, then restarts the server")
     accts = list(accounts)
     for e in envs:
@@ -3354,14 +3356,18 @@ class Ledger:
                               (swarm_id, slice_id)).fetchone()
         return None if r is None else dict(r)
 
-    def swarm_slice_states(self, swarm_id: str, agent: str | None = None) -> dict[str, int]:
-        """How many of a swarm's slices are in each state; with `agent`, of those it was given. (Every wait on the swarm
-        reads this at each look: not a row of its own for each of 200 nodes.)"""
+    def swarm_slice_states(self, swarm_id: str, agent: str | None = None, only: Collection[str] = ()) -> dict[str, int]:
+        """How many of a swarm's slices are in each state; with `agent`, of those it was given, and where `only` names
+        handles, of those among them. (Every wait on the swarm reads this at each look: not a row of its own for each of
+        200 nodes.)"""
         q, of = (f"select {self._SHOWN}, count(*) from swarm_slice s join swarm_node n on n.job_id = s.job_id and "
                  "n.node_idx = s.node_idx where s.swarm_id = ?"), [swarm_id]
         if agent is not None:
             q += " and s.handle in (select handle from swarm_handle where swarm_id = ? and agent_id = ?)"
             of += [swarm_id, agent]
+        if only:
+            q += f" and s.handle in ({', '.join('?' * len(only))})"
+            of += only
         return dict(self._con.execute(q + " group by 1", of).fetchall())
 
     def swarm_unknown_nodes(self, swarm_id: str) -> set[tuple[str, int]]:

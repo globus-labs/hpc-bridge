@@ -19,6 +19,7 @@ import re
 
 import pytest
 
+from hpc_bridge.ledger import LedgerError, unit_clash
 from tests.fake_sched import FakeSched
 from tests.support import node_block
 from tests.test_batch_phase2a import _app, _confirmed, _new_session, _submit
@@ -104,29 +105,40 @@ async def test_a_valid_ceiling_still_bounds_the_proposal(world, monkeypatch):
     assert over.phase == "refused" and over.reason == "envelope_ceiling" and "is 2 billing units" in over.notice
 
 
-async def test_each_client_of_a_server_has_its_own_ceiling(world, monkeypatch):
-    """A client given one is held to that, one given none to this process's variable as it stands at the call; "" is no
-    ceiling, whatever the variable says. All of them count the same open envelopes."""
+SERVERS = "HPC_BRIDGE_DAEMON_ENVELOPE_MAX"
+
+
+@pytest.mark.parametrize("its", [VAR, SERVERS])
+async def test_a_client_of_a_server_is_held_to_the_lower_of_its_ceiling_and_the_servers(world, monkeypatch, its):
+    """The server's is this process's variable, or the one for every client of a daemon, as it stands at the call. A
+    client raises it by nothing it says; it lowers it. All of them count the same open envelopes."""
     from hpc_bridge import governance
     from hpc_bridge.core import Core
 
     core = Core(world.app)
     given = {value: world.app.for_client(core.new_client(envelope_max=value))
              for value in (None, "", "2", "10", "5 node-hours", "100 SU")}
-    monkeypatch.setenv(VAR, "3")                      # set after they connected: read when it is asked for
-    assert {v: governance.ceiling(app) for v, app in given.items() if v != "100 SU"} == {
-        None: 3.0, "": None, "2": 2.0, "10": 10.0, "5 node-hours": 5.0}
-    assert governance.ceiling() == governance.ceiling(world.app) == 3.0
+    assert governance.ceiling(given[""]) is None and governance.ceiling(given["10"]) == 10.0
     assert governance.ceiling_unit(given["5 node-hours"]) == "node-hours" != governance.ceiling_unit(given["2"])
+    monkeypatch.setenv(its, "9")                      # set after they connected: read when it is asked for
+    assert {v: governance.ceiling(app) for v, app in given.items() if v not in ("100 SU", "5 node-hours")} == {
+        None: 9.0, "": 9.0, "2": 2.0, "10": 9.0}
+    assert governance.ceiling() == governance.ceiling(world.app) == 9.0
     assert governance.ceiling_unreadable(given["100 SU"]) and governance.ceiling_unreadable(given["2"]) is None
 
     _refused_for(await _submit(given["100 SU"], command="sleep 60"), "100 SU")
-    for value, held_to in (("2", "2 billing units"), (None, "3 billing units")):
-        over = await _submit(given[value], command="sleep 60")
-        assert (over.phase, over.reason) == ("refused", "envelope_ceiling") and f"is {held_to}" in over.notice, over
+    clash = await _submit(given["5 node-hours"], command="sleep 60", confirm_spend=True)
+    assert clash.phase == "refused" and "count different units" in clash.notice, clash
+    assert f"this client's {VAR} is 5 node-hours and its server's {its} is 9 billing units" in clash.notice, clash
+    for value, held_to in (("2", f"{VAR} is 2"), ("10", f"{its} is 9"), ("", f"{its} is 9"), (None, f"{its} is 9")):
+        over = await _submit(given[value], command="sleep 60", envelope={"cap": 9.5}, confirm_spend=True)
+        assert (over.phase, over.reason) == ("refused", "envelope_ceiling") and held_to in over.notice, over
     await _confirmed(given[""], command="sleep 60", envelope={"cap": 8})
-    full = await _submit(given["10"], command="sleep 61", envelope={"cap": 6}, confirm_spend=True)    # 8 of 10 is open
-    assert (full.phase, full.reason) == ("refused", "envelope_ceiling") and "is 10 billing units" in full.notice, full
+    full = await _submit(given["10"], command="sleep 61", envelope={"cap": 6}, confirm_spend=True)     # 8 of 9 is open
+    assert (full.phase, full.reason) == ("refused", "envelope_ceiling") and f"{its} is 9" in full.notice, full
+    assert governance._ceiling_unheld(given["10"], LedgerError("it is locked")).startswith(f"{its} is set, and the ledger")
+    clash = unit_clash([], accounts=[""], unit="node-hours", ceiling_unit="billing units", ceiling=9.0)
+    assert clash and "the operator's ceiling counts billing units" in clash and VAR not in clash, clash
     assert len(world.sched.calls("sbatch")) == 1
 
 

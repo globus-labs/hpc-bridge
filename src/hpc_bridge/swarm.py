@@ -399,7 +399,10 @@ def _lead(row: dict[str, Any]) -> str | None:
 
 
 def manages(agent: Agent, row: dict[str, Any]) -> bool:
-    """Whether this agent gives the swarm's nodes out, and adds and ends its jobs: its coordinator, or its lead."""
+    """Whether this agent gives the swarm's nodes out, and adds and ends its jobs, now: its coordinator, or its lead.
+    One with a token does so in the swarm that the token makes it the lead of, while it does (`Grant.leads`)."""
+    if agent.grant is not None and not agent.grant.leads(row):
+        return False
     return bool(agent.name) and agent.name in (_coordinator(row), _lead(row))
 
 
@@ -594,7 +597,10 @@ def _role(app: AppCtx, agent: Agent) -> tuple[str, str] | None:
     of its nodes; and one that ever held a node of it stays its worker until it has closed, as `worker_in` and
     node_telemetry have it (`_was_given`): what the coordinator and the others left running is no more its to end while
     the swarm's job ends —), or None: the coordinator's own rule lifts as the swarm begins to close. Read from the
-    ledger, so a restarted server holds them."""
+    ledger, so a restarted server holds them. An agent with a token has the role and the swarm that the token names
+    (hpc_bridge.grants), whatever else goes by its name."""
+    if agent.grant is not None:
+        return agent.grant.reason, agent.grant.swarm_id
     live = _held(app)
     rows = _open_rows(app)
     for r in rows:
@@ -633,6 +639,8 @@ def worker_in(app: AppCtx, agent: Agent) -> frozenset[str]:
     it is told nothing of what the session has cost (`calls._fills_spend`). A lead is refused whatever a worker is, but
     where its own swarm is asked about (`manages`). Empty for any other agent, a swarm's coordinator too. Raises what a
     ledger that cannot be read raises."""
+    if agent.grant is not None:   # its token's swarm alone, whatever else goes by its name
+        return frozenset({agent.grant.swarm_id})
     led = ledger_session.ledger_if_any(app)
     if led is None:
         return frozenset()

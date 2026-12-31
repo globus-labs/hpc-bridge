@@ -818,8 +818,8 @@ class ClientCtx:
     # the client is refused spend (swarm.worker_refusal). A new client enforces none until the coordinator collects
     # again. The background loop goes by the ledger's swarms, whichever client opened them.
     swarms: dict[str, dict[str, Any]] = field(default_factory=dict)
-    # This client's ceiling on open budgets (governance.ceiling), worded as HPC_BRIDGE_ENVELOPE_MAX is. None: that
-    # variable's, read when it is asked for; "": no ceiling, whatever the variable says.
+    # This client's own ceiling on open budgets, worded as HPC_BRIDGE_ENVELOPE_MAX is; None or "": it has none. The one
+    # that binds it may be lower: this process's (governance.ceiling), whoever the client is.
     envelope_max: str | None = None
     # Whether this client has the tools that start reach work (HPC_BRIDGE_REACH=1, server.REACH). Without them, its
     # agent may not know of reach work another session left open, so its connect and stop answers name that work, with

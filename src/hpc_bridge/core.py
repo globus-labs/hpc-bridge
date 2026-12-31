@@ -394,8 +394,7 @@ def _not_its_to_end(app: AppCtx, agent: Agent, ident: str) -> str | None:
         return None
     led, by_lead = ledger_session.ledger_if_any(app), role[0] == "swarm_lead"
     h = led.swarm_handle(ident) if led is not None and swarm_nodes.HANDLE.match(str(ident)) else None
-    if h is not None and ((by_lead and h["swarm_id"] == role[1])
-                          or (agent.name and h.get("agent_id") in (None, agent.name))):
+    if h is not None and ((by_lead and h["swarm_id"] == role[1]) or agent.may_hold(h)):
         return None
     if not by_lead:
         return ("Refused, nothing was ended or changed: until its swarm has closed, a worker gives back the node it "
@@ -978,8 +977,8 @@ class Core:
     def new_client(self, *, reach: bool | None = None, envelope_max: str | None = None) -> ClientCtx:
         """Another client of this session, until `release_client`. It starts on the facility the server started on, with
         the route a pin of that one settled, and nothing connected, proposed or approved. `reach`: whether it has the
-        tools that start reach work (default: as `app.client`). `envelope_max`: its own HPC_BRIDGE_ENVELOPE_MAX, "" for
-        no ceiling (default: this process's)."""
+        tools that start reach work (default: as `app.client`). `envelope_max`: its own HPC_BRIDGE_ENVELOPE_MAX,
+        beside this process's, which binds every client (governance.ceiling)."""
         app = self.app
         client = ClientCtx(client_key=f"{CLIENT_PREFIX}{secrets.token_hex(4)}", envelope_max=envelope_max,
                            last_connected=app.facility_manager.start(), route_chosen=app.facility_manager.pinned_route,

@@ -37,7 +37,7 @@ import sqlite3
 import time
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
-from typing import Any, Literal
+from typing import Any, Literal, NamedTuple
 
 from . import config, earlier, ledger_session, meter, resources, sched_channel, shapes
 from . import envs as env_mod
@@ -290,25 +290,45 @@ CEILING_FORMS: tuple[tuple[str, str], ...] = (("", UNIT), ("billing-units", UNIT
 
 
 class CeilingUnreadable(ValueError):
-    """HPC_BRIDGE_ENVELOPE_MAX is set but cannot be read. It is never taken as no ceiling (a user who set one believes
-    they have one): what the ceiling governs is refused while it is (`ceiling_unreadable`). Its message is the whole
-    reason — the variable, the value as given, why, the accepted forms, the fix — with no final period: each caller
-    ends the sentence with what it did not do."""
+    """HPC_BRIDGE_ENVELOPE_MAX is set but cannot be read, or two ceilings are set that cannot be compared. It is never
+    taken as no ceiling (a user who set one believes they have one): what the ceiling governs is refused while it is
+    (`ceiling_unreadable`). Its message is the whole reason — the variable, the value as given, why, the accepted forms,
+    the fix — with no final period: each caller ends the sentence with what it did not do."""
 
 
 def _form_key(text: str) -> str:
     return re.sub(r"[\s_-]", "", text.lower()).removesuffix("s")
 
 
-def _read_ceiling(app: AppCtx | None) -> tuple[float, str] | None:
-    """HPC_BRIDGE_ENVELOPE_MAX as (its figure, its unit), or None when unset or empty: no ceiling. The value is the one
-    `app`'s client was given (`ClientCtx.envelope_max`), else this process's own. `N` counts billing
-    units (as every ceiling did before a PBS queue with no charge weights was counted in node-hours), `N node-hours`
-    node-hours (CEILING_FORMS). Anything else that is set raises CeilingUnreadable (spend follow-ups 2026-12: `100 SU`
-    or `0` had meant no ceiling, and nothing warned)."""
-    given = app.envelope_max if app is not None else None
-    if given is None:
-        given = os.environ.get("HPC_BRIDGE_ENVELOPE_MAX", "")
+class _Ceiling(NamedTuple):
+    figure: float
+    unit: str
+    name: str   # the variable that sets it
+
+
+def _read_ceiling(app: AppCtx | None) -> _Ceiling | None:
+    """The ceiling that binds `app`'s client, or None where none is set: the lowest of the client's own
+    HPC_BRIDGE_ENVELOPE_MAX (`ClientCtx.envelope_max`), this process's, and HPC_BRIDGE_DAEMON_ENVELOPE_MAX, which is for
+    every client of a shared server. So no client raises what the server it shares was given. Two that count different
+    units cannot be compared: they raise CeilingUnreadable, as one that cannot be read does."""
+    said = (("this client's", "HPC_BRIDGE_ENVELOPE_MAX", app.envelope_max if app is not None else None),
+            ("its server's", "HPC_BRIDGE_ENVELOPE_MAX", os.environ.get("HPC_BRIDGE_ENVELOPE_MAX")),
+            ("its server's", "HPC_BRIDGE_DAEMON_ENVELOPE_MAX", os.environ.get("HPC_BRIDGE_DAEMON_ENVELOPE_MAX")))
+    read = [(whose, got) for whose, name, given in said if (got := _parsed_ceiling(name, given or "")) is not None]
+    if len({got.unit for _whose, got in read}) > 1:
+        raise CeilingUnreadable(
+            "the operator's ceilings on open budgets count different units: "
+            + " and ".join(f"{whose} {got.name} is {fig(got.figure)} {got.unit}" for whose, got in read)
+            + ". hpc-bridge never guesses what one is in the other's unit, so no budget they bound is opened and no "
+            "cap is changed. Tell the user: set them in one unit, then restart the server")
+    return min((got for _whose, got in read), default=None)
+
+
+def _parsed_ceiling(name: str, given: str) -> _Ceiling | None:
+    """The ceiling `given` to the variable `name`, or None where it is empty: no ceiling. `N` counts billing units (as
+    every ceiling did before a PBS queue with no charge weights was counted in node-hours), `N node-hours` node-hours
+    (CEILING_FORMS). Anything else that is set raises CeilingUnreadable (spend follow-ups 2026-12: `100 SU` or `0` had
+    meant no ceiling, and nothing warned)."""
     num, rest = ([*given.split(None, 1), "", ""])[:2]                    # the figure, then its unit after any space
     if not num:
         return None
@@ -326,10 +346,10 @@ def _read_ceiling(app: AppCtx | None) -> tuple[float, str] | None:
     elif unit is None:
         why = f"{rest.strip()[:60]!r} is not a unit it counts"
     else:
-        return figure, unit
+        return _Ceiling(figure, unit, name)
     forms = [f'"N{" " + w if w else ""}" ({u})' for w, u in CEILING_FORMS]
     raise CeilingUnreadable(
-        f"HPC_BRIDGE_ENVELOPE_MAX, the operator's ceiling on open budgets, is set to {given[:60]!r}, which cannot be "
+        f"{name}, the operator's ceiling on open budgets, is set to {given[:60]!r}, which cannot be "
         f"read: {why}. It accepts {', '.join(forms[:-1])} or {forms[-1]}, where N is a finite number above 0. While it "
         "cannot be read, no budget it bounds is opened and no cap is changed: a ceiling that was set is never taken as "
         "none. Tell the user: set it to one of those forms, or unset it for no ceiling, where hpc-bridge's server gets "
@@ -348,19 +368,25 @@ def ceiling_unreadable(app: AppCtx | None = None) -> str | None:
 
 
 def ceiling(app: AppCtx | None = None) -> float | None:
-    """HPC_BRIDGE_ENVELOPE_MAX for `app`'s client (`_read_ceiling`): the operator's bound on the sum of open envelopes
+    """The ceiling that binds `app`'s client (`_read_ceiling`): the operator's bound on the sum of open envelopes
     per facility and account, whichever client opened them; None when unset. Set but unreadable, it raises
     CeilingUnreadable — never None, so a caller that did not ask `ceiling_unreadable` first fails closed (the swarm's
     submit: swarm_sched)."""
     got = _read_ceiling(app)
-    return None if got is None else got[0]
+    return None if got is None else got.figure
 
 
 def ceiling_unit(app: AppCtx | None = None) -> str:
-    """The unit HPC_BRIDGE_ENVELOPE_MAX counts (billing units when unset): a cap in another unit is never added to it
+    """The unit that ceiling counts (billing units when unset): a cap in another unit is never added to it
     (`_ceiling_room`). Set but unreadable, it raises CeilingUnreadable."""
     got = _read_ceiling(app)
-    return UNIT if got is None else got[1]
+    return UNIT if got is None else got.unit
+
+
+def ceiling_name(app: AppCtx | None = None) -> str:
+    """The variable that sets that ceiling, for a refusal to name."""
+    got = _read_ceiling(app)
+    return "HPC_BRIDGE_ENVELOPE_MAX" if got is None else got.name
 
 
 def _ledger(app: AppCtx) -> Ledger:
@@ -1884,7 +1910,8 @@ def _ceiling_room(app: AppCtx, accounts: list[str], unit: str, *, except_id: str
     led = _ledger(app)
     envs = [e for e in led.envelopes(facility=facility_key(app), states=("open", "exhausted", "draining"))
             if e["id"] != except_id]
-    clash = unit_clash(envs, accounts=accounts or [""], unit=unit, ceiling_unit=ceiling_unit(app), ceiling=top)
+    clash = unit_clash(envs, accounts=accounts or [""], unit=unit, ceiling_unit=ceiling_unit(app), ceiling=top,
+                       name=ceiling_name(app))
     return top, max((sum(led.ceiling_share(e) for e in envs if a in envelope_accounts(e)) for a in accounts or [""]),
                     default=0.0), clash
 
@@ -1909,7 +1936,7 @@ OPEN_NOT_FINITE = ("an envelope open on this facility and account counts a cap o
 
 def _ceiling_refusal(app: AppCtx, top: float, open_caps: float, cap: float, unit: str,
                      clash: str | None = None) -> JobStatus:
-    head = (f"Refused: the operator's ceiling HPC_BRIDGE_ENVELOPE_MAX is {fig(top)} {ceiling_unit(app)} for the SUM of "
+    head = (f"Refused: the operator's ceiling {ceiling_name(app)} is {fig(top)} {ceiling_unit(app)} for the SUM of "
             "open envelopes on this facility and account")
     if clash is not None:
         return JobStatus(phase="refused", reason="envelope_ceiling",
@@ -2400,13 +2427,13 @@ def _unbounded(app: AppCtx, general: dict[str, Any] | None) -> str | None:
         return (f"envelope {general['id']} is open, and this block's cost cannot be bounded (its partition's node size "
                 "or the walltime is not known), so it cannot be admitted against the envelope: name cores=/nodes= and "
                 "walltime=.")
-    by = ("HPC_BRIDGE_ENVELOPE_MAX is set" if ceiling(app) is not None else
+    by = (f"{ceiling_name(app)} is set" if ceiling(app) is not None else
           "hpc-bridge counts each of its jobs in its ledger before it submits it" if serves(app) else None)
     return by and f"{by}, and nothing bounds what this block could bill (its walltime is not known): name walltime=."
 
 
-def _ceiling_unheld(exc: LedgerError) -> str:
-    return f"HPC_BRIDGE_ENVELOPE_MAX is set, and the ledger that holds it cannot be used ({exc})."
+def _ceiling_unheld(app: AppCtx, exc: LedgerError) -> str:
+    return f"{ceiling_name(app)} is set, and the ledger that holds it cannot be used ({exc})."
 
 
 def block_budget(app: AppCtx, uec: dict[str, Any], agent_id: str) -> BlockBudget | None:
@@ -2442,7 +2469,7 @@ def budget_words(app: AppCtx, uec: dict[str, Any], agent_id: str) -> tuple[Envel
         general = _general_envelope(app, uec, agent_id)
     except LedgerError as exc:
         if ceiling(app) is not None:
-            return None, f" A yes would be refused: {_ceiling_unheld(exc)}"
+            return None, f" A yes would be refused: {_ceiling_unheld(app, exc)}"
         return None, f" A yes would start nothing: {_cannot_count(exc)}." if serves(app) else ""
     if b is None:
         if (no := _unbounded(app, general)) is None:
@@ -2528,7 +2555,7 @@ def _block_deadline(wall: float) -> float:
 
 def _block_over(app: AppCtx, b: BlockBudget, top: float, open_: float, clash: str | None) -> str:
     """Why the operator's ceiling has no room for the block, in the ceiling's own unit, and what would."""
-    head = (f"the operator's ceiling HPC_BRIDGE_ENVELOPE_MAX is {fig(top)} {ceiling_unit(app)} on this facility and "
+    head = (f"the operator's ceiling {ceiling_name(app)} is {fig(top)} {ceiling_unit(app)} on this facility and "
             "account")
     if clash is not None:
         return f"{head}, and {clash}."
@@ -2663,7 +2690,7 @@ async def block_admission(app: AppCtx, shape: str, *, partition: str | None, acc
         b = block_budget(app, uec, agent_id)
         general = _general_envelope(app, uec, agent_id)
     except LedgerError as exc:
-        return (_block_refused(app, "envelope_ceiling", _ceiling_unheld(exc)) if capped
+        return (_block_refused(app, "envelope_ceiling", _ceiling_unheld(app, exc)) if capped
                 else _uncounted(app, shape, uec, exc))
     if b is None:
         if (no := _unbounded(app, general)) is None:
@@ -2770,7 +2797,7 @@ async def _admit_block(app: AppCtx, shape: str, uec: dict[str, Any], b: BlockBud
                               endpoint_id=app.state.endpoint_id,
                               notice=f"Envelope {e['id']} does not admit this block: {exc}. Nothing was started.{how}")
     except LedgerError as exc:   # it cannot be written now
-        return (_block_refused(app, "envelope_ceiling", "HPC_BRIDGE_ENVELOPE_MAX is set, and the ledger that holds it "
+        return (_block_refused(app, "envelope_ceiling", f"{ceiling_name(app)} is set, and the ledger that holds it "
                                "cannot be written now.") if ceiling(app) is not None else
                 _uncounted(app, shape, uec, exc))
     app.block_reserved[shape] = rid   # handed to the block this confirmation stands for (bring_up._ensure_up_once)

@@ -8,7 +8,10 @@ guard — so two agents never share a shell and a hang stays in its own agent; a
 of it, and an agent of another conversation, or the implicit agent, still needs its own. No tool's schema has an
 argument for this.
 
-`resolve` reads, in order:
+A client that connected to the local daemon with a token is one agent, whatever its calls say (hpc_bridge.grants):
+`resolve` answers with that one, and reads nothing of the request (`bearing`).
+
+Of any other client, `resolve` reads, in order:
 1. the request's own MCP `_meta`, which the harness sets and the model cannot write (`META_SOURCES`): a per-agent key
    and a root key (the conversation the agents belong to). Codex's keys carry no vendor prefix, so they are read only
    beside its own turn metadata, never alone; its root thread (its id is the root) is the main agent;
@@ -38,11 +41,14 @@ from __future__ import annotations
 
 import hashlib
 import re
-from collections.abc import Collection, Iterator
+from collections.abc import Collection, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from .grants import Grant
 
 # The harnesses' own `_meta`, in order: (the per-agent key, the root key, a key that must sit beside them or None,
 # whether an agent whose id IS the root is the harness's main agent).
@@ -60,22 +66,26 @@ STAMP_KEYS: tuple[str, ...] = (STAMP_AGENT, STAMP_ROOT)
 MAIN_PREFIX = "main:"   # the main agent's name: this, then its root
 ROOT_PREFIX = "root:"   # a spend yes given in a conversation: held under this, then its root (Agent.consent)
 CLIENT_PREFIX = "client:"   # …or, where the call names neither, under its client's key (ClientCtx.client_key)
+RESERVED_PREFIXES = (MAIN_PREFIX, ROOT_PREFIX, CLIENT_PREFIX)   # of names the server derives, never an agent's id
 _MAX_ID = 256           # a longer id is not one a harness gives
 _MAX_SESSION = 64   # session_shell's limit on a session id
 NAMED_SESSION = re.compile(r"^ag-[0-9a-f]{10}-")   # a named agent's own session (Agent.session)
 _STAMP: ContextVar[dict[str, Any] | None] = ContextVar("hpc_bridge_agent_stamp", default=None)
+_BEARER: ContextVar[Agent | None] = ContextVar("hpc_bridge_bearer", default=None)
 
 
 @dataclass(frozen=True)
 class Agent:
     """One caller. `id` "" is the implicit agent (no per-agent id); `root` is the conversation its harness named (it
     names no agent by itself); `main`: a hook's stamp said this is its root's own main agent; `client`: the client it
-    calls from (`ClientCtx.client_key`), which stands for an implicit agent where a server has several."""
+    calls from (`ClientCtx.client_key`), which stands for an implicit agent where a server has several; `grant`: what
+    its token lets it do, for an agent that connected with one."""
 
     id: str = ""
     root: str | None = None
     main: bool = False
     client: str = ""
+    grant: Grant | None = None
 
     @property
     def implicit(self) -> bool:
@@ -96,11 +106,24 @@ class Agent:
             return self.id
         return f"{MAIN_PREFIX}{self.root}" if self.main and self.root else ""
 
+    def holds(self, handle: Mapping[str, Any]) -> bool:
+        """Whether a swarm's node is this agent's, by its handle's row in the ledger. One with a token holds none that
+        the token does not let it use."""
+        return handle.get("agent_id") == self.name and self.may_hold(handle)
+
+    def may_hold(self, handle: Mapping[str, Any]) -> bool:
+        """`holds`, or it is nobody's yet: a node given and never used is whose it was told to."""
+        return (bool(self.name) and handle.get("agent_id") in (None, self.name)
+                and (self.grant is None or self.grant.covers(handle)))
+
     def session(self, session_id: str) -> str:
         """The session a call of this agent runs in: the implicit agent's is `session_id` as given (unchanged); a named
         agent's is its own — prefixed with a hash of its id, so no other agent's call can reach it —, and so is that of
-        another client's implicit agent, by its client's key."""
+        another client's implicit agent, by its client's key. An agent with a token was named by hand, and the same name
+        in another swarm is another agent: its swarm counts too."""
         whose = self.id or self.client
+        if self.grant is not None:   # (an id that a harness gave never begins with a space: `_text`)
+            whose = f" {self.grant.swarm_id} {self.id}"
         if not whose:
             return session_id
         tag = hashlib.sha256(whose.encode()).hexdigest()[:10]
@@ -122,6 +145,11 @@ def _text(v: Any) -> str | None:
     if isinstance(v, str) and v.strip() and len(v.strip()) <= _MAX_ID:
         return v.strip()
     return None
+
+
+def named(v: Any) -> str | None:
+    """`v` as the name of an agent, or of a conversation, that a person or a program gives by hand; None: it is none."""
+    return got if (got := _text(v)) is not None and got.isprintable() else None
 
 
 def yes_covers(keys: Collection[str], consent: str) -> bool:
@@ -159,13 +187,23 @@ def stamped(stamp: dict[str, Any] | None) -> Iterator[None]:
         _STAMP.reset(token)
 
 
+@contextmanager
+def bearing(agent: Agent) -> Iterator[None]:
+    """The one agent a client with a token is, for `resolve`, while its call runs (and in every task it starts)."""
+    was = _BEARER.set(agent)
+    try:
+        yield
+    finally:
+        _BEARER.reset(was)
+
+
 def _from_stamp(stamp: dict[str, Any] | None) -> Agent | None:
     """The agent a stamp names: a subagent (its id, its root), or the main agent (an empty agent and a root, as the
     hook writes for an agent with no id of its own). Anything else names none."""
     if not stamp:
         return None
     agent, root = _text(stamp.get(STAMP_AGENT)), _text(stamp.get(STAMP_ROOT))
-    if agent is not None and agent.startswith((MAIN_PREFIX, ROOT_PREFIX, CLIENT_PREFIX)):   # reserved: the server
+    if agent is not None and agent.startswith(RESERVED_PREFIXES):   # reserved: the server
         # derives main names and consent keys, never a hook (an id `root:S` would ride conversation S's yes)
         return None
     if agent is not None:
@@ -200,9 +238,11 @@ def _from_meta(ctx: Any) -> Agent | None:
 
 
 def resolve(ctx: Any) -> Agent:
-    """The agent a tool call comes from: the request's `_meta` when it names an agent (or the harness's main agent);
-    else the call's stamp, its root a `_meta` root's where there is one; else what `_meta` said of the root alone;
-    else the implicit agent. Never raises."""
+    """The agent a tool call comes from: the one its client's token is for, whatever the call says; else the request's
+    `_meta` when it names an agent (or the harness's main agent); else the call's stamp, its root a `_meta` root's where
+    there is one; else what `_meta` said of the root alone; else the implicit agent. Never raises."""
+    if (bearer := _BEARER.get()) is not None:
+        return bearer
     meta = _from_meta(ctx)
     if meta is not None and (meta.id or meta.main):
         return meta

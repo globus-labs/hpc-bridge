@@ -55,7 +55,7 @@
 > `open_swarm` takes no `confirm_spend` (FastMCP drops an argument a tool does not take). Only a confirmation whose Globus-signed token verifies opens one. Harnesses run tool calls with no prompt (Turbo, always-proceed, Remote Agents), so a tool call proves nothing about the user (D16, D18).
 
 > [!warning] Guard rails, not a boundary
-> The checks stop a relayed yes, a state flipped in the ledger, terms edited after the user's yes, and a token from another sign-in or identity. They do not stop an agent that holds the user's own shell and can drive the user's own browser session (D13).
+> The checks stop a relayed yes, a state flipped in the ledger, terms edited after the user's yes, and a token from another sign-in or identity. They do not stop an agent that holds the user's own shell and can drive the user's own browser session (D13). An agent started with a token, in a sandbox, has neither ([[grants]]): its role and its swarm are its token's (`_role`, `worker_in` and `manages` read `Agent.grant` first).
 
 ## See also
 [[agents]] · [[confirm]] · [[ledger]] · [[server]] · [[governance]] · [[Agent swarms]] · [[The MCP tools]]

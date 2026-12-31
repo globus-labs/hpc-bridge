@@ -14,10 +14,12 @@ The vault (`docs/hpc-bridge-vault/`) holds the why. This file holds the now. His
   (#470), Expanse's minimum charge (#473, #475), and one session for many clients (Wave 3C, #477, #478).
 - **On `main` since, not released:** a swarm can grow by jobs added within what the user confirmed, a node can be shared by
   several agents (`slices_per_node`), and an agent can manage a swarm for the one that opened it (its lead). That is
-  Wave 3C-2 (#479, #481, #483 and the elastic swarms PR).
-- **In review:** the local daemon (Wave 3C-3a): one server process for all of a user's sessions, met at a Unix socket, with
-  a thin shim that each MCP host starts (`docs/hpc-bridge-vault/Modules/daemon.md`). Next is 3C-3b: tokens and the
-  workers' socket.
+  Wave 3C-2 (#479, #481, #483, #484). And the local daemon (Wave 3C-3a, #486): one server process for all of a user's
+  sessions, met at a Unix socket, with a thin shim that each MCP host starts
+  (`docs/hpc-bridge-vault/Modules/daemon.md`).
+- **In review:** tokens for the daemon (Wave 3C-3b): an agent that a program starts is held to one role in one swarm, and a
+  socket of its own that can be mounted in a sandbox (`docs/hpc-bridge-vault/Modules/grants.md`). Next is 3C-4, the
+  evaluation harness.
 - **What 0.2.0 changed most:** on a personal route, compute blocks are now batch jobs of hpc-bridge's own. The Parsl pilot
   path, `export_handoff` and the two trial flags are gone.
 
@@ -231,6 +233,8 @@ python -m live.run --only crux --level runs --dry-run     # show partition, size
   remove a build another login node is still making; Perlmutter's charge factor is not set; `gce delete` once asked for
   a Globus authorization code.
 - Batches: at most 32 rows at once per node (`sizing.WIDTH_CAP`). Lifting it needs a per-node watcher.
+- A swarm's worker sees the whole swarm's budget in `status`, with a token or without one. Its own nodes' part would do
+  (the review of #487).
 - Campaigns: whether a drained, idle campaign should still make a stop ask; CPU pinning and block metering for
   facility-endpoint pools.
 - `FacilityDetails` (bring your own) has no `exclusive`.

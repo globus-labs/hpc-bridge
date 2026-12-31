@@ -602,7 +602,8 @@ def ceiling_refusal(app: AppCtx, terms: SwarmTerms) -> str | None:
     top, open_caps, clash = governance._ceiling_room(app, [terms.account or ""], terms.unit)
     if top is None:
         return None
-    ceiling = ("HPC_BRIDGE_ENVELOPE_MAX, the operator's ceiling on open budgets, is "
+    name = governance.ceiling_name(app)
+    ceiling = (f"{name}, the operator's ceiling on open budgets, is "
                f"{_limit(top, governance.ceiling_unit(app))}")
     if clash is not None:
         return f"{ceiling}; the swarm's budget is its envelope: {clash}"
@@ -610,7 +611,7 @@ def ceiling_refusal(app: AppCtx, terms: SwarmTerms) -> str | None:
         return f"{ceiling}; {governance.OPEN_NOT_FINITE}"
     if not open_caps + float(terms.cap) <= top + 1e-9:   # fails closed: a sum that does not compare is over
         return (f"the swarm's cap {amount(terms.cap, terms.unit)} with the {amount(open_caps, terms.unit)} already "
-                f"open on this facility and account would pass HPC_BRIDGE_ENVELOPE_MAX ({_limit(top, terms.unit)}, "
+                f"open on this facility and account would pass {name} ({_limit(top, terms.unit)}, "
                 "the operator's ceiling on open budgets): ask for a smaller swarm, or close another budget first")
     return None
 
@@ -807,11 +808,11 @@ async def _submit(app: AppCtx, led: Ledger, row: dict[str, Any], deadline_at: fl
                          ceiling_unit=governance.ceiling_unit(app))
     # unreadable: `swarm._settle` refuses before the claim
     except (EnvelopeCeiling, governance.CeilingUnreadable) as exc:
-        ceiling = ("HPC_BRIDGE_ENVELOPE_MAX must be made readable and the server restarted"
+        ceiling = ("the operator's ceiling must be made readable and the server restarted"
                if isinstance(exc, governance.CeilingUnreadable) else
-               "the swarm's cap must fit under HPC_BRIDGE_ENVELOPE_MAX first — another budget on this facility and "
-               "account closed (cancel its env-… id; another swarm's undecided hold cannot be cancelled, and frees at "
-               "that swarm's deadline), or the operator's ceiling raised and the server restarted")
+               f"the swarm's cap must fit under {governance.ceiling_name(app)} first — another budget on this facility "
+               "and account closed (cancel its env-… id; another swarm's undecided hold cannot be cancelled, and frees "
+               "at that swarm's deadline), or the operator's ceiling raised and the server restarted")
         return _retry(led, row, ids, deadline_at, str(exc), ceiling=ceiling)
     ids.env_made = True
     if baseline:
@@ -1000,6 +1001,8 @@ async def add_job(app: AppCtx, row: dict[str, Any], *, nodes: int, agent: Agent 
                       "not_submitted")
         if by_lead and (now_row["lead_id"], now_row["lead_gen"]) != (asker, row["lead_gen"]):
             return no("its coordinator took the lead's role back meanwhile", "not_a_lead")
+        if agent is not None and agent.grant is not None and agent.grant.over():
+            return no("the lead's token was revoked or expired meanwhile", "not_a_lead")
         if not _owner_is_me(app, now_row):
             return no("another hpc-bridge process runs it")
         if dl is None or dl <= _now():
