@@ -1173,7 +1173,8 @@ _IDLE_GRACE_S = 15.0
 # its walltime's end and the charge allowance after it: `_bill_end`): an upper bound, the honest side of a spend
 # estimate.
 _RELEASE_BOUND_S = 65.0
-_WALL_UNKNOWN_S = 24 * 3600.0   # how long `block_stands` takes a block of no known walltime to be able to run
+_WALL_UNKNOWN_S = 24 * 3600.0   # how long `block_stands` takes a block of no known walltime to be able to run…
+_QUEUED_S = 24 * 3600.0   # …and how long one that nobody has seen up to wait in the queue before that
 
 def _bill_end(since: float, wall: float) -> float:
     """The latest a block that started at `since` can bill to by its walltime `wall` (seconds): its walltime's end and
@@ -1250,8 +1251,8 @@ def block_stands(app: AppCtx, shape: str, rt: ShapeRuntime) -> bool:
     hpc-bridge's own from its submit until the scheduler said it ended, and at the latest until its walltime or its
     deadline has passed (`BlockDriver.outlived`: the scheduler ends it there, whether anyone can still read it or not);
     behind Globus Compute, until the clock says it is gone
-    (`_presumed_reaped`), and at the latest its walltime after it started, or after it was asked for where nobody has
-    seen it up (its endpoint then releases it with no word to us)."""
+    (`_presumed_reaped`), and at the latest its walltime after it started. Nobody may have seen it up: then it counts
+    for a day in the queue and its walltime from when it was asked for (its endpoint releases it with no word to us)."""
     if not _billable(rt):
         return False
     block = rt.block
@@ -1259,6 +1260,8 @@ def block_stands(app: AppCtx, shape: str, rt: ShapeRuntime) -> bool:
         return block.driver.asked and block.driver.gone() is None and not block.driver.outlived()
     since = block.since if block.since is not None else block.cold_since
     wall = _parse_hhmmss(rt.user_endpoint_config.get("walltime")) or _WALL_UNKNOWN_S
+    if block.since is None:
+        wall += _QUEUED_S
     return (since is not None and time.monotonic() - since < wall + _RELEASE_BOUND_S
             and _presumed_reaped(app, shape, rt) is None)
 

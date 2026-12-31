@@ -485,8 +485,8 @@ class Daemon:
                 with contextlib.suppress(OSError):
                     await self._listen()
                     _log("its socket was gone; it is there again")
-            now = time.monotonic()
-            if self.clients or self.core.obligations():
+            now, work = time.monotonic(), self.core.obligations()
+            if self.clients or work:
                 self._quiet_since = now
                 if not self.clients and now - looked >= BLOCKS_LOOK_S:
                     self.core.look_at_blocks()

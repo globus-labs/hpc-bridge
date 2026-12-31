@@ -685,32 +685,38 @@ async def test_a_block_let_go_of_counts_until_its_time_is_over_and_the_loop_that
     await session.close()
 
 
-async def test_what_waits_for_an_answer_from_a_block_counts_no_longer_than_the_block(home, monkeypatch):
+async def test_what_waits_for_an_answer_from_a_block_counts_an_hour_longer_than_the_block(home):
     """A command is out and the sign-in expired: its task waits for good, for a block that is long over."""
     session, bound = _facilities("anvil")
     app = session.app.on(bound["anvil"])
-    warmth._shape_runtime(app, "compute").block.driver = driver = _Driver()
+
+    def later(hours: float) -> None:
+        session._ran_at -= hours * 3600
+        for task in app.reconciler._began:
+            app.reconciler._began[task] -= hours * 3600
+
     for kind in ("batch", "batch-row", "session-block-command"):
         app.reconciler.start(kind, asyncio.sleep(3600))
     waiting = {"batch": 1, "batch-row": 1, "session-block-command": 1}
-    assert session.obligations() == {"compute block": 1, **waiting}
-    driver.late = True
-    assert session.obligations() == waiting   # their last answers may still be read…
-    monkeypatch.setattr(core, "_WORK_S", 0.0)
-    await asyncio.sleep(0.01)
-    assert session.obligations() == {}   # …but not for good
-    driver.late = False
+    assert session.obligations() == waiting   # with no block yet
+    warmth._shape_runtime(app, "compute").block.driver = driver = _Driver()
+    later(5)
     assert session.obligations() == {"compute block": 1, **waiting}   # however long they take, while it can run
+    driver.late = True
+    later(0.9)
+    assert session.obligations() == waiting   # their last answers may still be read…
+    later(0.2)
+    assert session.obligations() == {}   # …but not for good
     await session.close()
 
 
-async def test_a_campaign_counts_until_its_deadline_closes_it(home, monkeypatch):
-    """It alone brings blocks up with no client: there may be none for hours."""
+async def test_a_campaign_counts_for_what_it_has_out_and_not_for_its_loop(home, monkeypatch):
+    """Its loop goes on until it is closed, which nothing may ever do (test_counterpart_pool has the rest)."""
     session = Core(_unbound_app())
     session.app.reconciler.start("campaign", asyncio.sleep(3600))
-    monkeypatch.setattr(core, "_WORK_S", 0.0)
-    await asyncio.sleep(0.01)
-    assert session.obligations() == {"campaign": 1}
+    assert session.obligations() == {}
+    monkeypatch.setattr(core.work_queue, "campaigns_out", lambda _app: 2)
+    assert session.obligations() == {"campaign": 2}
     await session.close()
 
 
@@ -752,11 +758,12 @@ async def test_a_block_of_its_own_counts_until_the_scheduler_said_it_ended(home)
 @pytest.mark.parametrize(("since", "cold_since", "proof", "stands"), [
     (None, None, None, False),        # never asked for
     (None, 100, None, True),          # asked for, and in the queue
-    (None, 3600 + 90, None, False),   # …for longer than it could have run: nobody will say what became of it
+    (None, 3600 + 90, None, True),    # …for longer than it can run: it may start yet
+    (None, 25 * 3600 + 90, None, False),   # …for a day longer: nobody will say what became of it
     (1800, None, 10, True),           # up, and in use a moment ago
     (1800, None, 700, False),         # up, idle past its window: its endpoint released it
     (3600 + 90, None, 10, False)],    # past its walltime
-    ids=["none", "queued", "queued-long", "up", "idle", "past-walltime"])
+    ids=["none", "queued", "queued-long", "queued-for-good", "up", "idle", "past-walltime"])
 async def test_a_block_behind_globus_compute_counts_as_long_as_the_clock_gives_it(home, since, cold_since, proof, stands):
     session, bound = _facilities("anvil")
     app = session.app.on(bound["anvil"])
