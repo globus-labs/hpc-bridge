@@ -16,6 +16,7 @@ import asyncio
 import contextlib
 import contextvars
 import functools
+import math
 import secrets
 import sqlite3
 import sys
@@ -902,6 +903,7 @@ class ToolCall:
 # ---- the server without its transport ------------------------------------------------------------------------------
 
 _LOOKING = "look at the session's own blocks"   # `Core.look_at_blocks`' kind among the background work
+_WORK_S = 3600.0   # how long background work counts with no block to run on (`Core.obligations`)
 
 
 def _by_the_ledger(count: Callable[[], int]) -> int:
@@ -1029,13 +1031,20 @@ class Core:
         """What this process still looks after, by kind, with how many of each: compute blocks up or on their way,
         commands out, the swarms it runs, jobs being submitted, and background work with an end of its own (a batch's
         or a campaign's loop, a teardown). Empty: it can end with nothing cut short. A job `submit_job` has submitted is
-        none: it runs without a server, and the next one reads of it in the ledger."""
+        none: it runs without a server, and the next one reads of it in the ledger.
+
+        Each stops counting by the clock, whatever nobody can read any more. Background work counts for as long as a
+        block can run; with none, for _WORK_S after it began: what still waits then waits for an answer that will not
+        come (a command's or a batch row's, from a block whose end the expired sign-in hides). Only a campaign brings
+        blocks up with no client, and it is closed at its deadline."""
         app, views = self.app, self.app.views()
-        n = Counter(kind for kind in app.reconciler.finite() if kind != _LOOKING)
+        n: Counter[str] = Counter()
         n["compute block"] = sum(_by_the_ledger(functools.partial(warmth.block_stands, v, shape, rt))
                                  for v in views for shape, rt in v.shapes.items())
         n["block being given up"] = sum(_by_the_ledger(functools.partial(_can_run, d))
                                         for v in views for d in v.leaving)
+        n.update(kind for kind in app.reconciler.finite(math.inf if n.total() else _WORK_S) if kind != _LOOKING)
+        n["campaign"] = len(app.reconciler.running("campaign"))
         n["command"] = sum(not (h.future.done() or warmth._overdue(h) or (h.block is not None and h.block.over()))
                            for v in views for h in v.tasks.values())
         n["job being submitted"] = len(app.jobs_admitting)

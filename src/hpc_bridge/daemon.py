@@ -224,25 +224,26 @@ def _ask(place: Place, hello: Mapping[str, Any], until: float) -> Link | None:
 # ---- the shim --------------------------------------------------------------------------------------------------------
 
 @contextlib.contextmanager
-def _start_lock(state_dir: Path) -> Iterator[bool]:
-    """`daemon.lock`, which whoever starts a daemon holds: True while it is ours, False where another holds it now.
-    Never waited for in the kernel, where a lock service that hangs would freeze the client."""
+def _start_lock(state_dir: Path) -> Iterator[int | None]:
+    """`daemon.lock`, which whoever starts a daemon holds, and writes into which: the file while it is ours, None where
+    another holds it now. Never waited for in the kernel, where a lock service that hangs would freeze the client."""
     fd = os.open(state_dir / "daemon.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     try:
         try:
             state._try_lock(fd)
         except BlockingIOError:
-            yield False
+            yield None
             return
         except OSError as exc:
             raise NoDaemon(f"{state_dir} has no file locks ({exc.strerror})") from exc
-        yield True
+        os.ftruncate(fd, 0)
+        yield fd
     finally:
         os.close(fd)   # (and the lock with it)
 
 
 def _attach(place: Place, state_dir: Path) -> Link:
-    """The daemon's yes to this client, from the one that runs or one started now. While another shim starts one, it is
+    """The daemon's yes to this client, from the one that runs or one started now. One that another shim is starting is
     waited for as long as that may take (`_start`). Raises Refused or NoDaemon."""
     until = time.monotonic() + START_S
     longest = until + BIRTH_S
@@ -250,16 +251,17 @@ def _attach(place: Place, state_dir: Path) -> Link:
     while time.monotonic() < until:
         if (link := _greeted(place, hello, until)) is not None:
             return link
-        with _start_lock(state_dir) as ours:
+        with _start_lock(state_dir) as lock:
             # …asked again under the lock: another shim may have started one meanwhile. One that is `alive` and does not
             # answer is ending, and is waited for
-            if ours and (link := _greeted(place, hello, until)) is not None:
+            if lock is not None and (link := _greeted(place, hello, until)) is not None:
                 return link
-            if ours and not place.alive():
+            if lock is not None and not place.alive():
+                os.write(lock, place.dir.name.encode())
                 _start(place, state_dir)
                 until = time.monotonic() + START_S
                 continue
-            if not ours:
+            if lock is None and (state_dir / "daemon.lock").read_text() == place.dir.name:
                 until = min(longest, time.monotonic() + START_S)
         time.sleep(POLL_S)
     raise NoDaemon(f"none answered in time (its log: {state_dir / 'daemon.log'})")

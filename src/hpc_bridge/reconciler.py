@@ -16,7 +16,9 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import math
 import sys
+import time
 from collections.abc import Coroutine
 from typing import Any, TypeVar
 
@@ -31,6 +33,7 @@ class Reconciler:
     def __init__(self) -> None:
         self._tasks: dict[asyncio.Task[Any], tuple[str, str]] = {}   # each task -> its kind and key
         self._standing: set[asyncio.Task[Any]] = set()
+        self._began: dict[asyncio.Task[Any], float] = {}   # …and when (time.monotonic)
         self._closed = False
 
     def start(self, kind: str, work: Coroutine[Any, Any, _T], *, key: str = "",
@@ -51,6 +54,7 @@ class Reconciler:
             raise
         task = loop.create_task(work, name=f"hpc-bridge {kind} {key}".rstrip(), context=context)
         self._tasks[task] = (kind, key)
+        self._began[task] = time.monotonic()
         if standing:
             self._standing.add(task)
         task.add_done_callback(self._ended_quietly if awaited else self._ended)
@@ -70,9 +74,12 @@ class Reconciler:
         return [t for t, (k, of) in self._tasks.items()
                 if not t.done() and kind in (None, k) and key in (None, of)]
 
-    def finite(self) -> list[str]:
-        """The kinds of the tasks still running that have an end of their own, one for each task."""
-        return [kind for t, (kind, _) in self._tasks.items() if not t.done() and t not in self._standing]
+    def finite(self, within_s: float = math.inf) -> list[str]:
+        """The kinds of the tasks still running that have an end of their own and began at most `within_s` ago, one for
+        each task."""
+        since = time.monotonic() - within_s
+        return [kind for t, (kind, _) in self._tasks.items()
+                if not t.done() and t not in self._standing and self._began[t] >= since]
 
     async def close(self, wait_s: float = CLOSE_S) -> None:
         """End every task: cancel each and wait, at most `wait_s`, for them to unwind. None starts afterwards."""
@@ -86,6 +93,7 @@ class Reconciler:
     def _ended_quietly(self, task: asyncio.Task[Any]) -> BaseException | None:
         self._tasks.pop(task, None)
         self._standing.discard(task)
+        self._began.pop(task, None)
         return None if task.cancelled() else task.exception()   # read here, so asyncio does not log it as unread
 
     def _ended(self, task: asyncio.Task[Any]) -> None:

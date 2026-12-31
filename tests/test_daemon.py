@@ -685,6 +685,35 @@ async def test_a_block_let_go_of_counts_until_its_time_is_over_and_the_loop_that
     await session.close()
 
 
+async def test_what_waits_for_an_answer_from_a_block_counts_no_longer_than_the_block(home, monkeypatch):
+    """A command is out and the sign-in expired: its task waits for good, for a block that is long over."""
+    session, bound = _facilities("anvil")
+    app = session.app.on(bound["anvil"])
+    warmth._shape_runtime(app, "compute").block.driver = driver = _Driver()
+    for kind in ("batch", "batch-row", "session-block-command"):
+        app.reconciler.start(kind, asyncio.sleep(3600))
+    waiting = {"batch": 1, "batch-row": 1, "session-block-command": 1}
+    assert session.obligations() == {"compute block": 1, **waiting}
+    driver.late = True
+    assert session.obligations() == waiting   # their last answers may still be read…
+    monkeypatch.setattr(core, "_WORK_S", 0.0)
+    await asyncio.sleep(0.01)
+    assert session.obligations() == {}   # …but not for good
+    driver.late = False
+    assert session.obligations() == {"compute block": 1, **waiting}   # however long they take, while it can run
+    await session.close()
+
+
+async def test_a_campaign_counts_until_its_deadline_closes_it(home, monkeypatch):
+    """It alone brings blocks up with no client: there may be none for hours."""
+    session = Core(_unbound_app())
+    session.app.reconciler.start("campaign", asyncio.sleep(3600))
+    monkeypatch.setattr(core, "_WORK_S", 0.0)
+    await asyncio.sleep(0.01)
+    assert session.obligations() == {"campaign": 1}
+    await session.close()
+
+
 async def test_a_look_at_the_blocks_goes_on_while_the_ledger_is_in_use(home):
     session, bound = _facilities("anvil")
     driver = _Driver()
@@ -869,14 +898,46 @@ def test_a_daemon_that_another_client_starts_is_waited_for_as_long(home, monkeyp
     monkeypatch.setattr(daemon, "BIRTH_S", 1.0)
     monkeypatch.setattr(daemon, "_greeted", lambda *_: "the daemon" if time.monotonic() > up else None)
     monkeypatch.setattr(daemon, "_start", lambda *_: pytest.fail("the other client is starting one"))
-    with daemon._start_lock(home) as ours:
-        assert ours
+    with daemon._start_lock(home) as lock:
+        os.write(lock, Place.here().dir.name.encode())
         up = time.monotonic() + 0.6
         assert daemon._attach(Place.here(), home) == "the daemon"
         up, began = math.inf, time.monotonic()
         with pytest.raises(NoDaemon, match="none answered in time"):
             daemon._attach(Place.here(), home)
-        assert time.monotonic() - began < 3   # never for good
+        assert 0.8 < time.monotonic() - began < 3   # never for good
+
+
+@pytest.mark.parametrize("holds", ["", "0000-another-daemon"])
+def test_a_lock_that_starts_no_daemon_for_this_client_is_not_waited_for_longer(home, monkeypatch, holds):
+    """Another client that waits too holds it for a moment, and one with other settings starts a daemon of its own."""
+    monkeypatch.setattr(daemon, "START_S", 0.2)
+    with daemon._start_lock(home) as lock:
+        os.write(lock, holds.encode())
+        began = time.monotonic()
+        with pytest.raises(NoDaemon, match="none answered in time"):
+            daemon._attach(Place.here(), home)
+        assert time.monotonic() - began < 1
+    with daemon._start_lock(home):
+        assert (home / "daemon.lock").read_text() == ""   # what a killed client left there says nothing any more
+
+
+async def test_clients_that_wait_together_for_a_hung_daemon_wait_no_longer_than_one(home, monkeypatch):
+    monkeypatch.setattr(daemon, "START_S", 0.5)
+    place = Place.here()
+    place.make()
+    with socket.socket(socket.AF_UNIX) as hung:   # it takes connections, and answers none
+        hung.bind(str(place.sock))
+        hung.listen(16)
+        os.chmod(place.sock, 0o600)
+        held = os.open(place.dir, os.O_RDONLY)
+        state._try_lock(held)
+        began = time.monotonic()
+        said = await asyncio.gather(*(asyncio.to_thread(daemon._attach, place, home) for _ in range(6)),
+                                    return_exceptions=True)
+        assert all(isinstance(exc, NoDaemon) for exc in said) and time.monotonic() - began < 2
+        os.close(held)
+    place.sock.unlink()
 
 
 @pytest.mark.slow

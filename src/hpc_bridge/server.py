@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import functools
 import gc
 import inspect
@@ -329,40 +330,29 @@ _INSTRUCTIONS_POINTER = (
 )
 
 
-def _skill_path() -> Path | None:
-    """The first SKILL.md that exists — the bundled wheel copy, else the source-tree copy."""
-    return next((p for p in _SKILL_CANDIDATES if p.is_file()), None)
-
-
 @functools.cache
-def _read_once(path: Path) -> str:
-    """A guidance file, as it was when it was first read: a daemon may outlive the version it was installed with."""
-    return path.read_text()
+def _guidance_file(layouts: tuple[Path, ...], name: str) -> str | None:
+    """The skill's file `name`, from the first of the `layouts` (each its SKILL.md) that has it, as it was when it was
+    first read: a daemon may outlive the files it was installed with. None: no layout has it."""
+    for skill in layouts:
+        with contextlib.suppress(OSError):
+            return skill.with_name(name).read_text()
+    return None
 
 
 def _guidance_text() -> str:
     """The full driving-hpc guidance (SKILL.md) served verbatim as an MCP resource, for hosts without a skill system.
     Found whether the server is installed (wheel) or run from the source tree; a graceful note if neither exists."""
-    p = _skill_path()
-    if p is not None:
-        try:
-            return _read_once(p)
-        except OSError:
-            pass
-    return ("hpc-bridge operational guidance is unavailable in this installation — rely on each tool's own "
+    return _guidance_file(_SKILL_CANDIDATES, "SKILL.md") or (
+            "hpc-bridge operational guidance is unavailable in this installation — rely on each tool's own "
             "description. (The driving-hpc SKILL.md could not be located.)")
 
 
 def _reach_guidance_text() -> str:
     """The reach tools' guidance (the skill's reach.md, beside SKILL.md in either layout) served verbatim as an MCP
     resource while those tools are registered; a graceful note if it is missing."""
-    p = _skill_path()
-    if p is not None:
-        try:
-            return _read_once(p.parent / "reach.md")
-        except OSError:
-            pass
-    return ("hpc-bridge's reach guidance is unavailable in this installation — rely on each reach tool's own "
+    return _guidance_file(_SKILL_CANDIDATES, "reach.md") or (
+            "hpc-bridge's reach guidance is unavailable in this installation — rely on each reach tool's own "
             "description. (The driving-hpc reach.md could not be located.)")
 
 

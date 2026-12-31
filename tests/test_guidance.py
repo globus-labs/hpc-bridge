@@ -23,10 +23,9 @@ def _flat(text: str) -> str:
     return " ".join(text.split())
 
 
-def _skill_dir():
-    p = server._skill_path()
-    assert p is not None
-    return p.parent
+def _skill():
+    """SKILL.md as this installation has it: from the repo, the source tree's (a wheel has its own copy)."""
+    return next(p for p in server._SKILL_CANDIDATES if p.is_file())
 
 
 def test_omit_instructions_env_parsing(monkeypatch):
@@ -53,19 +52,11 @@ def test_guidance_resource_serves_skill_verbatim():
     txt = server._guidance_text()
     assert "Driving HPC with hpc-bridge" in txt           # the real SKILL.md content
     assert txt == server._operations_guidance()           # the resource function returns it
-    p = server._skill_path()
-    assert p is not None and txt == p.read_text()          # verbatim: byte-for-byte the resolved file, so zero drift
-
-
-def test_skill_resolves_from_source_tree_today():
-    # running from the repo, the source-tree candidate exists (the wheel copy won't in a dev checkout)
-    p = server._skill_path()
-    assert p is not None and p.is_file() and p.name == "SKILL.md"
+    assert txt == _skill().read_text()                     # verbatim: byte-for-byte the resolved file, so zero drift
 
 
 def test_guidance_text_falls_back_when_skill_missing(monkeypatch, tmp_path):
     monkeypatch.setattr(server, "_SKILL_CANDIDATES", (tmp_path / "does-not-exist.md",))
-    assert server._skill_path() is None
     txt = server._guidance_text()
     assert "unavailable" in txt.lower()                   # graceful, never crashes the server
 
@@ -73,7 +64,7 @@ def test_guidance_text_falls_back_when_skill_missing(monkeypatch, tmp_path):
 # ---- the reach tools' guidance ------------------------------------------------------------------------------------
 
 def test_the_default_skill_leaves_the_reach_sections_to_reach_md_and_points_to_it():
-    skill, reach = (_skill_dir() / "SKILL.md").read_text(), (_skill_dir() / "reach.md").read_text()
+    skill, reach = (_skill().parent / "SKILL.md").read_text(), (_skill().parent / "reach.md").read_text()
     for heading in _REACH_SECTIONS:
         assert heading not in skill and heading in reach, heading
     assert "## Starting batches, jobs, campaigns and swarms is opt-in: `HPC_BRIDGE_REACH=1`" in skill
@@ -87,7 +78,7 @@ def test_the_default_skill_leaves_the_reach_sections_to_reach_md_and_points_to_i
 def test_the_stop_s_rules_about_reach_work_stay_in_the_default_skill():
     """A stop and a teardown are default tools, and reach work another session left can meet them: their consent and
     spend rules stayed in SKILL.md, word for word, when the reach sections moved."""
-    skill = _flat((_skill_dir() / "SKILL.md").read_text())
+    skill = _flat((_skill().parent / "SKILL.md").read_text())
     for words in ("`stop_endpoint` refuses while a batch's tasks are out, and its notice names the batch: abort it, "
                   "or let its tasks finish, then stop;",
                   '**A stop asks first while a campaign can still bill:** `stop_endpoint(campaigns="cancel")` aborts '
@@ -107,7 +98,7 @@ async def test_the_reach_guidance_is_a_resource_only_where_the_reach_tools_are()
     srv, r = (await resources(True))[server._REACH_GUIDANCE_URI]
     assert r.mimeType == "text/markdown"
     (got,) = list(await srv.read_resource(server._REACH_GUIDANCE_URI))
-    assert got.content == (_skill_dir() / "reach.md").read_text()          # verbatim, as the operations resource is
+    assert got.content == (_skill().parent / "reach.md").read_text()          # verbatim, as the operations resource is
     assert got.content == server._reach_guidance_text() == server._reach_guidance()
 
 
@@ -124,7 +115,7 @@ async def test_the_skill_and_poll_task_say_one_wait_goes_to_600_s_and_a_sleep_lo
     `sleep N; squeue` loops on the login shape, whose one worker the loop held (a scancel queued behind it). It has two now."""
     import inspect
 
-    skill = _flat((_skill_dir() / "SKILL.md").read_text())
+    skill = _flat((_skill().parent / "SKILL.md").read_text())
     assert "`wait=` waits for it in one call, up to 600 s" in skill
     assert "**Never watch with a `sleep N; squeue` loop on the login shape**" in skill
     assert "the login shape runs two commands at a time, shared by every session" in skill
@@ -143,8 +134,8 @@ def test_the_words_on_waits_give_the_codes_own_bound():
     from hpc_bridge import bring_up
 
     at_most = f"{bring_up._WAIT_MAX_S:.0f}"
-    skill = _flat((_skill_dir() / "SKILL.md").read_text())
+    skill = _flat((_skill().parent / "SKILL.md").read_text())
     for call in ("`status(id, wait_s=…)`", "`wait_for(ids, wait_s=…)`", "`ensure_endpoint_up(wait_s=…)`"):
         assert f"(up to {at_most} s)" in skill.partition(call)[2][:160], call
-    assert f"`wait_s` (up to {at_most})" in _flat((_skill_dir() / "reach.md").read_text())
+    assert f"`wait_s` (up to {at_most})" in _flat((_skill().parent / "reach.md").read_text())
     assert f"`wait_s` (at most {at_most}, for any kind of id)" in _flat(inspect.cleandoc(server.status_tool.__doc__ or ""))
