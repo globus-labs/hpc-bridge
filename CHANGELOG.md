@@ -23,8 +23,9 @@ installed plugin only when that version changes); git tags mark releases.
   terms and the confirm screen show the most nodes at once (`max_nodes`), the most jobs in all (`max_jobs`) and the worst
   case of all of them together. Past any of these, a new job is refused.
 - **Several agents can share a node.** `slices_per_node=4` cuts each node into four equal shares, and each agent gets one,
-  with CPUs, GPUs, a `TMPDIR` and ports of its own. Memory and `/dev/shm` are not divided, so one share can use up
-  another's. The terms say so. A worker's share of a node counts as that fraction of the node's hours.
+  with CPUs, GPUs, a `TMPDIR` and ports of its own. The job asks for all the GPUs of a node that is cut. Memory and
+  `/dev/shm` are not divided, so one share can use up another's. The terms say so. A worker's share of a node counts as
+  that fraction of the node's hours.
 - **Another agent can manage the swarm for the one that opened it.** `open_swarm(swarm_id=…, delegate="name")` gives a handle
   for that agent, its lead. A lead gives nodes out, adds jobs and ends them. It cannot end the swarm or its last job, name
   another lead, or start, stop, connect or copy anything else. The agent that opened the swarm can take the role back at any
@@ -33,14 +34,18 @@ installed plugin only when that version changes); git tags mark releases.
 - **A worker can find what another swarm of the same agent, or of the same conversation, serves**:
   `status(detail="services", id="swm-…")`. It sees nothing else of that swarm there.
 - **The status of a large swarm is short.** It always has the totals and the nodes in trouble. Above 16 nodes or shares it
-  leaves the full list out, and `status(id, detail="nodes", offset=…, limit=…)` reads it in pages. A `detail` that does not
-  exist is refused (`bad_detail`).
+  leaves the full list out, and `status(id, detail="nodes", offset=…, limit=…)` reads it in pages. A `detail` that this
+  kind of id does not have is refused (`bad_detail`).
 - **A node given to another worker is cleared once more at that worker's first command**, by name: what the last one left
   running is ended, and its metrics and service files are taken away. A call that the last worker sent and that arrives late
   is refused. The first command on a node takes one more message for it.
 - **A worker reads only the commands it sent.** `poll_task` took any command's number on the worker's own node, so the next
-  holder of a node could read the output of the last one's commands. The last holder's services are no longer shown
-  as the next one's either.
+  holder of a node could read the output of the last one's commands. It also took the id of any other command, and could
+  take a result away from the agent that waited for it. The last holder's services are no longer shown as the next one's
+  either.
+- **A worker does not sign in or connect to a facility while its swarm is open.** `connect_facility`, `authenticate`,
+  `complete_login` and `complete_preauth` are for the agent that opened the swarm. A worker still runs free commands on
+  the login node.
 - **A node is given to its next worker only once what had to be killed there has fully ended.** A process that had
   just been killed was no longer counted a moment before it let go of its port or its GPU, which the next worker could then
   find still in use.

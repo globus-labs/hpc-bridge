@@ -454,6 +454,7 @@ class TaskHandle:
     command: str
     submitted_at: float
     ceiling_s: float
+    by: str = ""  # who sent it (its call's `Call.agent`; "": nothing said which agent it was)
     # When the future resolved (stamped by a done-callback), so a poll long after the task ended does not pass
     # for recent activity on the idle clock (0.1.18).
     done_at: float | None = None

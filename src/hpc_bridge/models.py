@@ -759,8 +759,9 @@ class ShellOutcome(_OmitsNullReason):
     # env_building (block environments): NOTHING ran — the session's env is being built, or rebuilt after a purge, on
     # the login node (free); the same command can be sent again once it is ready.
     # refused (swarm phase 2): nothing ran — `reason` says why (swarm_worker: a swarm is open and this call's
-    # confirm_spend is a spend only its coordinator may start; ledger_unreadable: whether a swarm is open could not
-    # be read).
+    # confirm_spend is a spend only its coordinator may start, or poll_task was asked for a command this agent did not
+    # send; swarm_lead: a lead uses no login node and polls no command but its own nodes'; ledger_unreadable: whether a
+    # swarm is open could not be read).
     # no_answer (a swarm node's command): its counterpart did not answer in time, so what the command did is unknown —
     # not a failure; `notice` says what is known and what to do (poll it again; or send the same command to the same
     # node, which runs it once).
@@ -1692,7 +1693,8 @@ class ConnectFacilityResult(_OmitsNullReason):   # (its `login_footprint` too: _
         "unsupported",
         "failed",
     ]
-    reason: str | None = None   # busy: call_in_flight; omitted when None (_OmitsNullReason)
+    # busy: call_in_flight; failed: swarm_worker | swarm_lead (its coordinator connects); omitted when None
+    reason: str | None = None
     facility: str  # the id/subject that was connected (echoes connect_facility's arg)
     # True only when this connect reached an endpoint from BEFORE this session with zero SSH — reattached to it
     # (find_online_endpoint / status=running found it online, #20) or, for a proposal, probed through it — and always

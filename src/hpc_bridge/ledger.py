@@ -3483,7 +3483,7 @@ class Ledger:
 
     def swarm_handles(self, swarm_id: str, *, live: bool = False) -> list[dict[str, Any]]:
         q = f"{self._HANDLE} where h.swarm_id = ?" + (" and h.released_at is null" if live else "")
-        return _dicts(self._con.execute(q + " order by h.assigned_at", (swarm_id,)))
+        return _dicts(self._con.execute(q + " order by h.assigned_at, h.rowid", (swarm_id,)))
 
     def was_given_a_node(self, swarm_id: str, agent: str, *, live: bool = False) -> bool:
         """Whether `agent` ever held a node of the swarm; `live`: whether it holds one now."""

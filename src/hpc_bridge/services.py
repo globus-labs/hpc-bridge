@@ -416,7 +416,7 @@ def _scope(look: _Look) -> tuple[_Scope, bool]:
     on one node, its clients on the others), and both see those of a sibling of their swarm (`_sibling`), by its id. Any
     other id, of another worker's node or of nothing at all, gets one answer."""
     if (leads := look.leads()) is not None:
-        return _sibling(look, [look.led.swarm(leads) or {}]) or look.scope(), True
+        return _sibling(look, [s for s in [look.led.swarm(leads)] if s]) or look.scope(), True
     held = look._held()
     if held is None:
         return look.scope(), False

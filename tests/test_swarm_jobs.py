@@ -920,6 +920,18 @@ async def test_the_terms_say_how_far_a_swarm_may_grow_and_all_it_can_cost(tmp_pa
     assert t.hours_per_agent * t.agents <= t.worst_case + 0.011, t       # (a share's hours are its part of its node's)
 
 
+@pytest.mark.parametrize("asked, cost, said", [
+    # MINQ charges 2 h a job at the least: more than 1 h of walltime and the 0.05 h a facility may bill past it
+    ({}, 2 * 2.0, "2 h (the queue's minimum charge"),
+    ({"max_nodes": 4, "max_jobs": 2, "deadline_hours": 10}, 4 * 2 * 2.0, "2 jobs one after another, each 2 h (the queue's"),
+    ({"max_nodes": 4}, 4 * 4 * 2.0, "4 jobs one after another"),
+    ({"max_nodes": 4, "max_jobs": 9, "walltime": "02:30:00", "deadline_hours": 3}, 4 * (3 + 9 * 2.0),
+     "the 3 h to the deadline, and for each of 9 jobs up to the queue's minimum charge, 2 h")])
+async def test_a_queues_minimum_charge_is_in_what_a_swarm_may_grow_to_cost(tmp_path, monkeypatch, asked, cost, said):
+    out = await _terms(tmp_path, monkeypatch, **{"queue": "minq", "walltime": "01:00:00", **asked})
+    assert out.terms.worst_case == pytest.approx(cost, abs=0.011) and said in out.terms.basis, out.terms
+
+
 @pytest.mark.parametrize("asked, said", [
     ({"max_nodes": 1}, "below the 2 node(s)"), ({"max_nodes": 0}, "max_nodes"), ({"max_nodes": True}, "max_nodes"),
     ({"max_nodes": 4, "max_jobs": 1}, "leaves no job"), ({"max_jobs": 0}, "max_jobs"),
@@ -984,6 +996,39 @@ async def test_what_the_user_did_not_confirm_is_refused_with_no_submit_and_no_ho
     assert (out.phase, out.reason) == ("refused", reason) and said in out.notice, out
     assert "Nothing was submitted, and its other jobs go on" in out.notice, out.notice
     assert _ledger().swarm_jobs(sid) == jobs and len(w.sched.calls("qsub")) == sent
+
+
+@needs_bash
+@pytest.mark.parametrize("other, counted", [
+    ("its submit had no answer", (4, 2)), ("being ended", (4, 2)), ("over", (2, 2)), ("refused", (2, 1))])
+async def test_a_job_that_may_still_run_counts_to_what_the_user_confirmed(tmp_path, monkeypatch, other, counted):
+    """At most 4 nodes at once and 2 jobs. One whose submit had no answer may run, so it counts to both; one that is
+    being ended holds its nodes until the scheduler has it no more; one that is over is still one of the 2; one that the
+    scheduler refused is none."""
+    w, sid = await _swarm(tmp_path, monkeypatch, max_nodes=4, max_jobs=2)
+    env = str(_row(sid)["envelope_id"])
+    if other == "refused":
+        w.sched.knob(refuse=True)                                        # (the next qsub alone)
+        assert (await _grow(w, sid, 2)).phase == "refused"
+    else:
+        j2 = await _add(w, sid, start=other != "its submit had no answer")
+        if other == "its submit had no answer":
+            _ledger().update_job(j2, native_id=None, state="submit_unknown")
+        else:
+            w.sched.knob(cancel_lag=50 if other == "being ended" else 0)
+            await _as(w.app, COORD, "cancel", id=j2, mode="abort")
+            await swarm_nodes.tick(w.app)
+    led = _ledger()
+    assert led.swarm_use(env) == counted, led.swarm_jobs(sid)
+    for room, reason in (({"max_nodes": 4, "max_jobs": 9}, "max_nodes"), ({"max_nodes": 99, "max_jobs": 2}, "max_jobs")):
+        full = counted[0 if reason == "max_nodes" else 1] == (4 if reason == "max_nodes" else 2)
+        try:
+            led.swarm_room(env, 1, **room)
+            assert not full, (room, reason)
+        except EnvelopeError as exc:
+            assert full and getattr(exc, "reason", None) == reason, exc
+    out = await _grow(w, sid, 1)
+    assert (out.phase, out.reason) == (("open", None) if other == "refused" else ("refused", "max_jobs")), out
 
 
 @needs_bash
@@ -1131,11 +1176,72 @@ async def test_a_swarm_of_sixteen_is_listed_whole_and_one_more_is_not(tmp_path, 
 
 
 @needs_bash
+@pytest.mark.parametrize("offset, limit, at, first, count, then", [
+    (0, 5, 0, 0, 5, 5), (20, 10, 20, 20, 4, None), (14, 10, 14, 14, 10, None), (24, 10, 24, None, 0, None),
+    (1000, 10, 1000, None, 0, None), (-3, 4, 0, 0, 4, 4), (0, 0, 0, 0, 1, 1), (0, -5, 0, 0, 1, 1),
+    (0, 10**6, 0, 0, 24, None)])
+async def test_a_page_of_a_swarm_is_within_its_bounds(tmp_path, monkeypatch, offset, limit, at, first, count, then):
+    w, sid = await _swarm(tmp_path, monkeypatch, slices=4, jobs=3, start=False)
+    for _ in range(2):
+        await _add(w, sid, start=False)
+    st = await _as(w.app, COORD, "status", id=sid, detail="nodes", offset=offset, limit=limit)
+    got = [n.node for n in st.swarm.nodes]
+    assert (st.phase, st.total, st.offset, st.next_offset) == ("open", 24, at, then), st
+    assert got == ([] if first is None else list(range(first, first + count))), got
+    assert st.swarm.nodes_omitted == 24 - count, st.swarm
+
+
+@needs_bash
+async def test_the_workers_of_a_small_swarm_are_left_out_too_where_there_are_many(tmp_path, monkeypatch):
+    """Two nodes, held in turn by 17 workers: each one that ever held a node has a line, however few the nodes are."""
+    w, sid = await _swarm(tmp_path, monkeypatch, jobs=1)
+    names = [f"worker-{99 - i}" for i in range(17)]   # (given out in the same second: the order is the order given)
+    for i, name in enumerate(names):
+        sw = (await _as(w.app, COORD, "status", id=sid)).swarm
+        assert ([x.worker for x in sw.workers], sw.workers_omitted) == (names[:i], 0), sw
+        h = (await _assign(w, sid, name)).handle
+        assert _ledger().bind_handle(h, f"conv-{name}", per_agent=1) == "ok"
+        assert (await _as(w.app, COORD, "cancel", id=h, mode="abort")).status == "down"
+    st = await _as(w.app, COORD, "status", id=sid)
+    assert (len(st.swarm.nodes), st.swarm.nodes_omitted) == (2, 0), st.swarm
+    assert (st.swarm.workers, st.swarm.workers_omitted) == ([], 17), st.swarm
+    assert "17 workers" in st.notice and 'detail="nodes"' in st.notice, st.notice
+    got, at = [], 0
+    while at is not None:
+        page = await _as(w.app, COORD, "status", id=sid, detail="nodes", offset=at, limit=5)
+        got += [x.worker for x in page.swarm.workers]
+        at = page.next_offset
+    assert got == names
+
+
+@needs_bash
+async def test_what_is_wrong_and_what_is_over_are_named_up_to_sixteen_and_counted_whole(tmp_path, monkeypatch):
+    w, sid = await _swarm(tmp_path, monkeypatch, slices=4, jobs=3, start=False, max_jobs=25)
+    for _ in range(2):
+        await _add(w, sid, start=False)
+    led = _ledger()
+    rows = led.swarm_slices(sid)
+    led.update_swarm_nodes(sid, {(r["job_id"], r["node_idx"]): {"state": "lost"} for r in rows[:20]},
+                           {r["slice_id"]: {"state": "lost"} for r in rows[:20]})
+    env, going = str(_row(sid)["envelope_id"]), [j["id"] for j in led.swarm_jobs(sid)]
+    over = [f"job-{i:012x}" for i in range(18)]
+    for i, job in enumerate(over):
+        led.reserve_job(env, job, session=sid, worst_case=0.0, partition="capacity", nodes=1, source="swarm")
+        led.update_job(job, state="done", native_id=str(9000 + i), started_at=w.clock.t, ended_at=w.clock.t)
+    st = await _as(w.app, COORD, "status", id=sid)
+    assert (st.swarm.lost, len(st.swarm.anomalies)) == (20, swarm_nodes.INLINE), st.swarm
+    assert [a.node for a in st.swarm.anomalies] == [r["slice_id"] for r in rows[:16]], st.swarm.anomalies
+    named = {j.job_id for j in st.swarm.jobs}
+    assert named == {*going, *over[2:]} and len(st.swarm.jobs) == len(going) + 16, named
+
+
+@needs_bash
 @pytest.mark.parametrize("ident", ["the swarm", "its job", "a batch", None])
 async def test_a_detail_there_is_none_of_is_refused_by_name(tmp_path, monkeypatch, ident):
     w, sid = await _swarm(tmp_path, monkeypatch, start=False)
     of = {"the swarm": sid, "its job": _row(sid)["job_id"], "a batch": "batch-000000000000"}.get(str(ident))
-    for detail in ("everything", "") + (("page", "failed") if ident == "the swarm" else ()):
+    elsewhere = {"the swarm": ("page", "failed"), "a batch": ("nodes",)}.get(str(ident), ("nodes", "page", "failed"))
+    for detail in ("everything", "", *elsewhere):   # (what another kind of id has is none of this one's)
         st = await _as(w.app, COORD, "status", id=of, detail=detail)
         assert (st.phase, st.reason) == ("refused", "bad_detail") and "services" in st.notice, (detail, st)
 

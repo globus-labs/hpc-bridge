@@ -331,7 +331,7 @@ async def _status(app: AppCtx, id: str | None = None, detail: str = "summary", o
                   limit: int = 50, wait_s: float = 0.0, facility: str | None = None,
                   active_only: bool = False, *, agent: Agent = IMPLICIT) -> BatchStatus:
     known = {"swm": swarm_nodes.DETAILS, "batch": work_queue.DETAILS}.get(
-        str(id).partition("-")[0], (*swarm_nodes.DETAILS, *work_queue.DETAILS))   # (another kind has one answer)
+        str(id).partition("-")[0], ("summary",))   # (every other kind has one answer, and so has the listing)
     if detail not in (*known, "services"):
         return BatchStatus(phase="refused", reason="bad_detail", notice=(
             f"Nothing was read or waited for: detail is {', '.join(sorted({*known, 'services'}))} here, not "
@@ -610,25 +610,25 @@ class ToolCall:
 
     async def authenticate(self, force: bool = False, mode: LoginMode | None = None,
                            stewards: bool = False) -> LoginStatus:
-        if (no := swarm.lead_refusal(self.app, self.agent)) is not None:
-            return LoginStatus(phase="failed", notice=no)
+        if (no := swarm.sign_in_refusal(self.app, self.agent)) is not None:
+            return LoginStatus(phase="failed", notice=no[1])
         return await login_gate._authenticate(self.app, force=force, mode=mode, stewards=stewards)
 
     async def complete_login(self, code: str, stewards: bool | None = None) -> LoginStatus:
-        if (no := swarm.lead_refusal(self.app, self.agent)) is not None:
-            return LoginStatus(phase="failed", notice=no)
+        if (no := swarm.sign_in_refusal(self.app, self.agent)) is not None:
+            return LoginStatus(phase="failed", notice=no[1])
         return await login_gate._complete_login(self.app, code, stewards=stewards)
 
     async def complete_preauth(self, code: str, facility: str | None = None) -> PreauthStatus:
-        if (no := swarm.lead_refusal(self.app, self.agent)) is not None:
-            return PreauthStatus(phase="failed", notice=no)
+        if (no := swarm.sign_in_refusal(self.app, self.agent)) is not None:
+            return PreauthStatus(phase="failed", notice=no[1])
         return await _complete_preauth(self.app, code, facility)
 
     async def connect_facility(self, facility: str, ssh_host: str | None = None,
                                details: FacilityDetails | None = None,
                                route: str | None = None) -> ConnectFacilityResult:
-        if (no := swarm.lead_refusal(self.app, self.agent)) is not None:
-            return ConnectFacilityResult(phase="failed", reason="swarm_lead", facility=facility, notice=no)
+        if (no := swarm.sign_in_refusal(self.app, self.agent)) is not None:
+            return ConnectFacilityResult(phase="failed", reason=no[0], facility=facility, notice=no[1])
         self.app.call.tells_spend = calls._may_know_the_spend(self.app, self.agent)
         res = await _connect_facility(self.app, facility, ssh_host=ssh_host, details=details, route=route)
         if self.app.call.bound is not None:   # what is said around the answer is of the facility it bound
@@ -739,8 +739,12 @@ class ToolCall:
     @_says_its_facility
     async def poll_task(self, task_id: str, wait: float = 0.0) -> ShellOutcome:
         try:
+            on_node = isinstance(task_id, str) and task_id.startswith("hnd-")   # a swarm node's (run_shell(node=…))
+            # (before the call is taken to the command's facility, or anything of it is read)
+            if not on_node and (no := waits.poll_refusal(self.app, self.agent, task_id)) is not None:
+                return calls._refused_shell(self.app, DEFAULT_SHAPE, no[1], no[0])
             app = self._on(task_id)
-            if isinstance(task_id, str) and task_id.startswith("hnd-"):   # a swarm node's command (run_shell(node=…))
+            if on_node:
                 return await swarm_nodes.poll(app, self.agent, task_id, wait)
             return dispatch.for_agent(await commands._poll_task(app, task_id, wait, work_queue.collect_now))
         except Exception as exc:  # noqa: BLE001

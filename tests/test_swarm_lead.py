@@ -11,16 +11,21 @@ from __future__ import annotations
 
 import asyncio
 import re
+import uuid
+from concurrent.futures import Future
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
-from hpc_bridge import node_job, swarm, swarm_nodes, telemetry
+from hpc_bridge import ledger_session, node_job, services, swarm, swarm_nodes, telemetry, warmth
 from hpc_bridge.agents import Agent
+from hpc_bridge.core import Core
+from hpc_bridge.ledger import LedgerError
 from tests.support.swarm_rows import another_swarm
 from tests.swarm_world import BASH, new_server
 from tests.test_swarm_jobs import _acts, _add, _given, _grow, _native, _qdels, _row, _swarm
-from tests.test_swarm_phase2 import COORD, W1, W2, _ledger
+from tests.test_swarm_phase2 import COORD, ROOT, W1, W2, _ledger
 from tests.test_swarm_phase3 import W3, _as, _as_agent, _assign, _on
 from tests.test_swarm_telemetry import BUSY, _advertise, _asked, _names, _on_telemetry, _post, _services
 
@@ -196,13 +201,17 @@ async def test_a_login_that_cannot_be_read_refuses_the_nodes_and_ends_nothing(tm
     assert (await _grow(w, sid, 1, by=who)).phase == "open"
 
 
-async def test_a_role_taken_back_while_the_sign_in_is_checked_adds_nothing(tmp_path, monkeypatch):
-    """Another process of the coordinator's can take it back while the check waits for Globus's keys."""
+@pytest.mark.parametrize("then_given", ["to nobody", "to the same agent"])
+async def test_a_role_taken_back_while_the_sign_in_is_checked_adds_nothing(tmp_path, monkeypatch, then_given):
+    """Another process of the coordinator's can take it back while the check waits for Globus's keys, and give it to
+    the same agent again: what was asked under the role it had is not that one's."""
     w, sid = await _led(tmp_path, monkeypatch)
-    real = swarm._consent
+    real, again = swarm._consent, "lead-00000000aaaa" if then_given == "to the same agent" else None
 
     def then(*a: Any) -> Any:
-        _ledger().set_swarm_lead(sid, None, None, now=w.clock.t)
+        led = _ledger()
+        led.set_swarm_lead(sid, again, again and "gpu-lead", now=w.clock.t)
+        assert again is None or led.claim_swarm_lead(sid, again, LEAD, now=w.clock.t) == "ok"
         return real(*a)
 
     monkeypatch.setattr(swarm, "_consent", then)
@@ -227,6 +236,32 @@ async def test_a_role_taken_back_while_a_node_is_asked_signals_nothing_there(tmp
     assert out.status == "refused" and "took the lead's role back" in out.notice, out
     monkeypatch.setattr(swarm_nodes, "_ask", real)
     assert not [a for a, _args in _acts(w)[before:] if a in ("signal", "reset")]
+    assert (await _as(w.app, W1, "poll_task", task_id=ran.task_id)).phase == "running"
+
+
+@pytest.mark.parametrize("mode", ["drain", "abort"])
+async def test_a_role_taken_back_while_a_node_does_not_answer_gives_nothing_back(tmp_path, monkeypatch, mode):
+    """The node is asked what runs there, and nothing comes back: nothing was sent, and the lead has the role no more.
+    (An abort asks nothing first: what it sent, it sent as the lead, and the node is given back.)"""
+    w, sid = await _led(tmp_path, monkeypatch)
+    held = await _given(w, sid, W1)
+    ran = await _on(w, W1, held[W1], "sleep 30", wait_s=0)
+    real, before = swarm_nodes._ask, len(_acts(w))
+
+    async def then(app: Any, node: Any, action: str, **kw: Any) -> Any:
+        await _delegate(w, sid, "")
+        raise TimeoutError("no answer in time")
+
+    monkeypatch.setattr(swarm_nodes, "_ask", then)
+    out = await _as(w.app, LEAD, "cancel", id=held[W1], mode=mode)
+    monkeypatch.setattr(swarm_nodes, "_ask", real)
+    assert not [a for a, _args in _acts(w)[before:] if a in ("signal", "reset")]
+    kept = _ledger().swarm_handle(held[W1])["released_at"] is None
+    if mode == "abort":
+        assert out.status == "draining" and not kept, out
+        return
+    assert out.status == "refused" and "took the lead's role back" in out.notice, out
+    assert kept and _ledger().swarm_slice(sid, 0)["state"] == "assigned"
     assert (await _as(w.app, W1, "poll_task", task_id=ran.task_id)).phase == "running"
 
 
@@ -286,6 +321,106 @@ async def test_a_lead_starts_connects_stops_and_moves_nothing_else(tmp_path, mon
         assert out.reason == "swarm_lead", out
     assert len(w.login.commands) == sent and len(w.sched.calls("qsub")) == subs and _qdels(w) == []
     assert (_row(sid)["state"], len(_ledger().swarm_jobs(sid))) == ("open", before[1])
+
+
+def _caller(w, who: str | Agent) -> Any:
+    """A tool call's entry, from an agent of the swarm's conversation (`who`: its name) or from any other."""
+    return Core(w.app).call(who if isinstance(who, Agent) else Agent(id=who, root=ROOT))
+
+
+def _ended(w, who: str | Agent, *, uid: str = "") -> str:
+    """A login-node command that `who` sent, over by now, its result not read yet: its poll handle."""
+    call, fut = _caller(w, who), Future()
+    fut.task_id = uid or str(uuid.uuid4())
+    fut.set_result(SimpleNamespace(returncode=0, stdout="for its own agent\n", stderr=""))
+    return warmth._register_task(call.app, "login", call.agent.session("default"), "true", fut, 60.0)
+
+
+CLEARED = Agent(root="conv-new", main=True)   # the main agent after /clear: a worker, and its sessions have no name
+
+
+@pytest.mark.parametrize("who, reason", [(LEAD, "swarm_lead"), (W1, "swarm_worker"), (CLEARED, "swarm_worker")],
+                         ids=["the lead", "a worker", "a cleared main agent"])
+async def test_no_command_of_another_agents_is_read_or_taken_by_a_poll(tmp_path, monkeypatch, who, reason):
+    """A poll takes the result: the next one finds none. It can also collect a batch's rows, or run a command on the
+    login node to look for the result there."""
+    w, sid = await _led(tmp_path, monkeypatch)
+    uid, record, row = (str(uuid.uuid4()) for _ in range(3))
+    theirs, main = _ended(w, COORD, uid=uid), _ended(w, Agent(root="conv-old", main=True))
+    led = _ledger()
+    led.record_itask(record, endpoint_id=w.app.state.endpoint_id, shape="login", handle=None, result_key="r1",
+                     session_id=Agent(id=COORD).session("default"), state_dir=str(tmp_path))
+    with led._tx(immediate=True) as c:
+        c.execute("insert into task (batch_id, idx, row_json, state, task_id, rc, tail) values "
+                  "('batch-000000000001', 0, '{}', 'done', ?, 0, 'a row of its batch')", (row,))
+    sent = len(w.login.commands)
+    for ident in (theirs, uid, main, record, row, "login-99", str(uuid.uuid4())):
+        out = await _caller(w, who).poll_task(ident)
+        assert (out.phase, out.reason) == ("refused", reason) and "Refused, nothing was read" in out.notice, (ident, out)
+        assert sid in out.notice and not out.stdout, out
+    assert len(w.login.commands) == sent and {theirs, main} <= set(w.app.tasks)
+    assert (await _caller(w, COORD).poll_task(theirs)).stdout == "for its own agent\n"
+    assert (await _caller(w, COORD).poll_task(row)).stdout == "a row of its batch"
+
+
+@pytest.mark.parametrize("who", [W1, CLEARED], ids=["a worker", "a cleared main agent"])
+async def test_a_worker_reads_the_login_node_commands_it_sent(tmp_path, monkeypatch, who):
+    w, sid = await _led(tmp_path, monkeypatch)
+    assert swarm._role(w.app, _caller(w, who).agent) == ("swarm_worker", sid)
+    for by_uid in (False, True):
+        uid = str(uuid.uuid4())
+        handle = _ended(w, who, uid=uid)
+        out = await _caller(w, who).poll_task(uid if by_uid else handle)
+        assert (out.phase, out.stdout) == ("complete", "for its own agent\n"), out
+    waited = await _caller(w, who).wait_for([_ended(w, who), _ended(w, COORD)], wait_s=0)
+    assert [i.state for i in waited.items] == ["complete", "unknown"], waited
+    assert (await _caller(w, who).run_shell("echo free", shape="login")).stdout == "free\n"
+
+
+async def test_a_worker_reads_its_command_after_a_restart(tmp_path, monkeypatch):
+    """By its Globus task id: the ledger has the session it ran in, which is the agent's own."""
+    w, _sid = await _led(tmp_path, monkeypatch)
+    uid = str(uuid.uuid4())
+    _ledger().record_itask(uid, endpoint_id=w.app.state.endpoint_id, shape="login", handle=None, result_key="r1",
+                           session_id=Agent(id=W1).session("default"), state_dir=str(tmp_path))
+    out = await _caller(w, W1).poll_task(uid)
+    assert out.reason != "swarm_worker" and out.phase in ("running", "complete", "failed"), out
+
+
+@pytest.mark.parametrize("who", [LEAD, W1])
+async def test_a_poll_is_refused_where_it_cannot_be_told_who_asks(tmp_path, monkeypatch, who):
+    """The ledger says who works for a swarm. While it cannot be read, an agent has its own commands and no other's; a
+    session that never had a swarm, its one agent unnamed, has them all."""
+    w, _sid = await _led(tmp_path, monkeypatch)
+    theirs, own, plain = _ended(w, COORD), _ended(w, who), _ended(w, Agent())
+
+    def unread(*_a: Any) -> Any:
+        raise LedgerError("the ledger is not readable")
+
+    for name in ("ledger_if_any", "ledger_of"):
+        monkeypatch.setattr(ledger_session, name, unread)
+    out = await _caller(w, who).poll_task(theirs)
+    assert (out.phase, out.reason) == ("refused", "ledger_unreadable") and theirs in w.app.tasks, out
+    assert (await _caller(w, who).poll_task(own)).phase == "complete"
+    assert (await _caller(w, Agent()).poll_task(theirs)).reason == "ledger_unreadable"   # (its client opened a swarm)
+    w.app.swarms.clear()
+    assert (await _caller(w, Agent()).poll_task(plain)).phase == "complete"
+
+
+@pytest.mark.parametrize("who", [W1, CLEARED], ids=["a worker", "a cleared main agent"])
+@pytest.mark.parametrize("tool, args", [
+    ("connect_facility", ("aurora",)), ("authenticate", ()), ("complete_login", ("x",)), ("complete_preauth", ("x",))])
+async def test_a_worker_signs_in_and_connects_nowhere(tmp_path, monkeypatch, who, tool, args):
+    """The session's login and its facilities are the coordinator's while its swarm is open. The free login node stays
+    the workers' to use."""
+    w, sid = await _led(tmp_path, monkeypatch)
+    sent = len(w.login.commands)
+    out = await getattr(_caller(w, who), tool)(*args)
+    assert out.phase == "failed" and getattr(out, "reason", "swarm_worker") == "swarm_worker", out
+    assert "Refused, nothing was done" in out.notice and "coordinator" in out.notice, out.notice
+    assert f"hpc-bridge close {sid}" in out.notice, out.notice            # the way out, where no coordinator is left
+    assert len(w.login.commands) == sent
+    assert (await _caller(w, who).run_shell("echo free", shape="login")).stdout == "free\n"
 
 
 @pytest.mark.parametrize("ident", ["the swarm", "a job elsewhere", "another swarm's job", "a batch", "none"])
@@ -378,6 +513,28 @@ async def test_a_lead_waits_for_its_swarm_and_for_any_command_on_it(tmp_path, mo
     # to wait is not to hold: what it says is the worker's, not the lead's
     poll = await _as(w.app, LEAD, "poll_task", task_id=ran.task_id)
     assert poll.phase == "refused", poll
+
+
+async def test_a_lead_that_waits_for_a_workers_command_does_not_stand_in_for_the_worker(tmp_path, monkeypatch):
+    """The lead is there (D14). Whether the worker is (D20: a node whose holder is gone counts as idle) is for the
+    worker's own calls to say."""
+    w, sid = await _led(tmp_path, monkeypatch)
+    held = await _given(w, sid, W1)
+    ran = await _on(w, W1, held[W1], "sleep 30", wait_s=0)
+    was = _ledger().swarm_handle(held[W1])["last_call"]
+    w.clock.advance(120)
+    await _as(w.app, LEAD, "wait_for", ids=[ran.task_id], wait_s=0)
+    assert _ledger().swarm_handle(held[W1])["last_call"] == was
+    assert _row(sid)["coordinator_call"] == pytest.approx(w.clock.t, abs=5)
+    await _as(w.app, W1, "wait_for", ids=[ran.task_id], wait_s=0)
+    assert _ledger().swarm_handle(held[W1])["last_call"] > was
+
+
+def test_a_lead_whose_swarm_is_in_the_ledger_no_more_is_shown_its_own_and_no_sibling():
+    look = SimpleNamespace(leads=lambda: "swm-00000000000a", scope=lambda: "its own", ask=SimpleNamespace(
+        id="swm-00000000000b"), led=SimpleNamespace(swarm=lambda s: None if s.endswith("a") else {
+            "id": s, "state": "open", "terms": '{"coordinator": "x"}', "root_id": None}))
+    assert services._scope(look) == ("its own", True)
 
 
 async def test_a_wait_under_way_says_no_more_of_the_swarm_once_the_role_is_taken_back(tmp_path, monkeypatch):

@@ -6,6 +6,7 @@
 ## What it does
 
 - **More than one job** (`add_job`, asked by `open_swarm(add_nodes=…)`: [[swarm]]). One more job of so many nodes, with the confirmed request's lines (`resized` changes only the node count and walltime), in the same envelope, under its own name `hpcb-job-…`.
+  - **What it asks for** (`job_spec`, the first job's too): whole nodes, with the route's own number of GPUs, or all the GPUs of a node where it is cut.
   - **Its checks** (`cannot`): the swarm is open and has its first job; the lead who asked still has the role (same agent, same `lead_gen`); this server runs the swarm; its deadline has not passed; its facility is connected (`facility_not_connected`) and bound on the swarm's endpoint (`other_facility`). They are asked at the start, again after the counterpart's install, and once more right before the submit is sent ([[sched_jobs]] `submit_reserved` `stands`).
   - **The terms' room:** at most `max_nodes` nodes held at once and `max_jobs` jobs ever (`max_nodes`, `max_jobs`), and the cap (`cap_reached`). Looked at before the login node is asked for anything, and decided by the reservation's own transaction ([[ledger]]).
   - **Walltime:** the terms', or the time left to the deadline, in whole minutes, where that is less. Refused where less than `LEAST_JOB_S` (600 s) is left and that is under the walltime.

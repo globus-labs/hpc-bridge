@@ -150,10 +150,13 @@ def touch(app: AppCtx, agent: Agent, row: dict[str, Any]) -> None:
 
 
 def heard(app: AppCtx, agent: Agent, handle: str) -> None:
-    """The holder of `handle` waits for a command on its node: it is there (`_active`), as a poll would say."""
+    """`agent` waits for a command on the node of `handle`. Its holder is there (`_active`), as a poll would say; the
+    swarm's lead is there for the swarm (`touch`), and says nothing of the holder."""
     led = _led(app)
-    led.update_swarm_handle(handle, last_call=_now())
-    touch(app, agent, led.swarm(str((led.swarm_handle(handle) or {}).get("swarm_id"))) or {})
+    h = led.swarm_handle(handle) or {}
+    if agent.name and h.get("agent_id") == agent.name:
+        led.update_swarm_handle(handle, last_call=_now())
+    touch(app, agent, led.swarm(str(h.get("swarm_id"))) or {})
 
 
 # ---- assignment ------------------------------------------------------------------------------------------------------
@@ -807,17 +810,18 @@ async def _end_its_commands(app: AppCtx, led: Ledger, h: dict[str, Any], node: d
         return "", False
     if node.get("fence") != h["handle"] and not led.ran_unnamed(h["handle"]):
         return "", False   # it ran nothing there: the slice was never handed over to it (`_take`)
-    at = int(node["slice_idx"])
+    at, sent = int(node["slice_idx"]), False
     try:
         running = 0 if mode == "abort" else _work(_done(await _ask(app, node, "status")), at)
         if not may():
             return "", True
+        sent = True
         if running > 0:
             await _to_holder(app, node, "signal", may, sig="TERM")
             return "term", False
         return ("left" if _work(await _to_holder(app, node, "reset", may), at) else ""), False
     except Exception as exc:  # noqa: BLE001 - not known to be done, whatever the reason
-        return "silent", isinstance(exc, NotItsHolder) and not may()
+        return "silent", (not sent or isinstance(exc, NotItsHolder)) and not may()
 
 
 # Why a node given back is left draining, as its answer says it: from what was actually sent (review round 2 of #405)
@@ -1050,9 +1054,10 @@ async def status(app: AppCtx, agent: Agent, swarm_id: str, detail: str = "summar
     env = led.envelope(row["envelope_id"]) if row.get("envelope_id") else None
     deadline = deadline_of(led, row)
     offset, limit = (max(0, int(offset)), max(1, min(int(limit), PAGE_MAX))) if detail == "nodes" else (0, INLINE)
-    whole = detail != "nodes" and (len(every) <= INLINE or not coord)
-    end = None if whole else offset + limit if detail == "nodes" else 0
-    shown, them = nodes[offset:end], list(workers.values())[offset:end]
+    whole = len(every) <= INLINE or not coord   # its summary lists the nodes; and the workers, where those are few too
+    ends = [offset + limit if detail == "nodes" else None if listed else 0
+            for listed in (whole, whole and (len(workers) <= INLINE or not coord))]
+    shown, them = nodes[offset:ends[0]], list(workers.values())[offset:ends[1]]
     states = Counter(n["state"] for n in every)
     bad = [n for n in nodes if n["state"] in ("lost", "refused")]
     sw = SwarmStatus(swarm_id=swarm_id, state=row["state"], job=_job_info(led, row, now),
@@ -1077,7 +1082,7 @@ async def status(app: AppCtx, agent: Agent, swarm_id: str, detail: str = "summar
         "next_offset": offset + limit if offset + limit < max(len(nodes), len(workers)) else None}
     return BatchStatus(kind="swarm", phase=PHASES[row["state"]], swarm=sw, **page,  # type: ignore[arg-type]
                        envelope=governance.envelope_info(app, env, now=now) if env else None, notice=(
-                           f"Swarm {swarm_id}: {row['state']}; {_size_words(sw, whole or detail == 'nodes')}"
+                           f"Swarm {swarm_id}: {row['state']}; {_size_words(sw, detail == 'nodes')}"
                            + _bill_words(bill, jobs, env)
                            + _jobs_words(jobs)
                            + queued
@@ -1089,13 +1094,16 @@ async def status(app: AppCtx, agent: Agent, swarm_id: str, detail: str = "summar
                            f"Swarm {swarm_id}: your node(s) only.{queued}"))
 
 
-def _size_words(sw: SwarmStatus, listed: bool) -> str:
-    """What the swarm has: `40 nodes, 160 shares of them: 150 busy, 10 ready; `, and where they are listed."""
+def _size_words(sw: SwarmStatus, a_page: bool) -> str:
+    """What the swarm has: `40 nodes, 160 shares of them: 150 busy, 10 ready; `, and where what a summary leaves out is
+    listed."""
     if not sw.slices_total:
         return "no nodes yet; "
     cut = f", {sw.slices_total} shares of them" if sw.slices_total != sw.nodes_total else ""
     states = _state_words({k: getattr(sw, word) for k, word in _STATE_WORDS.items()})
-    where = "" if listed else f" (listed by status(\"{sw.swarm_id}\", detail=\"nodes\"))"
+    where = "" if a_page or not (sw.nodes_omitted or sw.workers_omitted) else (
+        f"{'' if sw.nodes_omitted else f', {sw.workers_omitted} workers'} "
+        f"(listed by status(\"{sw.swarm_id}\", detail=\"nodes\"))")
     return f"{sw.nodes_total} node{'' if sw.nodes_total == 1 else 's'}{cut}: {states}{where}; "
 
 

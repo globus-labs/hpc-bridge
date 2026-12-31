@@ -263,15 +263,18 @@ def _cut(slices_per_node: Any, gpus_per_slice: Any) -> tuple[int, int | None]:
 
 
 def _fits_the_node(spec: sched_jobs.Spec, slices: int, gpus_per_slice: int | None) -> None:
-    """Refuses a cut the queue's nodes have no CPUs or GPUs for, where they are known: the node program would refuse it
-    only once the job runs, and bills."""
-    cores, gpus = spec.shape.cores if spec.shape is not None else None, sched_jobs.node_gpus(spec)
+    """Refuses a cut that a node has no CPUs for, or the job no GPUs on it, where they are known: the GPUs it asks for
+    or, asking for none by number, all the node has. The node program would refuse it only once the job runs, and
+    bills."""
+    cores = spec.shape.cores if spec.shape is not None else None
+    gpus = spec.gpus or sched_jobs.node_gpus(spec)
     if cores and slices > cores:
         raise SwarmRefusal("invalid", f"slices_per_node {slices} is more than the {cores} cores of a node of "
                                       f"{spec.partition}: each share needs one")
     if gpus is not None and gpus_per_slice and slices * gpus_per_slice > gpus:
         raise SwarmRefusal("invalid", f"{slices} shares of {gpus_per_slice} GPU(s) each need "
-                                      f"{slices * gpus_per_slice}, and a node of {spec.partition} has {gpus}")
+                                      f"{slices * gpus_per_slice}, and its job has {gpus} on a node of "
+                                      f"{spec.partition}")
 
 
 def terms_for(app: AppCtx, *, agents: Any, walltime: Any, nodes_per_agent: Any = 1, queue: Any = None,
@@ -316,10 +319,10 @@ def terms_for(app: AppCtx, *, agents: Any, walltime: Any, nodes_per_agent: Any =
     at_once, ever = _growth(n_jobs, per_job, max_nodes, max_jobs)
     if at_once > per_job:   # as many as the most nodes have room for, never fewer than were asked
         n_agents = max(n_agents, at_once * slices // per_agent)
+    from .swarm_sched import START_UP_WORDS, job_spec
+
     try:
-        spec = sched_jobs.spec_of(app, command="true", session_id="default", account=account, partition=queue,
-                                  nodes=per_job, cores=None, memory_gb=None, gpus=None, whole_node=True, walltime=wt,
-                                  array=None, depends_on=None)
+        spec = job_spec(app, nodes=per_job, walltime=wt, account=account, queue=queue, slices=slices)
     except sched_channel.JobRefusal as exc:
         raise SwarmRefusal("invalid", str(exc)) from None
     _fits_the_node(spec, slices, gpus_each)
@@ -359,10 +362,12 @@ def terms_for(app: AppCtx, *, agents: Any, walltime: Any, nodes_per_agent: Any =
     if ever > n_jobs:
         until = (f"{ever} jobs one after another, each {resources.hours_words(wall_s, spec.min_charge_h)}"
                  if ever * billed_h <= node_h else
-                 f"the {deadline:g} h to the deadline, and what each of {ever} jobs may bill past its end")
+                 f"the {deadline:g} h to the deadline, and " + (
+                     f"for each of {ever} jobs up to the queue's minimum charge, {resources.span(each_past * 3600)}"
+                     if each_past > resources.billed_hours(0.0) else
+                     f"what each of {ever} jobs may bill past its end"))
         basis = (f"at most {at_once} node{'' if at_once == 1 else 's'} at once × {rate:g} per node-hour × "
                  f"{math.ceil(node_h * 100 - 1e-6) / 100:g} h: {until}")
-    from .swarm_sched import START_UP_WORDS
     from .terms import billing_cost, cost_line
 
     line = cost_line(app, billing_cost(worst, unit, basis, spec.shape), spec.shape)   # the one writer
@@ -648,17 +653,29 @@ def _lead_may(sid: str) -> str:
 
 
 def lead_refusal(app: AppCtx, agent: Agent) -> str | None:
-    """Why an agent that manages a swarm for its coordinator does not sign in, connect to a facility or use the login
-    node: its role is one swarm's nodes. None: this agent leads none, or the ledger, which says so, could not be read
-    (nobody's sign-in or connect waits for that)."""
+    """Why an agent that manages a swarm for its coordinator does not use the login node: its role is one swarm's
+    nodes. None: this agent leads none, or the ledger, which says so, could not be read."""
+    no = sign_in_refusal(app, agent)
+    return no[1] if no is not None and no[0] == "swarm_lead" else None
+
+
+def sign_in_refusal(app: AppCtx, agent: Agent) -> tuple[str, str] | None:
+    """Why a swarm's worker, or its lead, does not sign in or connect to a facility, as (reason, notice): the session's
+    login and its facilities are what the coordinator's swarm runs on. None: any other agent, or the ledger, which says
+    which it is, could not be read (nobody's sign-in or connect waits for that)."""
     try:
         role = _role(app, agent)
     except (LedgerError, sqlite3.Error):
         return None
-    if role is None or role[0] != "swarm_lead":
+    if role is None or role[0] not in ("swarm_worker", "swarm_lead"):
         return None
-    return (f"Refused, nothing was done: this agent manages swarm {role[1]} for its coordinator, and a lead signs in "
-            f"nowhere, connects no facility and runs nothing on the login node. {_lead_may(role[1])}")
+    reason, sid = role
+    if reason == "swarm_lead":
+        return reason, (f"Refused, nothing was done: this agent manages swarm {sid} for its coordinator, and a lead "
+                        "signs in nowhere, connects no facility and runs nothing on the login node. "
+                        f"{_lead_may(sid)}")
+    return reason, (f"Refused, nothing was done: {as_its_worker(frozenset({sid}))} signs in nowhere and connects no "
+                    f"facility: that is its coordinator's to do. Free login-shape commands still run. {_ends(sid)}")
 
 
 def _role_unread(exc: LedgerError | sqlite3.Error, done: str) -> tuple[str, str]:
@@ -1022,7 +1039,9 @@ async def _grown(app: AppCtx, agent: Agent, led: Ledger, row: dict[str, Any], no
         return deadline
     # (a server that has just started may not have looked at the swarms an earlier one left)
     led.take_swarm(sid, ledger_session.owner_of(app), now=swarm_sched._now(), stale_s=swarm_nodes.STALE_S)
-    got = await swarm_sched.add_job(app, led.swarm(sid) or row, nodes=nodes, agent=agent)
+    # (`row` as the asker's role was checked by it: a lead whose role was taken back since, and given to it again, is
+    # another one)
+    got = await swarm_sched.add_job(app, row, nodes=nodes, agent=agent)
     swarm_nodes.ensure_loop(app)
     row = led.swarm(sid) or row
     info = _info(row, deadline_at=deadline)

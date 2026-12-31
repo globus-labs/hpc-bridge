@@ -511,10 +511,48 @@ class _Own:
             return True
         if swarm_nodes.TASK.match(ident):
             return _may_hear(led, self.agent, ident)
-        if self.agent.implicit:   # (its sessions' names are not its own: anyone's could be)
-            return False
-        return any(h.session_id.startswith(self.agent.session("")) for v in app.views()
-                   if (h := v.tasks.get(ident)) is not None)
+        return _sent(app, self.agent, ident)
+
+
+def _sent(app: AppCtx, agent: Agent, ident: str, led: Ledger | None = None) -> bool:
+    """Whether `agent` itself sent the command that `ident` names, by its poll handle or its Globus task id: by who made
+    the call or by the session it ran in, which is the agent's own (`Agent.session`); one that an earlier server sent,
+    by its session in the ledger (`led`). An agent with no id of its own has no session of its own: that one could be
+    anyone's."""
+    whose = agent.session("")
+    for view in app.views():
+        for task_id, h in view.tasks.items():
+            if ident in (task_id, getattr(h.future, "task_id", None)):
+                return bool((app.call.agent and h.by == app.call.agent) or (whose and h.session_id.startswith(whose)))
+    rec = led.itask(ident) if led is not None and whose else None
+    return rec is not None and str(rec["session_id"]).startswith(whose)
+
+
+def poll_refusal(app: AppCtx, agent: Agent, task_id: str) -> tuple[str, str] | None:
+    """Why `agent` may not poll `task_id`, a command on no swarm's node, as (reason, notice): a poll takes the result
+    from whoever asks next, and may bring in a batch's rows or look for the result on the login node. A swarm's lead
+    polls none, its worker those it sent itself. None for any other agent. While the ledger, which says who is which,
+    cannot be read, an agent polls what it sent itself; one that no call names, in a session that opened no swarm, is
+    nobody's worker."""
+    try:
+        if (own := _own(app, agent)) is None:
+            return None
+        reason, who = swarm.refused_as(app, agent, own.swarms)
+        if reason == "swarm_worker" and _sent(app, agent, task_id, ledger_session.ledger_if_any(app)):
+            return None
+    except (LedgerError, sqlite3.Error) as exc:
+        if _sent(app, agent, task_id) or not (app.swarms or app.call.agent):
+            return None
+        return "ledger_unreadable", (
+            f"Refused, nothing was read: hpc-bridge's ledger could not be read ({type(exc).__name__}: "
+            f"{str(exc).rstrip('.')}). It says whether this agent works for a swarm, and until it can be read an agent "
+            "polls only the commands it sent itself. Call again; if it still cannot be read, tell the user.")
+    if reason == "swarm_lead":
+        return reason, (f"Refused, nothing was read: {who} polls no command but those on a node it holds "
+                        f"(hnd-….n). {swarm._lead_may(next(iter(own.swarms)))}")
+    return reason, (f"Refused, nothing was read: {who} polls the commands it sent itself, and {_echo(task_id)!r} is "
+                    "none of them, or its result was read already. Ask the coordinator about the rest. "
+                    f"{swarm.how_they_end(own.swarms)}")
 
 
 def _may_hear(led: Ledger, agent: Agent, command: str) -> bool:

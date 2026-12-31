@@ -6,7 +6,7 @@
 ## How it works
 
 - **`run_shell`** (`_run_shell`): dispatch a command to the warm block / login shape; hand back a poll handle past the sync-wait. The wrapper — like `poll_task`'s, `reset_session`'s and `login_shell`'s — returns `dispatch.for_agent(…)`: each stream cut to its marked end for the agent, while `_run_shell`'s own callers (`_login_runner`: the pilot probe, allocations, the stop's release) read it uncut ([[dispatch]])
-- **`poll_task`** (`_poll_task`): retrieve a long task's result; ORPHANED when its endpoint is gone
+- **`poll_task`** (`_poll_task`): retrieve a long task's result; ORPHANED when its endpoint is gone. Whether a swarm's worker or lead may ask is decided before it ([[waits]] `poll_refusal`)
 - **`reset_session`** (`_reset_session`): clear a session's cwd/env
 - **`poll_task` (a Globus task id)** (`_poll_task` → [[task_polls]] `poll_uuid`): a live handle carrying that id, else a batch row or an interactive task the ledger recorded when it went `running` (`globus_task_id`); an agent's run_shell also leaves rc and tail in the session dir ([[session_shell]] `result_key`)
 - **`login_shell`** (`_login_shell`): read-only login-node command over SSH (cold-start escape hatch); refused on a MEP — naming the personal route, [[notices]] `personal_route_pointer` — and with no facility bound (the shared "No facility connected" notice)

@@ -321,11 +321,25 @@ def resized(request: str, nodes: int, walltime: str) -> str:
     return request
 
 
+def job_spec(app: AppCtx, *, nodes: int, walltime: str, account: str | None, queue: str | None, slices: int
+             ) -> sched_jobs.Spec:
+    """A swarm's job: whole nodes, with the GPUs that the route asks for by itself (`terms.default_gpus`). Of nodes that
+    are cut, all the GPUs they have: the shares are dealt from those the job was given, and a whole node bills all of
+    them either way."""
+    def asks(gpus: int | None) -> sched_jobs.Spec:
+        return sched_jobs.spec_of(app, command="true", session_id="default", account=account, partition=queue,
+                                  nodes=nodes, cores=None, memory_gb=None, gpus=gpus, whole_node=True,
+                                  walltime=walltime, array=None, depends_on=None)
+
+    spec = asks(None)
+    every = sched_jobs.node_gpus(spec) if slices > 1 and spec.gpus else None
+    return asks(every) if every else spec
+
+
 def _spec(app: AppCtx, t: SwarmTerms, nodes: int | None = None, walltime: str | None = None) -> sched_jobs.Spec:
     """One job of the swarm: the first, as the user confirmed it, or a later one of `nodes` nodes and `walltime`."""
-    return sched_jobs.spec_of(app, command="true", session_id="default", account=t.account, partition=t.queue,
-                              nodes=nodes or t.nodes_per_job, cores=None, memory_gb=None, gpus=None, whole_node=True,
-                              walltime=walltime or t.walltime, array=None, depends_on=None)
+    return job_spec(app, nodes=nodes or t.nodes_per_job, walltime=walltime or t.walltime, account=t.account,
+                    queue=t.queue, slices=t.slices_per_node)
 
 
 def _node_job(app: AppCtx, row: dict[str, Any], *, job_id: str, envelope_id: str, mailbox: str, deadline_at: float,
