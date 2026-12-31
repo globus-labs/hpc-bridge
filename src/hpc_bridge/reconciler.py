@@ -8,8 +8,9 @@ lost to the garbage collector, none fails unseen, and all of them end with the s
 How it works: a task has a `kind` (what it does, in plain words) and may have a `key` (what it does it for: an endpoint
 id, a batch id). The module that starts one still decides when it is needed and what it means that it ended; this one
 only keeps it. tests/test_reconciler.py holds that no other module starts a task of its own. A task that goes on for
-as long as the server does is started `standing`: it is no work the server's end would cut short (`finite`), which is
-what a daemon with no client left asks before it ends (`Core.obligations`).
+as long as the server does, or as there is something to look after, is started `standing`: it is no work of its own that
+the server's end would cut short (`finite`), which is what a daemon with no client left asks before it ends
+(`Core.obligations`, which counts what such a task looks after).
 """
 from __future__ import annotations
 
@@ -37,7 +38,8 @@ class Reconciler:
               standing: bool = False) -> asyncio.Task[_T]:
         """Run `work` in the background until it ends or the server does. `context`: the context variables it runs
         with (sched_channel.detached_context, for work that outlives the call starting it; default: the caller's).
-        `standing`: a loop that looks after things for as long as the server runs, not a piece of work with an end.
+        `standing`: a loop that looks after things for as long as they or the server are there, not a piece of work with
+        an end of its own.
         `awaited`: a caller waits for its result and says its failure; any other failure is logged here. Raises
         RuntimeError where there is no running event loop, or the server is closing: nothing was started."""
         try:

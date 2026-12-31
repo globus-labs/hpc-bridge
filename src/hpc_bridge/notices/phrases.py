@@ -25,8 +25,9 @@ BUSY_IN_CALL_HEAD = "Nothing was run: session "
 
 def unread_advice() -> str:
     """What to do about a command a swarm's guard could not read. (A new session alone meets the same daemon again.)"""
+    first = f"`{config.daemon_command('stop', '--force')}` in a terminal, then " if config.IN_DAEMON else ""
     return ("Send it again, or write it more simply; if this goes on, ask the user to restart hpc-bridge: "
-            f"`{config.daemon_command('stop', '--force')}` in a terminal, then a new session.")
+            f"{first}a new session.")
 
 
 def _idle_window_text(app: AppCtx) -> str:

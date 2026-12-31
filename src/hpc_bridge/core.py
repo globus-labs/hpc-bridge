@@ -58,6 +58,7 @@ from .agents import CLIENT_PREFIX, IMPLICIT, Agent
 from .binding import (
     SESSION_KEY,
 )
+from .block_runner import BlockDriver
 from .catalog.entry import CatalogSummary
 from .context import (
     DEFAULT_SHAPE,
@@ -913,6 +914,10 @@ def _by_the_ledger(count: Callable[[], int]) -> int:
         return int(isinstance(exc, LedgerBusy) or _busy(exc) is not None)
 
 
+def _can_run(driver: BlockDriver) -> bool:
+    return driver.gone() is None and not driver.outlived()
+
+
 class Core:
     """One hpc-bridge session from its start to its shutdown: its facilities, its ledger and its background tasks (all
     on `app`), and the entry of every tool call (`call`). It starts with one client (`app.client`) and may serve more at
@@ -1029,6 +1034,8 @@ class Core:
         n = Counter(kind for kind in app.reconciler.finite() if kind != _LOOKING)
         n["compute block"] = sum(_by_the_ledger(functools.partial(warmth.block_stands, v, shape, rt))
                                  for v in views for shape, rt in v.shapes.items())
+        n["block being given up"] = sum(_by_the_ledger(functools.partial(_can_run, d))
+                                        for v in views for d in v.leaving)
         n["command"] = sum(not (h.future.done() or warmth._overdue(h) or (h.block is not None and h.block.over()))
                            for v in views for h in v.tasks.values())
         n["job being submitted"] = len(app.jobs_admitting)
@@ -1041,7 +1048,8 @@ class Core:
         nothing else does, and a block that gave itself back would count as up for good (`obligations`). A look
         submits nothing, and is no command on the block: it does not keep it from going idle."""
         held = [rt.block.driver for v in self.app.views() for shape, rt in v.shapes.items()
-                if rt.block.driver is not None and warmth.block_stands(v, shape, rt)]
+                if rt.block.driver is not None
+                and _by_the_ledger(functools.partial(warmth.block_stands, v, shape, rt))]
         if held and not self.app.reconciler.running(_LOOKING):
             async def look() -> None:
                 for driver in held:

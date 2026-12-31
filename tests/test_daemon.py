@@ -9,6 +9,7 @@ import asyncio
 import contextlib
 import errno
 import json
+import math
 import os
 import re
 import shutil
@@ -23,7 +24,7 @@ from pathlib import Path
 
 import pytest
 
-from hpc_bridge import config, core, daemon, ledger, server, state, swarm_nodes, warmth
+from hpc_bridge import config, core, counterpart_driver, daemon, ledger, server, state, swarm_nodes, warmth
 from hpc_bridge.block_runner import Gone
 from hpc_bridge.core import Core
 from hpc_bridge.daemon import NoDaemon, Place
@@ -167,7 +168,7 @@ async def served(session: Core | None = None, *, idle_exit_s: float = 60.0):
     place.make()
     held = os.open(place.dir, os.O_RDONLY)
     state._try_lock(held)
-    d = daemon.Daemon(place, session or Core(_unbound_app()), idle_exit_s=idle_exit_s)
+    d = daemon.Daemon(place, session or Core(_unbound_app()), held=held, idle_exit_s=idle_exit_s)
     serving = asyncio.create_task(d.run())
     try:
         await soon(lambda: place.sock.exists() or serving.done(), "it serves")
@@ -263,7 +264,10 @@ def test_a_command_the_user_is_given_can_be_run_as_it_stands(home, monkeypatch):
     base = os.environ["HPC_BRIDGE_DAEMON_DIR"]
     said = config.daemon_command("stop", "--force")
     assert said.startswith(f"HPC_BRIDGE_DAEMON_DIR={base} ") and said.endswith(f"stop --force --state-dir {home}")
+    monkeypatch.setattr(config, "IN_DAEMON", True)
     assert said in phrases.unread_advice() and said in swarm_nodes.CommandUnread("it is too long").advice
+    monkeypatch.setattr(config, "IN_DAEMON", False)   # a client's own server: the daemon is the other sessions'
+    assert "daemon" not in phrases.unread_advice() and "a new session" in phrases.unread_advice()
     monkeypatch.delenv("HPC_BRIDGE_DAEMON_DIR")
     monkeypatch.delenv("HPC_BRIDGE_STATE_DIR")
     assert config.daemon_command("status").endswith("hpc-bridge daemon status")
@@ -541,6 +545,22 @@ async def test_a_socket_that_a_cleaner_of_tmp_took_is_there_again(home, monkeypa
         assert yes["ok"] is True and await first.tools() and len(d.clients) == 2
 
 
+async def test_a_daemon_whose_directory_was_removed_ends_when_it_is_free_and_leaves_the_next_ones_alone(home, monkeypatch):
+    monkeypatch.setattr(daemon, "LOOK_S", 0.1)
+    async with served(idle_exit_s=3600) as d:
+        client, _yes = await Peer.direct()
+        await client.begin()
+        shutil.rmtree(d.place.dir)
+        await soon(lambda: d.unmet, "it knows that nobody can meet it")
+        d.place.make()                    # another daemon's, by now
+        d.place.sock.write_text("its socket")
+        assert await client.tools() and d.leaving is None
+        client.writer.close()
+        await soon(lambda: d.leaving, "it ends once its client is gone, idle time or not")
+        assert d.place.sock.read_text() == "its socket"
+    d.place.sock.unlink()
+
+
 @pytest.mark.parametrize("other", [{"code_hash": "another"}, {"wire_version": 2}, {"wire_version": None}], ids=str)
 async def test_a_free_daemon_makes_room_for_another_version_at_once(home, other):
     async with served(idle_exit_s=3600) as d:
@@ -644,6 +664,39 @@ async def test_a_block_nobody_can_ask_about_counts_until_its_time_is_over(home):
     assert session.obligations() == {"compute block": 1}
     driver.late = True
     assert session.obligations() == {}
+    await session.close()
+
+
+async def test_a_block_let_go_of_counts_until_its_time_is_over_and_the_loop_that_ends_it_does_not(home, monkeypatch):
+    """After a switch of terms the old block's job is ended in the background: nobody can, once the sign-in expired."""
+    async def refused(_app):
+        raise RuntimeError("no channel to the scheduler")
+
+    monkeypatch.setattr(counterpart_driver, "LEAVING_EVERY_S", 0.01)
+    monkeypatch.setattr(counterpart_driver, "end_switched", refused)
+    session, bound = _facilities("anvil")
+    app = session.app.on(bound["anvil"])
+    app.leaving.append(driver := _Driver())
+    counterpart_driver.watch_leaving(app)
+    assert app.reconciler.running("session-block-leaving") and session.obligations() == {"block being given up": 1}
+    driver.late = True
+    await asyncio.sleep(0.05)
+    assert app.reconciler.running("session-block-leaving") and session.obligations() == {}
+    await session.close()
+
+
+async def test_a_look_at_the_blocks_goes_on_while_the_ledger_is_in_use(home):
+    session, bound = _facilities("anvil")
+    driver = _Driver()
+    warmth._shape_runtime(session.app.on(bound["anvil"]), "compute").block.driver = driver
+
+    def busy() -> bool:
+        raise ledger.LedgerBusy("another process writes")
+
+    driver.outlived = busy
+    assert session.obligations() == {"compute block": 1}
+    session.look_at_blocks()
+    await soon(lambda: driver.looks, "it looked all the same")
     await session.close()
 
 
@@ -810,20 +863,37 @@ def test_a_daemon_that_is_slow_to_start_is_waited_for(home, monkeypatch):
     until(lambda: len(started(home)) == 2, "the second one came all the same")   # (so the fixture ends it)
 
 
+def test_a_daemon_that_another_client_starts_is_waited_for_as_long(home, monkeypatch):
+    """Else a slow start gives every client but one a server of its own, which is no quicker."""
+    monkeypatch.setattr(daemon, "START_S", 0.2)
+    monkeypatch.setattr(daemon, "BIRTH_S", 1.0)
+    monkeypatch.setattr(daemon, "_greeted", lambda *_: "the daemon" if time.monotonic() > up else None)
+    monkeypatch.setattr(daemon, "_start", lambda *_: pytest.fail("the other client is starting one"))
+    with daemon._start_lock(home) as ours:
+        assert ours
+        up = time.monotonic() + 0.6
+        assert daemon._attach(Place.here(), home) == "the daemon"
+        up, began = math.inf, time.monotonic()
+        with pytest.raises(NoDaemon, match="none answered in time"):
+            daemon._attach(Place.here(), home)
+        assert time.monotonic() - began < 3   # never for good
+
+
 @pytest.mark.slow
 def test_a_daemon_loads_all_of_its_version_before_it_serves(home):
     """An update in place changes the files under one that has work to look after for days."""
     code = """
 import pathlib, sys
-from hpc_bridge import daemon, node_install, row_engine
+from hpc_bridge import daemon, node_install, row_engine, server
 daemon._load_all()
 root = pathlib.Path(daemon.__file__).parent
 names = {".".join(("hpc_bridge", *p.relative_to(root).with_suffix("").parts)).removesuffix(".__init__")
          for p in root.rglob("*.py")}
 print(sorted(names - set(sys.modules)))
-pathlib.Path.read_bytes = row_engine.resources.files = None   # nothing is read from here on
+pathlib.Path.read_bytes = pathlib.Path.read_text = row_engine.resources.files = None   # nothing is read from here on
 print(len(node_install.shipped()) > 10_000 and len(row_engine.wrapper_code()) > 1000
-      and len(row_engine.read_wrapper(name="chunk_slots.sh")) > 1000)
+      and len(row_engine.read_wrapper(name="chunk_slots.sh")) > 1000
+      and min(len(server._guidance_text()), len(server._reach_guidance_text())) > 1000)
 """
     said = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True).stdout
     assert said.split("\n")[:2] == ["[]", "True"], said

@@ -31,13 +31,13 @@ sequenceDiagram
 ## Two locks
 
 - **`daemon.lock`** in the state directory: held by the one shim that starts a daemon. A hundred shims at once start one.
-- **The lock on the socket's directory**: the daemon's for as long as its process runs, however it ends (`Place.alive`). A socket that does not answer is only cleared away once that lock is free. So a daemon that is slow is never replaced beside its back, and one that was killed is replaced at once. The new one takes over the dead one's swarms by its pid ([[ledger]]).
+- **The lock on the socket's directory**: the daemon's for as long as its process runs, however it ends (`Place.alive`). A socket that does not answer is only cleared away once that lock is free. The daemon removes only a directory it still holds (`Place.held_by`), never the next one's. So a daemon that is slow is never replaced beside its back, and one that was killed is replaced at once. The new one takes over the dead one's swarms by its pid ([[ledger]]).
 
-`_start` runs `python -P -m hpc_bridge.daemon <dir>` in a session of its own, with its output in `<state dir>/daemon.log` (0600; at 1 MiB the next daemon moves it to `daemon.log.1`). It gives the daemon 60 s to listen (`BIRTH_S`), because a daemon first binds the facility that `HPC_BRIDGE_MACHINE` names, as a server of the client's own would.
+`_start` runs `python -P -m hpc_bridge.daemon <dir>` in a session of its own, with its output in `<state dir>/daemon.log` (0600; at 1 MiB the next daemon moves it to `daemon.log.1`). It gives the daemon 60 s to listen (`BIRTH_S`), because a daemon first binds the facility that `HPC_BRIDGE_MACHINE` names, as a server of the client's own would. A client that finds another one starting it waits as long.
 
 ## When there is none
 
-`NoDaemon`: the client's process is the server itself, as before there was a daemon, and says why on stderr. That is so on Windows, with `HPC_BRIDGE_DAEMON=0` or `--no-daemon`, with a state directory on a network filesystem or without file locks, where the socket's directory is not safe, and where none answered within 20 s (`START_S`) or the one it started did not listen. The shim has read nothing of the host's by then, so nothing is lost.
+`NoDaemon`: the client's process is the server itself, as before there was a daemon, and says why on stderr. That is so on Windows, with `HPC_BRIDGE_DAEMON=0` or `--no-daemon`, with a state directory on a network filesystem or without file locks, where the socket's directory is not safe, and where none answered within 20 s (`START_S`, counted from the end of another client's start) or the one it started did not listen. The shim has read nothing of the host's by then, so nothing is lost.
 
 `Refused`: a daemon of an incompatible `wire_version` is in use. There is no second server then: the shim answers the host's first request with an error that says what to do (`_tell_the_host`).
 
@@ -48,11 +48,11 @@ sequenceDiagram
 ## When it ends
 
 `Daemon._stay` ends it with no client and no obligation for `IDLE_EXIT_S` (300 s; `HPC_BRIDGE_DAEMON_IDLE_S`). It also ends on `hpc-bridge daemon stop` and on SIGTERM, and never because a client left. It then ends its process itself (`_serve_all`, `os._exit`): `asyncio.run` would wait for every thread, such as one that waits for the browser of a user who left, and the next client for that.
-- **Obligations** are [[core]] `Core.obligations()`: compute blocks up or on their way, commands out, the swarms this process runs, jobs being submitted, and background work with an end (a batch's or a campaign's loop, a teardown). A job that `submit_job` has sent is none: it runs without a server.
-- **None of them holds it for good.** A node job whose scheduler nobody can read any more (the sign-in expired) counts until its walltime or its deadline has passed (`BlockDriver.outlived`). A ledger that another process is writing to counts as work; a damaged one does not.
+- **Obligations** are [[core]] `Core.obligations()`: compute blocks up or on their way, blocks given up at a switch of terms whose jobs are still to end, commands out, the swarms this process runs, jobs being submitted, and background work with an end (a batch's or a campaign's loop, a teardown). A job that `submit_job` has sent is none: it runs without a server.
+- **None of them holds it for good.** A node job counts at the latest until its walltime or its deadline has passed (`BlockDriver.outlived`): the scheduler ends it there, and nobody may be able to read the scheduler any more (the sign-in expired). A swarm and a campaign end by the clock themselves. A ledger that another process is writing to counts as work; a damaged one does not.
 - With no client, nobody asks what became of the session's own node jobs, so the daemon does, once a minute (`Core.look_at_blocks`). A block behind Globus Compute counts until the clock says it is gone ([[warmth]] `block_stands`).
-- **Another version.** `code_hash` is a digest of the installed package. A client whose hash differs finds the daemon free, and the daemon ends for it at once; or in use, and is served by it, with `upgrade_pending` set. The daemon then ends as soon as its clients and its obligations are gone, without the 300 s. Until then it runs the version it started as: it loads every module and every script it sends to a node before it listens (`_load_all`), since an update in place changes the files under it.
-- **Its socket** is made again if it is gone (what cleans `/tmp` may take it after days).
+- **Another version.** `code_hash` is a digest of the installed package. A client whose hash differs finds the daemon free, and the daemon ends for it at once; or in use, and is served by it, with `upgrade_pending` set. The daemon then ends as soon as its clients and its obligations are gone, without the 300 s. Until then it runs the version it started as: it loads every module and every script it sends to a node before it listens (`_load_all`), since an update in place changes the files under it. Two things it still takes from the disk as it is then: the process that renders a facility's template ([[template_render]] runs its own file), and a library that a later call is the first to import.
+- **Its socket** is made again if it is gone (what cleans `/tmp` may take it after days). If its whole directory is gone, the next client starts another daemon in a new one: this one serves the clients it has, and ends once they and its work are gone.
 
 ## `hpc-bridge daemon status|stop`
 

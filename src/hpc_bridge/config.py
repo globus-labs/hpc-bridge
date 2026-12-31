@@ -68,6 +68,9 @@ _ON = ("1", "true", "yes", "on")
 _OFF = ("0", "false", "no", "off")
 
 
+IN_DAEMON = False   # this process is the daemon, and serves every client: `daemon.run` says so
+
+
 def daemon() -> bool:
     """HPC_BRIDGE_DAEMON: whether an MCP host's `hpc-bridge` is served by this user's one daemon (hpc_bridge.daemon), as
     is the default, or is a server of its own (0/false/no/off). Always the latter on Windows. Anything else is the

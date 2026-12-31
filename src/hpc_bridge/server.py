@@ -334,13 +334,19 @@ def _skill_path() -> Path | None:
     return next((p for p in _SKILL_CANDIDATES if p.is_file()), None)
 
 
+@functools.cache
+def _read_once(path: Path) -> str:
+    """A guidance file, as it was when it was first read: a daemon may outlive the version it was installed with."""
+    return path.read_text()
+
+
 def _guidance_text() -> str:
     """The full driving-hpc guidance (SKILL.md) served verbatim as an MCP resource, for hosts without a skill system.
     Found whether the server is installed (wheel) or run from the source tree; a graceful note if neither exists."""
     p = _skill_path()
     if p is not None:
         try:
-            return p.read_text()
+            return _read_once(p)
         except OSError:
             pass
     return ("hpc-bridge operational guidance is unavailable in this installation — rely on each tool's own "
@@ -353,7 +359,7 @@ def _reach_guidance_text() -> str:
     p = _skill_path()
     if p is not None:
         try:
-            return (p.parent / "reach.md").read_text()
+            return _read_once(p.parent / "reach.md")
         except OSError:
             pass
     return ("hpc-bridge's reach guidance is unavailable in this installation — rely on each reach tool's own "

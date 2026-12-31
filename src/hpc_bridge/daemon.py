@@ -136,6 +136,13 @@ class Place:
         finally:
             os.close(fd)
 
+    def held_by(self, fd: int) -> bool:
+        """Whether the directory is still the one `fd` is open on: neither removed, nor another daemon's by now."""
+        try:
+            return os.path.samestat(os.lstat(self.dir), os.fstat(fd))
+        except OSError:
+            return False
+
 
 def _only_ours(path: Path, is_kind: Any, kind: str) -> None:
     """Raise NoDaemon unless `path` itself — never what a link there leads to — is a `kind` of this user's that nobody
@@ -235,8 +242,10 @@ def _start_lock(state_dir: Path) -> Iterator[bool]:
 
 
 def _attach(place: Place, state_dir: Path) -> Link:
-    """The daemon's yes to this client, from the one that runs or one started now. Raises Refused or NoDaemon."""
+    """The daemon's yes to this client, from the one that runs or one started now. While another shim starts one, it is
+    waited for as long as that may take (`_start`). Raises Refused or NoDaemon."""
     until = time.monotonic() + START_S
+    longest = until + BIRTH_S
     hello = _hello()
     while time.monotonic() < until:
         if (link := _greeted(place, hello, until)) is not None:
@@ -250,8 +259,10 @@ def _attach(place: Place, state_dir: Path) -> Link:
                 _start(place, state_dir)
                 until = time.monotonic() + START_S
                 continue
+            if not ours:
+                until = min(longest, time.monotonic() + START_S)
         time.sleep(POLL_S)
-    raise NoDaemon(f"none answered within {START_S:.0f} s (its log: {state_dir / 'daemon.log'})")
+    raise NoDaemon(f"none answered in time (its log: {state_dir / 'daemon.log'})")
 
 
 def _greeted(place: Place, hello: Mapping[str, Any], until: float) -> Link | None:
@@ -418,11 +429,13 @@ class Daemon:
     """The one process that serves every client met at `place`. All of it runs on one event loop: what decides that it
     ends, and what counts a client in, never wait in between."""
 
-    def __init__(self, place: Place, core: Core, *, idle_exit_s: float) -> None:
+    def __init__(self, place: Place, core: Core, *, held: int, idle_exit_s: float) -> None:
         self.place, self.core, self.idle_exit_s = place, core, idle_exit_s
+        self.held = held   # the place's directory, locked to the end of this process
         self.clients: set[asyncio.Task[Any]] = set()   # the connections being served…
         self.strangers: set[asyncio.Task[Any]] = set()   # …and those that have not said who they are, or only asked
         self.upgrade_pending = False   # a client of another version came while there was work or another client
+        self.unmet = False   # its directory was removed: the next client starts another daemon, in a new one
         self.leaving: str | None = None   # why it ends: no client is taken any more
         self._began = self._quiet_since = time.monotonic()
         self._changed = asyncio.Event()
@@ -458,11 +471,15 @@ class Daemon:
 
     async def _stay(self) -> None:
         """Until it is `leaving`. A client counts as something to stay for, and so does all that `Core.obligations`
-        names; without either it goes on for `idle_exit_s`, or not at all with an upgrade pending."""
+        names; without either it goes on for `idle_exit_s`, or not at all where the next client is not for it."""
         looked = -BLOCKS_LOOK_S
         while self.leaving is None:
             self._changed.clear()
-            if not self.place.sock.exists():   # what cleans /tmp took it: no client would ever meet this daemon again
+            if not self.place.held_by(self.held):
+                if not self.unmet:
+                    _log("its directory was removed: it ends once its clients and its work are gone")
+                self.unmet = True
+            elif not self.place.sock.exists():   # what cleans /tmp took it: no client would meet this daemon again
                 with contextlib.suppress(OSError):
                     await self._listen()
                     _log("its socket was gone; it is there again")
@@ -474,6 +491,8 @@ class Daemon:
                     looked = now
             elif self.upgrade_pending:
                 self._leave("a client of another version of hpc-bridge waits for its own")
+            elif self.unmet:
+                self._leave("no client can meet it any more")
             elif now - self._quiet_since >= self.idle_exit_s:
                 self._leave(f"no client and no work for {self.idle_exit_s:.0f} s")
             with contextlib.suppress(TimeoutError):
@@ -488,7 +507,8 @@ class Daemon:
         _log(f"ends: {why}")
         if self._server is not None:
             self._server.close()
-        self.place.sock.unlink(missing_ok=True)
+        if self.place.held_by(self.held):   # (never another daemon's)
+            self.place.sock.unlink(missing_ok=True)
         self._changed.set()
 
     async def _see_off(self) -> None:
@@ -609,17 +629,19 @@ def _load_all() -> None:
 
     import hpc_bridge
 
-    from . import counterpart_pool, node_install, row_engine
+    from . import node_install, row_engine, server
 
     for module in pkgutil.walk_packages(hpc_bridge.__path__, "hpc_bridge."):
         with contextlib.suppress(ImportError):   # (one whose own requirements are not installed fails where it is used)
             importlib.import_module(module.name)
     node_install.shipped()
-    for script in (row_engine.WRAPPER_FILE, counterpart_pool.SLOTS_FILE):
-        row_engine.read_wrapper(name=script)
+    server._guidance_text()
+    server._reach_guidance_text()
+    for script in Path(__file__).parent.glob("*.sh"):
+        row_engine.read_wrapper(name=script.name)
 
 
-async def _serve_all(place: Place) -> None:
+async def _serve_all(place: Place, held: int) -> None:
     """The daemon's life on its event loop, and the end of its process. `asyncio.run` would first wait for every thread,
     and the next client for this process: one may still wait minutes for nobody (a client that left while the user was
     signing in)."""
@@ -635,15 +657,17 @@ async def _serve_all(place: Place) -> None:
         try:
             if live_work.seen(core.app).swarms:   # an earlier server's: looked after from now on, before anyone calls
                 swarm_nodes.ensure_loop(core.app)
-            await Daemon(place, core, idle_exit_s=config._env_float("HPC_BRIDGE_DAEMON_IDLE_S", IDLE_EXIT_S)).run()
+            await Daemon(place, core, held=held,
+                         idle_exit_s=config._env_float("HPC_BRIDGE_DAEMON_IDLE_S", IDLE_EXIT_S)).run()
         finally:
             await core.close()
         code = 0
     except Exception:  # noqa: BLE001 - said in the log, as a crash would be
         traceback.print_exc()
     finally:
-        with contextlib.suppress(OSError):
-            place.dir.rmdir()
+        if place.held_by(held):
+            with contextlib.suppress(OSError):
+                place.dir.rmdir()
         sys.stderr.flush()
         os._exit(code)
 
@@ -664,7 +688,8 @@ def run(directory: str) -> int:
         _log(f"another daemon serves {place.dir}")
         return 1
     code_hash()   # of the code as it starts: a file changed later is another version's
-    asyncio.run(_serve_all(place))
+    config.IN_DAEMON = True
+    asyncio.run(_serve_all(place, held))
     raise AssertionError("_serve_all ends the process")
 
 
@@ -686,11 +711,11 @@ def cli(argv: list[str]) -> int:
     if args.state_dir:
         os.environ["HPC_BRIDGE_STATE_DIR"] = args.state_dir
     if sys.platform == "win32":
-        print("hpc-bridge runs no daemon on Windows: each client has a server of its own.")
+        print("hpc-bridge runs no daemon on Windows: each client has a server of its own.", file=sys.stdout)
         return 1
     places = [p for p in Place.all() if p.alive()]
     if not places:
-        print("No hpc-bridge daemon is running.")
+        print("No hpc-bridge daemon is running.", file=sys.stdout)
         return 0 if args.action == "stop" else 1
     well = True
     for place in places:

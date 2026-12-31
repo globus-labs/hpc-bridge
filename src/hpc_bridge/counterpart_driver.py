@@ -1641,11 +1641,12 @@ def leaving_note(app: AppCtx) -> str:
 
 def watch_leaving(app: AppCtx) -> None:
     """The blocks let go of are looked at in the background until their jobs are over (`end_switched`): no call has to
-    come for that. One such task for each facility."""
+    come for that. One such task for each facility. It has no end of its own where nobody can read the scheduler any
+    more, so it is `standing`: `Core.obligations` counts the blocks themselves, for as long as they can run."""
     kind, here = "session-block-leaving", app.on(app.here)
     if app.leaving and not app.reconciler.running(kind, app.here.key):
         app.reconciler.start_or_none(kind, _watch_leaving(here), key=app.here.key,
-                                     context=sched_channel.detached_context())
+                                     context=sched_channel.detached_context(), standing=True)
 
 
 async def _watch_leaving(app: AppCtx) -> None:

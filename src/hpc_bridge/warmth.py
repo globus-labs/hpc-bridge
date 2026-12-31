@@ -1247,8 +1247,9 @@ def _presumed_reaped(app: AppCtx, shape: str, rt: ShapeRuntime) -> tuple[str, fl
 
 def block_stands(app: AppCtx, shape: str, rt: ShapeRuntime) -> bool:
     """Whether the shape's billed block is up or on its way as far as this process knows, without a look: a job of
-    hpc-bridge's own from its submit until the scheduler said it ended or, where nobody can read the scheduler any
-    more, until it can no longer run (`BlockDriver.outlived`); behind Globus Compute, until the clock says it is gone
+    hpc-bridge's own from its submit until the scheduler said it ended, and at the latest until its walltime or its
+    deadline has passed (`BlockDriver.outlived`: the scheduler ends it there, whether anyone can still read it or not);
+    behind Globus Compute, until the clock says it is gone
     (`_presumed_reaped`), and at the latest its walltime after it started, or after it was asked for where nobody has
     seen it up (its endpoint then releases it with no word to us)."""
     if not _billable(rt):
