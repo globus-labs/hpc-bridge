@@ -294,7 +294,7 @@ class _Look:
             mine = [h for h in held if h["handle"] == handle or h["sw"]["id"] == ident]
             if not mine:
                 was = self.led.swarm_handle(handle)
-                if was is not None and self.agent.name and was.get("agent_id") == self.agent.name:
+                if was is not None and self.agent.holds(was):
                     raise _Refused("released", f"{handle} is given back: its node is not yours any more.")
                 raise _Refused("unknown_id", f"No {_echo(ident)} that is yours. While its swarm is open, a worker sees "
                                "the nodes it holds and nothing else: leave id out, or give the hnd- handle of one. "

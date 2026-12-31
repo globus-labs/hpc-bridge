@@ -394,8 +394,7 @@ def _not_its_to_end(app: AppCtx, agent: Agent, ident: str) -> str | None:
         return None
     led, by_lead = ledger_session.ledger_if_any(app), role[0] == "swarm_lead"
     h = led.swarm_handle(ident) if led is not None and swarm_nodes.HANDLE.match(str(ident)) else None
-    if h is not None and ((by_lead and h["swarm_id"] == role[1])
-                          or (agent.name and h.get("agent_id") in (None, agent.name))):
+    if h is not None and ((by_lead and h["swarm_id"] == role[1]) or agent.may_hold(h)):
         return None
     if not by_lead:
         return ("Refused, nothing was ended or changed: until its swarm has closed, a worker gives back the node it "

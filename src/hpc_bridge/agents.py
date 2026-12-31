@@ -109,7 +109,11 @@ class Agent:
     def holds(self, handle: Mapping[str, Any]) -> bool:
         """Whether a swarm's node is this agent's, by its handle's row in the ledger. One with a token holds none that
         the token does not let it use."""
-        return (bool(self.name) and handle.get("agent_id") == self.name
+        return handle.get("agent_id") == self.name and self.may_hold(handle)
+
+    def may_hold(self, handle: Mapping[str, Any]) -> bool:
+        """`holds`, or it is nobody's yet: a node given and never used is whose it was told to."""
+        return (bool(self.name) and handle.get("agent_id") in (None, self.name)
                 and (self.grant is None or self.grant.covers(handle)))
 
     def session(self, session_id: str) -> str:

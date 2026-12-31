@@ -36,6 +36,7 @@ The token itself is opaque: `hpcbt-` and 32 random characters. The daemon keeps 
 ## Minting (`mint`)
 
 `hpc-bridge daemon mint-token` asks for one over `d.sock` ([[daemon]]). It is refused:
+- by a daemon that is ending, as the token would end with it;
 - for a swarm that is not open, or that another process looks after: a token is good only at the daemon that looks after its swarm;
 - for a name that no agent can have, and for the coordinator of any swarm;
 - for another conversation than the swarm's;
@@ -46,7 +47,9 @@ The token itself is opaque: `hpcbt-` and 32 random characters. The daemon keeps 
 
 [[server]] `_install_grant` is the gate. The client's server has the tools of the role alone (`TOOLS`), and every call passes the gate before a tool hears of it. It reads the arguments as the tool would get them.
 
-`standing` reads the ledger afresh. A call is refused where the token was revoked, where its time is up, where the swarm has closed, and, for a lead, where the coordinator has taken the role back or given it anew since. It is refused too where the ledger cannot be read. So a connection that is already open is worth nothing from that moment on. A call under way then goes on to its end (a wait takes 90 s at most), with one exception: `open_swarm(add_nodes=…)`, which bills, asks once more when the job is ready to be submitted ([[swarm_sched]] `add_job`). Only the wait for the login node is left then.
+`standing` reads the ledger afresh. A call is refused where the token was revoked, where its time is up, where the swarm has closed, and, for a lead, where the coordinator has taken the role back or given it anew since. It is refused too where the ledger cannot be read. So a connection that is already open is worth nothing from that moment on. A call under way then goes on to its end (a wait takes 90 s at most), but a lead's does nothing more as the lead:
+- `open_swarm(add_nodes=…)`, which bills, asks once more when the job is ready to be submitted ([[swarm_sched]] `add_job`). Only the wait for the login node is left then.
+- [[swarm]] `manages` asks the grant each time (`Grant.leads`: its time, its revocation, `lead_gen`). So taking a worker's node back sends the node nothing once the node has answered, and a wait says nothing more of a worker's command.
 
 `covered` holds the call to the role:
 
@@ -63,7 +66,7 @@ A refusal is a tool error: `Refused (swarm_worker). Nothing ran: …` (or `swarm
 
 ## What the rest takes from it
 
-The gate is one place, and there is one more: `Agent.grant` ([[agents]]). [[swarm]] `_role`, `worker_in` and `manages`, and `Agent.holds`, answer from it first. What the agent sees, waits for and may spend follows from those, so nothing else has a rule of its own for tokens. A token never widens a role, only narrows it: an agent whose name holds a node that its token does not name sees nothing of that node.
+The gate is one place, and there is one more: `Agent.grant` ([[agents]]). [[swarm]] `_role`, `worker_in` and `manages`, and `Agent.holds` and `may_hold`, answer from it first. What the agent sees, waits for and may spend follows from those, so nothing else has a rule of its own for tokens, and a call that the gate let through by mistake is still refused another node. A token never widens a role, only narrows it: an agent whose name holds a node that its token does not name sees nothing of that node.
 
 Whoever starts the agents names them, and `worker-1` is a name for many. So the shells of an agent with a token are kept by its swarm and its name (`Agent.session`), and the results of its commands by those shells: a namesake in another swarm has neither. Two tokens for one name in one swarm are one agent.
 

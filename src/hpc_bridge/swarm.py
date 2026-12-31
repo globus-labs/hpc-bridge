@@ -399,9 +399,9 @@ def _lead(row: dict[str, Any]) -> str | None:
 
 
 def manages(agent: Agent, row: dict[str, Any]) -> bool:
-    """Whether this agent gives the swarm's nodes out, and adds and ends its jobs: its coordinator, or its lead. One
-    with a token does so in the swarm that the token makes it the lead of, and in no other."""
-    if agent.grant is not None and (agent.grant.role, agent.grant.swarm_id) != ("swarm_lead", row.get("id")):
+    """Whether this agent gives the swarm's nodes out, and adds and ends its jobs, now: its coordinator, or its lead.
+    One with a token does so in the swarm that the token makes it the lead of, while it does (`Grant.leads`)."""
+    if agent.grant is not None and not agent.grant.leads(row):
         return False
     return bool(agent.name) and agent.name in (_coordinator(row), _lead(row))
 

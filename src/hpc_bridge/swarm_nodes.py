@@ -155,7 +155,7 @@ def heard(app: AppCtx, agent: Agent, handle: str) -> None:
     swarm's lead is there for the swarm (`touch`), and says nothing of the holder."""
     led = _led(app)
     h = led.swarm_handle(handle) or {}
-    if agent.name and h.get("agent_id") == agent.name:
+    if agent.holds(h):
         led.update_swarm_handle(handle, last_call=_now())
     touch(app, agent, led.swarm(str(h.get("swarm_id"))) or {})
 
@@ -252,6 +252,9 @@ def _check_handle(app: AppCtx, agent: Agent, handle: str
     if h is None:
         return _shell_refusal("unknown_node", f"No node handle {handle!r}: the coordinator gives one with "
                                               "assign_node.")
+    if agent.grant is not None and not agent.grant.covers(h):
+        return _shell_refusal("not_your_node", f"Node handle {handle} is none that this agent's token lets it use. Ask "
+                                                "whoever started it.")
     row = led.swarm(h["swarm_id"]) or {}
     if row.get("state") in ("closing", "closed"):
         return _shell_refusal("swarm_closed", f"Swarm {h['swarm_id']} is {row.get('state')}: its nodes take no more "
@@ -696,7 +699,7 @@ def _sent_while_closing(led: Ledger, agent: Agent, handle: str, ticket: str
     ending = row is not None and (row["state"] == "closing" or (
         row["state"] == "open" and h is not None and stopping(led.job(str(h["job_id"])) or {})))
     if (h is None or row is None or not ending or req is None or req.get("returned")
-            or not agent.name or h.get("agent_id") != agent.name):
+            or not agent.holds(h)):
         return None
     return h, row, led.swarm_slice(row["id"], int(h["idx"])) or {}
 
@@ -744,8 +747,8 @@ async def release(app: AppCtx, agent: Agent, handle: str, mode: str) -> CancelRe
     is signalled, and nothing is sent once another give-back has taken the handle off it (`_end_its_commands`; the
     reviews of 2026-12-08: a slow give-back's TERM hit the command of the worker the node went to next). A give-back
     that finds its handle retired — before it starts, or on its way: another give-back, a close, the job's end —
-    answers by the swarm's state (`_retired_answer`). A lead whose role was taken back while the node was asked sends
-    nothing either, and is refused."""
+    answers by the swarm's state (`_retired_answer`). A lead whose role was taken back while the node was asked, or
+    whose token ended, sends nothing either, and is refused."""
     ensure_loop(app)
     led = _led(app)
     h = led.swarm_handle(handle) if HANDLE.match(handle or "") else None
@@ -753,7 +756,7 @@ async def release(app: AppCtx, agent: Agent, handle: str, mode: str) -> CancelRe
         return CancelResult(id=str(handle), status="refused", notice=(
             f"{handle!r} is not a node handle (hnd- and 12 hex digits; a task id hnd-….n is not one)."))
     row = led.swarm(h["swarm_id"]) or {}
-    mine = agent.name and (h.get("agent_id") in (None, agent.name))
+    mine = agent.may_hold(h)
     if not manages(agent, row) and not mine:
         return CancelResult(id=handle, status="refused", notice=(
             f"Refused: node handle {handle} is another agent's; only its holder, the coordinator or its lead gives it "
@@ -763,18 +766,19 @@ async def release(app: AppCtx, agent: Agent, handle: str, mode: str) -> CancelRe
         return _retired_answer(led, handle, m)
     touch(app, agent, row)
     accrue(led, h["swarm_id"], _now())
+    by = _manager_words(agent, row) if manages(agent, row) and h.get("agent_id") != agent.name else "its worker"
     node = led.swarm_slice(h["swarm_id"], int(h["idx"])) or {}
 
     def may() -> bool:   # (asked again once the node has answered)
-        return _holds(led, h) and (bool(mine) or manages(agent, led.swarm(h["swarm_id"]) or {}))
+        return _holds(led, h) and (mine or manages(agent, led.swarm(h["swarm_id"]) or {}))
 
     how, unsent = await _end_its_commands(app, led, h, node, m, may)
     if unsent and _holds(led, h):
+        why = ("the lead's token was revoked or expired" if agent.grant is not None and agent.grant.over() else
+               f"the coordinator of swarm {h['swarm_id']} took the lead's role back")
         return CancelResult(id=handle, status="refused", notice=(
-            f"Refused, nothing was ended: the coordinator of swarm {h['swarm_id']} took the lead's role back while "
-            f"node {h['idx']} was asked. {handle} stays with its worker."))
+            f"Refused, nothing was ended: {why} while node {h['idx']} was asked. {handle} stays with its worker."))
     draining = bool(how)
-    by = _manager_words(agent, row) if manages(agent, row) and h.get("agent_id") != agent.name else "its worker"
     if unsent or not led.release_swarm_handle(handle, why=f"given back by {by}", now=_now(),
                                               slice_state="draining" if draining else "free",
                                               running=1 if draining else 0):

@@ -163,19 +163,24 @@ class Place:
             return False
 
 
-def _only_ours(path: Path, is_kind: Any, kind: str) -> None:
+def _only_ours(path: Path, is_kind: Any, kind: str, *, given: bool = False) -> None:
     """Raise NoDaemon unless `path` itself — never what a link there leads to — is a `kind` of this user's that nobody
-    else can use."""
+    else can use. `given`: root's will do too, whatever its modes (`_say`)."""
     st = os.lstat(path)
     if stat.S_ISLNK(st.st_mode):
         raise NoDaemon(f"{path} is a symlink")
     if not is_kind(st.st_mode):
         raise NoDaemon(f"{path} is not a {kind}")
-    if st.st_uid != os.getuid():
+    if st.st_uid not in _trusted(given):
         raise NoDaemon(f"{path} belongs to another user")
-    if st.st_mode & 0o077:
+    if st.st_mode & 0o077 and not given:
         raise NoDaemon(f"{path} is open to other users (mode {stat.S_IMODE(st.st_mode):04o}): remove it, or take their "
                        "access away")
+
+
+def _trusted(given: bool) -> set[int]:
+    """The users whose socket a client may talk to (`_say`)."""
+    return {os.getuid(), 0} if given else {os.getuid()}
 
 
 def _peer_uid(sock: Any) -> int:
@@ -241,19 +246,14 @@ def _say(path: Path, hello: Mapping[str, Any], until: float, *, given: bool = Fa
     """Connect to the socket at `path` and say `hello`: the daemon's answer, or None where none came by `until`
     (time.monotonic). Raises NoDaemon where the socket, or who answers at it, is not one to trust. `given`: whoever
     started this process named the path. A socket mounted into a sandbox may be shown there as root's, with root's
-    process at its other end (Docker Desktop does), so root is trusted too, and the modes are not looked at."""
-    trusted = {os.getuid(), 0} if given else {os.getuid()}
-    try:
-        if not given:
-            _only_ours(path, stat.S_ISSOCK, "socket")
-    except FileNotFoundError:
-        return None
+    process at its other end (Docker Desktop does), so root is trusted too, and the modes are not looked at. It is a
+    socket itself there, never a link to one."""
     sock, got = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM), b""
     try:
+        _only_ours(path, stat.S_ISSOCK, "socket", given=given)
         sock.settimeout(max(POLL_S, until - time.monotonic()))
         sock.connect(str(path))
-        if (uid := _peer_uid(sock)) not in trusted:   # (what is at a path can change after a look at it)
-            sock.close()
+        if (uid := _peer_uid(sock)) not in _trusted(given):   # (what is at a path can change after a look at it)
             raise NoDaemon(f"another user's process (uid {uid}) answers at {path}")
         sock.sendall(_line(hello))
         while b"\n" not in got:
@@ -265,6 +265,9 @@ def _say(path: Path, hello: Mapping[str, Any], until: float, *, given: bool = Fa
         ack = json.loads(first)
         sock.settimeout(None)
         return Link(sock, ack if isinstance(ack, dict) else {}, rest)
+    except NoDaemon:
+        sock.close()
+        raise
     except PermissionError as exc:
         sock.close()
         raise NoDaemon(f"uid {os.getuid()}, which this runs as, may not connect to {path}") from exc
@@ -443,8 +446,8 @@ def bearer() -> int:
     state dir."""
     link, began, given = None, time.monotonic(), config.worker_sock()
     try:
-        if sys.platform == "win32":
-            raise Refused("there is no daemon on Windows")
+        if sys.platform not in ("linux", "darwin"):   # (`_peer_uid`)
+            raise Refused(f"there is no daemon on {sys.platform}")
         if not config.daemon_token():
             raise Refused("HPC_BRIDGE_DAEMON_TOKEN is empty" if config.daemon_token() is not None else
                           "HPC_BRIDGE_WORKER_SOCK is set, and that socket takes no client without "
@@ -457,6 +460,7 @@ def bearer() -> int:
         if link is None:
             raise Refused(f"no daemon answers at {given or Place.here().worker_sock}")
         if link.ack.get("ok") is not True:
+            link.sock.close()
             raise Refused(str(link.ack.get("notice") or "the daemon refused this client without a reason"))
     except (Refused, NoDaemon, OSError) as exc:
         return _tell_the_host(f"this agent has no hpc-bridge: {str(exc).rstrip('.')}. A token is good only at the "
@@ -667,7 +671,7 @@ class Daemon:
             await writer.drain()
             if serve:
                 who = "a client" if grant is None else f"{grant.agent!r}, {grant.role} of swarm {grant.swarm_id},"
-                _log(f"{who} connected from {hello.get('cwd')!r} ({len(self.clients)} now)")
+                _log(f"{who} connected from {str(hello.get('cwd'))[:200]!r} ({len(self.clients)} now)")
                 await self._serve(hello, reader, writer, grant)
         except (OSError, ValueError):   # it hung up, or said no hello (TimeoutError is an OSError)
             pass
@@ -780,10 +784,13 @@ class Daemon:
         from . import grants
         from .ledger import LedgerError
 
+        if self.leaving is not None:   # (the token would end with it)
+            return self._no("leaving", f"this daemon is ending: {self.leaving}")
+        nodes = hello.get("handles")
         try:
             grant = grants.mint(self.core.app, role=hello.get("role"), swarm_id=hello.get("swarm"),
-                                agent=hello.get("agent"), root=hello.get("root"), handles=hello.get("handles") or [],
-                                ttl_s=hello.get("ttl_s"))
+                                agent=hello.get("agent"), root=hello.get("root"), ttl_s=hello.get("ttl_s"),
+                                handles=[] if nodes is None else nodes)
         except (grants.NotGranted, LedgerError, sqlite3.Error) as exc:
             return {"ok": False, "notice": str(exc)}
         _log(f"minted a token for {grant.agent!r}, {grant.role} of swarm {grant.swarm_id}")

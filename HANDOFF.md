@@ -233,6 +233,8 @@ python -m live.run --only crux --level runs --dry-run     # show partition, size
   remove a build another login node is still making; Perlmutter's charge factor is not set; `gce delete` once asked for
   a Globus authorization code.
 - Batches: at most 32 rows at once per node (`sizing.WIDTH_CAP`). Lifting it needs a per-node watcher.
+- A swarm's worker sees the whole swarm's budget in `status`, with a token or without one. Its own nodes' part would do
+  (the review of #487).
 - Campaigns: whether a drained, idle campaign should still make a stop ask; CPU pinning and block metering for
   facility-endpoint pools.
 - `FacilityDetails` (bring your own) has no `exclusive`.

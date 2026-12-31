@@ -13,17 +13,18 @@ from typing import Any
 import pytest
 from mcp.server.fastmcp.exceptions import ToolError
 
-from hpc_bridge import grants, server, swarm, swarm_sched, waits
+from hpc_bridge import grants, sched_jobs, server, swarm, swarm_nodes, swarm_sched, telemetry, waits
 from hpc_bridge.agents import Agent
 from hpc_bridge.core import Core
 from hpc_bridge.grants import TTL_MAX_S, Grant, Grants, NotGranted, mint
 from hpc_bridge.ledger import LedgerError
 from tests.support.swarm_rows import another_swarm
 from tests.swarm_world import BASH, new_server
-from tests.test_swarm_jobs import _add, _given, _qdels, _row, _swarm
+from tests.test_swarm_jobs import _acts, _add, _given, _qdels, _row, _swarm
 from tests.test_swarm_lead import _delegate, _ended
 from tests.test_swarm_phase2 import COORD, ROOT, W1, W2, _Ctx, _ledger, _meta
 from tests.test_swarm_phase3 import _as, _assign, _on
+from tests.test_swarm_telemetry import _on_telemetry
 
 pytestmark = pytest.mark.skipif(BASH is None, reason="needs bash")
 
@@ -84,7 +85,7 @@ def test_a_token_leads_to_its_grant_until_it_is_over_and_is_not_kept():
         "", "  ", None, 5, "x" * 257, "two\nlines", "\x1b[31mred", "main:root", f"root:{ROOT}", "client:1")),
     ({"agent": COORD}, "coordinates a swarm"), ({"root": "elsewhere"}, "is another conversation's"),
     ({"root": ""}, "cannot be a conversation's id"),
-    *(({"ttl_s": t}, "a number of seconds above 0") for t in (0, -1, float("nan"), float("inf"), "60")),
+    *(({"ttl_s": t}, "a number of seconds above 0") for t in (0, -1, float("nan"), float("inf"), "60", True)),
     ({"handles": "hnd-000000000000"}, "a list of their handles"), ({"handles": ["hnd-000000000000"]}, "no node of swarm"),
     ({"handles": [None]}, "no node of swarm"), ({"handles": ["W2's"]}, "no node of swarm"),
     ({"handles": ["given back"]}, "no node of swarm"),
@@ -163,6 +164,8 @@ async def test_the_gate_lets_through_what_the_role_covers_and_nothing_else(tmp_p
         ("run_shell", {"command": "id", "node": free, "facility": "elsewhere"}, False, False),
         ("run_shell", {"command": "id", "node": theirs}, False, True),   # (the tool says whose it is)
         ("run_shell", {"command": "id", "node": no_such}, False, False),
+        *(("run_shell", {"command": "id", "node": n, **more}, False, False) for n in ("", " ", "n0", f"{free}.1")
+          for more in ({}, {"shape": "login"})),
         ("run_shell", {"command": "id"}, False, False),
         ("run_shell", {"command": "id", "shape": "compute"}, False, False),
         ("run_shell", {"command": "id", "shape": "login"}, True, False),
@@ -186,8 +189,10 @@ async def test_the_gate_lets_through_what_the_role_covers_and_nothing_else(tmp_p
         ("assign_node", {"swarm_id": "swm-ffffffffffff", "worker": "w"}, False, False),
         ("open_swarm", {"swarm_id": sid, "add_nodes": 2}, False, True),
         ("open_swarm", {"swarm_id": sid, "add_nodes": 2, "nodes_per_agent": 1, "delegate": None}, False, True),
+        ("open_swarm", {"swarm_id": sid, "add_nodes": 2, "facility": here}, False, True),
+        ("open_swarm", {"swarm_id": sid, "add_nodes": 2, "facility": "elsewhere"}, False, False),
         *(("open_swarm", args, False, False) for args in (
-            {}, {"swarm_id": sid}, {"agents": 2, "walltime": "01:00:00"}, {"add_nodes": 2},
+            {}, {"swarm_id": sid}, {"swarm_id": sid, "facility": here}, {"agents": 2, "walltime": "01:00:00"}, {"add_nodes": 2},
             {"swarm_id": "swm-ffffffffffff", "add_nodes": 2}, {"swarm_id": sid, "add_nodes": 2, "delegate": "x"},
             {"swarm_id": sid, "add_nodes": 2, "delegate": ""}, {"swarm_id": sid, "delegate": "x"},
             {"swarm_id": sid, "lead": "lead-000000000000"}, {"swarm_id": sid, "add_nodes": 2, "cap": 1000})),
@@ -253,38 +258,153 @@ async def test_a_token_for_one_node_shows_and_opens_that_one_alone(tmp_path, mon
     assert (await _with(w, everything, "run_shell", command="echo mine", node=held)).stdout == "mine\n"
 
 
+async def _two_nodes(tmp_path, monkeypatch) -> tuple[Any, str, str, str]:
+    """A swarm of four nodes, two of which W1 has used, a command that ended with 7 the last (`.2`) on each."""
+    w, sid = await _swarm(tmp_path, monkeypatch, jobs=1, nodes_per_agent=2, start=False)
+    w.exchange.start(w, hosts=("n0", "n1", "n2", "n3"))
+    await swarm_nodes.tick(w.app)
+    _on_telemetry(w)
+    monkeypatch.setattr(telemetry, "_now", w.clock)
+    one, other = [(await _given(w, sid, W1))[W1] for _ in range(2)]
+    for handle in (one, other):
+        assert (await _on(w, W1, handle, "exit 7")).exit_code == 7
+    return w, sid, one, other
+
+
+async def test_a_token_for_one_of_its_agents_two_nodes_is_for_that_one_in_every_tool(tmp_path, monkeypatch):
+    w, sid, one, other = await _two_nodes(tmp_path, monkeypatch)
+    for handles, nodes in (([], 2), ([one], 1)):
+        g = mint(w.app, role="worker", swarm_id=sid, agent=W1, handles=handles)
+        assert [h.nodes_held for h in (await _with(w, g, "node_telemetry")).holders] == [nodes]
+    for tool, args in (("node_telemetry", {"id": other}), ("poll_task", {"task_id": f"{other}.2"}),
+                       ("wait_for", {"ids": [f"{one}.2", f"{other}.2"]}), ("cancel", {"id": other})):
+        with pytest.raises(ToolError, match=f"'{other}' is no node that this agent's token lets it use"):
+            await _with(w, g, tool, **args)
+    assert (await _with(w, g, "node_telemetry", id=one)).phase == "shown"
+    assert "exit code 7" in (await _with(w, g, "wait_for", ids=[f"{one}.2"], wait_s=0)).model_dump_json()
+    assert (await _with(w, g, "poll_task", task_id=f"{one}.2")).exit_code == 7
+    assert (await _with(w, g, "cancel", id=one)).status == "down"
+    assert [h["handle"] for h in _ledger().swarm_handles(sid, live=True)] == [other]
+
+
+async def test_below_the_gate_too_a_token_opens_no_node_but_its_own(tmp_path, monkeypatch):
+    """What each tool asks for itself, where the gate let a call through that it should not have: of a node that is the
+    agent's own by the word of a client without a token, and of one that nobody has used yet."""
+    w, sid, one, other = await _two_nodes(tmp_path, monkeypatch)
+    unused, led = (await _assign(w, sid, "whoever")).handle, _ledger()
+    me = mint(w.app, role="worker", swarm_id=sid, agent=W1, handles=[one]).bearer
+    call, before = Core(w.app).call(me), {h: led.swarm_handle(h) for h in (other, unused)}
+    w.clock.t += 5
+    for handle in before:
+        for out in (await call.run_shell("id", node=handle), await call.poll_task(f"{handle}.2")):
+            assert (out.phase, out.reason) == ("refused", "not_your_node"), out
+        for back in (await call.cancel(handle), await swarm_nodes.release(w.app, me, handle, "abort")):
+            assert back.status == "refused", back
+        swarm_nodes.heard(w.app, me, handle)
+        assert "exit code" not in (await call.wait_for([f"{handle}.2"], wait_s=0)).model_dump_json()
+        assert led.swarm_handle(handle) == before[handle], "it is as it was"
+    assert (await _as(w.app, COORD, "cancel", id=other)).status == "down"
+    for handle in before:   # (of one that was its own it would say that it was given back)
+        assert (await call.node_telemetry(id=handle)).reason == "unknown_id"
+    led.update_swarm(sid, state="closing")   # its own last command there may still be read: not with this token
+    assert swarm_nodes._sent_while_closing(led, Agent(id=W1, root=ROOT), other, "2") is None   # (it was read)
+    with led._tx(immediate=True) as c:
+        c.execute("update swarm_request set returned = 0")
+    assert swarm_nodes._sent_while_closing(led, Agent(id=W1, root=ROOT), other, "2") is not None
+    assert swarm_nodes._sent_while_closing(led, me, other, "2") is None
+    assert (await call.poll_task(f"{other}.2")).phase == "refused"
+
+
 async def test_a_lead_with_a_token_manages_its_swarm_as_any_lead(tmp_path, monkeypatch):
     w, sid = await _swarm(tmp_path, monkeypatch)
     await _delegate(w, sid)
     g = mint(w.app, role="swarm_lead", swarm_id=sid, agent=ME)
     given = await _with(w, g, "assign_node", swarm_id=sid, worker="w1")
     assert given.phase == "assigned" and (await _on(w, W1, given.handle, "echo hi")).stdout == "hi\n"
-    grown = await _with(w, g, "open_swarm", swarm_id=sid, add_nodes=2)
+    grown = await _with(w, g, "open_swarm", swarm_id=sid, add_nodes=2, facility=_row(sid)["facility"])
     assert grown.phase == "open" and len(_ledger().swarm_jobs(sid)) == 2, grown
     added = next(j["id"] for j in _ledger().swarm_jobs(sid) if j["id"] != _row(sid)["job_id"])
     assert (await _with(w, g, "cancel", id=added, mode="abort")).status != "refused" and len(_qdels(w)) == 1
     assert (await _with(w, g, "cancel", id=given.handle)).status != "refused"
-    assert _row(sid)["state"] == "open"
+    for mode in ("drain", "abort"):   # the last job is the swarm, which only its coordinator ends
+        last = await _with(w, g, "cancel", id=_row(sid)["job_id"], mode=mode)
+        assert last.status == "refused" and "only its coordinator ends it" in last.notice, last
+    assert _row(sid)["state"] == "open" and len(_qdels(w)) == 1
+
+
+def _ends(w, sid: str, grant: Grant, how: str) -> None:
+    """A lead's token is good for nothing any more, in the middle of a call of its own."""
+    if how == "revoked":
+        grant.revoked = True
+    elif how == "expired":
+        grant.expires_at = time.time()
+    else:   # the coordinator gives the role out anew, and the same agent has it again, with another token
+        assert _ledger().set_swarm_lead(sid, "lead-00000000aaaa", "gpu-lead", now=w.clock.t)
+        assert mint(w.app, role="swarm_lead", swarm_id=sid, agent=grant.agent).lead_gen != grant.lead_gen
 
 
 @pytest.mark.parametrize("how", ["revoked", "expired"])
-async def test_a_lead_whose_token_ends_while_its_job_is_made_ready_submits_none(tmp_path, monkeypatch, how):
+@pytest.mark.parametrize("step", ["the counterpart is laid down", "the job's script is written"])
+async def test_a_lead_whose_token_ends_while_its_job_is_made_ready_submits_none(tmp_path, monkeypatch, step, how):
     """The login node's part can take minutes, and the job it is for is billed."""
     w, sid = await _swarm(tmp_path, monkeypatch)
     await _delegate(w, sid)
-    g, ready = mint(w.app, role="swarm_lead", swarm_id=sid, agent=ME), swarm_sched.lay_down
+    g = mint(w.app, role="swarm_lead", swarm_id=sid, agent=ME)
+    at = (swarm_sched, "lay_down") if step == "the counterpart is laid down" else (sched_jobs, "write_job_script")
+    real = getattr(*at)
 
     async def meanwhile(*a: Any, **kw: Any) -> Any:
-        if how == "revoked":
-            g.revoked = True
-        else:
-            g.expires_at = time.time()
-        return await ready(*a, **kw)
+        done = await real(*a, **kw)
+        _ends(w, sid, g, how)
+        return done
 
-    monkeypatch.setattr(swarm_sched, "lay_down", meanwhile)
+    monkeypatch.setattr(*at, meanwhile)
     out = await _with(w, g, "open_swarm", swarm_id=sid, add_nodes=2)
-    assert out.reason == "not_a_lead" and "token" in out.notice, out
-    assert len(w.sched.calls("qsub")) == 1 and len(_ledger().swarm_jobs(sid)) == 1
+    assert g.over() and out.reason == "not_a_lead" and "token" in out.notice, out
+    assert len(w.sched.calls("qsub")) == 1 and len(_ledger().swarm_jobs(sid, left=True)) == 1
+
+
+@pytest.mark.parametrize("how", ["revoked", "expired", "given anew"])
+async def test_a_lead_whose_token_ends_while_a_node_is_asked_ends_nothing_there(tmp_path, monkeypatch, how):
+    w, sid = await _swarm(tmp_path, monkeypatch)
+    await _delegate(w, sid)
+    g = mint(w.app, role="swarm_lead", swarm_id=sid, agent=ME)
+    held = (await _given(w, sid, W1))[W1]
+    ran = await _on(w, W1, held, "sleep 30", wait_s=0)
+    real, before = swarm_nodes._ask, len(_acts(w))
+
+    async def meanwhile(*a: Any, **kw: Any) -> Any:
+        got = await real(*a, **kw)
+        _ends(w, sid, g, how)
+        return got
+
+    monkeypatch.setattr(swarm_nodes, "_ask", meanwhile)
+    out = await _with(w, g, "cancel", id=held)
+    monkeypatch.setattr(swarm_nodes, "_ask", real)
+    why = "took the lead's role back" if how == "given anew" else "the lead's token was revoked or expired"
+    assert out.status == "refused" and why in out.notice and "nothing was ended" in out.notice, out
+    assert not [a for a, _args in _acts(w)[before:] if a in ("signal", "reset")]
+    assert (await _as(w.app, W1, "poll_task", task_id=ran.task_id)).phase == "running"
+
+
+@pytest.mark.parametrize("how", ["revoked", "expired", "given anew"])
+async def test_a_lead_whose_token_ends_while_it_waits_hears_no_more_of_its_workers(tmp_path, monkeypatch, how):
+    w, sid = await _swarm(tmp_path, monkeypatch)
+    await _delegate(w, sid)
+    g = mint(w.app, role="swarm_lead", swarm_id=sid, agent=ME)
+    held = (await _given(w, sid, W1))[W1]
+    assert (await _on(w, W1, held, "exit 7")).exit_code == 7
+    assert "exit code 7" in (await _with(w, g, "wait_for", ids=[f"{held}.2"], wait_s=0)).model_dump_json()
+    real = swarm_nodes.look_at
+
+    async def meanwhile(*a: Any, **kw: Any) -> Any:
+        got = await real(*a, **kw)
+        _ends(w, sid, g, how)
+        return got
+
+    monkeypatch.setattr(swarm_nodes, "look_at", meanwhile)
+    got = await _with(w, g, "wait_for", ids=[f"{held}.2"], wait_s=5)
+    assert "exit code 7" not in got.model_dump_json() and "no longer manages its swarm" in got.model_dump_json(), got
 
 
 # ---- what the rest of the server takes from it -----------------------------------------------------------------------
@@ -298,7 +418,12 @@ async def test_an_agents_role_is_its_tokens_whatever_else_goes_by_its_name(tmp_p
     as_worker = mint(w.app, role="worker", swarm_id=sid, agent=ME)   # the same agent, with a token for less
     row = _row(sid)
     assert swarm._role(w.app, Agent(id=ME, root=ROOT)) == swarm._role(w.app, lead.bearer) == ("swarm_lead", sid)
-    assert swarm.manages(lead.bearer, row) and not swarm.manages(lead.bearer, {**row, "id": "swm-ffffffffffff"})
+    assert swarm.manages(lead.bearer, row)
+    for other in ({"id": "swm-ffffffffffff"}, {"lead_gen": row["lead_gen"] + 1}):
+        assert not swarm.manages(lead.bearer, {**row, **other}), other
+    for over in ({"revoked": True}, {"expires_at": time.time()}):
+        ended = _grant(role="swarm_lead", swarm_id=sid, lead_gen=row["lead_gen"], **over)
+        assert not swarm.manages(ended.bearer, row), over
     assert swarm._role(w.app, as_worker.bearer) == ("swarm_worker", sid) and not swarm.manages(as_worker.bearer, row)
     assert swarm.worker_in(w.app, as_worker.bearer) == {sid}
     with pytest.raises(ToolError, match="a worker of swarm"):
@@ -327,7 +452,7 @@ async def test_two_agents_of_one_name_in_two_swarms_are_two_agents(tmp_path, mon
         assert not waits._sent(namesake.app, namesake.agent, sent)
         assert namesake.agent.session("") != one.bearer.session("")
     assert (await _with(w, one, "poll_task", task_id=sent)).stdout == "for its own agent\n"
-    again =mint(w.app, role="worker", swarm_id=sid, agent=ME)   # the same agent, started again
+    again = mint(w.app, role="worker", swarm_id=sid, agent=ME)   # the same agent, started again
     out = await _with(w, again, "run_shell", command='echo "[$WHOSE] $(pwd)"', shape="login")
     assert out.stdout == "[the-first-ones] /usr\n", out
 

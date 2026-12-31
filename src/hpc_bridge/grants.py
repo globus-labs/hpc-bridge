@@ -76,6 +76,12 @@ class Grant:
         """Whether it was revoked or its time is up."""
         return self.revoked or time.time() >= self.expires_at
 
+    def leads(self, row: Mapping[str, Any]) -> bool:
+        """Whether it makes its bearer the lead of a swarm, by its row in the ledger, now. The coordinator may have
+        given the role out anew since, to the same agent too."""
+        return (self.role == "swarm_lead" and not self.over()
+                and (row.get("id"), row.get("lead_gen")) == (self.swarm_id, self.lead_gen))
+
     def covers(self, handle: Mapping[str, Any] | None) -> bool:
         """Whether a node's handle, by its row in the ledger, is one that the bearer may use where it is its own."""
         return (handle is not None and handle["swarm_id"] == self.swarm_id
@@ -125,7 +131,8 @@ def mint(app: AppCtx, *, role: Any, swarm_id: Any, agent: Any, root: Any = None,
                          f"not begin with {' or '.join(RESERVED_PREFIXES)}")
     if root is not None and chat is None:
         raise NotGranted(f"{str(root)[:80]!r} cannot be a conversation's id")
-    if ttl_s is not None and not (isinstance(ttl_s, int | float) and math.isfinite(ttl_s) and ttl_s > 0):
+    if ttl_s is not None and (isinstance(ttl_s, bool) or not (
+            isinstance(ttl_s, int | float) and math.isfinite(ttl_s) and ttl_s > 0)):
         raise NotGranted("a token's time is a number of seconds above 0")
     if not isinstance(handles, list | tuple):
         raise NotGranted("a token's nodes are a list of their handles")
@@ -212,6 +219,8 @@ def covered(app: AppCtx, grant: Grant, tool: str, given: Mapping[str, Any], defa
         handle = ident.partition(".")[0]
         if ident.startswith("hnd-") and not grant.covers(_read(app, lambda led, h=handle: led.swarm_handle(h))):
             raise NotGranted(f"{handle[:40]!r} is no node that this agent's token lets it use")
+    if tool == "run_shell" and given["node"] is not None and not swarm_nodes.HANDLE.match(given["node"]):
+        raise NotGranted(f"{given['node'][:40]!r} is no node's handle (hnd-…)")
     if tool == "run_shell" and given["node"] is None:
         if lead:
             raise NotGranted("a lead runs commands on a node it holds, and nowhere else: give its handle (node=…)")
@@ -228,7 +237,8 @@ def covered(app: AppCtx, grant: Grant, tool: str, given: Mapping[str, Any], defa
             lead and (_read(app, lambda led: led.swarm_of_job(given["id"])) or {}).get("id") == sid):
         raise NotGranted("a lead takes the swarm's nodes back (hnd-…) and ends its jobs (job-…), and ends nothing else"
                          if lead else "a worker gives back the node it holds (hnd-…), and ends nothing else")
-    if tool == "open_swarm" and {name for name, v in given.items() if v != defaults[name]} != {"swarm_id", "add_nodes"}:
+    if tool == "open_swarm" and {name for name, v in given.items() if v != defaults[name]} - {"facility"} != {
+            "swarm_id", "add_nodes"}:
         raise NotGranted(f"a lead adds nodes to its swarm (open_swarm(swarm_id=\"{sid}\", add_nodes=…)), and does "
                          "nothing else with open_swarm")
     return {}

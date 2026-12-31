@@ -819,15 +819,50 @@ async def test_a_client_talks_to_no_daemon_of_another_user(home, monkeypatch):
             await asyncio.to_thread(daemon._ask, d.place, {}, time.monotonic() + 1)
 
 
+def _shown_as(monkeypatch, path: Path, uid: int) -> None:
+    """`path` belongs to `uid`, for who looks at it."""
+    real = os.lstat
+
+    def lstat(at, **kw):
+        st = real(at, **kw)
+        return SimpleNamespace(st_mode=st.st_mode, st_uid=uid) if str(at) == str(path) else st
+
+    monkeypatch.setattr(os, "lstat", lstat)
+
+
+@pytest.mark.parametrize(("what", "why"), [
+    ("a link to the daemon's socket", "is a symlink"), ("a file", "is not a socket"), ("a directory", "is not a socket"),
+    ("another user's socket", "belongs to another user")])
+async def test_what_is_not_the_socket_a_sandbox_was_given_is_told_nothing(home, monkeypatch, what, why):
+    """Its token would go to whoever listens where a link leads, and root is trusted there."""
+    async with served() as d:
+        at = d.place.dir.parent.parent / "w.sock"
+        if what == "a link to the daemon's socket":
+            at.symlink_to(d.place.worker_sock)
+        elif what == "a file":
+            at.write_text("")
+        elif what == "a directory":
+            at.mkdir()
+        else:
+            os.link(d.place.worker_sock, at)
+            _shown_as(monkeypatch, at, os.getuid() + 1)
+        monkeypatch.setattr(socket.socket, "connect", lambda *_: pytest.fail("it connected"))
+        with pytest.raises(NoDaemon, match=f"{at} {why}"):
+            await asyncio.to_thread(daemon._say, at, {"token": "t"}, time.monotonic() + 1, given=True)
+
+
 async def test_the_socket_a_sandbox_was_given_may_be_roots(home, monkeypatch):
     """As Docker Desktop shows one it mounts: root's, open to its group, with root's process at the other end."""
     async with served() as d:
-        os.chmod(d.place.worker_sock, 0o660)
+        at = d.place.dir.parent.parent / "w.sock"
+        os.link(d.place.worker_sock, at)
+        os.chmod(at, 0o660)
+        _shown_as(monkeypatch, at, 0)
 
         async def says(uid: int, *, given: bool = True) -> daemon.Link | None:
             monkeypatch.setattr(daemon, "_peer_uid", lambda sock: os.getuid() if sock.getsockname() else uid)
-            return await asyncio.to_thread(daemon._say, d.place.worker_sock, daemon._hello(), time.monotonic() + WAIT_S,
-                                           given=given)
+            return await asyncio.to_thread(daemon._say, at if given else d.place.worker_sock, daemon._hello(),
+                                           time.monotonic() + WAIT_S, given=given)
 
         for uid in (0, os.getuid()):
             link = await says(uid)
@@ -842,7 +877,7 @@ async def test_the_socket_a_sandbox_was_given_may_be_roots(home, monkeypatch):
             raise PermissionError(errno.EACCES, "Permission denied")
 
         monkeypatch.setattr(socket.socket, "connect", denied)
-        with pytest.raises(NoDaemon, match=f"uid {os.getuid()}, which this runs as, may not connect to .*worker.sock"):
+        with pytest.raises(NoDaemon, match=f"uid {os.getuid()}, which this runs as, may not connect to {at}"):
             await says(0)
 
 
@@ -1039,6 +1074,22 @@ async def test_the_workers_socket_takes_no_client_without_a_token_and_no_command
         assert yes["ok"] and not d.upgrade_pending and await client.begin()   # another version ends nothing here
 
 
+async def test_a_token_is_minted_for_the_nodes_that_were_named_and_by_no_daemon_that_is_ending(
+        home, tmp_path, monkeypatch):
+    async with swarming(tmp_path, monkeypatch, start=False) as (_w, sid, d):
+        asked = {"control": "mint-token", "role": "worker", "swarm": sid, "agent": ME}
+        for nodes in ("", 0, False, {}):   # (none named is a token for every node its agent is given)
+            _client, no = await Peer.direct(**asked, handles=nodes)
+            assert no["ok"] is False and "a list of their handles" in no["notice"] and "token" not in no, (nodes, no)
+        for nodes in ({}, {"handles": None}, {"handles": []}):
+            assert (await Peer.direct(**asked, **nodes))[1]["ok"] is True, nodes
+        held = len(d.grants._by)
+        d.leaving = "it was told to"
+        _client, no = await Peer.direct(**asked)
+        assert (no["ok"], no["reason"]) == (False, "leaving") and "it was told to" in no["notice"], no
+        assert "token" not in no and len(d.grants._by) == held
+
+
 @pytest.mark.slow
 async def test_a_sandbox_that_has_the_workers_socket_alone_can_run_its_agent(home, tmp_path, monkeypatch):
     """The real shim, where nothing else of the daemon's can be found: it is served, and writes nothing anywhere. With a
@@ -1087,6 +1138,20 @@ def test_an_agent_that_was_to_have_a_token_never_gets_a_server_of_its_own(home, 
     assert ended.value.code == 1 and re.search(why, *told) and "mint-token" in told[0], told
 
 
+def test_an_agent_that_is_refused_leaves_no_connection_open_and_says_where_it_cannot_run(home, monkeypatch):
+    told: list[str] = []
+    monkeypatch.setattr(daemon, "_tell_the_host", lambda notice: told.append(notice) or 1)
+    monkeypatch.setenv("HPC_BRIDGE_DAEMON_TOKEN", "t")
+    monkeypatch.setenv("HPC_BRIDGE_WORKER_SOCK", "/nowhere/w.sock")
+    one, other = socket.socketpair()
+    monkeypatch.setattr(daemon, "_say", lambda *_a, **_kw: daemon.Link(one, {"ok": False, "notice": "Not you."}, b""))
+    assert daemon.bearer() == 1 and "Not you." in told[-1] and one.fileno() == -1
+    other.close()
+    for system in ("win32", "freebsd14"):   # no kernel there says who connects, in a way this reads
+        monkeypatch.setattr(sys, "platform", system)
+        assert daemon.bearer() == 1 and f"there is no daemon on {system}" in told[-1]
+
+
 def test_a_socket_setting_that_is_empty_is_none(home, monkeypatch):
     monkeypatch.setenv("HPC_BRIDGE_WORKER_SOCK", "")
     monkeypatch.setattr(daemon, "shim", lambda: 7)
@@ -1108,14 +1173,19 @@ async def test_an_agent_with_a_token_finds_its_sibling_swarms_services_and_no_ot
         same_coordinator = another_swarm(led, sid, coordinator=COORD, root=None, serves="a", now=w.clock.t)
         same_conversation = another_swarm(led, sid, coordinator="conv-x", root=ROOT, serves="b", now=w.clock.t)
         unrelated = another_swarm(led, sid, coordinator="conv-x", root="elsewhere", serves="c", now=w.clock.t)
+        of_no_conversation = another_swarm(led, sid, coordinator="conv-x", root=None, serves="d", now=w.clock.t)
         client = await bearer(sid, ME, role)
         for ident, name in ((same_coordinator, "a"), (same_conversation, "b")):
             got = await client.did("status", detail="services", id=ident)
             assert test_swarm_telemetry._names(got) == [name], (ident, got)
             assert (await client.did("status", id=ident))["phase"] == "refused"   # (its services, and nothing more)
-        got = await client.did("status", detail="services", id=unrelated)
-        assert (got["phase"], got["reason"]) == ("refused", "unknown_id") and '"c"' not in json.dumps(got), got
-        assert '"c"' not in json.dumps(await client.did("status", detail="services"))
+        with led._tx(immediate=True) as c:   # its own is of no known conversation either: that is not the same one
+            c.execute("update swarm set root_id = null where id = ?", (sid,))
+        for agent in (client, await bearer(sid, "another")):
+            for ident, name in ((unrelated, "c"), (of_no_conversation, "d")):
+                got = await agent.did("status", detail="services", id=ident)
+                assert (got["phase"], got["reason"]) == ("refused", "unknown_id") and f'"{name}"' not in json.dumps(got)
+                assert f'"{name}"' not in json.dumps(await agent.did("status", detail="services"))
 
 
 async def test_a_token_is_printed_alone_and_kept_out_of_the_log(home, tmp_path, monkeypatch, capfd):
@@ -1151,7 +1221,7 @@ async def test_a_token_is_printed_alone_and_kept_out_of_the_log(home, tmp_path, 
 async def test_the_log_says_who_has_a_token_and_never_the_token(home, tmp_path, monkeypatch, capfd):
     async with swarming(tmp_path, monkeypatch, start=False) as (_w, sid, d):
         token = await mint(sid, "a name\nof two lines".replace("\n", " "))
-        client, _yes = await Peer.direct(at=d.place.worker_sock, token=token)
+        client, _yes = await Peer.direct(at=d.place.worker_sock, token=token, cwd="/" + "x" * 5000)
         await client.begin()
         await client.did("status")
         assert (await Peer.direct(control="revoke-token", revoke=token))[1]["ok"]
@@ -1161,7 +1231,7 @@ async def test_the_log_says_who_has_a_token_and_never_the_token(home, tmp_path, 
         await soon(lambda: not d.clients, "it left")
     said = capfd.readouterr()
     assert f"minted a token for 'a name of two lines', worker of swarm {sid}" in said.err
-    assert f"'a name of two lines', worker of swarm {sid}, connected from" in said.err
+    assert f"'a name of two lines', worker of swarm {sid}, connected from '/{'x' * 199}' (1 now)" in said.err
     assert token not in said.err + said.out and token.partition("-")[2] not in repr(vars(d.grants))
 
 

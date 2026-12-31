@@ -258,5 +258,6 @@ async def test_a_command_on_a_swarms_node_is_never_said_to_wait_for_the_sessions
 
     monkeypatch.setattr(server, "_call", lambda *_: SimpleNamespace(run_shell=nothing, app=None))
     monkeypatch.setattr(server, "_heartbeat", says)
-    assert await server.run_shell_reach("id", None, node="hnd-000000000000") is None
+    for node in ("hnd-000000000000", ""):   # (an empty one is no node's, and no block's either)
+        assert await server.run_shell_reach("id", None, node=node) is None
     assert await server.run_shell_reach("id", None) is not None
