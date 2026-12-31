@@ -643,10 +643,11 @@ class _Running:
 @pytest.mark.parametrize("to", ["its shell", "its shell, twice", "its whole group"])
 @pytest.mark.parametrize("sig, rc", _ENDS)
 @pytest.mark.parametrize("does", ["true; touch MARK; bash -c 'WAIT'; true", "touch MARK; until false; do sleep 0.05; done",
-                                  "sleep 60 & touch MARK; wait", "touch MARK; x=$(WAIT)",
+                                  "sleep 60 & touch MARK; wait", "x=$(touch MARK; WAIT)",
                                   "trap 'echo tidied >&2' EXIT; touch MARK; bash -c 'WAIT'"])
 def test_a_command_a_signal_ended_leaves_the_signal_s_status(tmp_path, does, sig, rc, to):
     """Not that of the last thing it had run, a 0 as a rule. And nothing of a cut command is kept in the session."""
+    # (the mark is inside the `$(…)`: bash 5.2 loses a signal that comes while it parses one, and the command runs on)
     r = _Running(f"cd /usr; export HB_CUT=1; {does}", tmp_path / "root")
     r.send(sig, to)
     assert r.ended() == str(rc)

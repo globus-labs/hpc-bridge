@@ -188,9 +188,10 @@ async def _took(wait: asyncio.Task, change) -> float:
 async def test_a_change_in_this_process_ends_a_wait_at_once(what, ticks, monkeypatch):
     """…and not at its next look: there is none here. (The best of five: a busy machine is late now and then.)"""
     monkeypatch.setattr(waits, "POLL_S", 3600.0)
-    session, _bound = _facilities("alpha")
     took = []
     for _ in range(5):
+        # (a session each: a second wait on one's facility has its first read later, and news waits GRACE_S for that)
+        session, _bound = _facilities("alpha")
         if what == "a command's result":
             fut: concurrent.futures.Future = concurrent.futures.Future()
             ident = warmth._register_task(session.app, "compute", "default", "sleep 60", fut, 3600.0)
@@ -198,7 +199,7 @@ async def test_a_change_in_this_process_ends_a_wait_at_once(what, ticks, monkeyp
             took.append(await _took(_waiting(session.call().wait_for([ident], 90)), by.start))
         else:
             _env, [job] = _jobs(session, "alpha")
-            took.append(await _took(_waiting(session.call().wait_for([job], 90)), lambda job=job: (
+            took.append(await _took(_waiting(session.call().wait_for([job], 90)), lambda session=session, job=job: (
                 session.app.ledger.update_job(job, state="running", sched_state="RUNNING"))))
     assert min(took) < 0.1, took
 
