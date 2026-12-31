@@ -28,7 +28,7 @@ import sqlite3
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from pathlib import Path
@@ -3356,14 +3356,18 @@ class Ledger:
                               (swarm_id, slice_id)).fetchone()
         return None if r is None else dict(r)
 
-    def swarm_slice_states(self, swarm_id: str, agent: str | None = None) -> dict[str, int]:
-        """How many of a swarm's slices are in each state; with `agent`, of those it was given. (Every wait on the swarm
-        reads this at each look: not a row of its own for each of 200 nodes.)"""
+    def swarm_slice_states(self, swarm_id: str, agent: str | None = None, only: Collection[str] = ()) -> dict[str, int]:
+        """How many of a swarm's slices are in each state; with `agent`, of those it was given, and where `only` names
+        handles, of those among them. (Every wait on the swarm reads this at each look: not a row of its own for each of
+        200 nodes.)"""
         q, of = (f"select {self._SHOWN}, count(*) from swarm_slice s join swarm_node n on n.job_id = s.job_id and "
                  "n.node_idx = s.node_idx where s.swarm_id = ?"), [swarm_id]
         if agent is not None:
             q += " and s.handle in (select handle from swarm_handle where swarm_id = ? and agent_id = ?)"
             of += [swarm_id, agent]
+        if only:
+            q += f" and s.handle in ({', '.join('?' * len(only))})"
+            of += only
         return dict(self._con.execute(q + " group by 1", of).fetchall())
 
     def swarm_unknown_nodes(self, swarm_id: str) -> set[tuple[str, int]]:

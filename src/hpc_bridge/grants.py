@@ -46,6 +46,10 @@ class NotGranted(Exception):
     """A token does not let its bearer do this, and why: a sentence with no final period."""
 
 
+class _Unread(NotGranted):
+    """…because the ledger, which would say, cannot be read now."""
+
+
 @dataclass(eq=False)
 class Grant:
     """What one token lets its bearer do."""
@@ -174,6 +178,16 @@ def standing(app: AppCtx, grant: Grant) -> dict[str, Any]:
     return dict(row)
 
 
+def ended(app: AppCtx, grant: Grant) -> bool:
+    """Whether the grant will never again let its bearer do anything. Not while the ledger, which says so, cannot be
+    read: then it ends at its time."""
+    try:
+        standing(app, grant)
+    except NotGranted as exc:
+        return not isinstance(exc, _Unread)
+    return False
+
+
 def no_tool(grant: Grant) -> NotGranted:
     """What is said of a tool that is not of the grant's role."""
     return NotGranted(f"{_who(grant)} has the tools {', '.join(sorted(TOOLS[grant.role]))}, and no other. Ask its "
@@ -230,5 +244,5 @@ def _read(app: AppCtx, what: Any) -> Any:
     try:
         return what(ledger_session.ledger_of(app))
     except (LedgerError, sqlite3.Error) as exc:
-        raise NotGranted(f"hpc-bridge's ledger, which says what this agent may do, could not be read "
-                         f"({type(exc).__name__}: {str(exc).rstrip('.')}). Call again") from exc
+        raise _Unread(f"hpc-bridge's ledger, which says what this agent may do, could not be read "
+                      f"({type(exc).__name__}: {str(exc).rstrip('.')}). Call again") from exc

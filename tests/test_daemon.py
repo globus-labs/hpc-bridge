@@ -128,7 +128,10 @@ class Peer:
         reader, writer = await asyncio.open_unix_connection(str(at or Place.here().sock), limit=2**24)
         me = cls(reader, writer)
         writer.write(daemon._line({**daemon._hello(), **hello}))
-        line = await asyncio.wait_for(reader.readline(), WAIT_S)
+        try:
+            line = await asyncio.wait_for(reader.readline(), WAIT_S)
+        except ConnectionResetError:   # Linux, where it hung up with the hello unread
+            line = b""
         return me, json.loads(line) if line else {}
 
     @classmethod
@@ -816,6 +819,51 @@ async def test_a_client_talks_to_no_daemon_of_another_user(home, monkeypatch):
             await asyncio.to_thread(daemon._ask, d.place, {}, time.monotonic() + 1)
 
 
+async def test_the_socket_a_sandbox_was_given_may_be_roots(home, monkeypatch):
+    """As Docker Desktop shows one it mounts: root's, open to its group, with root's process at the other end."""
+    async with served() as d:
+        os.chmod(d.place.worker_sock, 0o660)
+
+        async def says(uid: int, *, given: bool = True) -> daemon.Link | None:
+            monkeypatch.setattr(daemon, "_peer_uid", lambda sock: os.getuid() if sock.getsockname() else uid)
+            return await asyncio.to_thread(daemon._say, d.place.worker_sock, daemon._hello(), time.monotonic() + WAIT_S,
+                                           given=given)
+
+        for uid in (0, os.getuid()):
+            link = await says(uid)
+            assert link is not None and link.ack["reason"] == "token"
+            link.sock.close()
+        with pytest.raises(NoDaemon, match="another user's process"):
+            await says(os.getuid() + 1)
+        with pytest.raises(NoDaemon, match="open to other users"):
+            await says(0, given=False)
+
+        def denied(*_a) -> None:
+            raise PermissionError(errno.EACCES, "Permission denied")
+
+        monkeypatch.setattr(socket.socket, "connect", denied)
+        with pytest.raises(NoDaemon, match=f"uid {os.getuid()}, which this runs as, may not connect to .*worker.sock"):
+            await says(0)
+
+
+async def test_a_daemon_told_to_end_as_it_begins_to_listen_leaves_no_socket(home, monkeypatch):
+    listen = asyncio.start_unix_server
+
+    async def told(*a, **kw):
+        d._leave("it was sent SIGTERM")
+        return await listen(*a, **kw)
+
+    place = Place.here()
+    place.make()
+    held = os.open(place.dir, os.O_RDONLY)
+    state._try_lock(held)
+    d = daemon.Daemon(place, Core(_unbound_app()), held=held, idle_exit_s=60)
+    monkeypatch.setattr(asyncio, "start_unix_server", told)
+    await asyncio.wait_for(d.run(), WAIT_S)
+    os.close(held)
+    assert list(place.dir.iterdir()) == []
+
+
 # ---- clients with a token (hpc_bridge.grants) ------------------------------------------------------------------------
 
 ME, LEADER = "agent-with-a-token", "lead-with-a-token"
@@ -965,11 +1013,10 @@ async def test_a_token_that_is_over_is_good_for_no_call_and_no_connection(home, 
             assert how in (await client.did(tool, **args))["failed"] or how == "the swarm closed", tool
         _again, no = await Peer.direct(at=d.place.worker_sock, token=token)
         assert (no["ok"], no["reason"]) == (False, "token")
-        if how != "the swarm closed":
-            assert d._staying() == 0 and d.leaving is None   # (the swarm is what it stays for)
-            test_swarm_jobs._ledger().update_swarm(sid, state="closed", job_id=None)
-            await soon(lambda: d.leaving is not None, "it ends with that client connected")
-            assert "no client and no work" in d.leaving
+        assert d._staying() == 0 and (d.leaving is None or how == "the swarm closed")   # (it stays for the swarm)
+        test_swarm_jobs._ledger().update_swarm(sid, state="closed", job_id=None)
+        await soon(lambda: d.leaving is not None, "it ends with that client connected")
+        assert "no client and no work" in d.leaving
 
 
 async def test_the_workers_socket_takes_no_client_without_a_token_and_no_command(home, tmp_path, monkeypatch):
@@ -1020,7 +1067,7 @@ async def test_a_sandbox_that_has_the_workers_socket_alone_can_run_its_agent(hom
     ({"HPC_BRIDGE_DAEMON_TOKEN": "t"}, ["--no-daemon"], "no daemon answers"),
     ({"HPC_BRIDGE_DAEMON_TOKEN": "t", "HPC_BRIDGE_DAEMON": "0"}, [], "no daemon answers"),
     ({"HPC_BRIDGE_DAEMON_TOKEN": "t", "HPC_BRIDGE_WORKER_SOCK": "/nowhere/w.sock"}, [], "answers at /nowhere/w.sock"),
-    ({"HPC_BRIDGE_DAEMON_TOKEN": "t", "HPC_BRIDGE_WORKER_SOCK": ""}, [], "no daemon answers|not a socket"),
+    ({"HPC_BRIDGE_DAEMON_TOKEN": "t", "HPC_BRIDGE_WORKER_SOCK": ""}, [], "no daemon answers at .*/worker.sock"),
     ({"HPC_BRIDGE_DAEMON_TOKEN": ""}, [], "HPC_BRIDGE_DAEMON_TOKEN is empty"),
     ({"HPC_BRIDGE_WORKER_SOCK": "/nowhere/w.sock"}, ["--anything"], "takes no client without HPC_BRIDGE_DAEMON_TOKEN")],
     ids=str)
@@ -1038,6 +1085,15 @@ def test_an_agent_that_was_to_have_a_token_never_gets_a_server_of_its_own(home, 
     with pytest.raises(SystemExit) as ended:
         daemon.main()
     assert ended.value.code == 1 and re.search(why, *told) and "mint-token" in told[0], told
+
+
+def test_a_socket_setting_that_is_empty_is_none(home, monkeypatch):
+    monkeypatch.setenv("HPC_BRIDGE_WORKER_SOCK", "")
+    monkeypatch.setattr(daemon, "shim", lambda: 7)
+    monkeypatch.setattr(sys, "argv", ["hpc-bridge"])
+    with pytest.raises(SystemExit) as ended:
+        daemon.main()
+    assert ended.value.code == 7
 
 
 @pytest.mark.slow

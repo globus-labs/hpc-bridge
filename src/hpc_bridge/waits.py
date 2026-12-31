@@ -390,7 +390,8 @@ class _Swarm(_Watch):
 
     def _nodes(self) -> tuple[int, int, int]:
         """(what it has to give out: its nodes, or their slices; the ready ones; the lost ones)"""
-        n = self.led.swarm_slice_states(self.ident, self.holder)
+        only = self.agent.grant.handles if self.agent.grant is not None else ()
+        n = self.led.swarm_slice_states(self.ident, self.holder, only)
         return (sum(n.values()), sum(n.get(s, 0) for s in ("free", "assigned", "draining")),
                 n.get("lost", 0) + n.get("refused", 0))
 
@@ -518,12 +519,12 @@ def _sent(app: AppCtx, agent: Agent, ident: str, led: Ledger | None = None) -> b
     """Whether `agent` itself sent the command that `ident` names, by its poll handle or its Globus task id: by who made
     the call or by the session it ran in, which is the agent's own (`Agent.session`); one that an earlier server sent,
     by its session in the ledger (`led`). An agent with no id of its own has no session of its own: that one could be
-    anyone's."""
-    whose = agent.session("")
+    anyone's. One with a token goes by its session alone, for another swarm's may have the same name."""
+    whose, name = agent.session(""), app.call.agent if agent.grant is None else ""
     for view in app.views():
         for task_id, h in view.tasks.items():
             if ident in (task_id, getattr(h.future, "task_id", None)):
-                return bool((app.call.agent and h.by == app.call.agent) or (whose and h.session_id.startswith(whose)))
+                return bool((name and h.by == name) or (whose and h.session_id.startswith(whose)))
     rec = led.itask(ident) if led is not None and whose else None
     return rec is not None and str(rec["session_id"]).startswith(whose)
 
@@ -558,8 +559,7 @@ def poll_refusal(app: AppCtx, agent: Agent, task_id: str) -> tuple[str, str] | N
 def _may_hear(led: Ledger, agent: Agent, command: str) -> bool:
     """Whether a command on a swarm's node is the agent's to wait for: its holder's, and the swarm's lead's."""
     h = led.swarm_handle(command.partition(".")[0])
-    return bool(agent.name) and h is not None and agent.name in (
-        h.get("agent_id"), (led.swarm(str(h["swarm_id"])) or {}).get("lead_id"))
+    return h is not None and (agent.holds(h) or swarm.manages(agent, led.swarm(str(h["swarm_id"])) or {}))
 
 
 def _own(app: AppCtx, agent: Agent) -> _Own | None:

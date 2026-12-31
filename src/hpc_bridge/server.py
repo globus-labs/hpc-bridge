@@ -1057,7 +1057,7 @@ async def run_shell_reach(
 ) -> ShellOutcome:
     call = _call(ctx, facility)
     return await _heartbeat(ctx, call.run_shell(command, session_id, shape, confirm_spend, node, wait_s), "run_shell",
-                            state=lambda t: _command_words(call.app, shape, t))
+                            state=None if node else lambda t: _command_words(call.app, shape, t))
 
 
 async def poll_task(task_id: str, ctx: Context, wait: float = 0.0, facility: _OnFacility = None) -> ShellOutcome:

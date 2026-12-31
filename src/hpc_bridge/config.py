@@ -105,7 +105,7 @@ def daemon_token() -> str | None:
 def worker_sock() -> str | None:
     """HPC_BRIDGE_WORKER_SOCK: the daemon's socket for clients with a token, by its path here (a sandbox may have it
     mounted anywhere). None: the one that this client's own settings lead to (`daemon.Place.here`)."""
-    return os.environ.get("HPC_BRIDGE_WORKER_SOCK")
+    return env("HPC_BRIDGE_WORKER_SOCK")
 
 
 # What is each client's own: it says them itself (`daemon._hello`), and a daemon is started without them.

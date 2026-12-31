@@ -237,18 +237,22 @@ def _ask(place: Place, hello: Mapping[str, Any], until: float, *, workers: bool 
     return _say(place.worker_sock if workers else place.sock, hello, until)
 
 
-def _say(path: Path, hello: Mapping[str, Any], until: float) -> Link | None:
+def _say(path: Path, hello: Mapping[str, Any], until: float, *, given: bool = False) -> Link | None:
     """Connect to the socket at `path` and say `hello`: the daemon's answer, or None where none came by `until`
-    (time.monotonic). Raises NoDaemon where the socket, or who answers at it, is not one to trust."""
+    (time.monotonic). Raises NoDaemon where the socket, or who answers at it, is not one to trust. `given`: whoever
+    started this process named the path. A socket mounted into a sandbox may be shown there as root's, with root's
+    process at its other end (Docker Desktop does), so root is trusted too, and the modes are not looked at."""
+    trusted = {os.getuid(), 0} if given else {os.getuid()}
     try:
-        _only_ours(path, stat.S_ISSOCK, "socket")
+        if not given:
+            _only_ours(path, stat.S_ISSOCK, "socket")
     except FileNotFoundError:
         return None
     sock, got = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM), b""
     try:
         sock.settimeout(max(POLL_S, until - time.monotonic()))
         sock.connect(str(path))
-        if (uid := _peer_uid(sock)) != os.getuid():   # (what is at a path can change after a look at it)
+        if (uid := _peer_uid(sock)) not in trusted:   # (what is at a path can change after a look at it)
             sock.close()
             raise NoDaemon(f"another user's process (uid {uid}) answers at {path}")
         sock.sendall(_line(hello))
@@ -261,6 +265,9 @@ def _say(path: Path, hello: Mapping[str, Any], until: float) -> Link | None:
         ack = json.loads(first)
         sock.settimeout(None)
         return Link(sock, ack if isinstance(ack, dict) else {}, rest)
+    except PermissionError as exc:
+        sock.close()
+        raise NoDaemon(f"uid {os.getuid()}, which this runs as, may not connect to {path}") from exc
     except (OSError, ValueError):   # nobody listens there, or whoever did is ending
         sock.close()
         return None
@@ -361,9 +368,9 @@ def _start(place: Place, state_dir: Path, longest: float) -> None:
         time.sleep(POLL_S)
 
 
-def _pump(link: Link) -> int:
+def _pump(link: Link, then: str) -> int:
     """The host's stdio and the daemon's connection joined, bytes as they are, until either ends. The exit code: 0 once
-    the host has closed an end of its own, 1 where the daemon went first."""
+    the host has closed an end of its own, 1 where the daemon went first: `then` says what to do about that."""
     ended = threading.Event()
 
     def up() -> None:
@@ -391,8 +398,8 @@ def _pump(link: Link) -> int:
             break
     if ended.is_set():
         return 0
-    print(f"hpc-bridge: the daemon (pid {link.ack.get('pid')}) ended while this client was connected. Its blocks, jobs "
-          "and swarms run on: start hpc-bridge again to go on with them.", file=sys.stderr)
+    print(f"hpc-bridge: the daemon (pid {link.ack.get('pid')}) ended while this client was connected. {then}",
+          file=sys.stderr)
     return 1
 
 
@@ -426,7 +433,7 @@ def shim() -> int:
               "look after. This version starts once that work and its clients are gone: "
               f"`{config.daemon_command('status')}`.", file=sys.stderr)
     signal.signal(signal.SIGINT, signal.SIG_DFL)   # a host's interrupt ends the shim, with no traceback
-    return _pump(link)
+    return _pump(link, "Its blocks, jobs and swarms run on: start hpc-bridge again to go on with them.")
 
 
 def bearer() -> int:
@@ -444,7 +451,7 @@ def bearer() -> int:
                           "HPC_BRIDGE_DAEMON_TOKEN")
         while link is None and time.monotonic() < began + 2 * LOOK_S:   # (a daemon may be putting its socket back)
             link = (_ask(Place.here(), _hello(), began + START_S, workers=True) if given is None else
-                    _say(Path(given), _hello(), began + START_S))
+                    _say(Path(given), _hello(), began + START_S, given=True))
             if link is None:
                 time.sleep(POLL_S)
         if link is None:
@@ -456,7 +463,8 @@ def bearer() -> int:
                               "daemon that minted it, while that runs. Whoever started this agent can mint it another, "
                               "with `hpc-bridge daemon mint-token`.")
     signal.signal(signal.SIGINT, signal.SIG_DFL)
-    return _pump(link)
+    return _pump(link, "This agent's token ended with it. Whoever started the agent can mint it another once a daemon "
+                       "looks after its swarm again.")
 
 
 def main() -> None:
@@ -566,7 +574,7 @@ class Daemon:
         """Take clients at whichever of the place's two sockets is not there. `d.sock` comes last: whoever starts a
         daemon waits for that one."""
         for path, workers in ((self.place.worker_sock, True), (self.place.sock, False)):
-            if path.exists():
+            if path.exists() or self.leaving is not None:   # (it can be told to end while this waits)
                 continue
             if (gone := self._servers.pop(path, None)) is not None:
                 gone.close()
@@ -604,8 +612,11 @@ class Daemon:
                     await self._changed.wait()
 
     def _staying(self) -> int:
-        """How many clients there are to stay for. One whose token is over is none, however long it stays connected."""
-        return sum(grant is None or not grant.over() for grant in self.clients.values())
+        """How many clients there are to stay for. One whose token is good for nothing any more is none, however long it
+        stays connected."""
+        from .grants import ended
+
+        return sum(grant is None or not ended(self.core.app, grant) for grant in self.clients.values())
 
     def _leave(self, why: str) -> None:
         """Take no client from now on: the next one starts another daemon, once this one's process is gone."""
@@ -941,7 +952,7 @@ def _mint_token(places: list[Place], args: Any) -> int:
         ack = _answers(place, control="mint-token", role=args.role, swarm=args.swarm, agent=args.agent, root=args.root,
                        handles=args.handle, ttl_s=args.ttl)
         if ack.get("ok") is True:
-            print(ack["token"], flush=True)
+            print(ack["token"], file=sys.stdout, flush=True)
             until = time.strftime("%Y-%m-%d %H:%M", time.localtime(ack["expires_at"]))
             print(f"A token for {args.agent!r}, {args.role} of swarm {args.swarm}, good until {until} at the latest. "
                   "Set it as HPC_BRIDGE_DAEMON_TOKEN for that agent's hpc-bridge. For an agent in a sandbox, mount "

@@ -46,7 +46,7 @@ The token itself is opaque: `hpcbt-` and 32 random characters. The daemon keeps 
 
 [[server]] `_install_grant` is the gate. The client's server has the tools of the role alone (`TOOLS`), and every call passes the gate before a tool hears of it. It reads the arguments as the tool would get them.
 
-`standing` reads the ledger afresh. A call is refused where the token was revoked, where its time is up, where the swarm has closed, and, for a lead, where the coordinator has taken the role back or given it anew since. It is refused too where the ledger cannot be read. So a connection that is already open is worth nothing from that moment on.
+`standing` reads the ledger afresh. A call is refused where the token was revoked, where its time is up, where the swarm has closed, and, for a lead, where the coordinator has taken the role back or given it anew since. It is refused too where the ledger cannot be read. So a connection that is already open is worth nothing from that moment on. A call under way then goes on to its end (a wait takes 90 s at most), with one exception: `open_swarm(add_nodes=…)`, which bills, asks once more right before it submits the job ([[swarm_sched]] `add_job`).
 
 `covered` holds the call to the role:
 
@@ -64,6 +64,8 @@ A refusal is a tool error: `Refused (swarm_worker). Nothing ran: …` (or `swarm
 ## What the rest takes from it
 
 The gate is one place, and there is one more: `Agent.grant` ([[agents]]). [[swarm]] `_role`, `worker_in` and `manages`, and `Agent.holds`, answer from it first. What the agent sees, waits for and may spend follows from those, so nothing else has a rule of its own for tokens. A token never widens a role, only narrows it: an agent whose name holds a node that its token does not name sees nothing of that node.
+
+Whoever starts the agents names them, and `worker-1` is a name for many. So the shells of an agent with a token are kept by its swarm and its name (`Agent.session`), and the results of its commands by those shells: a namesake in another swarm has neither. Two tokens for one name in one swarm are one agent.
 
 > [!warning] What a token does not do
 > It bounds what an agent can do **through hpc-bridge**. An agent that runs as the user, outside a sandbox, can still open `d.sock` without its token, and use the user's shell and ssh. To hold it to its token, run it in a sandbox that has `worker.sock` and nothing else of the user's ([[daemon]] "Two sockets"). A worker may run free commands on the facility's login node, and those run as the user there.

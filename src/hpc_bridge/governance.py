@@ -2432,8 +2432,8 @@ def _unbounded(app: AppCtx, general: dict[str, Any] | None) -> str | None:
     return by and f"{by}, and nothing bounds what this block could bill (its walltime is not known): name walltime=."
 
 
-def _ceiling_unheld(exc: LedgerError) -> str:
-    return f"HPC_BRIDGE_ENVELOPE_MAX is set, and the ledger that holds it cannot be used ({exc})."
+def _ceiling_unheld(app: AppCtx, exc: LedgerError) -> str:
+    return f"{ceiling_name(app)} is set, and the ledger that holds it cannot be used ({exc})."
 
 
 def block_budget(app: AppCtx, uec: dict[str, Any], agent_id: str) -> BlockBudget | None:
@@ -2469,7 +2469,7 @@ def budget_words(app: AppCtx, uec: dict[str, Any], agent_id: str) -> tuple[Envel
         general = _general_envelope(app, uec, agent_id)
     except LedgerError as exc:
         if ceiling(app) is not None:
-            return None, f" A yes would be refused: {_ceiling_unheld(exc)}"
+            return None, f" A yes would be refused: {_ceiling_unheld(app, exc)}"
         return None, f" A yes would start nothing: {_cannot_count(exc)}." if serves(app) else ""
     if b is None:
         if (no := _unbounded(app, general)) is None:
@@ -2690,7 +2690,7 @@ async def block_admission(app: AppCtx, shape: str, *, partition: str | None, acc
         b = block_budget(app, uec, agent_id)
         general = _general_envelope(app, uec, agent_id)
     except LedgerError as exc:
-        return (_block_refused(app, "envelope_ceiling", _ceiling_unheld(exc)) if capped
+        return (_block_refused(app, "envelope_ceiling", _ceiling_unheld(app, exc)) if capped
                 else _uncounted(app, shape, uec, exc))
     if b is None:
         if (no := _unbounded(app, general)) is None:
@@ -2797,7 +2797,7 @@ async def _admit_block(app: AppCtx, shape: str, uec: dict[str, Any], b: BlockBud
                               endpoint_id=app.state.endpoint_id,
                               notice=f"Envelope {e['id']} does not admit this block: {exc}. Nothing was started.{how}")
     except LedgerError as exc:   # it cannot be written now
-        return (_block_refused(app, "envelope_ceiling", "HPC_BRIDGE_ENVELOPE_MAX is set, and the ledger that holds it "
+        return (_block_refused(app, "envelope_ceiling", f"{ceiling_name(app)} is set, and the ledger that holds it "
                                "cannot be written now.") if ceiling(app) is not None else
                 _uncounted(app, shape, uec, exc))
     app.block_reserved[shape] = rid   # handed to the block this confirmation stands for (bring_up._ensure_up_once)

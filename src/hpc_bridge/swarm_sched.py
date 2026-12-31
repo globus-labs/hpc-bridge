@@ -808,11 +808,11 @@ async def _submit(app: AppCtx, led: Ledger, row: dict[str, Any], deadline_at: fl
                          ceiling_unit=governance.ceiling_unit(app))
     # unreadable: `swarm._settle` refuses before the claim
     except (EnvelopeCeiling, governance.CeilingUnreadable) as exc:
-        ceiling = ("HPC_BRIDGE_ENVELOPE_MAX must be made readable and the server restarted"
+        ceiling = ("the operator's ceiling must be made readable and the server restarted"
                if isinstance(exc, governance.CeilingUnreadable) else
-               "the swarm's cap must fit under HPC_BRIDGE_ENVELOPE_MAX first — another budget on this facility and "
-               "account closed (cancel its env-… id; another swarm's undecided hold cannot be cancelled, and frees at "
-               "that swarm's deadline), or the operator's ceiling raised and the server restarted")
+               f"the swarm's cap must fit under {governance.ceiling_name(app)} first — another budget on this facility "
+               "and account closed (cancel its env-… id; another swarm's undecided hold cannot be cancelled, and frees "
+               "at that swarm's deadline), or the operator's ceiling raised and the server restarted")
         return _retry(led, row, ids, deadline_at, str(exc), ceiling=ceiling)
     ids.env_made = True
     if baseline:
@@ -1001,6 +1001,8 @@ async def add_job(app: AppCtx, row: dict[str, Any], *, nodes: int, agent: Agent 
                       "not_submitted")
         if by_lead and (now_row["lead_id"], now_row["lead_gen"]) != (asker, row["lead_gen"]):
             return no("its coordinator took the lead's role back meanwhile", "not_a_lead")
+        if agent is not None and agent.grant is not None and agent.grant.over():
+            return no("the lead's token was revoked or expired meanwhile", "not_a_lead")
         if not _owner_is_me(app, now_row):
             return no("another hpc-bridge process runs it")
         if dl is None or dl <= _now():

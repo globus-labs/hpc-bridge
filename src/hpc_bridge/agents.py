@@ -115,8 +115,11 @@ class Agent:
     def session(self, session_id: str) -> str:
         """The session a call of this agent runs in: the implicit agent's is `session_id` as given (unchanged); a named
         agent's is its own — prefixed with a hash of its id, so no other agent's call can reach it —, and so is that of
-        another client's implicit agent, by its client's key."""
+        another client's implicit agent, by its client's key. An agent with a token was named by hand, and the same name
+        in another swarm is another agent: its swarm counts too."""
         whose = self.id or self.client
+        if self.grant is not None:
+            whose = f"{self.grant.swarm_id} {self.id}"
         if not whose:
             return session_id
         tag = hashlib.sha256(whose.encode()).hexdigest()[:10]

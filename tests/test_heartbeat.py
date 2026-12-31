@@ -245,3 +245,18 @@ async def test_no_journal_unless_asked(tmp_path, monkeypatch):
     monkeypatch.setattr("hpc_bridge.core._list_facilities", no_facilities)
     assert await server.mcp.call_tool("list_facilities", {}) is not None
     assert list(tmp_path.iterdir()) == []
+
+
+async def test_a_command_on_a_swarms_node_is_never_said_to_wait_for_the_sessions_block(monkeypatch):
+    """That block is another matter, and the coordinator's own where a worker calls."""
+    async def nothing(*_a):
+        return None
+
+    async def says(_ctx, work, _label, state=None):
+        await work
+        return state
+
+    monkeypatch.setattr(server, "_call", lambda *_: SimpleNamespace(run_shell=nothing, app=None))
+    monkeypatch.setattr(server, "_heartbeat", says)
+    assert await server.run_shell_reach("id", None, node="hnd-000000000000") is None
+    assert await server.run_shell_reach("id", None) is not None

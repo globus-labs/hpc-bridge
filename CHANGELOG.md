@@ -40,7 +40,7 @@ installed plugin only when that version changes); git tags mark releases.
   user's.
 - **`HPC_BRIDGE_DAEMON_ENVELOPE_MAX`** sets one ceiling on open budgets for every session of a shared server. A session's
   own `HPC_BRIDGE_ENVELOPE_MAX` can lower it and never raise it. If the two count different units, what they bound is
-  refused.
+  refused. Set it for every MCP host you use: a session started without it is not held to it.
 
 ### Agents you start with a token
 
