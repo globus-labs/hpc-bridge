@@ -19,7 +19,7 @@ import re
 
 import pytest
 
-from hpc_bridge.ledger import LedgerError
+from hpc_bridge.ledger import LedgerError, unit_clash
 from tests.fake_sched import FakeSched
 from tests.support import node_block
 from tests.test_batch_phase2a import _app, _confirmed, _new_session, _submit
@@ -137,6 +137,8 @@ async def test_a_client_of_a_server_is_held_to_the_lower_of_its_ceiling_and_the_
     full = await _submit(given["10"], command="sleep 61", envelope={"cap": 6}, confirm_spend=True)     # 8 of 9 is open
     assert (full.phase, full.reason) == ("refused", "envelope_ceiling") and f"{its} is 9" in full.notice, full
     assert governance._ceiling_unheld(given["10"], LedgerError("it is locked")).startswith(f"{its} is set, and the ledger")
+    clash = unit_clash([], accounts=[""], unit="node-hours", ceiling_unit="billing units", ceiling=9.0)
+    assert clash and "the operator's ceiling counts billing units" in clash and VAR not in clash, clash
     assert len(world.sched.calls("sbatch")) == 1
 
 

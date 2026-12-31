@@ -118,8 +118,8 @@ class Agent:
         another client's implicit agent, by its client's key. An agent with a token was named by hand, and the same name
         in another swarm is another agent: its swarm counts too."""
         whose = self.id or self.client
-        if self.grant is not None:
-            whose = f"{self.grant.swarm_id} {self.id}"
+        if self.grant is not None:   # (an id that a harness gave never begins with a space: `_text`)
+            whose = f" {self.grant.swarm_id} {self.id}"
         if not whose:
             return session_id
         tag = hashlib.sha256(whose.encode()).hexdigest()[:10]

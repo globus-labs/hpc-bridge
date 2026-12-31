@@ -46,7 +46,7 @@ The token itself is opaque: `hpcbt-` and 32 random characters. The daemon keeps 
 
 [[server]] `_install_grant` is the gate. The client's server has the tools of the role alone (`TOOLS`), and every call passes the gate before a tool hears of it. It reads the arguments as the tool would get them.
 
-`standing` reads the ledger afresh. A call is refused where the token was revoked, where its time is up, where the swarm has closed, and, for a lead, where the coordinator has taken the role back or given it anew since. It is refused too where the ledger cannot be read. So a connection that is already open is worth nothing from that moment on. A call under way then goes on to its end (a wait takes 90 s at most), with one exception: `open_swarm(add_nodes=…)`, which bills, asks once more right before it submits the job ([[swarm_sched]] `add_job`).
+`standing` reads the ledger afresh. A call is refused where the token was revoked, where its time is up, where the swarm has closed, and, for a lead, where the coordinator has taken the role back or given it anew since. It is refused too where the ledger cannot be read. So a connection that is already open is worth nothing from that moment on. A call under way then goes on to its end (a wait takes 90 s at most), with one exception: `open_swarm(add_nodes=…)`, which bills, asks once more when the job is ready to be submitted ([[swarm_sched]] `add_job`). Only the wait for the login node is left then.
 
 `covered` holds the call to the role:
 

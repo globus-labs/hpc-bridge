@@ -516,11 +516,11 @@ class _Own:
 
 
 def _sent(app: AppCtx, agent: Agent, ident: str, led: Ledger | None = None) -> bool:
-    """Whether `agent` itself sent the command that `ident` names, by its poll handle or its Globus task id: by who made
-    the call or by the session it ran in, which is the agent's own (`Agent.session`); one that an earlier server sent,
-    by its session in the ledger (`led`). An agent with no id of its own has no session of its own: that one could be
-    anyone's. One with a token goes by its session alone, for another swarm's may have the same name."""
-    whose, name = agent.session(""), app.call.agent if agent.grant is None else ""
+    """Whether `agent` itself sent the command that `ident` names, by its poll handle or its Globus task id: by the
+    session it ran in, which is the agent's own (`Agent.session`); one that an earlier server sent, by its session in
+    the ledger (`led`). An agent with no id has no session of its own, for that one could be anyone's: it goes by the
+    name of who made the call."""
+    whose, name = agent.session(""), "" if agent.id else app.call.agent
     for view in app.views():
         for task_id, h in view.tasks.items():
             if ident in (task_id, getattr(h.future, "task_id", None)):
@@ -558,8 +558,10 @@ def poll_refusal(app: AppCtx, agent: Agent, task_id: str) -> tuple[str, str] | N
 
 def _may_hear(led: Ledger, agent: Agent, command: str) -> bool:
     """Whether a command on a swarm's node is the agent's to wait for: its holder's, and the swarm's lead's."""
-    h = led.swarm_handle(command.partition(".")[0])
-    return h is not None and (agent.holds(h) or swarm.manages(agent, led.swarm(str(h["swarm_id"])) or {}))
+    if (h := led.swarm_handle(command.partition(".")[0])) is None:
+        return False
+    row = led.swarm(str(h["swarm_id"])) or {}
+    return agent.holds(h) or (row.get("lead_id") == agent.name and swarm.manages(agent, row))
 
 
 def _own(app: AppCtx, agent: Agent) -> _Own | None:

@@ -371,14 +371,14 @@ async def test_a_bare_ceiling_s_refusal_of_node_hours_names_what_to_write(tmp_pa
         assert out.phase == "refused" and out.reason == "envelope_ceiling", out
         assert "HPC_BRIDGE_ENVELOPE_MAX counts billing units (a bare number counts billing units)" in said, said
         assert "hpc-bridge never guesses which unit was meant" in said, said
-        assert 'the operator writes HPC_BRIDGE_ENVELOPE_MAX="3 node-hours"' in said, said
+        assert 'the operator sets it to "3 node-hours"' in said, said
     monkeypatch.setenv("HPC_BRIDGE_ENVELOPE_MAX", "3 node-hours")            # as the refusal says
     again = await _ask(w, queue="debug", agents=2, walltime="01:00:00")
     assert again.phase == "needs_confirmation", again
     for given in ("1234567", "2.5", "0.00001"):                               # the operator's figure, exactly
         monkeypatch.setenv("HPC_BRIDGE_ENVELOPE_MAX", given)                   # (review round 1: never 1.23457e+06)
         said = _flat((await _ask(w, queue="debug", agents=2, walltime="01:00:00")).notice)
-        assert f'HPC_BRIDGE_ENVELOPE_MAX="{given} node-hours"' in said, said
+        assert f'sets it to "{given} node-hours"' in said, said
 
 
 # ================================================================================================================

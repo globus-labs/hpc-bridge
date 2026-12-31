@@ -13,7 +13,7 @@ from typing import Any
 import pytest
 from mcp.server.fastmcp.exceptions import ToolError
 
-from hpc_bridge import grants, server, swarm, swarm_sched
+from hpc_bridge import grants, server, swarm, swarm_sched, waits
 from hpc_bridge.agents import Agent
 from hpc_bridge.core import Core
 from hpc_bridge.grants import TTL_MAX_S, Grant, Grants, NotGranted, mint
@@ -322,8 +322,12 @@ async def test_two_agents_of_one_name_in_two_swarms_are_two_agents(tmp_path, mon
     assert (await _with(w, other, "poll_task", task_id=sent)).phase == "refused"
     waited = (await _with(w, other, "wait_for", ids=[sent, "login-99"], wait_s=0)).items
     assert waited[0].model_copy(update={"id": "login-99"}) == waited[1]   # (as for one that does not exist)
+    for harness_gave in (ME, f"{sid} {ME}"):   # an agent without a token, by the very name or what it is kept by
+        namesake = Core(w.app).call(Agent(id=harness_gave, root="elsewhere"))
+        assert not waits._sent(namesake.app, namesake.agent, sent)
+        assert namesake.agent.session("") != one.bearer.session("")
     assert (await _with(w, one, "poll_task", task_id=sent)).stdout == "for its own agent\n"
-    again = mint(w.app, role="worker", swarm_id=sid, agent=ME)   # the same agent, started again
+    again =mint(w.app, role="worker", swarm_id=sid, agent=ME)   # the same agent, started again
     out = await _with(w, again, "run_shell", command='echo "[$WHOSE] $(pwd)"', shape="login")
     assert out.stdout == "[the-first-ones] /usr\n", out
 
@@ -341,3 +345,5 @@ async def test_a_wait_hears_of_the_nodes_that_the_token_is_for_alone(tmp_path, m
     assert (await _on(w, W2, held[W2], "exit 7")).exit_code == 7
     got = await Core(w.app).call(whole.bearer).wait_for([f"{held[W2]}.2"], wait_s=0)
     assert "exit code 7" not in got.model_dump_json(), got
+    got = await Core(w.app).call(Agent(id=ME, root=ROOT)).wait_for([f"{held[W2]}.2"], wait_s=0)   # as the lead it is
+    assert "exit code 7" in got.model_dump_json(), got
