@@ -68,7 +68,7 @@ function renderDrawer() {
 /* "Polaris · debug-scaling · 5 nodes, 1 reporting · running since 12:34 CST · 5 node-hours an hour"; a swarm's:
    "Aurora · capacity · swarm swm-… · 4 nodes, 3 reporting · …", or "… · queued: 4 nodes requested, submitted 12:00". */
 function leadSentence(h) {
-  const on = h.nodes.filter((nd) => nd.current && !nd.now.ended && !nd.now.silent).length;
+  const on = h.nodes.filter((nd) => nd.current && reportsNow(nd)).length;
   const heard = h.nodes.filter((nd) => nd.current).length;
   const queuedSwarm = h.swarm && h.phase === "queued";   // its phase says the nodes it asked
   const nodes = queuedSwarm ? null
@@ -248,7 +248,7 @@ function nodeChart(h, metric, win, W, sel) {
     const last = [...hb].reverse().find((b) => b.med != null);
     cv.addEventListener("pointermove", (e) => {
       const k = pickK(e, cv), b = hb[k]; showX(k);
-      showTip(e.clientX, e.clientY, [tV(b.med == null ? gapWords(metric, b.fl) : "median " + Math.round(b.med) + " %"), tS(whenK(k)),
+      showTip(e.clientX, e.clientY, [tV(b.med == null ? gapWords(metric, b) : "median " + Math.round(b.med) + " %"), tS(whenK(k)),
         b.med == null ? null : tS("lowest " + Math.round(b.min) + " % · highest " + Math.round(b.max) + " % of " + plural(b.held, "node"))]);
     });
     cv.addEventListener("pointerleave", () => { showX(null); hideTip(); });
@@ -266,6 +266,7 @@ function nodeChart(h, metric, win, W, sel) {
     row.forEach((c, k) => {
       const x = k * bw, w = bw - g + (g ? 0 : 0.4);
       if (c.v === -1) { seen.add("blank"); return; }
+      if (c.due) { seen.add("due"); return; }
       if (c.v === NA) { ctx.fillStyle = hatch(ctx); ctx.fillRect(x, 0, w, H); seen.add(unreadGap(metric, c.fl) ? "unread" : "silent"); return; }
       ctx.fillStyle = rampColor(c.v); ctx.fillRect(x, 0, w, H); seen.add("ramp");
       const u = Math.max(2, Math.round(H * 0.3));
@@ -284,9 +285,9 @@ function nodeChart(h, metric, win, W, sel) {
       el("div", {class: "cval" + (small ? " sr-lab" : ""), text: now}));
     cv.addEventListener("pointermove", (e) => {
       const k = pickK(e, cv), c = row[k]; showX(k);
-      showTip(e.clientX, e.clientY, [tV(c.v === NA ? gapWords(metric, c.fl) : c.v === -1 ? "not held then" : Math.round(c.v) + " %"), tS(nd.host + " · " + whenK(k)),
+      showTip(e.clientX, e.clientY, [tV(c.v === NA ? gapWords(metric, c) : c.v === -1 ? "not held then" : Math.round(c.v) + " %"), tS(nd.host + " · " + whenK(k)),
         c.fl & (B_WG | B_WC) ? tF("waste", "idle while billed") : null, c.fl & B_OOM ? tF("failure", "OOM kill") : null,
-        c.fl & B_MEM ? tF("risk", "memory ≥ 90 % of its limit") : null, c.v === NA ? tF("unknown", (unreadGap(metric, c.fl) ? "" : "no sample: ") + "unknown, not idle") : null,
+        c.fl & B_MEM ? tF("risk", "memory ≥ 90 % of its limit") : null, c.v === NA && !c.due ? tF("unknown", (unreadGap(metric, c.fl) ? "" : "no sample: ") + "unknown, not idle") : null,
         tS("click: this node's own charts")]);
     });
     cv.addEventListener("pointerleave", () => { showX(null); hideTip(); });
@@ -323,7 +324,7 @@ function nodeChart(h, metric, win, W, sel) {
   actx.textAlign = "right"; actx.fillText("now " + clock(T - 1) + (TZ ? " " + TZ : ""), TL, 13);
   box.append(el("div", {class: "crow axis"}, el("div"), el("div", {class: "ctl-cv"}, axis), el("div")));
   box.append(xh);
-  return {chart: box, legend: ["ramp", "band", "waste", "risk", "oom", "silent", "unread", "notSampled", "blank"].filter((k) => seen.has(k))};
+  return {chart: box, legend: ["ramp", "band", "waste", "risk", "oom", "silent", "unread", "notSampled", "blank", "due"].filter((k) => seen.has(k))};
 }
 
 /* ---------- a node's own charts (its row clicked) ---------- */
@@ -369,7 +370,8 @@ function nodeDetail(nd, win) {
     const lines = [tS(clock(t) + " (" + relMin(t) + ")")];
     charts.forEach((c) => {
       const v = c.get(t);
-      lines.push(el("span", {class: "s"}, c.short + ": ", el("b", {style: "color:var(--text-primary)", text: v === NA || t < nd.t0 ? "–" : c.max ? v.toFixed(2) : Math.round(v) + " %"})));
+      lines.push(el("span", {class: "s"}, c.short + ": ", el("b", {style: "color:var(--text-primary)",
+        text: t < nd.t0 ? "–" : v === NA ? (notInYet(nd, t) ? "not in yet" : "–") : c.max ? v.toFixed(2) : Math.round(v) + " %"})));
     });
     showTip(e.clientX, e.clientY, lines);
   };
@@ -406,9 +408,9 @@ function small(nd, c, win) {
   s.append(sv("line", {x1: 0, x2: pw, y1: y(max), y2: y(max), class: "sm-grid"}), sv("line", {x1: 0, x2: pw, y1: y(max / 2), y2: y(max / 2), class: "sm-grid"}),
     sv("line", {x1: 0, x2: pw, y1: y(0), y2: y(0), class: "sm-base"}));
   if (c.lim) s.append(sv("line", {x1: 0, x2: pw, y1: y(c.lim), y2: y(c.lim), class: "sm-lim"}));
-  let gs = -1;   // gaps: hatched where no sample, while held
+  let gs = -1;   // gaps: hatched where no sample, while held (none where it is only waited for)
   for (let t = win.start; t <= T; t++) {
-    const miss = t < T && t >= nd.t0 && t <= nd.t1 && c.get(t) === NA;
+    const miss = t < T && t >= nd.t0 && t <= nd.t1 && c.get(t) === NA && !notInYet(nd, t);
     if (miss && gs < 0) gs = t;
     if (!miss && gs >= 0) { s.append(sv("rect", {x: x(gs) - 0.5 * pw / win.min, y: PT, width: (t - gs) * pw / win.min, height: ph, class: "sm-gap"})); gs = -1; }
   }

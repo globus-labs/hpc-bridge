@@ -217,7 +217,7 @@ function fleetTotals(sums) {
     else if (h.swarm && h.phase === "queued" && !h.live && h.capHeld > 0) { add(t.capHeld, h.unit, h.capHeld); t.capQueued++; }
     if (!h.live) continue;
     t.live++;
-    const reporting = h.nodes.filter((nd) => nd.current && !nd.now.ended && !nd.now.silent), on = reporting.length;
+    const reporting = h.nodes.filter((nd) => nd.current && reportsNow(nd)), on = reporting.length;
     t.held += h.held; t.reporting += on; t.notSampled += h.notSampled;
     t.quiet += Math.max(0, h.held - on - h.notSampled);
     t.gpuUnread += reporting.filter((nd) => unreadNow(nd, B_GUNK)).length;
@@ -361,7 +361,8 @@ function renderFilters(bar, win) {
 }
 
 /* ---------- legend: only what is on screen ---------- */
-/* `items`: any of "ramp" (with `rampLabel`), "waste", "risk", "oom", "silent", "unread", "notSampled", "blank", "band". */
+/* `items`: any of "ramp" (with `rampLabel`), "waste", "risk", "oom", "silent", "unread", "notSampled", "blank", "band";
+   and "due", a cell left empty as its sample is not in yet: said only where the legend says what empty means. */
 function legend(items, rampLabel) {
   const has = (k) => items.includes(k);
   const ramp = el("span", {class: "ramp"}, ...C.ramp.map((c) => el("i", {style: "background:" + c})));
@@ -374,7 +375,7 @@ function legend(items, rampLabel) {
     has("silent") ? el("span", {class: "item"}, el("span", {class: "sw hatch"}), "no report (unknown, not idle)") : null,
     has("unread") ? el("span", {class: "item"}, el("span", {class: "sw hatch"}), "could not be read (unknown, not idle)") : null,
     has("notSampled") ? el("span", {class: "item"}, el("span", {class: "sw nosample"}), "not sampled (nothing samples that node: unknown, not idle)") : null,
-    has("blank") ? el("span", {class: "item", text: "blank: not held then"}) : null);
+    has("blank") ? el("span", {class: "item", text: "blank: not held then" + (has("due") ? ", or not in yet" : "")}) : null);
 }
 
 /* ---------- boot ---------- */

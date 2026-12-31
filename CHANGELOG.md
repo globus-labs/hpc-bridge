@@ -57,6 +57,14 @@ installed plugin only when that version changes); git tags mark releases.
   memory and end together could be counted at several times what they had, just as they ended. The task then failed with
   `memory`, though its work could be done.
 
+### How your nodes are used
+
+- **The node page no longer marks a healthy node's last minute as missing.** Each node sends a sample once a minute, and
+  hpc-bridge reads them once a minute, so the newest one is often not read yet. The page showed that minute as "no sample:
+  unknown, not idle" beside "all reporting". It is now left empty and says "not in yet", until the node has sent nothing
+  for 3 minutes. A job that has just started gets the same 3 minutes before it is marked "no report".
+- **A minute whose GPUs could not be read says so** on that page. It said "no report".
+
 ### For people who work on hpc-bridge
 
 - **A swarm can hold several jobs, and a node of it can be cut into slices, inside hpc-bridge.** Each job is submitted, metered and ended by itself in the swarm's one envelope, with the code that every node job uses

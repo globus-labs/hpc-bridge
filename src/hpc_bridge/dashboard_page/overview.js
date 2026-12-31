@@ -72,7 +72,7 @@ function jobTable(sums, win) {
 function pct(st) { return st == null ? null : Math.round(st.v) + " %"; }
 function jobRow(s, win) {
   const h = s.h, now = holderNow(h, win);
-  const on = h.nodes.filter((nd) => nd.current && !nd.now.ended && !nd.now.silent).length;
+  const on = h.nodes.filter((nd) => nd.current && reportsNow(nd)).length;
   const stale = staleWords(h);
   const cell = (cls, ...kids) => el("td", {class: cls || null}, ...kids);
   const range = (st) => (st && st.n > 1 ? el("span", {class: "muted small", text: " " + Math.round(st.lo) + "–" + Math.round(st.hi)}) : null);
@@ -98,7 +98,8 @@ function jobRow(s, win) {
 }
 
 /* The window in one small strip: each cell the median of its nodes reporting (the blue ramp), magenta from the
-   baseline where any idles while billed (amber: memory at risk), the hatch where none reported, ✕ an OOM kill. */
+   baseline where any idles while billed (amber: memory at risk), the hatch where none reported, nothing where every
+   node missing is only waited for, ✕ an OOM kill. */
 function stripCanvas(h, win) {
   const cv = el("canvas", {class: "minis", role: "img", "aria-label": placeWords(h) + ": " + (h.metric === "gpu" ? "GPU" : "CPU") + " over the last " + win.label});
   const ctx = sizeCanvas(cv, STRIPW, STRIPH);
@@ -107,6 +108,7 @@ function stripCanvas(h, win) {
   hb.forEach((b, k) => {
     if (!b.held) return;
     const x = k * bw, w = Math.max(1, bw - (bw >= 4 ? 1 : 0) + (bw >= 4 ? 0 : 0.4));
+    if (b.med == null && b.due) return;
     if (b.med == null) { ctx.fillStyle = hatch(ctx); ctx.fillRect(x, 0, w, STRIPH); return; }
     ctx.fillStyle = rampColor(b.med); ctx.fillRect(x, 0, w, STRIPH);
     if (b.waste > 0) { ctx.fillStyle = C.waste; ctx.fillRect(x, STRIPH - 4, w, 4); }
@@ -116,7 +118,7 @@ function stripCanvas(h, win) {
   cv.addEventListener("pointermove", (e) => {
     const r = cv.getBoundingClientRect(), k = Math.min(win.nb - 1, Math.max(0, Math.floor((e.clientX - r.left) / r.width * win.nb)));
     const b = hb[k], bk = b.bk;
-    showTip(e.clientX, e.clientY, [tV(!b.held ? "not held then" : b.med == null ? gapWords(h.metric, b.fl) : Math.round(b.med) + " % " + (h.metric === "gpu" ? "GPU" : "CPU")),
+    showTip(e.clientX, e.clientY, [tV(!b.held ? "not held then" : b.med == null ? gapWords(h.metric, b) : Math.round(b.med) + " % " + (h.metric === "gpu" ? "GPU" : "CPU")),
       tS((win.bucket === 1 ? clock(bk.a) : clock(bk.a) + "–" + clock(bk.b - 1)) + " (" + relMin(bk.b - 1) + ")"),
       b.nWaste ? tF("waste", b.nWaste + " of " + b.held + " idle while billed") : null,
       b.risk ? tF("risk", "memory ≥ 90 % of its limit") : null, b.oom ? tF("failure", "OOM kill") : null]);

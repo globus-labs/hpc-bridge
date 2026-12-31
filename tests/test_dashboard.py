@@ -10,7 +10,8 @@ What is pinned:
 - the data (`telemetry.timeline`): one per-minute series per node, grouped by holder; a gap stays a gap (255, never
   interpolated); a silent node is unknown, never failed;
 - the page's own script, run under node where node is installed (CI's runners have it): the rows ordered by waste so
-  far; a silent node reads "no report" (the grey hatch, "?"), never the red OOM flag; a gap is a gap;
+  far; a silent node reads "no report" (the grey hatch, "?"), never the red OOM flag; a gap is a gap; a minute whose
+  sample is not in yet is neither (left empty, "not in yet") until its node is silent;
 - the 600-node demo (scripts/dashboard_demo.py `build_fleet`) builds in reasonable time and size.
 """
 from __future__ import annotations
@@ -258,6 +259,184 @@ def test_a_node_s_drawer_shows_its_program_s_own_numbers_as_text(tmp_path):
     assert "$HPCB_METRICS_FILE" in got["unusable"]["text"] and "not be used" in got["unusable"]["text"]
     assert "loss 0.5" in got["part"]["text"] and "some of what it wrote could not be used" in got["part"]["text"]
     assert "could not be used" not in text                                            # (nothing says so of a file whole)
+
+
+# ---- a minute whose sample is not in yet -----------------------------------------------------------------------------
+
+def _watched_job(tmp: Path, now: float, nodes: dict[str, list[int]], *, second: dict[str, int] | None = None,
+                 parts: dict[tuple[str, int], dict] | None = None, gpus: bool = False, began_s: float = 4 * 3600) -> None:
+    """A running job begun `began_s` ago whose nodes each sampled at the minute indexes given (0 … 179, 179 the last
+    whole minute), at its own second of the minute (`second`, else :20). The first is its steward's, the others have a
+    node sampler. `parts`: what one of these samples said otherwise."""
+    led, ref, agents = Ledger.open(tmp), "job-aaaaaaaaaaaa", {host: str(uuid.uuid4()) for host in nodes}
+    lead = next(iter(nodes))
+    led.add_envelope("env-0123456789ab", facility="fakehpc", account=None, unit="node-hours", cap=50.0,
+                     deadline=now + 3600, approved_by="s1", owner=Owner.here(), now=now - 5 * 3600)
+    led.reserve_job("env-0123456789ab", ref, session="s1", worst_case=20.0, state="running", rate=float(len(nodes)),
+                    nodes=len(nodes), now=now - began_s)
+    led.update_job(ref, sched_state="RUNNING", metered_at=now - 30, live_seen_at=now - 30, node_samplers=1)
+    led.add_steward_box("job", ref, mailbox=str(uuid.uuid4()), why_none=None, exchange="x", now=now - began_s)
+    led.hear("job", ref, {"v": 1, "kind": "started", "agent": agents[lead], "seq": 1, "t": now - began_s, "host": lead,
+                          "job": "1001", "scheduler": "slurm"}, now - began_s)
+    start = (now // 60) * 60 - 60 - 179 * 60
+    for host, minutes in nodes.items():
+        rows = []
+        for n, k in enumerate(minutes):
+            at = start + k * 60 + (second or {}).get(host, 20)
+            rows.append((telemetry.clean_sample({
+                "v": 1, "kind": "sample", "agent": agents[host], "seq": 2 + n, "t": at, "host": host, "period_s": 60.0,
+                "ncpu": 8, "mem_total_mb": 1000.0, "job_cpu_used": 4.0, "job_cpus": 8, "job_mem_mb": 200.0,
+                "job_mem_limit_mb": 1000.0, "job_oom_kills": 0, "unknown": [],
+                "gpus": [{"util": 50.0, "mem": 100.0, "total": 1000.0}] if gpus else None,
+                **({} if host == lead else {"lead": agents[lead]}), **(parts or {}).get((host, k), {})}), at + 1))
+        led.add_samples("job", ref, rows)
+    led.read_result("job", ref, ok=True, now=now - 5)
+    led.close()
+
+
+# a document whose canvases keep what is filled on them, and what the page draws of its one job in a window: the first
+# minute of every cell hatched, by node (`rows`), in the overview's strip (`strip`) and in each of a node's own charts
+# (`charts`); what the pointer reads on the last cell of each; and the chart's legend
+DRAWN = ELEMENTS + """
+    const HATCH = {setTransform() {}};
+    globalThis.Node = class extends Node { constructor(tag) { super(tag); this.style = {}; this.on = {}; this.fills = []; }
+        addEventListener(k, f) { this.on[k] = f; }
+        getBoundingClientRect() { return {left: 0, top: 0, width: 1}; }
+        getContext() { const fills = this.fills; return new Proxy({}, {set: (t, k, v) => { t[k] = v; return true; },
+            get: (t, k) => k === "fillRect" ? (x) => fills.push({x, how: t.fillStyle}) : k === "createPattern" ? () => HATCH
+                : k in t ? t[k] : () => {}}); } };
+    document.createElementNS = (ns, tag) => new Node(tag);
+    globalThis.window = {}; globalThis.DOMMatrix = class { scale() { return this; } };
+    C = {ramp: ["0", "1", "2", "3", "4"]};
+    let tip = [];
+    showTip = (x, y, kids) => { tip = kids.filter(Boolean).map((k) => k.textContent); };
+    const under = (e, is) => [...(is(e) ? [e] : []), ...e.kids.flatMap((k) => typeof k === "string" ? [] : under(k, is))];
+    const hover = (e, x) => { e.on.pointermove({clientX: x, clientY: 0}); return tip; };
+    const look = (key, metric) => {
+        const h = DATA.holders[0], win = windowOf(key), W = 720, end = 1 - 0.5 / win.nb;
+        const cells = (cv, wide) => cv.fills.filter((f) => f.how === HATCH).map((f) => win.buckets[Math.round(f.x * win.nb / wide)].a);
+        const chart = nodeChart(h, metric, win, W + 168 + 96, null), strip = stripCanvas(h, win);
+        const out = {rows: {}, charts: {}, tips: {}, strip: cells(strip, STRIPW), stripTip: hover(strip, end),
+                     legend: legend(chart.legend, "x").textContent, lead: leadSentence(h), now: {},
+                     reporting: fleetTotals([holderSummary(h, win)]).reporting};
+        for (const cv of under(chart.chart, (e) => e.tag === "canvas" && / over the last /.test(e.attrs["aria-label"]))) {
+            const host = cv.attrs["aria-label"].split(":")[0];
+            out.rows[host] = cells(cv, W); out.tips[host] = [hover(cv, end)];
+        }
+        for (const r of under(chart.chart, (e) => e.attrs["data-node"])) out.now[h.nodes[r.attrs["data-node"]].host] = r.kids[2].textContent;
+        for (const nd of h.nodes) {
+            const pw = 202, own = nodeDetail(nd, win);
+            out.charts[nd.host] = Object.fromEntries(under(own, (e) => e.tag === "figure").map((f) => [f.kids[0].textContent.split(" · ")[0],
+                under(f, (e) => e.attrs.class === "sm-gap").flatMap((g) => {
+                    const a = win.start + Math.round(g.attrs.x * win.min / pw), n = Math.round(g.attrs.width * win.min / pw);
+                    return Array.from({length: n}, (_, i) => a + i); })]));
+            out.tips[nd.host].push(hover(under(own, (e) => e.tag === "svg" && e.on.pointermove)[0], (win.min - 0.5) / win.min * pw / 240));
+        }
+        return out;
+    };"""
+NOT_YET = "not in yet"
+
+
+def _drawn(tmp: Path, now: float, window: str = "1h", metric: str = "cpu") -> dict:
+    return _run_page_js(_payload(tmp, now), DRAWN + f"return look({window!r}, {metric!r});")
+
+
+def _just_after_the_minute() -> float:
+    return (time.time() // 60) * 60 - 50
+
+
+@pytest.mark.skipif(NODE is None, reason="the page's script runs under node")
+@pytest.mark.parametrize("window", ["15m", "1h", "3h"])
+@pytest.mark.parametrize("late", [("c0001",), ("c0001", "c0002")], ids=["one is late", "both are"])
+def test_a_node_whose_last_minute_is_not_in_yet_has_no_gap(tmp_path, late, window):
+    """Each node samples once a minute, at its own second, and hpc-bridge reads the samples once a minute: just after a
+    minute turns, that of a node that samples late in it is not read yet. The page said "all reporting" beside a cell
+    hatched as "no sample: unknown, not idle"."""
+    now, both = _just_after_the_minute(), ("c0001", "c0002")
+    _watched_job(tmp_path, now, {host: list(range(179 if host in late else 180)) for host in both},
+                 second={"c0001": 56, "c0002": 23})
+    got = _drawn(tmp_path, now, window)
+    assert "2 nodes, all reporting" in got["lead"] and got["now"] == dict.fromkeys(both, "50 %"), got
+    assert got["rows"] == {"c0001": [], "c0002": []} and got["strip"] == [], got
+    assert got["charts"] == {host: {"CPU": [], "Memory": []} for host in both}, got
+    assert "no report" not in got["legend"] and "unknown" not in got["legend"], got["legend"]
+    for host in both:
+        row, own = got["tips"][host]
+        assert own[1:] == ([f"CPU: {NOT_YET}", f"Memory: {NOT_YET}"] if host in late else ["CPU: 50 %", "Memory: 20 %"])
+        if window != "3h":   # (there a cell is two minutes, and the first of them is in)
+            assert row[0] == (NOT_YET if host in late else "50 %") and not any("unknown" in s for s in row), row
+    if window != "3h":
+        assert got["stripTip"][0] == (NOT_YET if len(late) == 2 else "50 % CPU"), got["stripTip"]
+
+
+@pytest.mark.skipif(NODE is None, reason="the page's script runs under node")
+@pytest.mark.parametrize("window, last, hatched", [
+    ("1h", 177, []), ("1h", 176, [177, 178, 179]), ("3h", 177, []), ("3h", 175, [176, 178])])
+def test_a_node_three_minutes_without_a_sample_is_hatched_from_its_last(tmp_path, window, last, hatched):
+    """The rule the header goes by (`silentN`): until then it reports, and no minute of it is a gap."""
+    now = _just_after_the_minute()
+    _watched_job(tmp_path, now, {"c0001": list(range(last + 1))})
+    got = _drawn(tmp_path, now, window)
+    assert got["rows"]["c0001"] == hatched and got["strip"] == hatched, got
+    assert got["charts"]["c0001"]["CPU"] == list(range(last + 1, 180) if hatched else []), got
+    said = "no report" if hatched else NOT_YET
+    assert got["tips"]["c0001"][0][0] == said and got["stripTip"][0] == said, got
+    assert ("no report" in got["legend"]) == bool(hatched) and got["reporting"] == (0 if hatched else 1), got
+    assert ("1 node, no report" in got["lead"]) == bool(hatched), got["lead"]
+
+
+@pytest.mark.skipif(NODE is None, reason="the page's script runs under node")
+@pytest.mark.parametrize("window, hatched", [("1h", [174, 175]), ("3h", [174])])
+def test_minutes_missed_between_two_samples_stay_a_gap_beside_one_not_in_yet(tmp_path, window, hatched):
+    now = _just_after_the_minute()
+    _watched_job(tmp_path, now, {"c0001": [k for k in range(178) if k not in (174, 175)]})   # (178 and 179: not in yet)
+    got = _drawn(tmp_path, now, window)
+    assert got["rows"]["c0001"] == hatched and got["strip"] == hatched, got
+    assert got["charts"]["c0001"] == {"CPU": [174, 175], "Memory": [174, 175]}, got
+    assert got["tips"]["c0001"][0][0] == NOT_YET and "no report" in got["legend"], got
+
+
+@pytest.mark.skipif(NODE is None, reason="the page's script runs under node")
+@pytest.mark.parametrize("window", ["1h", "3h"])
+@pytest.mark.parametrize("metric, said", [("cpu", {"job_cpu_used": None, "unknown": ["cpu"]}),
+                                          ("gpu", {"gpus": None, "unknown": ["gpu"]})])
+def test_a_sample_with_a_part_unread_is_hatched_as_unread_though_the_next_is_not_in_yet(tmp_path, metric, said, window):
+    """Its newest sample came, and says that it could not read that part: a cell of its minute, or of it and the one
+    after, is no cell to wait for."""
+    now = _just_after_the_minute()
+    _watched_job(tmp_path, now, {"c0001": list(range(179))}, gpus=True, parts={("c0001", 178): said})
+    got = _drawn(tmp_path, now, window, metric)
+    assert got["rows"]["c0001"] == [178] and got["strip"] == ([178] if metric == "gpu" else []), got   # (its strip: GPUs)
+    assert got["charts"]["c0001"][metric.upper() + (" 0" if metric == "gpu" else "")] == [178], got
+    assert "could not be read" in got["legend"] and "no report" not in got["legend"], got["legend"]
+    tip = got["tips"]["c0001"][0]
+    assert tip[0] == (NOT_YET if window == "1h" else "not read"), tip
+
+
+@pytest.mark.skipif(NODE is None, reason="the page's script runs under node")
+@pytest.mark.parametrize("minutes_ago, hatched", [(1, []), (2, []), (3, [177, 178, 179]), (9, list(range(171, 180)))])
+def test_a_node_that_has_never_sampled_is_waited_for_as_long_as_any_other(tmp_path, minutes_ago, hatched):
+    """Its steward has started, and its first sample is not in. It is not said to report before that."""
+    now = _just_after_the_minute()
+    _watched_job(tmp_path, now, {"c0001": []}, began_s=minutes_ago * 60 + 5)
+    got = _drawn(tmp_path, now)
+    assert got["rows"]["c0001"] == hatched and got["strip"] == hatched, got
+    said = "no report" if hatched else NOT_YET
+    assert got["tips"]["c0001"][0][0] == said and got["stripTip"][0] == said and got["now"]["c0001"] == said, got
+    assert got["reporting"] == 0 and "1 node, no report" in got["lead"], got
+    assert "blank: not held then" + ("" if hatched else ", or not in yet") in got["legend"], got["legend"]
+    assert ("unknown" in got["legend"]) == bool(hatched), got["legend"]
+
+
+@pytest.mark.skipif(NODE is None, reason="the page's script runs under node")
+@pytest.mark.parametrize("window, silent_from, hatched", [("1h", 170, [179]), ("3h", 170, [178]), ("1h", 180, []), ("3h", 180, [])])
+def test_the_strip_waits_for_a_minute_only_where_every_node_missing_it_is_waited_for(tmp_path, window, silent_from, hatched):
+    now = _just_after_the_minute()
+    last = 179 if window == "1h" else 178   # (both miss all of the last cell)
+    _watched_job(tmp_path, now, {"c0001": list(range(min(silent_from, last))), "c0002": list(range(last))})
+    got = _drawn(tmp_path, now, window)
+    assert got["strip"] == hatched and got["rows"]["c0002"] == [], got
+    assert got["stripTip"][0] == ("no report" if hatched else NOT_YET), got
 
 
 # ---- scale ----------------------------------------------------------------------------------------------------------
