@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import contextvars
 from pathlib import Path
 
 import pytest
@@ -39,6 +40,29 @@ async def test_a_task_is_kept_until_it_ends():
     await task
     await asyncio.sleep(0)
     assert r.running() == []
+
+
+async def test_what_a_standing_loop_starts_is_a_part_of_it():
+    """Else a loop that starts a short task now and then would look like work to stay for, again and again."""
+    r = Reconciler()
+
+    async def loop() -> None:
+        r.start("its read", _forever())
+        # (a task of its own: Python 3.11's `wait_for` makes one too)
+        await asyncio.gather(asyncio.wait_for(starts("its write"), 5), starts("its look", contextvars.copy_context()))
+        await _forever()
+
+    async def starts(kind: str, context: contextvars.Context | None = None) -> None:
+        r.start(kind, _forever(), context=context)
+
+    r.start("loop", loop(), standing=True)
+    work = r.start("teardown", starts("a stop"))
+    await asyncio.sleep(0.05)
+    assert len(r.running()) == 5 and work.done()
+    assert r.finite() == ["a stop"]   # what a piece of work starts is work, and so is what this test starts:
+    r.start("batch", _forever())
+    assert r.finite() == ["a stop", "batch"]
+    await r.close()
 
 
 async def test_closing_ends_every_task_and_starts_no_more():

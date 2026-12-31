@@ -710,16 +710,6 @@ async def test_what_waits_for_an_answer_from_a_block_counts_an_hour_longer_than_
     await session.close()
 
 
-async def test_a_campaign_counts_for_what_it_has_out_and_not_for_its_loop(home, monkeypatch):
-    """Its loop goes on until it is closed, which nothing may ever do (test_counterpart_pool has the rest)."""
-    session = Core(_unbound_app())
-    session.app.reconciler.start("campaign", asyncio.sleep(3600))
-    assert session.obligations() == {}
-    monkeypatch.setattr(core.work_queue, "campaigns_out", lambda _app: 2)
-    assert session.obligations() == {"campaign": 2}
-    await session.close()
-
-
 async def test_a_look_at_the_blocks_goes_on_while_the_ledger_is_in_use(home):
     session, bound = _facilities("anvil")
     driver = _Driver()

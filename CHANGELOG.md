@@ -22,8 +22,9 @@ installed plugin only when that version changes); git tags mark releases.
   own until now. The first session starts the shared one, and the others join it in well under a second. A session can use
   the facilities another has connected. It still has its own tools and its own `HPC_BRIDGE_ENVELOPE_MAX`, and gives its own
   approvals for spending. Sessions whose settings differ, such as `HPC_BRIDGE_ACCOUNT`, do not share a server.
-- **Closing a session leaves its work looked after.** The server stays while a block is up, or a batch or a swarm is
-  open, and ends five minutes after there is nothing left and no session is open. A swarm so goes on until its deadline
+- **Closing a session leaves its work looked after.** The server stays while a block is up or in the queue, rows of a
+  batch or a campaign are out, or a swarm is open. It ends five minutes after there is nothing left and no session is
+  open. A swarm so goes on until its deadline
   when you close the session that opened it. End it with `cancel("swm-…")` or `hpc-bridge close swm-…` if you do not want
   that.
 - **`hpc-bridge daemon status`** shows whether it runs, how many sessions it serves and what it looks after.

@@ -1049,8 +1049,7 @@ class Core:
         now = time.monotonic()
         if n.total():
             self._ran_at = now
-        n.update(kind for kind in app.reconciler.finite(math.inf if now - self._ran_at < _WORK_S else _WORK_S)
-                 if kind not in (_LOOKING, "campaign"))   # (a campaign's loop goes on until it is closed)
+        n.update(app.reconciler.finite(math.inf if now - self._ran_at < _WORK_S else _WORK_S))
         n["command"] = sum(not (h.future.done() or warmth._overdue(h) or (h.block is not None and h.block.over()))
                            for v in views for h in v.tasks.values())
         n["job being submitted"] = len(app.jobs_admitting)
@@ -1070,7 +1069,8 @@ class Core:
                 for driver in held:
                     await driver.advance()
 
-            self.app.reconciler.start_or_none(_LOOKING, look(), context=sched_channel.detached_context())
+            self.app.reconciler.start_or_none(_LOOKING, look(), context=sched_channel.detached_context(),
+                                              standing=True)
 
     async def close(self) -> None:
         """The server is going away: the background tasks end, then the runners close. What was sent runs on: the next

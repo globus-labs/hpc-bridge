@@ -26,6 +26,9 @@ _T = TypeVar("_T")
 
 CLOSE_S = 5.0   # what the server's shutdown waits for its cancelled tasks to unwind, at most
 
+# Whether what runs now is a task started `standing`, or was started by one, however deep (the context goes along).
+_IN_STANDING: contextvars.ContextVar[bool] = contextvars.ContextVar("hpcb_in_standing", default=False)
+
 
 class Reconciler:
     """The background tasks of one server session."""
@@ -42,7 +45,7 @@ class Reconciler:
         """Run `work` in the background until it ends or the server does. `context`: the context variables it runs
         with (sched_channel.detached_context, for work that outlives the call starting it; default: the caller's).
         `standing`: a loop that looks after things for as long as they or the server are there, not a piece of work with
-        an end of its own.
+        an end of its own; whatever it starts is a part of it, and `standing` too.
         `awaited`: a caller waits for its result and says its failure; any other failure is logged here. Raises
         RuntimeError where there is no running event loop, or the server is closing: nothing was started."""
         try:
@@ -52,6 +55,8 @@ class Reconciler:
         except RuntimeError:
             work.close()   # never run: closed, so Python does not warn that it was never awaited
             raise
+        standing, context = standing or _IN_STANDING.get(), context or contextvars.copy_context()
+        context.run(_IN_STANDING.set, standing)
         task = loop.create_task(work, name=f"hpc-bridge {kind} {key}".rstrip(), context=context)
         self._tasks[task] = (kind, key)
         self._began[task] = time.monotonic()

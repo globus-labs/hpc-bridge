@@ -1956,8 +1956,10 @@ def _start_loop(app: AppCtx, q: Queue | None) -> None:
     if q is None or not app.batch_autoloop or (q.loop is not None and not q.loop.done()):
         return
     # never the starting call's ride list: what the loop reads later is said by no answer
-    # (sched_channel.SSH_RIDES, r2 S4)
-    q.loop = app.reconciler.start_or_none(_kind(q.id), _loop(app, q.id), key=q.id, context=detached_context())
+    # (sched_channel.SSH_RIDES, r2 S4). A campaign's goes on until something closes it, so it is no work of its own to
+    # stay for (`campaigns_out`)
+    q.loop = app.reconciler.start_or_none(_kind(q.id), _loop(app, q.id), key=q.id, context=detached_context(),
+                                          standing=_is_campaign(q))
 
 
 async def _loop(app: AppCtx, qid: str) -> None:
