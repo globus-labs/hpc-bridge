@@ -108,7 +108,8 @@ class Client:
         if self._reading.done():
             raise Gone(f"{self.role}: the shim is gone")
         self._n += 1
-        n, answer = self._n, asyncio.get_running_loop().create_future()
+        n = self._n
+        answer: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
         self._waiting[n] = answer
         try:
             self._tell({"id": n, "method": method, "params": params})
