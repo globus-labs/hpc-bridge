@@ -5,6 +5,7 @@
 
 ## What it does
 
+- **A client that connected with a token** ([[grants]]) is the one agent the token is for: `resolve` answers with it (`bearing`, set by the server's outermost wrapper), and reads neither the call's `_meta` nor its stamp. All below is about any other client.
 - **`resolve(ctx)`** → `Agent(id, root, main)`, in order; it never raises:
   1. **A harness's own `_meta`** (`META_SOURCES`), which the harness sets and the model cannot write. It reads `ctx.request_context.meta`, the MCP SDK's `RequestParams.Meta` for the call; a key beyond the spec's lands in `model_extra` (mcp 1.30: `shared/session.py` keeps the request's `_meta`, `lowlevel/server.py` puts it on the `RequestContext`, `types.py` allows extra keys). Each source is a per-agent key, a root key (the conversation the agents belong to), for keys with no vendor prefix a key that must sit beside them, and whether an agent whose id is the root is the main agent:
      - Antigravity (CLI ≥ 1.4.4 / 1.5.22): `antigravity.google/conversation_id`, `antigravity.google/root_conversation_id`.
@@ -35,7 +36,7 @@ Claude Code's main thread has no `agent_id` (its subagents each have one), so th
 > With the plugin's hook, each Claude Code subagent is a named agent with its own shell (a fresh cwd and environment) and busy guard, running beside the others. It shares the main thread's spend yes: a billed block or envelope the main thread confirmed serves it with no question. Before, every subagent shared the main thread's shell too. Without the hook (the agentic harness's direct registration, a host with no hook) everything is as before.
 
 > [!note] Guard rails, not security (D13)
-> The stamp is as honest as the hook. While the hook runs it overwrites both keys on every call of the plugin's tools, so a value the model typed does not survive it. Where it does not run — it failed or timed out (it fails open), or the host has no plugin hooks (the server registered directly) — the call goes on as the model wrote it, and a stamp the model typed is trusted: `_hpcb_agent:""` with `_hpcb_root:"S"` resolves to `main:S` (an id starting `main:` or `root:` is refused, so a typed id never takes a main name or a conversation's consent key). A model could pass for any agent that way, as it could by name. Roles keep honest agents in their lanes.
+> The stamp is as honest as the hook. While the hook runs it overwrites both keys on every call of the plugin's tools, so a value the model typed does not survive it. Where it does not run — it failed or timed out (it fails open), or the host has no plugin hooks (the server registered directly) — the call goes on as the model wrote it, and a stamp the model typed is trusted: `_hpcb_agent:""` with `_hpcb_root:"S"` resolves to `main:S` (an id starting `main:` or `root:` is refused, so a typed id never takes a main name or a conversation's consent key). A model could pass for any agent that way, as it could by name. Roles keep honest agents in their lanes. For an agent that must not be able to, start it with a token ([[grants]]).
 
 ## See also
-[[swarm]] · [[confirm]] · [[server]] · [[session_shell]] · [[context]] · [[Plugin packaging]] · [[Agent swarms]]
+[[swarm]] · [[grants]] · [[confirm]] · [[server]] · [[session_shell]] · [[context]] · [[Plugin packaging]] · [[Agent swarms]]

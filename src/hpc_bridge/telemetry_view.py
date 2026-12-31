@@ -281,8 +281,7 @@ class _Look:
         if role is not None and role[0] == "swarm_open":
             return None
         ever = [{**h, "sw": s} for s in self.led.swarms(states=("open", "closing")) if not self._mine(s)
-                for h in self.led.swarm_handles(str(s["id"]))
-                if self.agent.name and h.get("agent_id") == self.agent.name]
+                for h in self.led.swarm_handles(str(s["id"])) if self.agent.holds(h)]
         if not ever and (role is None or role[0] != "swarm_worker"):
             return None
         return [h for h in ever if h.get("released_at") is None]

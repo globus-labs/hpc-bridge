@@ -36,6 +36,22 @@ installed plugin only when that version changes); git tags mark releases.
 - **`HPC_BRIDGE_DAEMON=0`** (or `--no-daemon` after the command) gives a session a server of its own, as before. So it is on
   Windows, and with hpc-bridge's state on a network filesystem.
 - The server writes its log to `daemon.log` in hpc-bridge's state directory, no longer to your MCP host's.
+- **Only your own programs can connect to it.** It asks the system whose process each client is, and hangs up on another
+  user's.
+- **`HPC_BRIDGE_DAEMON_ENVELOPE_MAX`** sets one ceiling on open budgets for every session of a shared server. A session's
+  own `HPC_BRIDGE_ENVELOPE_MAX` can lower it and never raise it. If the two count different units, what they bound is
+  refused.
+
+### Agents you start with a token
+
+- **A program that starts its own agents can hold each to its part of a swarm.** `hpc-bridge daemon mint-token` prints a
+  token for one agent, as a worker or as the swarm's lead. Set it as `HPC_BRIDGE_DAEMON_TOKEN` for that agent's
+  hpc-bridge. The agent then has the tools of that role in that swarm and no others, whatever it says of itself.
+- **A token ends** after the time you give it (47 hours at most), when its swarm closes, when the shared server ends, with
+  `hpc-bridge daemon revoke-token`, and, for a lead, when the coordinator takes the role back. An agent that is connected
+  is refused from its next call on.
+- **For an agent in a sandbox**, mount the server's second socket, `worker.sock`, alone, and set `HPC_BRIDGE_WORKER_SOCK` to
+  its path there. That socket takes only clients with a token, and no `hpc-bridge daemon` command.
 
 ### Swarms
 

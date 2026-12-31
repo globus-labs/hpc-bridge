@@ -602,7 +602,8 @@ def ceiling_refusal(app: AppCtx, terms: SwarmTerms) -> str | None:
     top, open_caps, clash = governance._ceiling_room(app, [terms.account or ""], terms.unit)
     if top is None:
         return None
-    ceiling = ("HPC_BRIDGE_ENVELOPE_MAX, the operator's ceiling on open budgets, is "
+    name = governance.ceiling_name(app)
+    ceiling = (f"{name}, the operator's ceiling on open budgets, is "
                f"{_limit(top, governance.ceiling_unit(app))}")
     if clash is not None:
         return f"{ceiling}; the swarm's budget is its envelope: {clash}"
@@ -610,7 +611,7 @@ def ceiling_refusal(app: AppCtx, terms: SwarmTerms) -> str | None:
         return f"{ceiling}; {governance.OPEN_NOT_FINITE}"
     if not open_caps + float(terms.cap) <= top + 1e-9:   # fails closed: a sum that does not compare is over
         return (f"the swarm's cap {amount(terms.cap, terms.unit)} with the {amount(open_caps, terms.unit)} already "
-                f"open on this facility and account would pass HPC_BRIDGE_ENVELOPE_MAX ({_limit(top, terms.unit)}, "
+                f"open on this facility and account would pass {name} ({_limit(top, terms.unit)}, "
                 "the operator's ceiling on open budgets): ask for a smaller swarm, or close another budget first")
     return None
 

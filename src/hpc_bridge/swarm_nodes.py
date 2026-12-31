@@ -1036,7 +1036,7 @@ async def status(app: AppCtx, agent: Agent, swarm_id: str, detail: str = "summar
     every = nodes = led.swarm_slices(swarm_id)
     handles = led.swarm_handles(swarm_id)
     if not coord:
-        mine = {h["handle"] for h in handles if h.get("agent_id") == agent.name and agent.name}
+        mine = {h["handle"] for h in handles if agent.holds(h)}
         nodes = [n for n in nodes if n.get("handle") in mine]
     jobs = led.swarm_jobs(swarm_id) if first_job(led, row) is not None else []
     now = _now()   # one instant for its bill, its jobs' and its envelope's (one figure: governance.row_billed)
@@ -1044,7 +1044,7 @@ async def status(app: AppCtx, agent: Agent, swarm_id: str, detail: str = "summar
     billed = bill.total
     workers: dict[str, SwarmWorker] = {}
     for h in handles:
-        if not coord and h.get("agent_id") != agent.name:
+        if not coord and not agent.holds(h):
             continue
         w = workers.setdefault(h["worker"], SwarmWorker(worker=h["worker"]))
         if h.get("released_at") is None:

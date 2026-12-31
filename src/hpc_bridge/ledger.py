@@ -175,18 +175,20 @@ def _exact(x: float) -> str:
 
 
 def unit_clash(envs: Iterable[dict[str, Any]], *, accounts: Iterable[str], unit: str, ceiling_unit: str | None,
-               except_id: str | None = None, ceiling: float | None = None) -> str | None:
+               except_id: str | None = None, ceiling: float | None = None,
+               name: str = "HPC_BRIDGE_ENVELOPE_MAX") -> str | None:
     """Why a cap in `unit` cannot be added to the ceiling's sum, or None: the ceiling counts another unit, or an
     envelope still open (of `envs`) on one of `accounts` does. Caps in different units are never added: an Aurora or
     Polaris envelope counts node-hours (a PBS queue with no charge weights), a ceiling set as a bare number and an
     envelope opened before that change count billing units. The unit is never guessed: the refusal names what to write
-    for the ceiling's own figure (`ceiling`) in this envelope's unit (S1 of the Aurora scale scenarios, 2026-12-18)."""
+    for the ceiling's own figure (`ceiling`; `name`: its variable) in this envelope's unit (S1 of the Aurora scale
+    scenarios, 2026-12-18)."""
     if ceiling_unit is not None and unit != ceiling_unit:
         figure = _exact(ceiling) if ceiling is not None and math.isfinite(ceiling) else "N"
         bare = " (a bare number counts billing units)" if ceiling_unit == "billing units" else ""
-        return (f"this envelope counts {unit}, and HPC_BRIDGE_ENVELOPE_MAX counts {ceiling_unit}{bare}: caps in "
+        return (f"this envelope counts {unit}, and {name} counts {ceiling_unit}{bare}: caps in "
                 "different units are never added, and hpc-bridge never guesses which unit was meant. If the ceiling "
-                f"is meant in {unit}, the operator writes HPC_BRIDGE_ENVELOPE_MAX=\"{figure} {unit}\" where "
+                f"is meant in {unit}, the operator writes {name}=\"{figure} {unit}\" where "
                 "hpc-bridge's server gets its environment, then restarts the server")
     accts = list(accounts)
     for e in envs:

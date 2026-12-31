@@ -94,8 +94,23 @@ def daemon_dir() -> str | None:
     return None if said is None else os.path.abspath(os.path.expanduser(said))
 
 
+def daemon_token() -> str | None:
+    """HPC_BRIDGE_DAEMON_TOKEN: the token this process's client connects to the daemon with (hpc_bridge.grants), as one
+    agent of a swarm and nothing more. None: it has none. One that is set and empty is a token still, which no daemon
+    knows: where the command that was to mint it failed, the agent it was for must not get a session of its own."""
+    said = os.environ.get("HPC_BRIDGE_DAEMON_TOKEN")
+    return None if said is None else said.strip()
+
+
+def worker_sock() -> str | None:
+    """HPC_BRIDGE_WORKER_SOCK: the daemon's socket for clients with a token, by its path here (a sandbox may have it
+    mounted anywhere). None: the one that this client's own settings lead to (`daemon.Place.here`)."""
+    return os.environ.get("HPC_BRIDGE_WORKER_SOCK")
+
+
 # What is each client's own: it says them itself (`daemon._hello`), and a daemon is started without them.
-_A_CLIENTS_OWN = frozenset({"HPC_BRIDGE_REACH", "HPC_BRIDGE_ENVELOPE_MAX", "HPC_BRIDGE_OMIT_INSTRUCTIONS"})
+_A_CLIENTS_OWN = frozenset({"HPC_BRIDGE_REACH", "HPC_BRIDGE_ENVELOPE_MAX", "HPC_BRIDGE_OMIT_INSTRUCTIONS",
+                            "HPC_BRIDGE_DAEMON_TOKEN", "HPC_BRIDGE_WORKER_SOCK"})
 # What `session_settings` leaves out: those, the ones it takes as they are read, the daemon's, and the directory of a
 # local development endpoint, which Claude Code's plugin sets and no other host does.
 _NOT_THE_SESSIONS = _A_CLIENTS_OWN | frozenset({

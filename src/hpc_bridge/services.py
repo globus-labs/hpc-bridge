@@ -420,13 +420,23 @@ def _scope(look: _Look) -> tuple[_Scope, bool]:
     held = look._held()
     if held is None:
         return look.scope(), False
-    return _sibling(look, [h["sw"] for h in held]) or _workers_scope(look, held), True
+    return _sibling(look, _its_swarms(look, held)) or _workers_scope(look, held), True
+
+
+def _its_swarms(look: _Look, held: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
+    """The swarms a worker is one of: those it holds a node of, never those its role alone names. Every agent of this
+    server but the coordinator has a worker's role while a swarm is open, one of another conversation too, and may learn
+    nothing of that swarm. A token names the one swarm its agent is of, whether it holds a node yet or not."""
+    if look.agent.grant is None:
+        return [h["sw"] for h in held]
+    row = look.led.swarm(look.agent.grant.swarm_id)
+    return [] if row is None else [row]
 
 
 def _sibling(look: _Look, own: Sequence[Mapping[str, Any]]) -> _Scope | None:
     """Every node of the open swarm that the call names, where it has the coordinator, or is of the conversation, of one
-    of `own`: the swarms that the caller holds a node of now, or manages. A coordinator that splits its work over two
-    swarms has one serve the other. Never by a name or a conversation that neither has."""
+    of `own`: the caller's own swarms (`_its_swarms`), or the one it manages. A coordinator that splits its work over
+    two swarms has one serve the other. Never by a name or a conversation that neither has."""
     from . import swarm, telemetry_view
 
     sid = look.ask.id or ""
@@ -452,9 +462,7 @@ def _related(a: Mapping[str, Any], b: Mapping[str, Any]) -> bool:
 def _workers_scope(look: _Look, held: Sequence[dict[str, Any]]) -> _Scope:
     from . import telemetry_view
 
-    # by the nodes it holds, never by its role: every agent of this server but the coordinator has a worker's role while
-    # a swarm is open, one of another conversation too, and may learn nothing of that swarm
-    mine = {str(h["sw"]["id"]): h["sw"] for h in held}
+    mine = {str(s["id"]): s for s in _its_swarms(look, held)}
     own = None
     nodes: dict[str, frozenset[int]] = {}
     slices: dict[tuple[str, int], frozenset[int]] = {}

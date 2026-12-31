@@ -19,16 +19,17 @@ from mcp.server.fastmcp import Context, FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
 from mcp.server.fastmcp.tools import Tool
 from mcp.types import TextContent, ToolAnnotations
-from pydantic import Field
+from pydantic import Field, ValidationError
 
 from . import (
     config,
     core,
     display,
     envs,
+    grants,
     issue_report,
 )
-from .agents import IMPLICIT, take_stamp
+from .agents import IMPLICIT, bearing, take_stamp
 from .agents import resolve as resolve_agent
 from .agents import stamped as agent_stamped
 from .binding import (  # noqa: F401 - re-exported for imports; PATCH binding.<name>, not server.<name>
@@ -413,6 +414,11 @@ def _journal_write(path: str, record: dict) -> None:
 _JOURNAL_SEQ = itertools.count(1)
 
 
+def _call_through(server: FastMCP, call_tool: Callable[..., Awaitable[Any]]) -> None:
+    """Every tool call of `server` goes through `call_tool` from now on, which passes on what it lets through."""
+    server._tool_manager.call_tool = call_tool  # type: ignore[method-assign,assignment]
+
+
 def _install_journal(server: FastMCP) -> None:
     tm = server._tool_manager
     inner = tm.call_tool
@@ -440,7 +446,7 @@ def _install_journal(server: FastMCP) -> None:
         _journal_write(path, record)
         return res
 
-    tm.call_tool = call_tool  # type: ignore[method-assign]
+    _call_through(server, call_tool)
 
 
 def _install_headlines(server: FastMCP) -> None:
@@ -485,7 +491,7 @@ def _install_headlines(server: FastMCP) -> None:
             return out   # the line is the answer's first field; or a CallToolResult a tool built itself, as it is
         return [TextContent(type="text", text=line), *out[0]], out[1]   # a list answer: the line before its blocks
 
-    tm.call_tool = call_tool  # type: ignore[method-assign]
+    _call_through(server, call_tool)
 
 
 def _install_recent(server: FastMCP) -> None:
@@ -508,23 +514,53 @@ def _install_recent(server: FastMCP) -> None:
             issue_report.remember(session.app, name, out, ours=TOOL_TITLES)
         return out
 
-    tm.call_tool = call_tool  # type: ignore[method-assign]
+    _call_through(server, call_tool)
 
 
-def _install_agent_stamp(server: FastMCP) -> None:
+def _install_agent_stamp(server: FastMCP, grant: grants.Grant | None = None) -> None:
     """The reserved keys a harness's hook stamps into a call's arguments to say which agent calls (`_hpcb_agent`,
     `_hpcb_root`: hpc_bridge.agents) are taken off here, outermost — installed last, so the journal, a headline, the
     refusals and FastMCP's argument validation never see them, and no tool receives them (FastMCP would drop them
-    unsaid: no schema has them) — and carried to `agents.resolve` for the call. A call without them runs as before."""
+    unsaid: no schema has them) — and carried to `agents.resolve` for the call. A call without them runs as before.
+
+    With `grant`, every call is its bearer's: what the call says of its agent, here or in `_meta`, goes no further."""
     tm = server._tool_manager
     inner = tm.call_tool
 
     async def call_tool(name: str, arguments: dict, *args: Any, **kwargs: Any) -> Any:
         clean, stamp = take_stamp(arguments)
-        with agent_stamped(stamp):
+        with agent_stamped(stamp) if grant is None else bearing(grant.bearer):
             return await inner(name, clean, *args, **kwargs)
 
-    tm.call_tool = call_tool  # type: ignore[method-assign]
+    _call_through(server, call_tool)
+
+
+def _install_grant(server: FastMCP, grant: grants.Grant) -> None:
+    """The gate of a client that connected with a token (hpc_bridge.grants): its server has the tools of its role alone,
+    and each call is held to what the token lets it do now, before the tool, on the arguments as the tool would get
+    them. One that is not covered fails, saying its role and why; nothing ran."""
+    tm = server._tool_manager
+    inner = tm.call_tool
+    tm._tools = {name: tool for name, tool in tm._tools.items() if name in grants.TOOLS[grant.role]}
+
+    async def call_tool(name: str, arguments: dict, *args: Any, **kwargs: Any) -> Any:
+        session = _core(kwargs.get("context", args[0] if args else None))
+        try:
+            if session is None:
+                raise grants.NotGranted("the call is of no session")
+            if (tool := tm.get_tool(name)) is None:
+                raise grants.no_tool(grant)
+            made = tool.fn_metadata.arg_model
+            given = made.model_validate(tool.fn_metadata.pre_parse_json(arguments or {})).model_dump_one_level()
+            more = grants.covered(session.app, grant, name, given, {
+                field.alias or key: field.get_default() for key, field in made.model_fields.items()})
+        except grants.NotGranted as exc:
+            raise ToolError(f"Refused ({grant.reason}). Nothing ran: {exc}.") from None
+        except ValidationError as exc:   # as Tool.run words it
+            raise ToolError(f"Error executing tool {name}: {exc}") from exc
+        return await inner(name, {**(arguments or {}), **more}, *args, **kwargs)
+
+    _call_through(server, call_tool)
 
 
 def _call_of(name: str, tool: Any, arguments: dict, context: Any, elapsed_s: float) -> display.Call:
@@ -1419,7 +1455,7 @@ def _refuse_reach_starts(server: FastMCP) -> None:
                 "and status() and cancel(id) still see and end such work.")
         return await inner(name, arguments, *args, **kwargs)
 
-    tm.call_tool = call_tool  # type: ignore[method-assign]
+    _call_through(server, call_tool)
 
 
 @functools.cache
@@ -1480,21 +1516,22 @@ def _register_tools(server: FastMCP, *, reach: bool) -> None:
 
 
 def build_server(shared: Core | None = None, *, reach: bool | None = None, envelope_max: str | None = None,
-                 instructions: bool | None = None) -> FastMCP:
+                 instructions: bool | None = None, grant: grants.Grant | None = None) -> FastMCP:
     """hpc-bridge's MCP server. Alone (`shared` None), it has a session of its own per connection, started from the
     environment and closed with it (`lifespan`): the stdio server's one. On `shared`, a session its caller starts and
     closes, each connection is a client of that session (`_connection_to`), with the tools `reach` gives it (default: as
     the session started) and the ceiling `envelope_max` (`Core.new_client`). Both are refused without `shared`: a
     session of its own takes them from the environment. `instructions`: whether the host is given the guidance pointer
-    (default: as HPC_BRIDGE_OMIT_INSTRUCTIONS says here)."""
+    (default: as HPC_BRIDGE_OMIT_INSTRUCTIONS says here). `grant`: what the client's token lets it do, where it
+    connected with one: it is that one agent, and has the tools of that role alone (`_install_grant`)."""
     life: Callable[[FastMCP], AbstractAsyncContextManager[Core]] = lifespan
     if shared is None:
-        if reach is not None or envelope_max is not None:
-            raise ValueError("reach and envelope_max are for a client of a shared session; without one, set "
+        if reach is not None or envelope_max is not None or grant is not None:
+            raise ValueError("reach, envelope_max and grant are for a client of a shared session; without one, set "
                              "HPC_BRIDGE_REACH and HPC_BRIDGE_ENVELOPE_MAX")
         reach = REACH
     else:
-        reach = shared.app.reach if reach is None else reach
+        reach = grant is not None or (shared.app.reach if reach is None else reach)   # (a role's tools are among them)
         life = _connection_to(shared, reach=reach, envelope_max=envelope_max)
     # Named "endpoint", not "hpc-bridge" (the plugin/CLI name): Claude Code namespaces a plugin's MCP
     # tools as plugin:<plugin>:<server>, so matching names would read the doubled plugin:hpc-bridge:hpc-bridge.
@@ -1503,9 +1540,11 @@ def build_server(shared: Core | None = None, *, reach: bool | None = None, envel
     server.resource(_GUIDANCE_URI, name="driving-hpc operational guidance", mime_type="text/markdown")(
         _operations_guidance)
     _register_tools(server, reach=reach)
+    if grant is not None:
+        _install_grant(server, grant)
     _install_journal(server)   # after the refusals: a refused call is journalled too
     # outermost: the stamp is off before the journal, a headline or a tool sees the arguments
-    _install_agent_stamp(server)
+    _install_agent_stamp(server, grant)
     return server
 
 
@@ -1524,8 +1563,8 @@ def main() -> None:
     """The MCP server in this process, on its stdio: what `hpc-bridge` is where no daemon serves its host
     (hpc_bridge.daemon, whose `main` is the console script), `hpc-bridge --no-daemon` included. And the commands a user
     runs in their terminal: `hpc-bridge confirm <swarm_id>` (their own yes to a swarm) and `hpc-bridge close <swarm_id>`
-    (they end one: hpc_bridge.confirm); `hpc-bridge daemon status|stop`; `hpc-bridge dashboard`, which writes (or serves
-    on 127.0.0.1) the node telemetry page (hpc_bridge.dashboard)."""
+    (they end one: hpc_bridge.confirm); `hpc-bridge daemon …` (hpc_bridge.daemon's `cli`); `hpc-bridge dashboard`, which
+    writes (or serves on 127.0.0.1) the node telemetry page (hpc_bridge.dashboard)."""
     if sys.argv[1:2] == ["daemon"]:
         from . import daemon
 

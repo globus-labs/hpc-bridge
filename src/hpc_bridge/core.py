@@ -978,8 +978,8 @@ class Core:
     def new_client(self, *, reach: bool | None = None, envelope_max: str | None = None) -> ClientCtx:
         """Another client of this session, until `release_client`. It starts on the facility the server started on, with
         the route a pin of that one settled, and nothing connected, proposed or approved. `reach`: whether it has the
-        tools that start reach work (default: as `app.client`). `envelope_max`: its own HPC_BRIDGE_ENVELOPE_MAX, "" for
-        no ceiling (default: this process's)."""
+        tools that start reach work (default: as `app.client`). `envelope_max`: its own HPC_BRIDGE_ENVELOPE_MAX,
+        beside this process's, which binds every client (governance.ceiling)."""
         app = self.app
         client = ClientCtx(client_key=f"{CLIENT_PREFIX}{secrets.token_hex(4)}", envelope_max=envelope_max,
                            last_connected=app.facility_manager.start(), route_chosen=app.facility_manager.pinned_route,
