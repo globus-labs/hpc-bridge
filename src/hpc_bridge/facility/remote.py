@@ -1456,6 +1456,19 @@ class RemoteEndpointCLI:
             return
         self._raise_if_wrong_node(rc, err)
 
+    async def end_login_worker(self, endpoint_id: str) -> bool:
+        """End the login worker that outlived endpoint `endpoint_id`, on the endpoint's own login node only
+        (`footprint.end_script`: only what names this endpoint's directory, and nothing while the endpoint or a command
+        runs there). Whether one was there and none of it is left; best-effort."""
+        if not self.login_node or not _UUID_RE.match(endpoint_id):
+            return False
+        try:
+            rc, out, _err = await ssh_exec(self.target, self._node_check() + _footprint.end_script(endpoint_id),
+                                           timeout=_TEARDOWN_SSH_S)
+        except Exception:  # noqa: BLE001 - cleanup must never break teardown
+            return False
+        return rc == 0 and _footprint.ENDED_MARK in out
+
     async def clean_uep_pidfiles(self, endpoint_id: str) -> None:
         """Remove stale per-UEP daemon.pid files left by force-killed workers, so a later rebuild's
         fresh user-endpoints don't hit "Another instance is running. Refusing to start." -> exit 73
@@ -2301,7 +2314,7 @@ class SlurmFacility:
         # A slow filesystem (Expanse: minutes) can time an SSH op out AFTER the stop succeeded: report what is known
         # instead of letting the timeout escape as "nothing was removed, still running" (review 2026-10-05).
         delete_error = ""
-        deleted = wiped = seed_unknown = False
+        deleted = wiped = seed_unknown = worker_ended = False
         unread: str | None = None   # why the endpoint's local record cannot be read or updated
         # Only a stop that a read says happened (rc 0, or `list` says "configured") goes on: nothing of the endpoint is
         # removed from under a manager that may still run, whichever node this ssh reached (an endpoint with no login
@@ -2311,6 +2324,8 @@ class SlurmFacility:
         # at 30 s went on to delete and wipe).
         try:
             if stopped is True:
+                if rc != 0:   # its stop gave up on it before it had ended: its login worker may have outlived it
+                    worker_ended = await self.cli.end_login_worker(endpoint_id)
                 try:
                     deleted = await self.cli.delete(name)  # directory + registration, else a next connect re-adopts it
                 except TimeoutError:
@@ -2378,6 +2393,7 @@ class SlurmFacility:
         return {"stopped": stopped, "deleted": deleted, "credentials_wiped": wiped, "ssh_kept": ssh_kept,
                 "ssh_failed": False, "error": error, **({"footprint": left} if left is not None else {}),
                 "delete_error": delete_error, **({"record_error": record_error} if record_error else {}),
+                **({"login_worker_ended": True} if worker_ended else {}),
                 **({"credentials_unknown": True} if seed_unknown else {}),
                 # how long after its stop the manager was last read running, whether gce said it signalled it, whether
                 # it outlived an earlier teardown's wait too, and why its state is not known (a `list` that failed)

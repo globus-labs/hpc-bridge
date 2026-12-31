@@ -233,6 +233,9 @@ def _slow_but_settled_report():
         async def status(self, name):
             return "configured"
 
+        async def end_login_worker(self, endpoint_id):
+            return True
+
         async def delete(self, name):
             return True
 

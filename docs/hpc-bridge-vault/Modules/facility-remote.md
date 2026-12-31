@@ -181,6 +181,8 @@ with no HostKeyAlias and no HostName override (`ssh_alias=None`), as before a pi
 
 ## The footprint after a teardown (the value-study pilot, 2026-12-16; review round 1 of #386, F3)
 
+`RemoteEndpointCLI.end_login_worker(eid)` runs [[footprint]] `end_script` on the endpoint's recorded login node only (`_node_check()`; no node recorded: nothing). `_teardown` calls it where the `stop` did not exit 0 and the manager was then read as stopped, before the delete, so the worker is gone when its folder is removed; it returns `login_worker_ended` when one was there and none of it is left, which the answer says.
+
 `RemoteEndpointCLI.footprint(eid)` runs [[footprint]]'s read ONLY over a shared connection already open that reaches the endpoint's login node — this target's own, else the alias's (`alias_master_on_node`) — by `mux_exec` (no config, BatchMode, ControlMaster=no: never a new login, so never a one-time-code host's failed attempt or a fail2ban strike), its command checking the node again (`_node_check()`), and only a read whose node is `login_node` counts. `_teardown` calls it once the manager is known stopped and its record deleted (no `delete_error`), after its steps; it returns it as `report["footprint"]` (absent when not read). A teardown that reached another node (WrongLoginNode) reads nothing, so "no process" is never said of the wrong node. [[server]] says it as "Read after the teardown: …" and sets the answer's `login_footprint`.
 
 ## See also

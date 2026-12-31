@@ -313,9 +313,13 @@ _PS_LISTING = 'ps -ww -u "$(whoami)" -o pid=,args='
 #  - an entry-point COMMAND LINE — one of the first three words is `globus-compute-endpoint` (`<python> <gce> start
 #    <name>`, `<gce> _start-user-endpoint …`; uv's trampoline in a keyed `gce-venv-endpoint-*` venv execs
 #    `<venv>/bin/python <venv>/bin/globus-compute-endpoint …`) or a `globus_compute_endpoint…` module (`python -m …`),
-#    and the first word is not a shell.
+#    and the first word is not a shell; or
+#  - its login node's WORKER — `<python> -m parsl.executors.high_throughput.process_worker_pool …` —, which has a process
+#    group of its own and outlives an endpoint that `stop` gave up on (Anvil, 2026-12-30: three runs of three, and the
+#    check, which looked for managers alone, said that nothing was left).
 # …that names this run: the endpoint name as a whole token, or `uep.<eid>` (a user endpoint the manager forked is
-# named `uep.<manager uuid>.<config hash>`). Why anchored: a shell whose args merely CONTAIN the text — the stop
+# named `uep.<manager uuid>.<config hash>`, and its worker's log directory is in the folder of that name).
+# Why anchored: a shell whose args merely CONTAIN the text — the stop
 # guard's own `bash -c "… globus-compute-endpoint stop <name> …"` and its `$(…)` subshells — matched an unanchored
 # grep on every node. The awk never matches itself (its first word is `awk`).
 _PROC_AWK = r"""
@@ -333,14 +337,15 @@ function tok(s, t,   i, j, b, a) {
 {
   args = $0; sub(/^[ \t]*[0-9]+[ \t]+/, "", args)
   title = (index(args, "Globus Compute Endpoint") == 1)
-  entry = 0
+  entry = worker = 0
   if (base($2) !~ /^-?(ba|da|z|k|c|tc)?sh$/)
     for (k = 2; k <= 4 && k <= NF; k++) {
       w = base($k)
       if (w == "globus-compute-endpoint" || index(w, "globus_compute_endpoint") == 1) entry = 1
+      if ($(k - 1) == "-m" && w == "parsl.executors.high_throughput.process_worker_pool") worker = 1
     }
-  if (!title && !entry) next
-  hit = tok(args, n)
+  if (!title && !entry && !worker) next
+  hit = !worker && tok(args, n)
   m = split(u, e, " ")
   for (k = 1; k <= m; k++) if (index(args, "uep." e[k]) > 0) hit = 1
   if (hit) print
@@ -389,12 +394,22 @@ def delete_records(client: Any, eids: list[str], name: str) -> list[str]:
     return out
 
 
+def end_login_worker_cmd(endpoint_name: str, eids: list[str], *, listing: str = _PS_LISTING) -> str:
+    """End the login worker of THIS run's endpoint where it outlived it: each worker pool that `leftover_manager_cmd`
+    would list, with its process group, as parsl's own LocalProvider ends one. Run it once the endpoint was told to
+    stop. Prints a line for each."""
+    return (f'for p in $({listing} | {_endpoint_proc_filter(endpoint_name, _whole_ids(eids))} | '
+            "awk '/ -m parsl[.]executors[.]high_throughput[.]process_worker_pool /{print $1}'); do "
+            'g=$(ps -o pgid= -p "$p" | tr -d " "); '
+            '[ -n "$g" ] && kill -TERM -- "-$g" 2>/dev/null && echo "login worker $p ended"; done')
+
+
 def leftover_manager_cmd(endpoint_name: str, eids: list[str] | tuple[str, ...] = (), *, tries: int = 10,
                          pause_s: int = 3, listing: str = _PS_LISTING) -> str:
     """Print every process of the pool user that still runs THIS run's endpoint, after the teardown — empty output
     means none is left. A process counts when it IS an endpoint process — its title starts with `Globus Compute
-    Endpoint`, or its command line is the gce entry point — and names this run: the endpoint NAME (unique per run:
-    `<prefix>-<runid>`) or `uep.<eid>` for a user endpoint it forked (`eids`: the run's endpoint uuids). The match is
+    Endpoint`, or its command line is the gce entry point or a worker pool's — and names this run: the endpoint NAME
+    (unique per run: `<prefix>-<runid>`) or `uep.<eid>` for a user endpoint it forked (`eids`: the run's endpoint uuids). The match is
     anchored (_PROC_AWK), so no shell that merely carries the text matches, this check's own included. Retried `tries`
     times `pause_s` apart, so a manager still exiting after `stop` gets its chance. A host whose `ps` is missing or
     fails (BusyBox without `-o`) prints a `HPCB_UNVERIFIABLE` line instead of passing as clean. `listing` is

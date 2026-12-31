@@ -258,6 +258,12 @@ async def test_a_token_for_one_node_shows_and_opens_that_one_alone(tmp_path, mon
     assert (await _with(w, everything, "run_shell", command="echo mine", node=held)).stdout == "mine\n"
 
 
+async def test_a_worker_with_a_token_is_not_shown_the_swarms_budget(tmp_path, monkeypatch):
+    w, sid = await _swarm(tmp_path, monkeypatch, start=False)
+    own = await _with(w, mint(w.app, role="worker", swarm_id=sid, agent=ME), "status", id=sid)
+    assert (own.phase, own.envelope, own.swarm.swarm_id) == ("open", None, sid), own
+
+
 async def _two_nodes(tmp_path, monkeypatch) -> tuple[Any, str, str, str]:
     """A swarm of four nodes, two of which W1 has used, a command that ended with 7 the last (`.2`) on each."""
     w, sid = await _swarm(tmp_path, monkeypatch, jobs=1, nodes_per_agent=2, start=False)

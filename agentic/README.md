@@ -1021,7 +1021,8 @@ outlived the teardown, and a later tool call re-provisioned the endpoint. On an 
 setup failed) that stop gets 10 s, the teardown 50 s, a final leak probe 15 s and `cleanup` 15 s — inside
 `docker stop`'s 120 s, so the bundle is still written; a step that does not fit is skipped and named.
 After the teardown, the world check **`harness:no_manager_after_teardown`** grades that probe: no process of this
-run's endpoint may still run as the pool user on any login node. It gates `teardown="delete"` cells, and is
+run's endpoint may still run as the pool user on any login node, its login worker included (`end_login_worker_cmd` ends
+one that outlived the endpoint, by the run's own endpoint id). It gates `teardown="delete"` cells, and is
 report-only where the endpoint is kept. On 2026-10-11, 14 such managers were found under `hpcbridge-test` on the
 fake cluster, from runs whose teardown had said "deleted".
 

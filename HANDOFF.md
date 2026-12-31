@@ -17,9 +17,9 @@ The vault (`docs/hpc-bridge-vault/`) holds the why. This file holds the now. His
   Wave 3C-2 (#479, #481, #483, #484). And the local daemon (Wave 3C-3a, #486): one server process for all of a user's
   sessions, met at a Unix socket, with a thin shim that each MCP host starts
   (`docs/hpc-bridge-vault/Modules/daemon.md`).
-- **In review:** tokens for the daemon (Wave 3C-3b): an agent that a program starts is held to one role in one swarm, and a
-  socket of its own that can be mounted in a sandbox (`docs/hpc-bridge-vault/Modules/grants.md`). Next is 3C-4, the
-  evaluation harness.
+  Then tokens for the daemon (Wave 3C-3b, #487): an agent that a program starts is held to one role in one swarm, and a
+  socket of its own that can be mounted in a sandbox (`docs/hpc-bridge-vault/Modules/grants.md`).
+- **Next** is Wave 3C-4, the evaluation harness.
 - **What 0.2.0 changed most:** on a personal route, compute blocks are now batch jobs of hpc-bridge's own. The Parsl pilot
   path, `export_handoff` and the two trial flags are gone.
 
@@ -161,14 +161,18 @@ python -m live.run --only crux --level runs --dry-run     # show partition, size
 
 ## Open limits and follow-ups
 
-### Found by the Anvil check (2026-12-30), not fixed
+### Found by the Anvil check (2026-12-30)
 
-- **A stop of the personal endpoint can give up a moment too early.** Globus Compute's `stop` (4.16.0) waits 10 s for the
-  manager, and the manager waits 10 s for its own child, which hung at `Shutting down EndpointInterchange` each time. The
-  login worker then outlives the endpoint, and the harness's check for leftovers looks for managers only.
+- **A teardown's clean-up of the login worker is not checked live yet.** Globus Compute's `stop` (4.16.0) waits 10 s for the
+  manager, and the manager waits 10 s for its own child, which hung at `Shutting down EndpointInterchange` each time, so the
+  login worker outlived the endpoint. The teardown now ends it (`footprint.end_script`), and the harness's check for
+  leftovers finds one. Both are tested on processes shaped like those that Anvil showed. The next live run on a personal
+  endpoint should confirm it.
 - **An approval is dropped when the login node does not answer a submit's first step in time**
   (`counterpart_driver._submit_with`: `login_unanswered`). Nothing is submitted, and the user is asked again. `submit_job`
-  answers `busy` there instead.
+  answers `busy` there instead. It is no small fix: a job's script is written once and never replaced, and a write that
+  was slow to answer may still have landed. A second try with the same row then finds that script, which names a mailbox
+  already ended. So it needs a new row under the same yes, or a script that may be used again with its mailbox kept.
 
 ### Stage 11 and personal-route blocks
 
@@ -233,8 +237,8 @@ python -m live.run --only crux --level runs --dry-run     # show partition, size
   remove a build another login node is still making; Perlmutter's charge factor is not set; `gce delete` once asked for
   a Globus authorization code.
 - Batches: at most 32 rows at once per node (`sizing.WIDTH_CAP`). Lifting it needs a per-node watcher.
-- A swarm's worker sees the whole swarm's budget in `status`, with a token or without one. Its own nodes' part would do
-  (the review of #487).
+- A swarm's worker is not shown the swarm's budget in `status`, but still each job's own cost (`job`, `jobs`: `worst_case`,
+  `billed`, the account).
 - Campaigns: whether a drained, idle campaign should still make a stop ask; CPU pinning and block metering for
   facility-endpoint pools.
 - `FacilityDetails` (bring your own) has no `exclusive`.

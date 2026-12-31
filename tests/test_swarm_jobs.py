@@ -874,6 +874,35 @@ async def test_a_swarm_whose_later_job_is_never_found_closes_once_nothing_of_it_
     assert f"hpcb-{j2}" in row["close_reason"], row
 
 
+@needs_bash
+@pytest.mark.parametrize("what", ["its job ended, the swarm goes on", "the swarm ended with its job", "given back"])
+async def test_what_became_of_a_command_is_its_agents_alone_to_hear(tmp_path, monkeypatch, what):
+    """Another agent that polls it is told that the node is not its own: nothing of the job, nor why the node went."""
+    w, sid = await _swarm(tmp_path, monkeypatch)
+    j1 = _row(sid)["job_id"]
+    if what.startswith("its job"):
+        await _add(w, sid)
+    held = await _given(w, sid, W1, W2)
+    ran = await _on(w, W1, held[W1], "sleep 300", wait_s=0)
+    assert ran.phase == "running", ran
+    if what == "given back":
+        assert (await _as(w.app, COORD, "cancel", id=held[W1], mode="abort")).status in ("down", "draining")
+    else:
+        w.sched.set(_native(j1).split(".")[0], state="COMPLETED", end_time=w.clock.t)
+        await swarm_nodes.tick(w.app)
+        assert _row(sid)["state"] == ("open" if what.startswith("its job") else "closed")
+    for who in (W2, W3, COORD, None):
+        for out in (await _as(w.app, who, "poll_task", task_id=ran.task_id), await _on(w, who, held[W1], "true")):
+            assert (out.phase, out.reason) == ("refused", "not_your_node"), (who, out)
+            said = out.model_dump_json()
+            assert _native(j1).split(".")[0] not in said and sid not in said and "given back" not in said, (who, out)
+    own = await _as(w.app, W1, "poll_task", task_id=ran.task_id)
+    if what == "given back":
+        assert (own.phase, own.reason) == ("refused", "node_released") and "by the coordinator" in own.notice, own
+    else:
+        assert own.phase == "failed" and _native(j1) in own.notice, own
+
+
 # ---- a swarm that grows, through the tool ----------------------------------------------------------------------------
 
 async def _grow(w, sid: str, nodes: Any, by: str = COORD) -> Any:

@@ -2,11 +2,13 @@
 
     python -m pytest agentic/tests/test_pool_and_cluster_ops.py -q
 """
+import contextlib
 import json
 import os
 import shlex
 import subprocess
 import sys
+import time
 import uuid
 
 import pytest
@@ -496,6 +498,57 @@ def test_the_leak_check_finds_a_real_manager_title_and_a_uep_child_but_no_lookal
         for p in lookalikes:
             p.kill()
             p.wait()
+
+
+def _worker_pool(tmp_path, folder: str) -> subprocess.Popen:
+    """A login node's worker pool as `ps` shows a real one, in a process group of its own, with a worker under it: its log
+    directory is all that names its endpoint."""
+    d = tmp_path / "site" / "parsl" / "executors" / "high_throughput"
+    d.mkdir(parents=True, exist_ok=True)
+    for package in (d, d.parent, d.parent.parent):   # else an installed parsl goes before this one
+        (package / "__init__.py").touch()
+    (d / "process_worker_pool.py").write_text(
+        "import subprocess, sys\nsubprocess.Popen(['sleep', '60'])\nsubprocess.run(['sleep', '60'])\n")
+    return subprocess.Popen(
+        [sys.executable, "-m", "parsl.executors.high_throughput.process_worker_pool", "--max_workers_per_node=1",
+         f"--logdir=/home/u/.globus_compute/{folder}/GlobusComputeEngine-HighThroughputExecutor"],
+        env={**os.environ, "PYTHONPATH": str(tmp_path / "site")}, start_new_session=True)
+
+
+def _in_group(pgid: int) -> int:
+    said = subprocess.run(["ps", "-A", "-o", "pgid=,stat="], capture_output=True, text=True, check=True).stdout
+    return sum(1 for ln in said.splitlines() if ln.split()[0] == str(pgid) and not ln.split()[1].startswith("Z"))
+
+
+def test_a_login_worker_that_outlived_the_runs_endpoint_is_found_and_ended(tmp_path):
+    # Anvil, 2026-12-30: `stop` gave up on the manager, its login worker stayed, and the check said that nothing was left
+    from agentic.harness.world.cluster_ops import end_login_worker_cmd, leftover_manager_cmd
+    eid, other = str(uuid.uuid4()), str(uuid.uuid4())
+    name = f"hpc-bridge-fake-1791900000-{os.getpid()}-{eid[:8]}"
+    look = leftover_manager_cmd(name, [eid], tries=1, pause_s=0)
+    beside = _worker_pool(tmp_path, f"uep.{other}.0f00")            # another endpoint's
+    reader = _spawn(["tail", "-f", f"/dev/null/uep.{eid}.0f00/process_worker_pool.log", os.devnull])
+    worker = _worker_pool(tmp_path, f"uep.{eid}.0f00")
+    try:
+        for p in (beside, worker):
+            t0 = time.monotonic()
+            while _in_group(p.pid) < 3 and time.monotonic() - t0 < 10:
+                time.sleep(0.05)
+        [found] = _bash(look).strip().splitlines()
+        assert found.split()[0] == str(worker.pid) and f"uep.{eid}" in found, found
+        assert _bash(leftover_manager_cmd(name, tries=1, pause_s=0)).strip() == ""   # (its id not known: not looked for)
+        assert _bash(end_login_worker_cmd(name, [eid])).split() == ["login", "worker", str(worker.pid), "ended"]
+        worker.wait(5)
+        assert _bash(look).strip() == "" and _in_group(worker.pid) == 0
+        assert _in_group(beside.pid) == 3 and reader.poll() is None
+        assert _bash(end_login_worker_cmd(name, [eid])).strip() == "" == _bash(end_login_worker_cmd(name, [])).strip()
+    finally:
+        for p in (beside, worker):
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(p.pid, 9)
+            p.wait()
+        reader.kill()
+        reader.wait()
 
 
 def test_a_failing_ps_is_unverifiable_never_clean_and_the_stop_still_runs(tmp_path):

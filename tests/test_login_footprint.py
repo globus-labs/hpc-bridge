@@ -21,6 +21,7 @@ import sys
 import time
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -137,6 +138,84 @@ def test_another_endpoints_processes_are_not_counted(tmp_path):
         assert fp.words.startswith("no process of hpc-bridge's endpoint is running on ")
     finally:
         _kill_tree(mgr, lsh)
+
+
+# ---- a login worker that outlived its endpoint (Anvil, 2026-12-30: each of three stops left one) ----------------------
+
+def _on_node(script: str) -> str:
+    return subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30, check=True).stdout
+
+
+def _command_done(ready: Path) -> None:
+    """The command that a worker of the tree runs ends, its worker with it."""
+    _wait(ready.exists)
+    _kill_tree(SimpleNamespace(pid=int(ready.read_text()), wait=lambda: None))
+
+
+@pytest.mark.slow
+def test_a_login_worker_that_outlived_its_endpoint_is_ended_and_nothing_else_is(tmp_path):
+    eid, other = str(uuid.uuid4()), str(uuid.uuid4())
+    mgr, worker, ready = _endpoint_tree(tmp_path / "node", eid)
+    beside = _endpoint_tree(tmp_path / "beside", other)          # the user's other endpoint on that node…
+    _command_done(beside[2])
+    folder = f"{tmp_path}/node/.globus_compute/uep.{eid}.{UEP}/submit_scripts/"
+    theirs, end = [], footprint.end_script(eid)
+    try:
+        _command_done(ready)
+        assert _on_node(end) == "" and _count(eid).managers == 1      # the endpoint runs: its worker is its own
+        _kill_tree(mgr)
+        left = _count(eid)
+        assert (left.managers, left.user_endpoints, left.worker_pools) == (0, 0, 1), left
+        assert "endpoint is gone, and its login worker still runs on " in left.words and "1 worker pool" in left.words
+        for what in (f"less {folder}parsl.sh", f"vim {folder}process_worker_pool.log",   # …and what the user has open
+                     f"python -m process_worker_pool {folder}", f"grep process_worker_pool {folder}log"):
+            theirs.append(subprocess.Popen(["bash", "-c", f'exec -a "{what}" sleep 300']))
+        _wait(lambda: _count(eid).processes == left.processes + len(theirs))
+        assert _on_node(end).split() == [footprint.ENDED_MARK]
+        assert worker.wait(5) and _count(eid).processes == len(theirs)
+        assert _on_node(end) == ""                                    # none is there: nothing is said
+        assert all(p.poll() is None for p in (*beside[:2], *theirs)) and _count(other).worker_pools == 1
+    finally:
+        _kill_tree(mgr, worker, *beside[:2], *theirs)
+
+
+@pytest.mark.slow
+def test_a_login_worker_with_a_command_under_it_is_left_and_said(tmp_path):
+    eid = str(uuid.uuid4())
+    mgr, worker, ready = _endpoint_tree(tmp_path / "node", eid)
+    try:
+        _wait(ready.exists)
+        _kill_tree(mgr)
+        assert _on_node(footprint.end_script(eid)) == "" and worker.poll() is None
+        assert _count(eid).words.endswith("1 launch shell; 1 command running there besides")
+    finally:
+        _kill_tree(mgr, worker)
+
+
+def _count(eid: str) -> LoginFootprint:
+    fp = footprint.parse(_on_node(footprint.script(eid)))
+    assert fp is not None
+    return fp
+
+
+@pytest.mark.parametrize("node, ran", [("login02", True), ("login03", False), (None, False)])
+async def test_a_login_worker_is_ended_on_its_endpoints_own_node_alone(monkeypatch, node, ran):
+    """Another node, or a node nobody noted: nothing is run."""
+    from hpc_bridge.facility import remote
+
+    sent = []
+
+    async def ssh(target, script, **_kw):
+        sent.append(script)
+        out = subprocess.run(["bash", "-c", f"uname() {{ echo login02; }}; ps() {{ echo RAN >&2; }}; {script}"],
+                             capture_output=True, text=True, timeout=30)
+        return out.returncode, out.stdout + "RAN" * ("RAN" in out.stderr) + footprint.ENDED_MARK, out.stderr
+
+    monkeypatch.setattr(remote, "ssh_exec", ssh)
+    cli = remote.RemoteEndpointCLI(remote.SshTarget("h", "u", "k"), "true")
+    cli.login_node = node
+    assert await cli.end_login_worker(EID) is ran and len(sent) == (node is not None)
+    assert await cli.end_login_worker("; rm -rf ~ #") is False and len(sent) == (node is not None)
 
 
 def test_parse_and_the_id_it_reads():
@@ -421,6 +500,7 @@ class _TeardownCli:
 
     def __init__(self, left: LoginFootprint | None, *, stop_rc: int = 0) -> None:
         self.left, self.stop_rc, self.reads = left, stop_rc, 0
+        self.now, self.worker, self.steps = "running", False, []
         self.target = None
         self.login_node = "login02.hpcb.test"
 
@@ -431,13 +511,18 @@ class _TeardownCli:
         return self.stop_rc, ""
 
     async def status(self, name):
-        return "running"
+        return self.now
+
+    async def end_login_worker(self, endpoint_id):
+        self.steps.append("end the worker")
+        return self.worker
 
     async def delete(self, name):
+        self.steps.append("delete")
         return True
 
     async def remove_uep_dirs(self, endpoint_id, name=None):
-        return None
+        self.steps.append("remove its folders")
 
     async def footprint(self, endpoint_id):
         self.reads += 1
@@ -470,6 +555,35 @@ async def test_the_facility_reads_what_is_left_after_its_steps(monkeypatch):
     stuck = _TeardownCli(_none_left(), stop_rc=1)
     report = await _slurm(stuck).teardown(EID)
     assert report["stopped"] is not True and "footprint" not in report and stuck.reads == 0
+
+
+@pytest.mark.parametrize("stop_rc, now, worker, steps", [
+    (1, "configured", True, ["end the worker", "delete", "remove its folders"]),   # stop gave up; the manager then ended
+    (1, "configured", False, ["end the worker", "delete", "remove its folders"]),
+    (0, "configured", True, ["delete", "remove its folders"]), (1, "running", True, [])],
+    ids=["a worker was left", "none was", "a clean stop", "the manager still runs"])
+async def test_the_login_worker_is_looked_for_only_where_the_stop_gave_up_on_a_manager_gone_since(
+        monkeypatch, stop_rc, now, worker, steps):
+    from hpc_bridge.facility import remote
+
+    async def _no_wait(_s):
+        return None
+
+    monkeypatch.setattr(remote, "_sleep", _no_wait)
+    cli = _TeardownCli(_none_left(), stop_rc=stop_rc)
+    cli.now, cli.worker = now, worker
+    report = await _slurm(cli).teardown(EID)
+    assert cli.steps == steps and report.get("login_worker_ended", False) is (worker and steps[:1] == ["end the worker"])
+
+
+@pytest.mark.parametrize("ended", [True, False])
+async def test_the_teardown_answer_says_that_a_login_worker_was_ended(ended):
+    class _Fac(FakeFacility):
+        async def teardown(self, endpoint_id, *, wipe_credentials=False):
+            return {"stopped": True, "deleted": True, "login_worker_ended": ended, "footprint": _none_left()}
+
+    st = await server._finish_teardown(_app()[0], EID, fac=_Fac())
+    assert ("its login worker, which had outlived it, ended too" in st.notice) is ended, st.notice
 
 
 async def test_the_teardown_answer_says_it_as_read():

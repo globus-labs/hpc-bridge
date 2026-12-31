@@ -80,6 +80,9 @@ installed plugin only when that version changes); git tags mark releases.
   holder of a node could read the output of the last one's commands. It also took the id of any other command, and could
   take a result away from the agent that waited for it. The last holder's services are no longer shown as the next one's
   either.
+- **A worker is not told what became of another worker's command.** `poll_task` on it said that the job had ended, why, and
+  its scheduler id. It now says only that the node is another agent's.
+- **A worker's `status` no longer shows the swarm's budget.** The agent that opened the swarm and its lead still see it.
 - **A worker does not sign in or connect to a facility while its swarm is open.** `connect_facility`, `authenticate`,
   `complete_login` and `complete_preauth` are for the agent that opened the swarm. A worker still runs free commands on
   the login node.
@@ -103,6 +106,15 @@ installed plugin only when that version changes); git tags mark releases.
   unknown, not idle" beside "all reporting". It is now left empty and says "not in yet", until the node has sent nothing
   for 3 minutes. A job that has just started gets the same 3 minutes before it is marked "no report".
 - **A minute whose GPUs could not be read says so** on that page. It said "no report".
+- **A node that has never sent a sample says since when: since it started.** The page said "No report 3h ago" of a job that
+  had started nine minutes before.
+
+### On the login node
+
+- **A teardown no longer leaves the endpoint's login worker running.** Globus Compute's `stop` can give up on an endpoint
+  about a second before it ends, and the worker then stayed on the login node. The teardown now ends it once the endpoint
+  is gone, and says so. It ends only what runs from that endpoint's own folder, and leaves it where a command of yours
+  still runs under it. What it leaves, the answer names.
 
 ### For people who work on hpc-bridge
 

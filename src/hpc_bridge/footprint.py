@@ -8,7 +8,8 @@ counts them, from one read on the node (`script`): every process of this user, t
 endpoint's id and everything under them, by role. The commands running there at the read (an agent's, hpc-bridge's
 own) are counted apart — they end with their work — and the read itself is never counted. `parse` turns its one line
 into a `LoginFootprint`; its `words` say it in one sentence, which the server puts in its answers and the skill tells
-the agent to repeat as measured, never to estimate.
+the agent to repeat as measured, never to estimate. `end_script` ends what a login worker leaves there when it has
+outlived its endpoint, by the same roles.
 
 Pure: the server runs the script (over the login shape, or over the teardown's SSH connection) and parses it here.
 """
@@ -39,7 +40,7 @@ __hb_reads_until=$(( $(date +%s) + @@READS@@ ))
 @@CAPPED@@
 __hb_tab=$(__hb_capped ps -U "$(id -u)" -ww -o pid= -o ppid= -o args=) || exit 0
 printf '%s\n' "$__hb_tab" |
-awk -v eid="@@EID@@" -v me="$__hb_me" -v node="$__hb_node" '
+awk -v eid="@@EID@@" -v me="$__hb_me" -v node="$__hb_node" -v worker="@@WORKER@@" '
 function rl(x,   a, pr, r0) {
   if (x in role) return role[x]
   if (!(x in mine)) return ""
@@ -70,6 +71,18 @@ END {
   while (h <= t) { x = T[h++]; m = split(kids[x], c, " ")
                    for (j = 1; j <= m; j++) if (!(c[j] in mine) && !(c[j] in skip)) { mine[c[j]] = 1; T[++t] = c[j] } }
   for (h = 1; h <= t; h++) cnt[rl(T[h])]++
+  if (worker) {
+    if (cnt["manager"] + cnt["uep"] + cnt["interchange"] + cnt["cmd"] > 0) exit
+    dir = "/uep." eid "."
+    for (h = 1; h <= t; h++) {
+      x = T[h]
+      if (args[x] !~ /^[^ ]*python[^ ]* -m parsl\.executors\.high_throughput\.process_worker_pool( |$)/) continue
+      if (!(index(args[x], dir) || rl(par[x]) == "launch" && index(args[par[x]], dir))) continue
+      for (y = x; y == x || rl(y) == "launch"; y = par[y]) print y
+      m = split(kids[x], c, " "); for (j = 1; j <= m; j++) print c[j]
+    }
+    exit
+  }
   total = cnt["manager"] + cnt["uep"] + cnt["interchange"] + cnt["pool"] + cnt["poolproc"] + cnt["launch"] \
     + cnt["other"]
   printf "@@MARK@@ node=%s processes=%d managers=%d user_endpoints=%d interchanges=%d worker_pools=%d", node, total, \
@@ -79,6 +92,33 @@ END {
 }'
 """
 
+# A login worker that outlived its endpoint: globus-compute's `stop` gives a manager 10 s, the manager gives its user
+# endpoint the same, and a worker pool has a process group of its own, so that it stays (Anvil, 2026-12-30, each time).
+# Ended as parsl ends one, with a TERM: the pools of this endpoint — each IS parsl's own pool module, and its command
+# line, or its launch shell's, names the endpoint's own directory, `uep.<its id>.` —, their own processes and the shells
+# that started them; never what only names one (an editor on its log). Nothing at all while the endpoint itself runs
+# there, or a command under such a pool does. Its one line: that none is left.
+ENDED_MARK = "HPCB_LOGIN_WORKER_ENDED"
+END_WAIT_S = 5   # for the TERM to be done
+_END_SCRIPT = r"""__hb_worker() {
+@@READ@@}
+__hb_up() {
+  for __hb_p in $__hb_pids; do
+    case "$(ps -o stat= -p "$__hb_p" 2>/dev/null)" in ""|Z*) ;; *) return 0 ;; esac
+  done
+  return 1
+}
+__hb_pids=$(__hb_worker)
+[ -n "$__hb_pids" ] || exit 0
+kill -TERM $__hb_pids 2>/dev/null
+__hb_until=$(( $(date +%s) + @@WAIT@@ ))
+while __hb_up; do
+  [ "$(date +%s)" -lt "$__hb_until" ] || exit 0
+  sleep 0.2 2>/dev/null || sleep 1
+done
+echo @@ENDED@@
+"""
+
 _LINE = re.compile(rf"^{FOOTPRINT_MARK} node=(\S*) (.*)$", re.M)
 _FIELDS = ("processes", "managers", "user_endpoints", "interchanges", "worker_pools", "pool_processes",
            "launch_shells", "other", "commands")
@@ -86,10 +126,23 @@ _FIELDS = ("processes", "managers", "user_endpoints", "interchanges", "worker_po
 
 def script(endpoint_id: str) -> str:
     """The read for endpoint `endpoint_id` (its id is in every one of its processes' command lines); one line out."""
+    return _read(endpoint_id)
+
+
+def _read(endpoint_id: str, *, worker: bool = False) -> str:
+    """The read; `worker`: the pids of the login worker that outlived the endpoint, in place of the counts."""
     if not _EID.fullmatch(endpoint_id or ""):
         raise ValueError(f"not an endpoint id: {endpoint_id!r}")
     return (_SCRIPT.replace("@@CAPPED@@", CAPPED_SH.rstrip("\n")).replace("@@READS@@", str(READS_S))
-            .replace("@@EID@@", endpoint_id).replace("@@MARK@@", FOOTPRINT_MARK))
+            .replace("@@EID@@", endpoint_id).replace("@@MARK@@", FOOTPRINT_MARK)
+            .replace("@@WORKER@@", "1" if worker else ""))
+
+
+def end_script(endpoint_id: str) -> str:
+    """Ends the login worker that outlived endpoint `endpoint_id`, on the node it is run on, and prints ENDED_MARK once
+    none of it is left there; nothing where there is none, or where it is not to be ended (`_END_SCRIPT`)."""
+    return (_END_SCRIPT.replace("@@READ@@", _read(endpoint_id, worker=True)).replace("@@WAIT@@", str(END_WAIT_S))
+            .replace("@@ENDED@@", ENDED_MARK))
 
 
 def _n(word: str, count: int, plural: str | None = None) -> str:
@@ -142,8 +195,10 @@ def words(fp: LoginFootprint, *, when: str = "just now") -> str:
             parts.append(_n("launch shell", fp.launch_shells))
         if fp.other:
             parts.append(f"{fp.other} other")
-        head = (f"hpc-bridge's endpoint runs {_n('process', fp.processes, 'processes')} {where} (read {when}): "
-                + ", ".join(parts))
+        many = _n("process", fp.processes, "processes")
+        head = (f"hpc-bridge's endpoint runs {many} {where}" if fp.managers or fp.user_endpoints or not fp.worker_pools
+                else f"hpc-bridge's endpoint is gone, and its login worker still runs {where}: {many}")
+        head += f" (read {when}): " + ", ".join(parts)
     if fp.commands:
         head += f"; {_n('command', fp.commands)} running there besides"
     return head
