@@ -113,10 +113,11 @@ def _scrubbed_agent_env(extra: tuple[str, ...] = ()) -> Iterator[list[str]]:
 
 def _mcp_servers(repo_root: Path, extra_env: dict[str, str] | None = None) -> dict:
     # Direct registration (not as a plugin) — matches the .mcp.json launch command
-    # (the trailing "hpc-bridge" is the console script, unchanged by the server rename), started through the harness's
-    # stderr wrapper so the server's own stderr lands in the bundle (server_stderr.wrap).
+    # ("hpc-bridge" is the console script, unchanged by the server rename), started through the harness's
+    # stderr wrapper so the server's own stderr lands in the bundle (server_stderr.wrap). --no-daemon: a cell's server
+    # ends with its session, as the scenarios of a session that ends take for granted.
     run = real_facility.RUN
-    cmd = wrap(["uv", "run", "--directory", str(repo_root), "--extra", "integration", "hpc-bridge"]
+    cmd = wrap(["uv", "run", "--directory", str(repo_root), "--extra", "integration", "hpc-bridge", "--no-daemon"]
                if run is None else real_facility.server_argv(run), "claude")
     return {
         "endpoint": {

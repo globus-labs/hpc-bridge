@@ -53,7 +53,7 @@ from .models import (
     SwarmTerms,
     SwarmWorker,
 )
-from .notices.phrases import _wall_clock
+from .notices.phrases import UNREAD_ADVICE, _wall_clock
 from .swarm import manages
 from .swarm_sched import (
     CALL_TIMEOUT_S,
@@ -364,8 +364,7 @@ class CommandUnread(Exception):
     (`hand_submit`). `advice`: what the agent can do — send it again after a reading that failed, or write it more
     simply when the reading cannot analyse it (sent again, it reads the same)."""
 
-    def __init__(self, why: str,
-                 advice: str = "Send it again, or write it more simply; if this goes on, restart hpc-bridge.") -> None:
+    def __init__(self, why: str, advice: str = UNREAD_ADVICE) -> None:
         super().__init__(why)
         self.advice = advice
 
@@ -1862,4 +1861,5 @@ def ensure_loop(app: AppCtx) -> None:
             await _until_next_tick(app)
 
     # (None from a synchronous caller: the next async call starts it)
-    app.swarm_loop = app.reconciler.start_or_none("swarm loop", run(), context=sched_channel.detached_context())
+    app.swarm_loop = app.reconciler.start_or_none("swarm loop", run(), context=sched_channel.detached_context(),
+                                                  standing=True)

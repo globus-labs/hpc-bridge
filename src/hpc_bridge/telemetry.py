@@ -571,7 +571,7 @@ def ensure_reads(app: AppCtx) -> None:
             await asyncio.sleep(READ_EVERY_S)
 
     # (None from a synchronous caller: the next placement or bind starts it)
-    loc.telemetry = app.reconciler.start_or_none("telemetry reads", run())
+    loc.telemetry = app.reconciler.start_or_none("telemetry reads", run(), standing=True)
 
 
 # ---- the view: the samples joined with the ledger, and the rule flags ----------------------------------------------

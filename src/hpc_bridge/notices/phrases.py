@@ -21,6 +21,10 @@ from ..login import LOGIN_EXPIRED, LoginExpiredError, LoginNeededError, login_ex
 BUSY_INTERNAL_HEAD = "the login channel is busy, not cold"
 BUSY_IN_CALL_HEAD = "Nothing was run: session "
 
+# What to do about a command a swarm's guard could not read. A new session alone would meet the same daemon again.
+UNREAD_ADVICE = ("Send it again, or write it more simply; if this goes on, ask the user to restart hpc-bridge "
+                 "(`hpc-bridge daemon stop --force` in a terminal, then a new session).")
+
 
 def _idle_window_text(app: AppCtx) -> str:
     """The idle-release window as the agent should relay it: a number only when it is KNOWN. A facility endpoint's

@@ -4,6 +4,7 @@ Slurm template as `account: ""` because callers disagreed on that (code-quality 
 they are used instead (the state directory, the journal, the envelope ceiling, …). The vault's
 Reference/Configuration.md is the human-readable twin of the accessors below, and its note "Where these are read"
 names every variable read elsewhere, and where (tests/test_spend_followups_leftovers.py holds it to that).
+It imports the standard library alone: `daemon.py` reads it in every client's process, which must start at once.
 """
 from __future__ import annotations
 
@@ -14,7 +15,10 @@ import stat
 import sys
 from pathlib import Path
 
-from .catalog.search import PUBLIC_REGISTRY_INDEX
+# The public registry of HPC facilities (Globus Search index `hpc-bridge-test`, entries `visible_to: public`,
+# read ANONYMOUSLY). Baked in so `list_facilities()` works out of the box; HPC_BRIDGE_SEARCH_INDEX overrides
+# it (a private/staging registry). A purpose-named production index is an open V1 item — swap the id here.
+PUBLIC_REGISTRY_INDEX = "6ff95fb8-1113-42be-a811-3d1cb5a67bd5"
 
 
 def env(name: str) -> str | None:
@@ -61,6 +65,42 @@ def omit_instructions() -> bool:
 
 _ON = ("1", "true", "yes", "on")
 _OFF = ("0", "false", "no", "off")
+
+
+def daemon() -> bool:
+    """HPC_BRIDGE_DAEMON: whether an MCP host's `hpc-bridge` is served by this user's one daemon (hpc_bridge.daemon), as
+    is the default, or is a server of its own (0/false/no/off). Always the latter on Windows. Anything else is the
+    default, said on stderr."""
+    if sys.platform == "win32":
+        return False
+    v = env("HPC_BRIDGE_DAEMON")
+    if v is None or v.lower() in _ON:
+        return True
+    if v.lower() in _OFF:
+        return False
+    print(f"hpc-bridge: ignoring invalid HPC_BRIDGE_DAEMON={v!r}; the daemon is used (set 0 for a server of this "
+          "client's own)", file=sys.stderr)
+    return True
+
+
+# What `session_settings` leaves out: a client's own (it says them itself: `daemon._hello`), the ones it takes as they
+# are read, the daemon's, and the directory of a local development endpoint, which Claude Code's plugin sets and no
+# other host does.
+_NOT_THE_SESSIONS = frozenset({
+    "HPC_BRIDGE_REACH", "HPC_BRIDGE_ENVELOPE_MAX", "HPC_BRIDGE_OMIT_INSTRUCTIONS",
+    "HPC_BRIDGE_STATE_DIR", "HPC_BRIDGE_STEWARDS", "HPC_BRIDGE_TELEMETRY",
+    "HPC_BRIDGE_DAEMON", "HPC_BRIDGE_DAEMON_DIR", "HPC_BRIDGE_DAEMON_IDLE_S", "HPC_BRIDGE_USER_DIR"})
+
+
+def session_settings() -> dict[str, str | bool]:
+    """What two clients must have alike to share one session (hpc_bridge.daemon): every setting it takes from its
+    environment (the account it bills to, the machine it starts on, the exchange, …), whose login and ssh keys it uses,
+    and whether a sign-in can open a browser here. Another account must never bill to the first client's."""
+    said = {name: value.strip() for name, value in os.environ.items()
+            if name.startswith(("HPC_BRIDGE_", "GLOBUS_")) and name not in _NOT_THE_SESSIONS and value.strip()}
+    return {**said, "stewards": stewards(), "telemetry": telemetry(),
+            "home": os.environ.get("HOME", ""), "ssh agent": os.environ.get("SSH_AUTH_SOCK", ""),
+            "over ssh": bool(os.environ.get("SSH_TTY") or os.environ.get("SSH_CONNECTION"))}
 
 
 def reach() -> bool:

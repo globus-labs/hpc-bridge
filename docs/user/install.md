@@ -60,6 +60,10 @@ on a facility-run endpoint you set up nothing there.
 /reload-plugins
 ```
 
+Work that is running is not cut short by an update: while the old version's server looks after a block, a batch or a
+swarm, or still has a session open, your new sessions use it too. The new version starts once that is over
+([One server for all your sessions](#one-server-for-all-your-sessions)).
+
 The plugin is installed for you across all projects by default; `/plugin install hpc-bridge@hpc-bridge
 --scope project` shares it with a repository's collaborators instead. The same commands work from a
 shell as `claude plugin …`. Adding a marketplace is a trust decision: a plugin runs with your
@@ -100,9 +104,27 @@ server fails to start, `/mcp` shows its output.
 | on an SSH facility: the endpoint's Python environment and its state | `~/hpc-bridge/` and `~/.globus_compute/` in your home *there* |
 | on an SSH facility: the node program your blocks and campaigns run, and its exchange token | `~/.hpc-bridge/counterpart/` in your home *there* |
 | the plugin's catalog cache | Claude Code's plugin data directory |
+| the socket your sessions share hpc-bridge's server by | `/tmp/hpcb-<your user id>/` (yours alone) |
 
 Deleting `~/.hpc-bridge` makes hpc-bridge forget the clusters it discovered itself (registry facilities
 are unaffected); deleting the token store logs you out of Globus.
+
+### One server for all your sessions
+
+On macOS and Linux, your sessions share one hpc-bridge server, a small background process: a second session, or
+another MCP host with the same settings, can use the facilities the first one has connected. Each session still has its
+own tools, and gives its own approvals for spending. The first session starts the server. It ends by itself five minutes
+after the last session has closed, or later while it has something to look after: a block that is up, a batch, a swarm.
+
+```
+hpc-bridge daemon status          # is it running, for how many sessions, and what it looks after
+hpc-bridge daemon stop            # end it; refused while it is in use, unless you add --force
+```
+
+Claude Code's plugin does not put `hpc-bridge` on your PATH: there it is `.venv/bin/hpc-bridge` in the plugin's own
+folder, `~/.claude/plugins/cache/hpc-bridge/hpc-bridge/<version>/`. On another host, put `daemon status` after the
+command that starts the server. The server writes its log to `~/.hpc-bridge/daemon.log`. Set `HPC_BRIDGE_DAEMON=0` for
+a server in each session instead, as on Windows.
 
 ### Optional environment variables
 
@@ -129,6 +151,7 @@ The defaults are right for almost everyone. Set a variable where hpc-bridge's se
 | `HPC_BRIDGE_MAX_TASK_S` | a cap on one task's runtime, in seconds: on a billed block the task is killed there; on the free login node hpc-bridge only stops waiting for it (default: the block's walltime, less 20 seconds) |
 | `HPC_BRIDGE_LOGIN_WAIT_S` | how long the login step waits for your browser before handing you the link (default `90`) |
 | `HPC_BRIDGE_STATE_DIR` | relocate hpc-bridge's local state (default `~/.hpc-bridge`). It must be a local disk, not NFS, Lustre or GPFS: where it is not (a shared home on a login node), hpc-bridge cannot count a block's cost, so it starts none and asks you to set this. Keep the path short: SSH sockets live there |
+| `HPC_BRIDGE_DAEMON` | `0` gives each session [a server of its own](#one-server-for-all-your-sessions) (on by default; never on Windows) |
 | `HPC_BRIDGE_SEARCH_INDEX` | point at a different facility registry (the public one is built in) |
 
 The full reference, including developer and testing knobs, is the vault's

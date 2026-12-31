@@ -138,8 +138,8 @@ def test_steps_are_recorded_with_their_times_and_the_trace_is_built_from_the_jou
     # the server: this checkout via `uv run`, behind the stderr wrapper when the run has a log; the CLI operators' env
     cmd = server.started["cmd"]
     assert cmd == cli_runner._server_cmd(str(HERE.parents[1]), "script")
-    assert cmd[-7:] == ["/usr/local/bin/uv", "run", "--directory", str(HERE.parents[1]), "--extra", "integration",
-                        "hpc-bridge"]
+    assert cmd[-8:] == ["/usr/local/bin/uv", "run", "--directory", str(HERE.parents[1]), "--extra", "integration",
+                        "hpc-bridge", "--no-daemon"]
     env = server.started["env"]
     assert env["HPC_BRIDGE_JOURNAL"].endswith("journal.jsonl") and env["HPC_BRIDGE_SSH_USER"] == "hpcbridge-test-00"
     assert env["HPC_BRIDGE_TEARDOWN_WAIT_S"] == "1" and "UNRELATED_SECRETISH" not in env   # filtered as Codex/Hermes do

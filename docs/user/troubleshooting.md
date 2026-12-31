@@ -171,6 +171,19 @@ set it to `cpython-3.13-windows-x86_64-none`, or unset it, then `/reload-plugins
 outside Claude Code, start the server by hand from the plugin's folder:
 `uv run --locked --extra integration hpc-bridge` (it waits silently when it works).
 
+**"no shared daemon for this client, which gets a server of its own"**, in the server's error output, is not a failure.
+The session works, with a server of its own. The words after it say why: a state directory on a network filesystem, for
+instance, or a `/tmp/hpcb-<your user id>` that others can write to.
+
+**"the hpc-bridge daemon that runs here … is of a version this one cannot talk to"**. You updated hpc-bridge while the
+old version's server still has a session open or work to look after. Close the other sessions and let the work end, or
+end that server with the command in the message. What runs on a facility goes on, and the new server takes it over. See
+[One server for all your sessions](install.md#one-server-for-all-your-sessions).
+
+**"the daemon … ended while this client was connected"**. The shared server was stopped or killed. Your blocks, jobs and
+swarms run on. Reconnect with `/mcp` (or restart your host): a new server starts and takes them over. If it happens
+again, the reason is at the end of `~/.hpc-bridge/daemon.log`.
+
 ## SSH multiplexing errors
 
 **"ControlPath too long"** means hpc-bridge's local state directory is deep enough that the SSH

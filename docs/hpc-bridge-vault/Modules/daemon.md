@@ -1,0 +1,65 @@
+# daemon
+
+> [!abstract] Role
+> One hpc-bridge session for every client of this user on this machine (Wave 3C-3a, decision D3). An MCP host still starts `hpc-bridge` once per client. That process is now a thin **shim**: it finds the local daemon or starts it, and passes the host's MCP messages through. The **daemon** owns one [[core]] `Core` and serves each shim as a client of its own. Strict mypy; until it serves it imports the standard library, [[config]] and [[state]] alone.
+
+## How they meet
+
+At a Unix socket, `<base>/<state>-<settings>/d.sock` (`Place`). `<base>` is `/tmp/hpcb-<uid>`, or `HPC_BRIDGE_DAEMON_DIR`. The two names are digests, so the path is short however deep the state directory is: at most 96 bytes (`PATH_MAX`; macOS takes 103).
+- **`<state>`**: the real path of the state directory.
+- **`<settings>`** ([[config]] `session_settings`): everything the one session takes from its environment. That is every `HPC_BRIDGE_*` and `GLOBUS_*` variable (the account, the machine, the exchange, …), stewards and telemetry as they are read, `HOME`, the ssh agent, and whether the client runs over ssh. Clients that differ in one of them get a daemon each, so one client's work is never billed to another's account. What is a client's own is left out, and its `hello` carries it: `HPC_BRIDGE_REACH`, `HPC_BRIDGE_ENVELOPE_MAX`, `HPC_BRIDGE_OMIT_INSTRUCTIONS`.
+
+The directories are 0700 and the socket 0600. `Place.check` looks at them before every bind and connect: no symlink, this user's own, closed to others, and no parent that another user could swap them under (`config._unsafe_parent`).
+
+```mermaid
+sequenceDiagram
+    participant H as MCP host
+    participant S as shim (hpc-bridge)
+    participant D as daemon
+    H->>S: starts it, on stdio
+    S->>D: connect to d.sock (starting the daemon under daemon.lock where none answers)
+    S->>D: hello: wire_version, code_hash, reach, envelope_max, instructions, cwd, token
+    D->>S: hello_ack: ok, wire_version, code_hash, pid, upgrade_pending, leaving (or reason, notice)
+    H->>D: MCP, as it is, in both directions
+    H->>S: closes stdin
+    D->>D: this client's calls are cancelled, Core.release_client
+```
+
+`token` is always null: it is kept for the workers' tokens (Wave 3C-3b).
+
+## Two locks
+
+- **`daemon.lock`** in the state directory: held by the one shim that starts a daemon. A hundred shims at once start one.
+- **The lock on the socket's directory**: the daemon's for as long as its process runs, however it ends (`Place.alive`). A socket that does not answer is only cleared away once that lock is free. So a daemon that is slow is never replaced beside its back, and one that was killed is replaced at once. The new one takes over the dead one's swarms by its pid ([[ledger]]).
+
+`_start` runs `python -P -m hpc_bridge.daemon <dir>` in a session of its own, with its output in `<state dir>/daemon.log` (0600; at 1 MiB the next daemon moves it to `daemon.log.1`).
+
+## When there is none
+
+`NoDaemon`: the client's process is the server itself, as before there was a daemon, and says why on stderr. That is so on Windows, with `HPC_BRIDGE_DAEMON=0` or `--no-daemon`, with a state directory on a network filesystem or without file locks, where the socket's directory is not safe, and where no daemon answered within 20 s (`START_S`). The shim has read nothing of the host's by then, so nothing is lost.
+
+`Refused`: a daemon of an incompatible `wire_version` is in use. There is no second server then: the shim answers the host's first request with an error that says what to do (`_tell_the_host`).
+
+## A connection
+
+`Daemon._serve` gives each connection its own FastMCP server on the shared `Core` ([[server]] `build_server(core, reach=, envelope_max=, instructions=)`), over the SDK's stdio transport with the socket in place of stdin and stdout (`_Lines`). Progress notifications and cancels pass through, because the shim never reads what it carries. When the shim goes, the SDK cancels that connection's calls and the lifespan releases its client. The others notice nothing.
+
+## When it ends
+
+`Daemon._stay` ends it with no client and no obligation for `IDLE_EXIT_S` (300 s; `HPC_BRIDGE_DAEMON_IDLE_S`). It also ends on `hpc-bridge daemon stop` and on SIGTERM, and never because a client left.
+- **Obligations** are [[core]] `Core.obligations()`: compute blocks up or on their way, commands out, the swarms this process runs, jobs being submitted, and background work with an end (a batch's or a campaign's loop, a teardown). A job that `submit_job` has sent is none: it runs without a server.
+- With no client, nobody asks what became of the session's own node jobs, so the daemon does, once a minute (`Core.look_at_blocks`). A block behind Globus Compute counts until the clock says it is gone ([[warmth]] `block_stands`).
+- **Another version.** `code_hash` is a digest of the installed package. A client whose hash differs finds the daemon free, and the daemon ends for it at once; or in use, and is served by it, with `upgrade_pending` set. The daemon then ends as soon as its clients and its obligations are gone, without the 300 s.
+
+## `hpc-bridge daemon status|stop`
+
+`cli`: about every daemon of the state directory (`--state-dir`), one for each set of settings. `status` shows the pid, the socket, the clients, the work, the code and whether an upgrade waits. `stop` is refused while the daemon is in use, unless `--force` is given: the clients then lose their server, and what runs on a facility runs on until hpc-bridge starts again and takes it over. Both ask over the same socket, with `control` in the hello, whatever the version of either side. A notice that tells the user to run one gives the whole command (`_command`), since a plugin's script is on no PATH.
+
+> [!warning] The shim must stay light, and the daemon must never wait before it counts a client
+> A hundred shims start at once, so nothing at this module's top may import MCP, pydantic or [[server]] (`test_the_shim_loads_nothing_heavy`). And `_connected` counts a client in before its first await: a daemon that decided to end in between would drop it.
+
+> [!warning] Tests turn it off
+> `tests/conftest.py`, `agentic/tests/conftest.py` and the harness's operators (`--no-daemon`) keep each server in its own process, so no test leaves a daemon behind. `tests/test_daemon.py` turns it on, in a directory of its own, and kills what is left.
+
+## See also
+[[server]] · [[core]] · [[reconciler]] · [[state]] · [[config]] · [[Configuration]] · [[Session continuity]]

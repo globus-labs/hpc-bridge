@@ -132,7 +132,7 @@ json.dump({"enabledPlugins": off, "spinnerTipsEnabled": False, "autoMemoryEnable
           open(sys.argv[1], "w"), indent=1)
 print("plugins off for the session:", ", ".join(sorted(off)))
 PY
-  export HPC_BRIDGE_STATE_DIR="$STATE" HPCB_DEMO_DIR="$DEMO" HPCB_PLUGIN_DIR="$REPO"
+  export HPC_BRIDGE_DAEMON=0 HPC_BRIDGE_STATE_DIR="$STATE" HPCB_DEMO_DIR="$DEMO" HPCB_PLUGIN_DIR="$REPO"
   export HPCB_SETTINGS="$1/session-settings.json" HPCB_ALLOW="$ALLOW" HPCB_DENY="$DENY" DISABLE_AUTOUPDATER=1
   # The env twins of the settings above (they win over a setting), set after the CLAUDE* markers were cleared: no auto
   # memory loaded or written, no suggested prompt, no working directory in the logo, no email or org in the header.

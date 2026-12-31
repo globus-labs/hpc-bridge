@@ -15,7 +15,9 @@ The vault (`docs/hpc-bridge-vault/`) holds the why. This file holds the now. His
 - **On `main` since, not released:** a swarm can grow by jobs added within what the user confirmed, a node can be shared by
   several agents (`slices_per_node`), and an agent can manage a swarm for the one that opened it (its lead). That is
   Wave 3C-2 (#479, #481, #483 and the elastic swarms PR).
-- **Next:** the local daemon (Wave 3C-3).
+- **In review:** the local daemon (Wave 3C-3a): one server process for all of a user's sessions, met at a Unix socket, with
+  a thin shim that each MCP host starts (`docs/hpc-bridge-vault/Modules/daemon.md`). Next is 3C-3b: tokens and the
+  workers' socket.
 - **What 0.2.0 changed most:** on a personal route, compute blocks are now batch jobs of hpc-bridge's own. The Parsl pilot
   path, `export_handoff` and the two trial flags are gone.
 

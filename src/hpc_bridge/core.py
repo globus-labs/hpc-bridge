@@ -17,8 +17,10 @@ import contextlib
 import contextvars
 import functools
 import secrets
+import sqlite3
 import sys
 import time
+from collections import Counter
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from typing import Any, Literal, TypeVar, cast
@@ -898,6 +900,9 @@ class ToolCall:
 
 # ---- the server without its transport ------------------------------------------------------------------------------
 
+_LOOKING = "look at the session's own blocks"   # `Core.look_at_blocks`' kind among the background work
+
+
 class Core:
     """One hpc-bridge session from its start to its shutdown: its facilities, its ledger and its background tasks (all
     on `app`), and the entry of every tool call (`call`). It starts with one client (`app.client`) and may serve more at
@@ -1004,6 +1009,37 @@ class Core:
         call.app.call.named = context.key if facility is not None else None
         _CURRENT.set(call)
         return call
+
+    def obligations(self) -> dict[str, int]:
+        """What this process still looks after, by kind, with how many of each: compute blocks up or on their way,
+        commands out, the swarms it runs, jobs being submitted, and background work with an end of its own (a batch's
+        or a campaign's loop, a teardown). Empty: it can end with nothing cut short. A job `submit_job` has submitted is
+        none: it runs without a server, and the next one reads of it in the ledger."""
+        app, views = self.app, self.app.views()
+        n = Counter(kind for kind in app.reconciler.finite() if kind != _LOOKING)
+        n["compute block"] = sum(warmth.block_stands(v, shape, rt) for v in views for shape, rt in v.shapes.items())
+        n["command"] = sum(not (h.future.done() or warmth._overdue(h) or (h.block is not None and h.block.over()))
+                           for v in views for h in v.tasks.values())
+        n["job being submitted"] = len(app.jobs_admitting)
+        try:
+            led = ledger_session.ledger_if_any(app)
+            n["swarm"] = 0 if led is None else len(led.swarms_run_by(ledger_session.owner_of(app)))
+        except (LedgerError, sqlite3.Error):   # (another process's write, as a rule): not known is not none
+            n["ledger that could not be read now"] = 1
+        return {kind: many for kind, many in sorted(n.items()) if many}
+
+    def look_at_blocks(self) -> None:
+        """Ask, in the background, what became of the blocks that are jobs of hpc-bridge's own. While no client calls,
+        nothing else does, and a block that gave itself back would count as up for good (`obligations`). A look
+        submits nothing, and is no command on the block: it does not keep it from going idle."""
+        held = [rt.block.driver for v in self.app.views() for shape, rt in v.shapes.items()
+                if rt.block.driver is not None and warmth.block_stands(v, shape, rt)]
+        if held and not self.app.reconciler.running(_LOOKING):
+            async def look() -> None:
+                for driver in held:
+                    await driver.advance()
+
+            self.app.reconciler.start_or_none(_LOOKING, look(), context=sched_channel.detached_context())
 
     async def close(self) -> None:
         """The server is going away: the background tasks end, then the runners close. What was sent runs on: the next

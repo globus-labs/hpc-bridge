@@ -14,6 +14,8 @@
 - `Core.call(agent, facility, client=)` is that client's call, and `Core.for_client(client)` the whole session as that client calls it. Without either, a call is the first client's, `core.app.client`: a server with one connection, and the tests.
 - `Core.release_client(client)` forgets it. Its blocks, jobs, batches and swarms run on, and this server still looks after them. Its yeses end with it, as they do when a server stops: its open campaigns are paused (`restart`), a batch of its goes on only on the block it has ([[work_queue]] `withdraw_next_blocks`), its block's budget closes once that block is over ([[governance]] `retire_block_budgets`), and the envelope of its jobs is offered again to whoever asks next. A loop that was on its way to a new block for it finds it gone before the reservation, and nothing goes out. What each facility kept of the terms and quotes it was shown goes too (`stated_terms`, `batch_quoted`, `earlier_told`). `ShapeRuntime.confirmed_by` keeps its key: with nobody named there, a block's yes reads as the first client's.
 
+**What it still looks after** (`Core.obligations()`): what would be cut short, or left with nobody to look after it, if this process ended now, by kind and number. The local daemon stays for it ([[daemon]]). A ledger that cannot be read counts as one: not known is not none. `Core.look_at_blocks()` asks the scheduler, in the background, what became of the blocks that are node jobs of ours; it submits nothing.
+
 A test, or another front end, drives hpc-bridge with no MCP at all: `Core.start(…)`, then `core.call().run_shell("hostname")`.
 
 ## Which facility a call is for

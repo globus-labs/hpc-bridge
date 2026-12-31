@@ -821,7 +821,7 @@ def ensure_rotation(app: AppCtx) -> None:
             await asyncio.sleep(max(1.0, ROTATE_TICK_S * _scale()))
 
     # (None from a synchronous caller: the next placement or bind starts it)
-    loc.rotation = app.reconciler.start_or_none("steward rotation", run())
+    loc.rotation = app.reconciler.start_or_none("steward rotation", run(), standing=True)
 
 
 def rotate_soon(app: AppCtx, shape: str, rt: Any) -> None:

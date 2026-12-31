@@ -80,6 +80,7 @@ STRIP=(); for v in $(env | grep -oE '^HPC_BRIDGE_[A-Z_]+'); do STRIP+=(-u "$v");
 CMD=(env ${STRIP[@]+"${STRIP[@]}"}
      GLOBUS_COMPUTE_USER_DIR="$FRESH/globus_compute"
      HPC_BRIDGE_STATE_DIR="$FRESH/state"
+     HPC_BRIDGE_DAEMON=0   # its server ends with the session: the next run removes the state it would go on with
      ${INDEX:+HPC_BRIDGE_SEARCH_INDEX="$INDEX"}
      ${CLAUDE_CONFIG_DIR:+CLAUDE_CONFIG_DIR="$CLAUDE_CONFIG_DIR"}
      claude "$@")

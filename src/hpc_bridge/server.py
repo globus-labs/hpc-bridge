@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import gc
 import inspect
 import itertools
@@ -15,6 +16,7 @@ from typing import Annotated, Any, Literal, TypeVar
 
 from mcp.server.fastmcp import Context, FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
+from mcp.server.fastmcp.tools import Tool
 from mcp.types import TextContent, ToolAnnotations
 from pydantic import Field
 
@@ -358,9 +360,10 @@ def _reach_guidance_text() -> str:
             "description. (The driving-hpc reach.md could not be located.)")
 
 
-def _server_instructions() -> str | None:
-    """The pointer, unless the host opts out (Claude Code, which loads the skill itself)."""
-    return None if config.omit_instructions() else _INSTRUCTIONS_POINTER
+def _server_instructions(wanted: bool | None = None) -> str | None:
+    """The pointer, unless the host opts out (Claude Code, which loads the skill itself). `wanted`: what the host said
+    (default: as HPC_BRIDGE_OMIT_INSTRUCTIONS says here)."""
+    return _INSTRUCTIONS_POINTER if (not config.omit_instructions() if wanted is None else wanted) else None
 
 
 # The tools that START reach work (batches, jobs and their envelope, campaigns and swarms) are
@@ -1423,6 +1426,14 @@ def _refuse_reach_starts(server: FastMCP) -> None:
     tm.call_tool = call_tool  # type: ignore[method-assign]
 
 
+@functools.cache
+def _tool(fn: Callable[..., Any], name: str, description: str) -> Tool:
+    """One tool as FastMCP registers it, made once: working out all their schemas takes about 0.2 s, which a daemon
+    would spend on its event loop for every client that connects. The servers of one process share it; nothing changes
+    it."""
+    return Tool.from_function(fn, name=name, description=description, **_shown(name))
+
+
 def _register_tools(server: FastMCP, *, reach: bool) -> None:
     """Every tool, on `server`, in one place. The REPL tools always: they connect one agent to compute. So do the tools
     that MANAGE reach work — status, cancel, and the stop's and teardown's answers about it — so any session can see and
@@ -1434,8 +1445,8 @@ def _register_tools(server: FastMCP, *, reach: bool) -> None:
     its docstring as its description through `inspect.cleandoc`: before Python 3.13 a docstring keeps its indentation,
     which every host would otherwise read on every line."""
     def tool(fn: Callable[..., Any], name: str | None = None, description: str | None = None) -> None:
-        server.add_tool(fn, name=name, description=inspect.cleandoc(description or fn.__doc__ or ""),
-                        **_shown(name or fn.__name__))
+        made = _tool(fn, name or fn.__name__, inspect.cleandoc(description or fn.__doc__ or ""))
+        server._tool_manager._tools[made.name] = made
 
     tool(ensure_endpoint_up)
     tool(authenticate)
@@ -1473,12 +1484,14 @@ def _register_tools(server: FastMCP, *, reach: bool) -> None:
     _install_recent(server)      # after the headlines: it keeps each answer's summary
 
 
-def build_server(shared: Core | None = None, *, reach: bool | None = None, envelope_max: str | None = None) -> FastMCP:
+def build_server(shared: Core | None = None, *, reach: bool | None = None, envelope_max: str | None = None,
+                 instructions: bool | None = None) -> FastMCP:
     """hpc-bridge's MCP server. Alone (`shared` None), it has a session of its own per connection, started from the
     environment and closed with it (`lifespan`): the stdio server's one. On `shared`, a session its caller starts and
     closes, each connection is a client of that session (`_connection_to`), with the tools `reach` gives it (default: as
     the session started) and the ceiling `envelope_max` (`Core.new_client`). Both are refused without `shared`: a
-    session of its own takes them from the environment."""
+    session of its own takes them from the environment. `instructions`: whether the host is given the guidance pointer
+    (default: as HPC_BRIDGE_OMIT_INSTRUCTIONS says here)."""
     life: Callable[[FastMCP], AbstractAsyncContextManager[Core]] = lifespan
     if shared is None:
         if reach is not None or envelope_max is not None:
@@ -1491,7 +1504,7 @@ def build_server(shared: Core | None = None, *, reach: bool | None = None, envel
     # Named "endpoint", not "hpc-bridge" (the plugin/CLI name): Claude Code namespaces a plugin's MCP
     # tools as plugin:<plugin>:<server>, so matching names would read the doubled plugin:hpc-bridge:hpc-bridge.
     # Keep in sync with the mcpServers key in .mcp.json — CC namespaces by that key, this name just mirrors it.
-    server = FastMCP("endpoint", lifespan=life, instructions=_server_instructions())
+    server = FastMCP("endpoint", lifespan=life, instructions=_server_instructions(instructions))
     server.resource(_GUIDANCE_URI, name="driving-hpc operational guidance", mime_type="text/markdown")(
         _operations_guidance)
     _register_tools(server, reach=reach)
@@ -1513,9 +1526,15 @@ def _spare_the_collector() -> None:
 
 
 def main() -> None:
-    """The console script `hpc-bridge`: the MCP server; `hpc-bridge confirm <swarm_id>` (the user's own yes to a swarm)
-    and `hpc-bridge close <swarm_id>` (the user ends one) run in the user's terminal (hpc_bridge.confirm);
-    `hpc-bridge dashboard` writes (or serves on 127.0.0.1) the node telemetry page (hpc_bridge.dashboard)."""
+    """The MCP server in this process, on its stdio: what `hpc-bridge` is where no daemon serves its host
+    (hpc_bridge.daemon, whose `main` is the console script), `hpc-bridge --no-daemon` included. And the commands a user
+    runs in their terminal: `hpc-bridge confirm <swarm_id>` (their own yes to a swarm) and `hpc-bridge close <swarm_id>`
+    (they end one: hpc_bridge.confirm); `hpc-bridge daemon status|stop`; `hpc-bridge dashboard`, which writes (or serves
+    on 127.0.0.1) the node telemetry page (hpc_bridge.dashboard)."""
+    if sys.argv[1:2] == ["daemon"]:
+        from . import daemon
+
+        sys.exit(daemon.cli(sys.argv[2:]))
     if sys.argv[1:2] == ["dashboard"]:
         from . import dashboard
 

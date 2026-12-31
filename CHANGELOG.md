@@ -16,6 +16,25 @@ installed plugin only when that version changes); git tags mark releases.
   it.** Any agent could end it that way before. You can still end it yourself, with `hpc-bridge close swm-…` in your own
   terminal.
 
+### One server for all your sessions
+
+- **On macOS and Linux, your sessions share one hpc-bridge server.** Each session, and each MCP host, ran a server of its
+  own until now. The first session starts the shared one, and the others join it in well under a second. A session can use
+  the facilities another has connected. It still has its own tools and its own `HPC_BRIDGE_ENVELOPE_MAX`, and gives its own
+  approvals for spending. Sessions whose settings differ, such as `HPC_BRIDGE_ACCOUNT`, do not share a server.
+- **Closing a session leaves its work looked after.** The server stays while a block is up, or a batch or a swarm is
+  open, and ends five minutes after there is nothing left and no session is open. A swarm so goes on until its deadline
+  when you close the session that opened it. End it with `cancel("swm-…")` or `hpc-bridge close swm-…` if you do not want
+  that.
+- **`hpc-bridge daemon status`** shows whether it runs, how many sessions it serves and what it looks after.
+  **`hpc-bridge daemon stop`** ends it, and refuses while it is in use unless you add `--force`.
+- **An update does not cut running work short.** While the old version's server has a session or work, new sessions use it
+  too. The new version starts once that is over.
+- **If the server is killed**, start your sessions again: a new one starts, and takes over the open swarms at once.
+- **`HPC_BRIDGE_DAEMON=0`** (or `--no-daemon` after the command) gives a session a server of its own, as before. So it is on
+  Windows, and with hpc-bridge's state on a network filesystem.
+- The server writes its log to `daemon.log` in hpc-bridge's state directory, no longer to your MCP host's.
+
 ### Swarms
 
 - **A swarm can grow without a new sign-in.** Open it with `max_nodes` above what it starts with, and
@@ -72,6 +91,9 @@ installed plugin only when that version changes); git tags mark releases.
   (`swarm_slice`), and splits an earlier ledger when it opens it. `swarm.job_id` is still the first job;
   `Ledger.swarm_jobs` lists them all, and `Ledger.swarm_of_job` finds the swarm of any of them.
 - **The node program's `status` names the job it runs for**, so a node is taken only for its own job.
+- **The console script is `hpc_bridge.daemon:main`**, no longer `server:main`: a shim that joins an MCP host to the local
+  daemon. `Core.obligations()` says what a server still looks after, and a loop that goes on for as long as the server does
+  is started `standing` (`reconciler.py`). `PUBLIC_REGISTRY_INDEX` is now in `config.py`.
 
 ## 0.3.0 — 2026-12-30 — one wait for several things; see how busy your nodes are; services and small files without SSH; a node needs only a Python; one session holds up for 100 clients
 

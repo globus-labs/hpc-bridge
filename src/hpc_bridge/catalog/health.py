@@ -35,9 +35,9 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Literal
 
+from ..config import PUBLIC_REGISTRY_INDEX
 from .bundled import BundledCatalog
 from .entry import CatalogEntry, facility_fingerprint
-from .search import PUBLIC_REGISTRY_INDEX
 
 Level = Literal["ok", "warn", "fail"]
 _RANK = {"ok": 0, "warn": 1, "fail": 2}
