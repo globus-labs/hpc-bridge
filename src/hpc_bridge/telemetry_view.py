@@ -100,8 +100,6 @@ class _Scope:
     `nodes`: of a swarm's job, by its ref, only the nodes with these indices, and nothing of the whole job's bill.
     `slices`: of those nodes ((ref, index)), only what is these slices' own (a whole node is its slice 0).
     `given`: the caller is a worker, and each of its nodes ((ref, index)) was given to it then: nothing older is shown.
-    `used`: … and it sent its first command to each of its slices ((ref, index, slice)) then, which cleared the slice:
-    services said before are its last holder's, and one it sent nothing to has none of its own.
     `boxes`: the mailboxes to read first (None: every one this process may read). `empty`: what to say when there is
     nothing to show."""
 
@@ -111,7 +109,6 @@ class _Scope:
     nodes: Mapping[str, frozenset[int]] = field(default_factory=dict)
     slices: Mapping[tuple[str, int], frozenset[int]] = field(default_factory=dict)
     given: Mapping[tuple[str, int], float] | None = None
-    used: Mapping[tuple[str, int, int], float] | None = None
     boxes: frozenset[_Key] | None = None
     notes: tuple[str, ...] = ()
     empty: str = ""
@@ -310,7 +307,7 @@ class _Look:
             given[at] = max(float(h["assigned_at"]), given.get(at, 0.0))
         return _Scope(only=frozenset(("job", ref) for ref in nodes),
                       boxes=frozenset(("swarm", str(h["sw"]["id"])) for h in held), nodes=nodes, slices=slices,
-                      given=given, used=_used_since(self.led, held),
+                      given=given,
                       empty=f"You hold no node{'' if name is None else f' at {_echo(name)}'} now. {_BINDS}")
 
     # -- any other agent: what an id names
@@ -473,12 +470,6 @@ def _nodes_of(handles: Iterable[Mapping[str, Any]]) -> tuple[dict[str, frozenset
         nodes.setdefault(ref, set()).add(idx)
         slices.setdefault((ref, idx), set()).add(int(h["slice_idx"]))
     return {ref: frozenset(i) for ref, i in nodes.items()}, {at: frozenset(i) for at, i in slices.items()}
-
-
-def _used_since(led: Ledger, handles: Iterable[Mapping[str, Any]]) -> dict[tuple[str, int, int], float]:
-    """When the first command was sent with each of these handles, by its slice (`_Scope.used`)."""
-    return {(str(h["job_id"]), int(h["node_idx"]), int(h["slice_idx"])): at for h in handles
-            if (at := led.first_sent(str(h["handle"]))) is not None}
 
 
 def _block_key(b: Mapping[str, Any]) -> _Key:

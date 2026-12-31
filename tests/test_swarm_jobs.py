@@ -21,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import json
 import random
+import re
 import sqlite3
 import subprocess
 import sys
@@ -895,7 +896,9 @@ async def test_what_became_of_a_command_is_its_agents_alone_to_hear(tmp_path, mo
         for out in (await _as(w.app, who, "poll_task", task_id=ran.task_id), await _on(w, who, held[W1], "true")):
             assert (out.phase, out.reason) == ("refused", "not_your_node"), (who, out)
             said = out.model_dump_json()
-            assert _native(j1).split(".")[0] not in said and sid not in said and "given back" not in said, (who, out)
+            # (its number as a word: the spend beside it is a number too, of any digits)
+            assert not re.search(rf"\b{_native(j1).split('.')[0]}\b", said), (who, out)
+            assert sid not in said and "given back" not in said, (who, out)
     own = await _as(w.app, W1, "poll_task", task_id=ran.task_id)
     if what == "given back":
         assert (own.phase, own.reason) == ("refused", "node_released") and "by the coordinator" in own.notice, own
@@ -1600,7 +1603,8 @@ async def test_a_command_whose_answer_was_lost_is_read_by_the_number_its_session
 
 @needs_bash
 async def test_the_last_holders_services_are_never_the_next_ones(tmp_path, monkeypatch):
-    """A list that the node said before the next holder's first command is of the last holder's programs."""
+    """A list that the node said before the next holder's first command is of the last holder's programs, whatever the
+    node's clock says."""
     w, sid = await _swarm(tmp_path, monkeypatch, jobs=1, slices=2)
     _on_telemetry(w)
     monkeypatch.setattr(telemetry, "_now", w.clock)
@@ -1612,7 +1616,8 @@ async def test_the_last_holders_services_are_never_the_next_ones(tmp_path, monke
             **{k: v for k, v in n0.sample_event({}).items() if k != "period_s"}, "kind": "services",
             "fabric_host": "10.0.0.1", "services": [
                 {"name": n, "port": 8000 + i, "protocol": "http", "ready": True, "listening": True,
-                 "loopback_only": False, "meta": {}, "slice": i} for i, n in enumerate(names) if n]})
+                 "loopback_only": False, "meta": {}, "slice": i, "fence": n0.slices[i].fence}
+                for i, n in enumerate(names) if n]})
         await telemetry.read_once(w.app)
         w.clock.advance(5)
 

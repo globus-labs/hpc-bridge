@@ -89,7 +89,7 @@ known-first-party = ["agentic"]   # agentic.scenarios.<name> is in a folder belo
 python_version = "3.11"
 files = ["src/hpc_bridge", "live",   # live/: the live facility runner (a top-level folder beside src/)
          "agentic/harness/world", "agentic/harness/operators", "agentic/harness/provenance.py", "agentic/harness/infra.py",
-         "agentic/harness/output.py",
+         "agentic/harness/output.py", "agentic/harness/stress",
          "agentic/harness/spec.py", "agentic/harness/grading.py", "agentic/harness/run.py", "agentic/harness/regrade.py",
          "agentic/cli", "agentic/view", "agentic/scenarios", "agentic/__main__.py"]
 mypy_path = "src"
@@ -125,7 +125,7 @@ disallow_subclassing_any = true
 
 [[tool.mypy.overrides]]            # strict on agentic/: all but its graders, scenarios (below) and tests
 module = ["agentic.harness.world.*", "agentic.harness.operators.*", "agentic.harness.provenance", "agentic.harness.infra",
-          "agentic.harness.output",
+          "agentic.harness.output", "agentic.harness.stress.*",
           "agentic.harness.spec", "agentic.harness.grading", "agentic.harness.run", "agentic.harness.regrade",
           "agentic.cli.*", "agentic.view.*", "agentic.__main__"]
 disallow_untyped_defs = true
@@ -147,6 +147,10 @@ strict_equality = true
 
 [[tool.mypy.overrides]]            # the graders are imported by the modules above, and are not checked themselves
 module = ["agentic.harness.checks.*"]
+follow_imports = "silent"
+
+[[tool.mypy.overrides]]            # agentic/harness/stress uses two of the unit tests' stand-ins, not checked themselves either
+module = ["tests.*"]
 follow_imports = "silent"
 
 [[tool.mypy.overrides]]

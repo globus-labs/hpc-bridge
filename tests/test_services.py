@@ -30,7 +30,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from hpc_bridge import config, display, governance, services, stewards, telemetry, telemetry_view
+from hpc_bridge import config, display, governance, services, stewards, telemetry
 from hpc_bridge.agents import IMPLICIT
 from hpc_bridge.ledger import Ledger, LedgerError
 from hpc_bridge.models import BatchStatus, ServiceInfo
@@ -111,7 +111,7 @@ def _says(s, agent: str, *said, ref: str = JOB, kind: str = "job", ago: float = 
 
 def test_an_event_is_kept_as_the_node_said_it():
     said = _svc(meta={"max_model_len": 32768, "gpu": True, "load": 0.25, "mode.x-1": -3})
-    down = _svc("bare", 9000, protocol="tcp", ready=False, listening=None, loopback_only=True)
+    down = _svc("bare", 9000, protocol="tcp", ready=False, listening=None, loopback_only=True, slice=1, fence="hnd-0a")
     got = services.clean_services(_event(said, down, node=3, lead=str(uuid.UUID(int=7)), swarm="swm-0123456789ab"))
     assert got == {"agent": AGENT, "seq": 2, "t": T0 - 30, "host": "c000", "fabric_host": IP, "services": [said, down],
                    "node": 3, "lead": str(uuid.UUID(int=7))}
@@ -124,7 +124,8 @@ def test_an_event_is_kept_as_the_node_said_it():
     {"name": ""}, {"name": "a" * 49}, {"name": "a b"}, {"name": "infer\n"}, {"name": "$(id)"}, {"name": None},
     {"port": 0}, {"port": 65536}, {"port": "8000"}, {"port": True}, {"port": 8000.0}, {"port": -1},
     {"protocol": "udp"}, {"protocol": None}, {"protocol": ["http"]}, {"protocol": {}},
-    {"ready": 1}, {"ready": None}, {"listening": "yes"}, {"listening": 1}, {"loopback_only": None}])
+    {"ready": 1}, {"ready": None}, {"listening": "yes"}, {"listening": 1}, {"loopback_only": None},
+    {"fence": ""}, {"fence": 7}, {"fence": "a b"}, {"fence": "hnd-0a\n"}, {"fence": "a" * 65}])
 def test_an_entry_that_is_no_service_is_left_out_and_said_to_be(over):
     got = services.clean_services(_event(_svc(**over), _svc("other", 9000)))
     assert [x["name"] for x in got["services"]] == ["other"] and got["unread"] is True
@@ -328,18 +329,12 @@ async def test_a_word_read_only_now_is_as_old_as_its_node_said_it(s):
     assert (got["stale"], got["age_s"]) == (True, 1800)
 
 
-@pytest.mark.parametrize("said_at, now, whose", [
-    (99.7, 105.0, "the last holder's"),      # 5.3 s ago reads as 5
-    (100.3, 104.9, "its own"),               # 4.6 s ago does too
-    (100.0, 104.4, "its own"),
-])
-def test_what_a_slices_holder_may_see_goes_by_when_it_was_said_not_by_its_rounded_age(said_at, now, whose):
-    node = services._node(("job", JOB), {"at": now, "t": said_at, "body": {"node": 0, "services": [_svc()]}}, {}, now,
-                          ended=False, stale=False, left_s=None)
-    scope = telemetry_view._Scope(nodes={JOB: frozenset({0})}, slices={(JOB, 0): frozenset({0})},
-                                  used={(JOB, 0, 0): 100.0})
-    [seen] = services.within([node], scope)
-    assert bool(seen.services) == (whose == "its own")
+@pytest.mark.parametrize("fence, holder, ended, theirs", [
+    ("hnd-a", "hnd-a", False, True), ("hnd-a", "hnd-b", False, False), ("hnd-a", None, False, False),
+    (None, "hnd-a", False, True), (None, None, False, True),   # a node program that names nobody: as it was
+    ("hnd-a", "hnd-a", True, True), ("hnd-a", "hnd-b", True, False), ("hnd-a", None, True, True)])   # what there was
+def test_a_service_is_its_slices_holders_by_the_name_the_node_says(fence, holder, ended, theirs):
+    assert services._theirs(_svc() if fence is None else _svc(fence=fence), holder, ended) is theirs
 
 
 async def test_its_job_s_end_ends_it(s):

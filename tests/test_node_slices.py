@@ -783,6 +783,52 @@ async def test_the_services_of_every_slice_are_one_list_and_a_reset_takes_its_ow
     assert said[-1]["services"] == [] and len(said) == 3
 
 
+@pytest.mark.parametrize("slices", [1, 2])
+async def test_a_service_is_said_with_its_holders_name_and_never_with_the_next_ones(make, monkeypatch, slices):
+    """hpc-bridge lists a service while the one it names holds the slice. A look can fall anywhere in a hand-over: what
+    the last holder's file says is never said as the next one's."""
+    monkeypatch.setattr(cp, "listeners", dict)
+    n, real = make(slices), cp.see_services
+    ads = cp.Advertiser(n, cp.DropIns())
+
+    async def said() -> list[tuple[str | None, str]]:
+        body = await ads._body()
+        return [(s.get("fence"), s["name"]) for s in (body or {"services": []})["services"] if not s.get("slice")]
+
+    def write(name: str) -> None:
+        Path(*n.services_of(0)).write_text(json.dumps([{"name": name, "port": 20000}]))
+
+    write("nobodys")
+    assert await said() == [(None, "nobodys")]                  # (no holder was ever named to it)
+    n.act("reset", {"slice": 0, "next_fence": "hnd-a"})
+    write("of-a")
+    assert await said() == [("hnd-a", "of-a")]
+    during: list[Any] = []
+
+    def clean(slice_idx: int) -> None:                          # mid-reset: hnd-b holds it, hnd-a's file is still there
+        assert n.slices[0].fence == "hnd-b" and Path(*n.services_of(0)).exists()
+        during.append(ads._holders())
+        cp.Node._clean(n, slice_idx)
+
+    monkeypatch.setattr(n, "_clean", clean)
+    n.act("reset", {"slice": 0, "fence": "hnd-a", "next_fence": "hnd-b"})
+    assert during == [{} if slices == 1 else {1: None}] and await said() == []
+    monkeypatch.undo()
+    monkeypatch.setattr(cp, "listeners", dict)
+    write("of-b")
+
+    def handed_over(at: tuple[str, str], was: Any) -> Any:      # …and the whole hand-over while the file is read
+        got = real(at, was)
+        if at == n.services_of(0) and n.slices[0].fence == "hnd-b":
+            n.act("reset", {"slice": 0, "fence": "hnd-b", "next_fence": "hnd-c"})
+        return got
+
+    monkeypatch.setattr(cp, "see_services", handed_over)
+    assert await said() == [("hnd-b", "of-b")]                  # its own last holder's: hnd-c is not told of it
+    monkeypatch.setattr(cp, "see_services", real)
+    assert await said() == []
+
+
 # ---- the processes themselves, on Linux ------------------------------------------------------------------------------
 
 def _status(pid: int, field: str) -> str:
@@ -830,7 +876,9 @@ async def test_four_slices_of_a_real_node_are_apart_and_a_reset_clears_one(make,
         tmp = Path(n._tmp(i))
         _until(lambda tmp=tmp: (tmp / "server").exists() and (tmp / "server").read_text(), "no server")
         lead[i], worker[i] = int((tmp / "server").read_text()), int((tmp / "worker").read_text())
-        assert os.getsid(worker[i]) != os.getsid(lead[i]) and _runs(n, t)
+        # (its process is there a moment before setsid gives it a session of its own)
+        _until(lambda i=i: os.getsid(worker[i]) != os.getsid(lead[i]), "the worker has no session of its own")
+        assert _runs(n, t)
     assert cp.usable_cpus() == before and _status(os.getpid(), "Cpus_allowed_list") != _status(lead[0], "Cpus_allowed_list")
     for i in (0, 1):
         for pid in (lead[i], worker[i]):

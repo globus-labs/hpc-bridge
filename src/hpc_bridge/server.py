@@ -18,7 +18,7 @@ from typing import Annotated, Any, Literal, TypeVar
 from mcp.server.fastmcp import Context, FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
 from mcp.server.fastmcp.tools import Tool
-from mcp.types import TextContent, ToolAnnotations
+from mcp.types import CallToolResult, TextContent, ToolAnnotations
 from pydantic import Field, ValidationError
 
 from . import (
@@ -561,6 +561,21 @@ def _install_grant(server: FastMCP, grant: grants.Grant) -> None:
         return await inner(name, {**(arguments or {}), **more}, *args, **kwargs)
 
     _call_through(server, call_tool)
+
+
+def _install_answers(server: FastMCP) -> None:
+    """Every tool's answer goes to MCP's handler as the finished result, which it sends as it is. Given the parts, it
+    checks the answer against the tool's output schema, and first that schema against JSON Schema's own: 26 to 62 ms
+    for run_shell, poll_task or status, all of it on the event loop that a daemon's clients share. The answer was made
+    from the same model that the schema was (`fn_metadata.convert_result`), so there is nothing left to check."""
+    async def call_tool(name: str, arguments: dict[str, Any]) -> CallToolResult:
+        out: Any = await server.call_tool(name, arguments)
+        if isinstance(out, CallToolResult):   # one that a tool built itself
+            return out
+        content, structured = out if isinstance(out, tuple) else (out, None)
+        return CallToolResult(content=list(content), structuredContent=structured)
+
+    server._mcp_server.call_tool(validate_input=False)(call_tool)   # (as FastMCP does: each tool checks its arguments)
 
 
 def _call_of(name: str, tool: Any, arguments: dict, context: Any, elapsed_s: float) -> display.Call:
@@ -1513,6 +1528,7 @@ def _register_tools(server: FastMCP, *, reach: bool) -> None:
         _refuse_reach_starts(server)
     _install_headlines(server)   # after the refusals: a refused call raises, and an error result gets no headline
     _install_recent(server)      # after the headlines: it keeps each answer's summary
+    _install_answers(server)
 
 
 def build_server(shared: Core | None = None, *, reach: bool | None = None, envelope_max: str | None = None,

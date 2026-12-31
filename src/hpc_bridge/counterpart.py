@@ -1531,7 +1531,7 @@ class Node:
             if after is not None and (session is not None or after == s.fence):
                 return {"refused": "next_fence names the next holder of a whole slice: another name, and no session"}
             if after is not None:   # before anything of the last holder's is killed
-                s.fence = after
+                s.cleared, s.fence = False, after   # (in this order: `Advertiser._holders` reads them the other way)
                 self.requests = {k: ticket for k, ticket in self.requests.items() if k[0] != s.index}
             # A slice is cleared by any reset that names no session. So is a whole node for its next holder, or while an
             # earlier reset has yet to clear it; any other reset of a whole node keeps its files, and a command may
@@ -3744,7 +3744,9 @@ class Advertiser:
     One per node, not per run of its agent: run again after a refused credential, it knows what it has said. `said`: the
     same agent said services before, in another process (`Steward.said_services`).
 
-    A node cut into slices has a file for each: they are said as one list, each service with its `slice`."""
+    A node cut into slices has a file for each: they are said as one list, each service with its `slice`. A swarm's
+    node says with each whose it is, by the name its slice's holder has (`Slice.fence`): hpc-bridge lists a service only
+    while that one holds the slice."""
 
     def __init__(self, node: Served, ins: DropIns | None = None, clock: Callable[[], float] = time.monotonic,
                  said: bool = False) -> None:
@@ -3785,7 +3787,7 @@ class Advertiser:
     async def _body(self) -> dict[str, Any] | None:
         """What there is to say now; None when its commands have never written a services file, or it cannot be looked
         at now: never what an earlier look found, which would seem to be known still."""
-        files = self._files()
+        files, holders = self._files(), self._holders()   # (whose they are, before they are read)
         looks: list[Seen | None] = await asyncio.gather(*(
             self._ins.get(os.path.join(*at), functools.partial(see_services, at, self._seen.get(i)))
             for i, at in files))
@@ -3799,10 +3801,11 @@ class Advertiser:
         fabric = _FABRIC[nic] if nic in _FABRIC else await asyncio.to_thread(this_fabric, nic)
         services = []
         for i, seen in found.items():
-            for entry in seen.entries:
+            for entry in seen.entries if i in holders else ():
                 listening, alone = heard(entry["port"], seen.ports, fabric)
-                services.append({**({} if i is None else {"slice": i}), **entry, "listening": listening,
-                                 "loopback_only": alone})
+                services.append({**({} if i is None else {"slice": i}),
+                                 **({} if holders[i] is None else {"fence": holders[i]}), **entry,
+                                 "listening": listening, "loopback_only": alone})
         unread = any(seen.unread for seen in found.values())
         return {"fabric_host": fabric, "services": services, **({"unread": True} if unread else {})}
 
@@ -3812,6 +3815,17 @@ class Advertiser:
         if isinstance(node, Node) and node.sliced:
             return [(s.index, node.services_of(s.index)) for s in node.slices]
         return [] if node.services_at is None else [(None, node.services_at)]
+
+    def _holders(self) -> dict[int | None, str | None]:
+        """Whose each of those files is: its slice's holder's name. None: a job's own, or one never given out by name.
+        A slice that is being cleared is not there: what its file still says is over. Read before the files are, and
+        the name before `ready`: a last holder's service never gets the next one's name. The next one's may get the
+        last one's for a moment, and is said again as its own at the next look."""
+        node = self._node
+        if not isinstance(node, Node):
+            return {None: None}
+        named = [(s.index if node.sliced else None, s.fence, s.ready()) for s in node.slices]
+        return {i: fence for i, fence, ready in named if ready}
 
     def _news(self, body: dict[str, Any]) -> bool:
         """`body` is to be said: not what the last one that went said, nor that with other numbers, unless that was a

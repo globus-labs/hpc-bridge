@@ -579,6 +579,28 @@ async def test_every_tool_answer_carries_its_headline_as_its_summary_and_nothing
             assert tuple(sc)[:4] == (shown or FIRST_FOUR[name]), (t.name, tuple(sc)[:4])
 
 
+async def test_no_answer_is_checked_against_its_schema_on_the_event_loop(monkeypatch):
+    """MCP's handler checks each answer against the tool's output schema, and that schema against JSON Schema's own: 26 to
+    62 ms of the event loop a call, which every client of a daemon waited out. FastMCP made the answer from that model,
+    so there is nothing to find: the test above holds each tool's to its schema."""
+    from mcp.server.lowlevel import server as mcps
+
+    checked: list[int] = []
+    monkeypatch.setattr(mcps, "jsonschema", SimpleNamespace(
+        validate=lambda **_kw: checked.append(1), ValidationError=jsonschema.ValidationError))
+    srv = _server(reach=True)
+    answers = _one_answer_per_tool()
+    for t in _answer_tools(srv):
+        t.fn = _returning(answers[t.name])
+    async with create_connected_server_and_client_session(srv._mcp_server) as client:
+        got = await client.call_tool("run_shell", _ARGS["run_shell"])
+        assert not got.isError and got.structuredContent["phase"] == answers["run_shell"].phase, got
+        assert json.loads(got.content[0].text) == got.structuredContent
+        got = await client.call_tool("run_shell", {})   # (an error is one still, in the same words)
+        assert got.isError and got.structuredContent is None and "Error executing tool run_shell" in got.content[0].text
+    assert not checked
+
+
 async def test_a_real_run_shell_answer_leads_with_its_summary():
     """The whole path, the tool's own body included: run_shell on a warm login node."""
     from tests.support.sessions import _warm_app
