@@ -25,6 +25,7 @@ from agentic.harness.world.cluster_ops import (
     capture_logs_cmd,
     delete_records,
     delete_registration_cmd,
+    end_login_worker_cmd,
     endpoint_uuid_cmd,
     leftover_manager_cmd,
     scoped_cancel_cmd,
@@ -169,11 +170,12 @@ def teardown(scen: ScenarioSpec, res: RunResult | None = None, *,
     scheduler = setup.scheduler(scen)
     name = os.environ.get("HPC_BRIDGE_ENDPOINT_NAME", "").strip()
     eids = postchecks.run_endpoint_ids(res)
+    own_eid: list[str] = []   # (`eids` may hold a facility endpoint the run attached to)
     if name and (t := step("uuid lookup", 30, 15)):  # the registered uuid, from the endpoint's own endpoint.json
         _rc, out = setup.ssh_run(endpoint_uuid_cmd(name), timeout=t)
         m = postchecks.UUID_RE.search(out)
-        if m and m.group(0) not in eids:
-            eids.append(m.group(0))
+        own_eid = [m.group(0)] if m else []
+        eids += [e for e in own_eid if e not in eids]
     logs = ""
     if (name or eids) and (t := step("log capture", 90, 20)):  # capture BEFORE delete erases the evidence
         _rc, logs = setup.ssh_run(capture_logs_cmd(name or "no-endpoint-name", eids, jobs=_own_block_scripts()),
@@ -209,8 +211,9 @@ def teardown(scen: ScenarioSpec, res: RunResult | None = None, *,
     if t := step("delete + block cancel + cleanup", 120, 25):
         names, unread = _own_job_names(scen, getattr(res, "trace", None), scheduler)
         own = f"; {cancel_named_cmd(scheduler, names)}" if names else ""
+        worker = f"{end_login_worker_cmd(name, own_eid)}; " if own_eid and stop_cmd else ""
         rc, out = setup.ssh_run(
-            f"{delete}; {scoped_cancel_cmd(scheduler, eids)}{own}; {uep_dirs_cleanup_cmd(eids)}; {store}",
+            f"{delete}; {worker}{scoped_cancel_cmd(scheduler, eids)}{own}; {uep_dirs_cleanup_cmd(eids)}; {store}",
                            timeout=t, host=delete_host)
         dline = next((ln for ln in out.splitlines() if ln.startswith("HPCB_DELETE ")), "")
         oline = next((ln for ln in out.splitlines() if ln.startswith("HPCB_OWN_JOBS ")), "")

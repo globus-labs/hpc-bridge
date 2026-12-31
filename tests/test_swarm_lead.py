@@ -530,6 +530,19 @@ async def test_a_lead_that_waits_for_a_workers_command_does_not_stand_in_for_the
     assert _ledger().swarm_handle(held[W1])["last_call"] > was
 
 
+async def test_the_swarms_budget_is_shown_to_who_manages_it_and_to_no_worker(tmp_path, monkeypatch):
+    w, sid = await _led(tmp_path, monkeypatch)
+    held = await _given(w, sid, W1)
+    for who in (COORD, LEAD):
+        st = await _as(w.app, who, "status", id=sid)
+        assert st.envelope.envelope_id == _row(sid)["envelope_id"] and st.swarm.billed_basis, (who, st)
+    own = await _as(w.app, W1, "status", id=sid)
+    assert own.envelope is None and own.swarm.billed_basis is None, own
+    assert [n.handle for n in own.swarm.nodes] == [held[W1]], own
+    await _delegate(w, sid, "")   # the role taken back: a lead no more
+    assert (await _as(w.app, LEAD, "status", id=sid)).envelope is None
+
+
 def test_a_lead_whose_swarm_is_in_the_ledger_no_more_is_shown_its_own_and_no_sibling():
     look = SimpleNamespace(leads=lambda: "swm-00000000000a", scope=lambda: "its own", ask=SimpleNamespace(
         id="swm-00000000000b"), led=SimpleNamespace(swarm=lambda s: None if s.endswith("a") else {

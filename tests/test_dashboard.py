@@ -428,6 +428,32 @@ def test_a_node_that_has_never_sampled_is_waited_for_as_long_as_any_other(tmp_pa
     assert ("unknown" in got["legend"]) == bool(hatched), got["legend"]
 
 
+# what the overview's chip and the job's page say of a job that sent nothing for a while; its nodes begin at `t0`
+NO_REPORT = DRAWN + """
+    const h = DATA.holders[0], s = holderSummary(h, windowOf("1h"));
+    return {chip: holderChip(s).textContent, note: jobNotes(h, s).textContent, t0: h.nodes[0].t0,
+            at: Object.fromEntries(Array.from({length: T}, (_, t) => [t, clock(t)]))};"""
+
+
+@pytest.mark.skipif(NODE is None, reason="the page's script runs under node")
+@pytest.mark.parametrize("nodes, began, age, since", [
+    ([[]], 9, "9m ago", 171), ([[]], 75, "1h15 ago", 105), ([[], range(171, 175)], 9, "9m ago", 171),
+    ([range(171, 175)], 9, "5m ago", 174), ([[171]], 9, "8m ago", 171)],
+    ids=["never", "never, for longer", "one of two never", "heard for a while", "heard once"])
+def test_a_node_that_never_sampled_is_silent_since_it_began(tmp_path, nodes, began, age, since):
+    """It was said to be silent since the page's first minute: "No report 3h ago" of a job nine minutes old."""
+    now, them = _just_after_the_minute(), []
+    for i, minutes in enumerate(nodes):   # each from a ledger of its own: a job's node is listed once it is heard of
+        (tmp_path / str(i)).mkdir()
+        _watched_job(tmp_path / str(i), now, {f"c000{i}": list(minutes)}, began_s=began * 60 + 5)
+        them.append(_payload(tmp_path / str(i), now))
+    page = them[0]
+    page["holders"][0]["nodes"] = [nd for p in them for nd in p["holders"][0]["nodes"]]
+    got = _run_page_js(page, NO_REPORT)
+    assert got["t0"] == 180 - began and got["chip"] == f"No report{age}", got
+    assert f"sent nothing since {got['at'][str(since)]}. Unknown, not idle" in got["note"], got["note"]
+
+
 @pytest.mark.skipif(NODE is None, reason="the page's script runs under node")
 @pytest.mark.parametrize("window, silent_from, hatched", [("1h", 170, [179]), ("3h", 170, [178]), ("1h", 180, []), ("3h", 180, [])])
 def test_the_strip_waits_for_a_minute_only_where_every_node_missing_it_is_waited_for(tmp_path, window, silent_from, hatched):

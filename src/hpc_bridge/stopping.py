@@ -2048,6 +2048,8 @@ async def _finish_teardown(app: AppCtx, eid: str, *, asked: int | None = None, f
                            "manager gce-stopped, but DELETE FAILED: the endpoint directory and its registration "
                            "remain on the login node (the next connect will re-adopt them)"
                            + (f" — {report.get('delete_error')}" if report.get("delete_error") else ""))
+                if report.get("login_worker_ended"):
+                    deleted += "; its login worker, which had outlived it, ended too"
                 creds = ("the Globus token copy hpc-bridge placed on the login node removed"
                          if report.get("credentials_wiped") else
                          "whether hpc-bridge placed the Globus token copy on the login node is not known (its local "

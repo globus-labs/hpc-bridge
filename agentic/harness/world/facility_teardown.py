@@ -28,6 +28,7 @@ from agentic.harness.world.cluster_ops import (
     cancel_named_cmd,
     capture_logs_cmd,
     delete_registration_cmd,
+    end_login_worker_cmd,
     endpoint_uuid_cmd,
     leftover_manager_cmd,
     stop_here_cmd,
@@ -284,7 +285,8 @@ def _remove_endpoint(run: real_facility.FacilityRun, budget: teardown._Budget) -
     if home and home not in seen and not stopped:
         unseen.append(f"login node {home}: the endpoint was started there, and ssh did not reach it")
 
-    rc, out = _ssh(f"{delete_registration_cmd(name)}; {uep_dirs_cleanup_cmd(eids)}", 120, budget, node=ran_on)
+    rc, out = _ssh(f"{delete_registration_cmd(name)}; {end_login_worker_cmd(name, eids)}; {uep_dirs_cleanup_cmd(eids)}",
+                   120, budget, node=ran_on)
     _say(f"delete {name}: " + (" · ".join(ln.strip() for ln in out.splitlines() if ln.strip())[:300] or f"no answer (rc={rc})"))
 
     left: list[str] = []

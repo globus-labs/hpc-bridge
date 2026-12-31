@@ -321,6 +321,9 @@ class _FakeRemoteCLI:
         self.calls.append(("delete", name))
         return True
 
+    async def end_login_worker(self, endpoint_id):
+        return False
+
     async def remove_uep_dirs(self, endpoint_id, name=None):
         self.calls.append(("remove_uep_dirs", endpoint_id))
 

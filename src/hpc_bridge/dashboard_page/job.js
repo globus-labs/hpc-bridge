@@ -144,9 +144,10 @@ function jobNotes(h, s) {
     li(icon("risk"), el("b", {text: "Memory near its limit: "}),
       `${some(s.memNear.length)} reached 90 % or more ${of} in the last ${s.win.label.replace(" (all)", "")} (highest ${s.memMax} %, first at ${clock(s.memSince)}).`);
   }
-  if (s.silent.length) {
+  if (s.silent.length) {   // since its last sample, or, never heard, since it began
+    const since = Math.max(s.silentSince - 1, Math.min(...s.silent.map((nd) => nd.t0)));
     li(icon("unknown"), el("b", {text: "No report: "}),
-      `${some(s.silent.length)} sent nothing since ${clock(s.silentSince - 1)}. Unknown, not idle: it still bills.`);
+      `${some(s.silent.length)} sent nothing since ${clock(since)}. Unknown, not idle: it still bills.`);
   }
   return ul;
 }

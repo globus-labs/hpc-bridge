@@ -311,7 +311,8 @@ function holderSummary(h, win) {
   }
   s.ooms.sort((a, b) => b.at - a.at);
   s.wasteRate = s.wasteNow.length * h.wPerNode;
-  s.silentSince = s.silent.length ? Math.min(...s.silent.map((nd) => nd.now.lastP + 1)) : null;
+  // (one never heard: since it began)
+  s.silentSince = s.silent.length ? Math.min(...s.silent.map((nd) => nd.now.lastP < 0 ? nd.t0 : nd.now.lastP + 1)) : null;
   s.flagged = !!(s.wasteNow.length || s.memNear.length || s.ooms.length || s.silent.length);
   const gpuWaste = s.wasteNow.some((nd) => nd.now.waste.bit === B_WG);
   // worst: 0 waste (GPU), 1 waste (CPU), 2 failure, 3 risk, 4 unknown, 9 none — the attention order

@@ -246,7 +246,8 @@ def _shell_refusal(reason: str, notice: str, *, block: str = "warm") -> ShellOut
 
 def _check_handle(app: AppCtx, agent: Agent, handle: str
                   ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]] | ShellOutcome:
-    """(the handle, its swarm, its node: `Ledger.swarm_slice`) when `agent` may use it now; else the refusal."""
+    """(the handle, its swarm, its node: `Ledger.swarm_slice`) when `agent` may use it now; else the refusal. One that
+    is another agent's is refused as that first: what became of it, or of its swarm, is its own agent's to know."""
     led = _led(app)
     h = led.swarm_handle(handle) if HANDLE.match(str(handle or "")) else None
     if h is None:
@@ -255,6 +256,8 @@ def _check_handle(app: AppCtx, agent: Agent, handle: str
     if agent.grant is not None and not agent.grant.covers(h):
         return _shell_refusal("not_your_node", f"Node handle {handle} is none that this agent's token lets it use. Ask "
                                                 "whoever started it.")
+    if h.get("agent_id") not in (None, agent.name):
+        return _anothers(handle, agent)
     row = led.swarm(h["swarm_id"]) or {}
     if row.get("state") in ("closing", "closed"):
         return _shell_refusal("swarm_closed", f"Swarm {h['swarm_id']} is {row.get('state')}: its nodes take no more "
@@ -262,13 +265,11 @@ def _check_handle(app: AppCtx, agent: Agent, handle: str
     if h.get("released_at") is not None:
         return _retired(h)
     if not agent.name:
-        return _shell_refusal("not_your_node", f"Node handle {handle} is a named agent's: this call names none. Ask "
-                                                "the coordinator.")
+        return _anothers(handle, agent)
     t = _terms(row)
     bound = led.bind_handle(handle, agent.name, per_agent=t.nodes_per_agent)
-    if bound == "other":
-        return _shell_refusal("not_your_node", f"Node handle {handle} is another agent's. Ask the coordinator for a "
-                                                "node of your own (assign_node).")
+    if bound == "other":   # taken since it was read above
+        return _anothers(handle, agent)
     if bound == "per_agent_max":
         return _shell_refusal("per_agent_max", f"You already hold {t.nodes_per_agent} node(s) of {h['swarm_id']} "
                                                 "(the per-agent max): this handle stays free for another worker. Ask "
@@ -278,6 +279,12 @@ def _check_handle(app: AppCtx, agent: Agent, handle: str
     led.update_swarm_handle(handle, last_call=_now())
     touch(app, agent, row)
     return h, row, led.swarm_slice(h["swarm_id"], int(h["idx"])) or {}
+
+
+def _anothers(handle: str, agent: Agent) -> ShellOutcome:
+    return _shell_refusal("not_your_node", f"Node handle {handle} is " + (
+        "another agent's. Ask the coordinator for a node of your own (assign_node)." if agent.name else
+        "a named agent's: this call names none. Ask the coordinator."))
 
 
 def _retired(h: dict[str, Any]) -> ShellOutcome:
@@ -638,21 +645,21 @@ def _work(got: Mapping[str, Any], slice_idx: int) -> int:
 
 
 async def poll(app: AppCtx, agent: Agent, task_id: str, wait: float) -> ShellOutcome:
-    """poll_task("hnd-….n"): a node command's outcome, waiting at most NODE_POLL_MAX_S (the counterpart's own cap): a
-    longer wait is cut, and a `running` answer says so (S0 and S1 of the Aurora scale scenarios: asked 90, back at
-    60.2, unsaid)."""
+    """poll_task("hnd-….n"): a node command's outcome, for the agent that holds the node alone, waiting at most
+    NODE_POLL_MAX_S (the counterpart's own cap): a longer wait is cut, and a `running` answer says so (S0 and S1 of the
+    Aurora scale scenarios: asked 90, back at 60.2, unsaid)."""
     ensure_loop(app)
     m = TASK.match(task_id or "")
     if m is None:
         return _shell_refusal("unknown_node", f"{task_id!r} is no node task.")
-    handle, ticket = m.group(1), m.group(2)
-    if (ended := _ended_with_its_job(_led(app), handle, ticket, task_id)) is not None:
+    handle, ticket, led = m.group(1), m.group(2), _led(app)
+    if (agent.holds(led.swarm_handle(handle) or {})
+            and (ended := _ended_with_its_job(led, handle, ticket, task_id)) is not None):
         return ended
-    checked = _sent_while_closing(_led(app), agent, handle, ticket) or _check_handle(app, agent, handle)
+    checked = _sent_while_closing(led, agent, handle, ticket) or _check_handle(app, agent, handle)
     if isinstance(checked, ShellOutcome):
         return checked
     _h, row, node = checked
-    led = _led(app)
     if (req := led.request_by_ticket(handle, ticket)) is None:   # the node's numbers go on from holder to holder
         return _shell_refusal("unknown_node", f"There is no task {task_id}: no command sent with {handle} has that "
                                               "number.")
@@ -1019,8 +1026,8 @@ async def status(app: AppCtx, agent: Agent, swarm_id: str, detail: str = "summar
                  limit: int = 50) -> BatchStatus:
     """What a swarm is doing, from the ledger: how many of its nodes are in each state, its jobs, and what is wrong. Its
     nodes and workers one by one only where they are few, or a page of them (`detail="nodes"`). A worker sees its own
-    nodes, always, and none of the others'. While nodes of it are starting their mailbox is read first, for at most
-    HEAR_WAIT_S (`hear_starting`), so one that came up just now is there."""
+    nodes, always, and none of the others', nor the swarm's budget. While nodes of it are starting their mailbox is read
+    first, for at most HEAR_WAIT_S (`hear_starting`), so one that came up just now is there."""
     ensure_loop(app)
     led = _led(app)
     row = led.swarm(swarm_id)
@@ -1085,7 +1092,7 @@ async def status(app: AppCtx, agent: Agent, swarm_id: str, detail: str = "summar
         "offset": offset, "total": len(nodes),
         "next_offset": offset + limit if offset + limit < max(len(nodes), len(workers)) else None}
     return BatchStatus(kind="swarm", phase=PHASES[row["state"]], swarm=sw, **page,  # type: ignore[arg-type]
-                       envelope=governance.envelope_info(app, env, now=now) if env else None, notice=(
+                       envelope=governance.envelope_info(app, env, now=now) if env and coord else None, notice=(
                            f"Swarm {swarm_id}: {row['state']}; {_size_words(sw, detail == 'nodes')}"
                            + _bill_words(bill, jobs, env)
                            + _jobs_words(jobs)
