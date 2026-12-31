@@ -80,5 +80,6 @@ the local store alone does not. To switch Globus identity, log out at
 app.globus.org in your browser and ask the agent to force a fresh Globus login. Deleting the local token
 store logs this machine out; any copy on a login node stays until you tear that endpoint down.
 
-If you quit Claude Code in the middle of a login, the listener waiting for your browser goes with it.
-A login that had already completed is unaffected.
+If you quit Claude Code in the middle of a login, you can still finish it in the browser for a few minutes:
+[the server your sessions share](install.md#one-server-for-all-your-sessions) goes on for five. Where each session has a
+server of its own, the listener waiting for your browser goes with it. A login that had already completed is unaffected.

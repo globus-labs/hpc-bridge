@@ -7,7 +7,8 @@
 
 At a Unix socket, `<base>/<state>-<settings>/d.sock` (`Place`). `<base>` is `/tmp/hpcb-<uid>`, or `HPC_BRIDGE_DAEMON_DIR`. The two names are digests, so the path is short however deep the state directory is: at most 96 bytes (`PATH_MAX`; macOS takes 103).
 - **`<state>`**: the real path of the state directory.
-- **`<settings>`** ([[config]] `session_settings`): everything the one session takes from its environment. That is every `HPC_BRIDGE_*` and `GLOBUS_*` variable (the account, the machine, the exchange, …), stewards and telemetry as they are read, `HOME`, the ssh agent, and whether the client runs over ssh. Clients that differ in one of them get a daemon each, so one client's work is never billed to another's account. What is a client's own is left out, and its `hello` carries it: `HPC_BRIDGE_REACH`, `HPC_BRIDGE_ENVELOPE_MAX`, `HPC_BRIDGE_OMIT_INSTRUCTIONS`.
+- **`<settings>`** ([[config]] `session_settings`): everything the one session takes from its environment. That is every `HPC_BRIDGE_*` and `GLOBUS_*` variable (the account, the machine, the exchange, …), stewards and telemetry as they are read, `HOME`, the ssh agent, the proxy and certificate variables, `KRB5CCNAME`, and whether the client runs over ssh. A relative path means the client's own directory, so it is made absolute first. Clients that differ in one of them get a daemon each, so one client's work is never billed to another's account. What is a client's own is left out, and its `hello` carries it: `HPC_BRIDGE_REACH`, `HPC_BRIDGE_ENVELOPE_MAX`, `HPC_BRIDGE_OMIT_INSTRUCTIONS`.
+- **`PATH` is not in it**, because each version's own environment puts itself in `PATH`, and a new version's client must find the old one's daemon. So a daemon runs with the `PATH` of the client that started it, with `~/.local/bin`, `/opt/homebrew/bin` and `/usr/local/bin` added at its end ([[config]] `daemons_environment`): an app that macOS starts has none of them, and another client's ssh may need a `ProxyCommand` from there.
 
 The directories are 0700 and the socket 0600. `Place.check` looks at them before every bind and connect: no symlink, this user's own, closed to others, and no parent that another user could swap them under (`config._unsafe_parent`).
 
@@ -32,11 +33,11 @@ sequenceDiagram
 - **`daemon.lock`** in the state directory: held by the one shim that starts a daemon. A hundred shims at once start one.
 - **The lock on the socket's directory**: the daemon's for as long as its process runs, however it ends (`Place.alive`). A socket that does not answer is only cleared away once that lock is free. So a daemon that is slow is never replaced beside its back, and one that was killed is replaced at once. The new one takes over the dead one's swarms by its pid ([[ledger]]).
 
-`_start` runs `python -P -m hpc_bridge.daemon <dir>` in a session of its own, with its output in `<state dir>/daemon.log` (0600; at 1 MiB the next daemon moves it to `daemon.log.1`).
+`_start` runs `python -P -m hpc_bridge.daemon <dir>` in a session of its own, with its output in `<state dir>/daemon.log` (0600; at 1 MiB the next daemon moves it to `daemon.log.1`). It gives the daemon 60 s to listen (`BIRTH_S`), because a daemon first binds the facility that `HPC_BRIDGE_MACHINE` names, as a server of the client's own would.
 
 ## When there is none
 
-`NoDaemon`: the client's process is the server itself, as before there was a daemon, and says why on stderr. That is so on Windows, with `HPC_BRIDGE_DAEMON=0` or `--no-daemon`, with a state directory on a network filesystem or without file locks, where the socket's directory is not safe, and where no daemon answered within 20 s (`START_S`). The shim has read nothing of the host's by then, so nothing is lost.
+`NoDaemon`: the client's process is the server itself, as before there was a daemon, and says why on stderr. That is so on Windows, with `HPC_BRIDGE_DAEMON=0` or `--no-daemon`, with a state directory on a network filesystem or without file locks, where the socket's directory is not safe, and where none answered within 20 s (`START_S`) or the one it started did not listen. The shim has read nothing of the host's by then, so nothing is lost.
 
 `Refused`: a daemon of an incompatible `wire_version` is in use. There is no second server then: the shim answers the host's first request with an error that says what to do (`_tell_the_host`).
 
@@ -46,14 +47,16 @@ sequenceDiagram
 
 ## When it ends
 
-`Daemon._stay` ends it with no client and no obligation for `IDLE_EXIT_S` (300 s; `HPC_BRIDGE_DAEMON_IDLE_S`). It also ends on `hpc-bridge daemon stop` and on SIGTERM, and never because a client left.
+`Daemon._stay` ends it with no client and no obligation for `IDLE_EXIT_S` (300 s; `HPC_BRIDGE_DAEMON_IDLE_S`). It also ends on `hpc-bridge daemon stop` and on SIGTERM, and never because a client left. It then ends its process itself (`_serve_all`, `os._exit`): `asyncio.run` would wait for every thread, such as one that waits for the browser of a user who left, and the next client for that.
 - **Obligations** are [[core]] `Core.obligations()`: compute blocks up or on their way, commands out, the swarms this process runs, jobs being submitted, and background work with an end (a batch's or a campaign's loop, a teardown). A job that `submit_job` has sent is none: it runs without a server.
+- **None of them holds it for good.** A node job whose scheduler nobody can read any more (the sign-in expired) counts until its walltime or its deadline has passed (`BlockDriver.outlived`). A ledger that another process is writing to counts as work; a damaged one does not.
 - With no client, nobody asks what became of the session's own node jobs, so the daemon does, once a minute (`Core.look_at_blocks`). A block behind Globus Compute counts until the clock says it is gone ([[warmth]] `block_stands`).
-- **Another version.** `code_hash` is a digest of the installed package. A client whose hash differs finds the daemon free, and the daemon ends for it at once; or in use, and is served by it, with `upgrade_pending` set. The daemon then ends as soon as its clients and its obligations are gone, without the 300 s.
+- **Another version.** `code_hash` is a digest of the installed package. A client whose hash differs finds the daemon free, and the daemon ends for it at once; or in use, and is served by it, with `upgrade_pending` set. The daemon then ends as soon as its clients and its obligations are gone, without the 300 s. Until then it runs the version it started as: it loads every module and every script it sends to a node before it listens (`_load_all`), since an update in place changes the files under it.
+- **Its socket** is made again if it is gone (what cleans `/tmp` may take it after days).
 
 ## `hpc-bridge daemon status|stop`
 
-`cli`: about every daemon of the state directory (`--state-dir`), one for each set of settings. `status` shows the pid, the socket, the clients, the work, the code and whether an upgrade waits. `stop` is refused while the daemon is in use, unless `--force` is given: the clients then lose their server, and what runs on a facility runs on until hpc-bridge starts again and takes it over. Both ask over the same socket, with `control` in the hello, whatever the version of either side. A notice that tells the user to run one gives the whole command (`_command`), since a plugin's script is on no PATH.
+`cli`: about every daemon of the state directory (`--state-dir`), one for each set of settings. `status` shows the pid, the socket, the clients, the work, the code and whether an upgrade waits. `stop` is refused while the daemon is in use, unless `--force` is given: the clients then lose their server, and what runs on a facility runs on until hpc-bridge starts again and takes it over. Both ask over the same socket, with `control` in the hello, whatever the version of either side. A notice that tells the user to run one gives the whole command ([[config]] `daemon_command`), since a plugin's script is on no PATH.
 
 > [!warning] The shim must stay light, and the daemon must never wait before it counts a client
 > A hundred shims start at once, so nothing at this module's top may import MCP, pydantic or [[server]] (`test_the_shim_loads_nothing_heavy`). And `_connected` counts a client in before its first await: a daemon that decided to end in between would drop it.

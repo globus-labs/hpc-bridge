@@ -23,12 +23,13 @@ from pathlib import Path
 
 import pytest
 
-from hpc_bridge import config, core, daemon, ledger, server, state, warmth
+from hpc_bridge import config, core, daemon, ledger, server, state, swarm_nodes, warmth
 from hpc_bridge.block_runner import Gone
 from hpc_bridge.core import Core
 from hpc_bridge.daemon import NoDaemon, Place
 from hpc_bridge.ledger import Ledger, Owner
 from hpc_bridge.models import ShellOutcome
+from hpc_bridge.notices import phrases
 from tests.support.sessions import _facilities, _unbound_app
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="Windows has no daemon: each client's server is its own")
@@ -220,6 +221,8 @@ SECRET = "acct-nobody-else-may-read"
     ({"HPC_BRIDGE_EXCHANGE_URL": "http://127.0.0.1:10"}, False), ({"HPC_BRIDGE_ACCOUNT": SECRET}, False),
     ({"HPC_BRIDGE_MACHINE": "anvil"}, False), ({"HPC_BRIDGE_JOURNAL": "/tmp/j"}, False),
     ({"GLOBUS_COMPUTE_USER_DIR": "/elsewhere"}, False), ({"HOME": "/elsewhere"}, False),
+    ({"HTTPS_PROXY": "http://proxy:3128"}, False), ({"no_proxy": "example.org"}, False),
+    ({"SSL_CERT_FILE": "/etc/a-site.pem"}, False), ({"KRB5CCNAME": "FILE:/tmp/krb5cc_x"}, False),
     ({"SSH_AUTH_SOCK": "/an/agent"}, False), ({"SSH_CONNECTION": "1.2.3.4 5 6.7.8.9 22"}, False)], ids=str)
 def test_clients_share_a_daemon_where_its_one_session_serves_them_alike(home, monkeypatch, change, same):
     """What each client keeps to itself does not part them. What the session takes from its environment does: another
@@ -230,6 +233,40 @@ def test_clients_share_a_daemon_where_its_one_session_serves_them_alike(home, mo
     other = Place.here()
     assert (one == other) is same and SECRET not in str(other)
     assert other.dir.name.split("-")[0] == one.dir.name.split("-")[0]   # so `daemon status` finds it
+
+
+def test_a_path_relative_to_the_clients_directory_is_that_clients_file(home, monkeypatch, tmp_path):
+    """The daemon runs in the state dir, and a client in another directory means another file by the same words."""
+    monkeypatch.setenv("HPC_BRIDGE_CATALOG_FILE", "seeds/mine.yaml")
+    monkeypatch.setenv("HPC_BRIDGE_SSH_KEY", "~/.ssh/k")
+    monkeypatch.setenv("PYTHONPATH", f"src{os.pathsep}/abs")
+    met = []
+    for name in ("a", "b"):
+        (tmp_path / name).mkdir()
+        monkeypatch.chdir(tmp_path / name)
+        said = config.daemons_environment(home)
+        assert said["HPC_BRIDGE_CATALOG_FILE"] == str(tmp_path / name / "seeds/mine.yaml")
+        assert said["PYTHONPATH"] == f"{tmp_path / name / 'src'}{os.pathsep}/abs"
+        assert said["HPC_BRIDGE_SSH_KEY"] == "~/.ssh/k" and said["HPC_BRIDGE_STATE_DIR"] == str(home)
+        met.append(Place.here())
+    assert met[0] != met[1]
+
+
+def test_the_daemon_finds_what_users_install_after_what_its_client_finds(home, monkeypatch):
+    """An app that macOS starts has the system's directories alone in its PATH, and its daemon serves every client."""
+    monkeypatch.setenv("PATH", "/usr/bin:/usr/local/bin:/bin")
+    said = config.daemons_environment(home)["PATH"].split(":")
+    assert said == ["/usr/bin", "/usr/local/bin", "/bin", f"{os.environ['HOME']}/.local/bin", "/opt/homebrew/bin"]
+
+
+def test_a_command_the_user_is_given_can_be_run_as_it_stands(home, monkeypatch):
+    base = os.environ["HPC_BRIDGE_DAEMON_DIR"]
+    said = config.daemon_command("stop", "--force")
+    assert said.startswith(f"HPC_BRIDGE_DAEMON_DIR={base} ") and said.endswith(f"stop --force --state-dir {home}")
+    assert said in phrases.unread_advice() and said in swarm_nodes.CommandUnread("it is too long").advice
+    monkeypatch.delenv("HPC_BRIDGE_DAEMON_DIR")
+    monkeypatch.delenv("HPC_BRIDGE_STATE_DIR")
+    assert config.daemon_command("status").endswith("hpc-bridge daemon status")
 
 
 def test_a_state_dir_is_the_same_by_any_name_and_another_is_another(home, monkeypatch, tmp_path):
@@ -344,6 +381,12 @@ async def test_each_client_has_its_own_tools_ceiling_and_guidance_on_one_session
         await plain.leave()
         await soon(lambda: d.core.app.clients == [own, b], "the session let go of the client that left")
         assert await reach.tools() == all_
+
+
+def test_what_is_done_to_a_tool_of_one_server_is_not_done_to_the_others(home):
+    one, other = server.build_server(), server.build_server()
+    one._tool_manager.get_tool("status").fn = None
+    assert other._tool_manager.get_tool("status").fn is server.build_server()._tool_manager.get_tool("status").fn
 
 
 async def test_a_client_without_a_ceiling_has_none_whatever_the_daemon_was_started_with(home, monkeypatch):
@@ -479,9 +522,23 @@ async def test_another_versions_client_is_served_and_the_daemon_ends_when_it_is_
         await asyncio.sleep(0.2)
         assert d.leaving is None
         d.core.app.jobs_admitting.clear()
+        began = time.monotonic()
         d._changed.set()
         await soon(lambda: d.leaving is not None, "it ends", 5.0)
         assert "another version" in d.leaving
+    assert time.monotonic() - began < 2.0   # …and then it goes: the next client waits for its end
+
+
+async def test_a_socket_that_a_cleaner_of_tmp_took_is_there_again(home, monkeypatch):
+    monkeypatch.setattr(daemon, "LOOK_S", 0.1)
+    async with served() as d:
+        first, _yes = await Peer.direct()
+        await first.begin()
+        d.place.sock.unlink()
+        await soon(d.place.sock.exists, "the socket is back")
+        assert stat.S_IMODE(os.stat(d.place.sock).st_mode) == 0o600
+        _second, yes = await Peer.direct()
+        assert yes["ok"] is True and await first.tools() and len(d.clients) == 2
 
 
 @pytest.mark.parametrize("other", [{"code_hash": "another"}, {"wire_version": 2}, {"wire_version": None}], ids=str)
@@ -566,14 +623,28 @@ class _Driver:
     """A job of hpc-bridge's own that is a block."""
 
     def __init__(self, asked: bool = True, over: bool = False) -> None:
-        self.asked, self.over, self.looks, self.job = asked, over, 0, None
+        self.asked, self.over, self.looks, self.late = asked, over, 0, False
 
     def gone(self):
         return Gone("it ended") if self.over else None
 
+    def outlived(self) -> bool:
+        return self.late
+
     async def advance(self, *, force: bool = False) -> None:
         self.looks += 1
         self.over = True
+
+
+async def test_a_block_nobody_can_ask_about_counts_until_its_time_is_over(home):
+    """The sign-in expired, or the endpoint is gone: no look ever says that the job ended."""
+    session, bound = _facilities("anvil")
+    app = session.app.on(bound["anvil"])
+    warmth._shape_runtime(app, "compute").block.driver = driver = _Driver()
+    assert session.obligations() == {"compute block": 1}
+    driver.late = True
+    assert session.obligations() == {}
+    await session.close()
 
 
 async def test_a_block_of_its_own_counts_until_the_scheduler_said_it_ended(home):
@@ -658,14 +729,18 @@ async def test_the_swarms_this_process_runs_count_and_no_others(home):
     led.close()
 
 
-async def test_a_ledger_that_cannot_be_read_is_not_taken_for_no_work(home, monkeypatch):
+async def test_a_ledger_in_use_is_not_taken_for_no_work_and_a_damaged_one_keeps_nothing(home, monkeypatch):
     session = Core(_unbound_app())
+    with monkeypatch.context() as m:
+        def busy(_app):
+            raise ledger.LedgerBusy("another process writes")
 
-    def busy(_app):
-        raise ledger.LedgerBusy("another process writes")
-
-    monkeypatch.setattr(core.ledger_session, "ledger_if_any", busy)
-    assert session.obligations() == {"ledger that could not be read now": 1}
+        m.setattr(core.ledger_session, "ledger_if_any", busy)
+        assert session.obligations() == {"swarm": 1}
+    (home / "ledger.sqlite3").write_bytes(b"not a database" * 100)
+    with pytest.raises(ledger.LedgerError):
+        core.ledger_session.ledger_if_any(session.app)
+    assert session.obligations() == {}   # nothing in it could be looked after, and the daemon would never end for it
     await session.close()
 
 
@@ -696,6 +771,62 @@ async def test_a_hundred_cold_starts_make_one_daemon(home):
     assert await asyncio.gather(*(c.leave() for c in shims)) == [0] * 100
     assert set(await asyncio.gather(*(c.said() for c in shims))) == {""}
     assert started(home) == [pid] and running(pid)
+
+
+@pytest.mark.slow
+async def test_a_thread_that_waits_for_nobody_does_not_hold_up_the_end(home):
+    """A client that left while the user was signing in leaves a thread that waits for the browser."""
+    place = Place.here()
+    place.make()
+    code = f"""
+import asyncio, time
+from hpc_bridge import core, daemon
+real = core.Core.start
+async def start(**kw):
+    asyncio.get_running_loop().run_in_executor(None, time.sleep, 60)
+    return await real(**kw)
+core.Core.start = start
+daemon.run({str(place.dir)!r})
+"""
+    with open(home / "daemon.log", "w") as log:
+        child = subprocess.Popen([sys.executable, "-c", code], stdout=log, stderr=log)
+    await soon(place.sock.exists, "it serves")
+    said = await asyncio.to_thread(_console, "daemon", "stop")
+    assert said.returncode == 0 and "stopped" in said.stdout, said
+    assert await asyncio.to_thread(child.wait, 5.0) == 0 and not place.dir.exists()
+
+
+@pytest.mark.slow
+def test_a_daemon_that_is_slow_to_start_is_waited_for(home, monkeypatch):
+    """It is a server like any other: one of this client's own would be no quicker."""
+    monkeypatch.setattr(daemon, "START_S", 0.2)
+    link = daemon._attach(Place.here(), home)
+    link.sock.close()
+    assert link.ack["ok"] is True and len(started(home)) == 1
+    monkeypatch.setattr(daemon, "BIRTH_S", 0.2)
+    monkeypatch.setenv("HPC_BRIDGE_ACCOUNT", "another")
+    with pytest.raises(NoDaemon, match="did not listen within"):
+        daemon._attach(Place.here(), home)
+    until(lambda: len(started(home)) == 2, "the second one came all the same")   # (so the fixture ends it)
+
+
+@pytest.mark.slow
+def test_a_daemon_loads_all_of_its_version_before_it_serves(home):
+    """An update in place changes the files under one that has work to look after for days."""
+    code = """
+import pathlib, sys
+from hpc_bridge import daemon, node_install, row_engine
+daemon._load_all()
+root = pathlib.Path(daemon.__file__).parent
+names = {".".join(("hpc_bridge", *p.relative_to(root).with_suffix("").parts)).removesuffix(".__init__")
+         for p in root.rglob("*.py")}
+print(sorted(names - set(sys.modules)))
+pathlib.Path.read_bytes = row_engine.resources.files = None   # nothing is read from here on
+print(len(node_install.shipped()) > 10_000 and len(row_engine.wrapper_code()) > 1000
+      and len(row_engine.read_wrapper(name="chunk_slots.sh")) > 1000)
+"""
+    said = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True).stdout
+    assert said.split("\n")[:2] == ["[]", "True"], said
 
 
 @pytest.mark.slow

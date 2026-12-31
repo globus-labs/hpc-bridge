@@ -53,7 +53,7 @@ from .models import (
     SwarmTerms,
     SwarmWorker,
 )
-from .notices.phrases import UNREAD_ADVICE, _wall_clock
+from .notices.phrases import _wall_clock, unread_advice
 from .swarm import manages
 from .swarm_sched import (
     CALL_TIMEOUT_S,
@@ -364,9 +364,9 @@ class CommandUnread(Exception):
     (`hand_submit`). `advice`: what the agent can do — send it again after a reading that failed, or write it more
     simply when the reading cannot analyse it (sent again, it reads the same)."""
 
-    def __init__(self, why: str, advice: str = UNREAD_ADVICE) -> None:
+    def __init__(self, why: str, advice: str = "") -> None:
         super().__init__(why)
-        self.advice = advice
+        self.advice = advice or unread_advice()
 
 
 async def hand_submit(command: str, *, inside_job: bool) -> str | None:

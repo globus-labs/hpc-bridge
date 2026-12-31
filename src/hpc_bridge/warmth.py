@@ -1247,14 +1247,15 @@ def _presumed_reaped(app: AppCtx, shape: str, rt: ShapeRuntime) -> tuple[str, fl
 
 def block_stands(app: AppCtx, shape: str, rt: ShapeRuntime) -> bool:
     """Whether the shape's billed block is up or on its way as far as this process knows, without a look: a job of
-    hpc-bridge's own from its submit until the scheduler said it ended; behind Globus Compute, until the clock says it
-    is gone (`_presumed_reaped`), and at the latest its walltime after it started, or after it was asked for where
-    nobody has seen it up (its endpoint then releases it with no word to us)."""
+    hpc-bridge's own from its submit until the scheduler said it ended or, where nobody can read the scheduler any
+    more, until it can no longer run (`BlockDriver.outlived`); behind Globus Compute, until the clock says it is gone
+    (`_presumed_reaped`), and at the latest its walltime after it started, or after it was asked for where nobody has
+    seen it up (its endpoint then releases it with no word to us)."""
     if not _billable(rt):
         return False
     block = rt.block
     if block.driver is not None:
-        return block.driver.asked and block.driver.gone() is None
+        return block.driver.asked and block.driver.gone() is None and not block.driver.outlived()
     since = block.since if block.since is not None else block.cold_since
     wall = _parse_hhmmss(rt.user_endpoint_config.get("walltime")) or _WALL_UNKNOWN_S
     return (since is not None and time.monotonic() - since < wall + _RELEASE_BOUND_S

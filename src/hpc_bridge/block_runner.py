@@ -137,6 +137,10 @@ class BlockDriver(Protocol):
     def gone(self) -> Gone | None:
         """The block's job has ended, or could not run the node program."""
 
+    def outlived(self) -> bool:
+        """The clock alone says its job is over, whatever was last read of it: its walltime since it began, or its
+        deadline, has passed. Raises LedgerError where its ledger row cannot be read."""
+
     def cold(self) -> Cold:
         """Why it is not up yet, from the last `advance`."""
 

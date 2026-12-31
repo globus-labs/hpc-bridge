@@ -2956,6 +2956,22 @@ async def test_a_command_the_block_s_end_cut_says_so(w, monkeypatch, tmp_path, e
     assert ends in (got.notice or "") and "block" in got.notice, got
 
 
+@pytest.mark.parametrize("ends", ["walltime", "deadline"])
+async def test_a_block_whose_scheduler_cannot_be_read_stands_until_it_can_run_no_more(w, monkeypatch, ends):
+    """What a daemon with no client stays for (`Core.obligations`): never for good."""
+    _both_clocks(monkeypatch)
+    await _up(w)
+    _kill_logins(monkeypatch, lambda _cmd: True)
+    rt = w.app.shapes["compute"]
+    if ends == "deadline":
+        ledger_of(w.app).update_job(_row(w)["id"], deadline=time.time() + 600)
+    left = {"walltime": HOUR, "deadline": 600}[ends]
+    for later, stands in ((left - 60, True), (120, False)):
+        w.clock.advance(later)
+        await rt.block.driver.advance(force=True)
+        assert rt.block.driver.gone() is None and warmth.block_stands(w.app, "compute", rt) is stands
+
+
 @pytest.mark.slow
 async def test_a_result_the_block_s_end_cut_says_so_after_it(w, tmp_path):
     """Read from what the command left, once the job and its node are gone."""

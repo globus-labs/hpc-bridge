@@ -838,6 +838,9 @@ class NodeBlock:
             ends.append(("walltime", left))
         return min(ends, key=lambda e: e[1])
 
+    def outlived(self) -> bool:
+        return self.ends_in()[1] <= 0
+
     def _time_up(self, least_s: float | None = None) -> tuple[str, float] | None:
         """What ends the block within `least_s` (LEAST_S), and in how many seconds. None: it has longer."""
         what, left = self.ends_in()

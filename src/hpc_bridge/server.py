@@ -1429,8 +1429,7 @@ def _refuse_reach_starts(server: FastMCP) -> None:
 @functools.cache
 def _tool(fn: Callable[..., Any], name: str, description: str) -> Tool:
     """One tool as FastMCP registers it, made once: working out all their schemas takes about 0.2 s, which a daemon
-    would spend on its event loop for every client that connects. The servers of one process share it; nothing changes
-    it."""
+    would spend on its event loop for every client that connects. Each server takes a copy."""
     return Tool.from_function(fn, name=name, description=description, **_shown(name))
 
 
@@ -1445,7 +1444,7 @@ def _register_tools(server: FastMCP, *, reach: bool) -> None:
     its docstring as its description through `inspect.cleandoc`: before Python 3.13 a docstring keeps its indentation,
     which every host would otherwise read on every line."""
     def tool(fn: Callable[..., Any], name: str | None = None, description: str | None = None) -> None:
-        made = _tool(fn, name or fn.__name__, inspect.cleandoc(description or fn.__doc__ or ""))
+        made = _tool(fn, name or fn.__name__, inspect.cleandoc(description or fn.__doc__ or "")).model_copy()
         server._tool_manager._tools[made.name] = made
 
     tool(ensure_endpoint_up)

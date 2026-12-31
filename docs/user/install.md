@@ -126,6 +126,10 @@ folder, `~/.claude/plugins/cache/hpc-bridge/hpc-bridge/<version>/`. On another h
 command that starts the server. The server writes its log to `~/.hpc-bridge/daemon.log`. Set `HPC_BRIDGE_DAEMON=0` for
 a server in each session instead, as on Windows.
 
+The server runs with the `PATH` of the session that started it. If your `ssh` configuration needs a program that only
+your terminal finds (a `ProxyCommand` outside the system's directories, Homebrew's and `~/.local/bin`), name it there
+by its full path.
+
 ### Optional environment variables
 
 The defaults are right for almost everyone. Set a variable where hpc-bridge's server starts, then restart:

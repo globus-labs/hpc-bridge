@@ -27,7 +27,6 @@ import hashlib
 import json
 import logging
 import os
-import shlex
 import signal
 import socket
 import stat
@@ -35,6 +34,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -49,6 +49,7 @@ if TYPE_CHECKING:
 
 WIRE_VERSION = 1       # of what follows the hello and its answer; the two lines themselves only ever gain fields
 START_S = 20.0         # the most a shim waits for a daemon; then it is a server itself, still within a host's 30 s
+BIRTH_S = 60.0         # …and for one it has started, which first binds the facility HPC_BRIDGE_MACHINE names
 HELLO_S = 10.0         # what the daemon gives a connection to say its hello
 IDLE_EXIT_S = 300.0    # a daemon with no client and nothing to look after goes on this long (HPC_BRIDGE_DAEMON_IDLE_S)
 LOOK_S = 5.0           # how often it asks itself whether it may end…
@@ -173,15 +174,6 @@ def _hello(**more: Any) -> dict[str, Any]:
             "cwd": cwd, "token": None, **more}
 
 
-def _command(*args: str) -> str:
-    """`hpc-bridge daemon …` as the user can run it in a terminal: this installation's own script (a plugin's is on no
-    PATH), on the state directory in use."""
-    exe = Path(sys.prefix) / "bin" / "hpc-bridge"
-    where = config.env("HPC_BRIDGE_STATE_DIR")
-    return shlex.join([str(exe) if exe.is_file() else "hpc-bridge", "daemon", *args,
-                       *(("--state-dir", where) if where else ())])
-
-
 def _line(said: Mapping[str, Any]) -> bytes:
     return json.dumps(said).encode() + b"\n"
 
@@ -255,7 +247,8 @@ def _attach(place: Place, state_dir: Path) -> Link:
             if ours and (link := _greeted(place, hello, until)) is not None:
                 return link
             if ours and not place.alive():
-                _start(place, state_dir, until)
+                _start(place, state_dir)
+                until = time.monotonic() + START_S
                 continue
         time.sleep(POLL_S)
     raise NoDaemon(f"none answered within {START_S:.0f} s (its log: {state_dir / 'daemon.log'})")
@@ -272,7 +265,7 @@ def _greeted(place: Place, hello: Mapping[str, Any], until: float) -> Link | Non
     raise Refused(str(link.ack.get("notice") or "the hpc-bridge daemon refused this client without a reason"))
 
 
-def _start(place: Place, state_dir: Path, until: float) -> None:
+def _start(place: Place, state_dir: Path) -> None:
     """Start the daemon, and wait until it listens. Only under `_start_lock`, with none alive."""
     from . import ledger  # (only the one shim that starts a daemon pays for it)
 
@@ -286,22 +279,21 @@ def _start(place: Place, state_dir: Path, until: float) -> None:
     with contextlib.suppress(FileNotFoundError):
         if log.stat().st_size > LOG_MAX:
             log.replace(log.with_name("daemon.log.1"))
-    env = dict(os.environ)   # (it starts in another directory: a path in it is made absolute)
-    if env.get("HPC_BRIDGE_STATE_DIR"):
-        env["HPC_BRIDGE_STATE_DIR"] = str(state_dir)
-    if paths := env.get("PYTHONPATH"):
-        env["PYTHONPATH"] = os.pathsep.join(os.path.abspath(p) for p in paths.split(os.pathsep) if p)
     out = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
     try:
         # in a session of its own, so nothing that ends this client's processes ends it; -P: never a module of the
         # directory it starts in
         child = subprocess.Popen([sys.executable, "-P", "-m", "hpc_bridge.daemon", str(place.dir)], cwd=state_dir,
-                                 env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=out, start_new_session=True)
+                                 env=config.daemons_environment(state_dir), stdin=subprocess.DEVNULL, stdout=out,
+                                 stderr=out, start_new_session=True)
     finally:
         os.close(out)
-    while not place.sock.exists() and time.monotonic() < until:
+    until = time.monotonic() + BIRTH_S
+    while not place.sock.exists():
         if (code := child.poll()) is not None:
             raise NoDaemon(f"it ended as it started (exit {code}; its log: {log})")
+        if time.monotonic() >= until:
+            raise NoDaemon(f"it did not listen within {BIRTH_S:.0f} s (its log: {log})")
         time.sleep(POLL_S)
 
 
@@ -367,8 +359,8 @@ def shim() -> int:
         raise NoDaemon(f"{type(exc).__name__}: {exc}") from exc
     if link.ack.get("upgrade_pending"):
         print(f"hpc-bridge: the daemon (pid {link.ack.get('pid')}) runs another version of hpc-bridge, and has work to "
-              f"look after. This version starts once that work and its clients are gone: `{_command('status')}`.",
-              file=sys.stderr)
+              "look after. This version starts once that work and its clients are gone: "
+              f"`{config.daemon_command('status')}`.", file=sys.stderr)
     signal.signal(signal.SIGINT, signal.SIG_DFL)   # a host's interrupt ends the shim, with no traceback
     return _pump(link)
 
@@ -438,13 +430,7 @@ class Daemon:
 
     async def run(self) -> None:
         """Serve until there is nothing to stay for, or it is told to end."""
-        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        umask = os.umask(0o177)   # the socket is 0600 from its first moment
-        try:
-            sock.bind(str(self.place.sock))
-        finally:
-            os.umask(umask)
-        self._server = await asyncio.start_unix_server(self._connected, sock=sock, limit=LINE_MAX, backlog=1024)
+        await self._listen()
         loop = asyncio.get_running_loop()
         for sig in (signal.SIGTERM, signal.SIGINT):
             loop.add_signal_handler(sig, self._leave, f"it was sent {sig.name}")
@@ -455,11 +441,31 @@ class Daemon:
             self._leave("it failed")
             await self._see_off()
 
+    async def _listen(self) -> None:
+        """Take clients at the place's socket, which nothing is at yet."""
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        umask = os.umask(0o177)   # it is 0600 from its first moment
+        try:
+            sock.bind(str(self.place.sock))
+        except OSError:
+            sock.close()
+            raise
+        finally:
+            os.umask(umask)
+        if self._server is not None:
+            self._server.close()
+        self._server = await asyncio.start_unix_server(self._connected, sock=sock, limit=LINE_MAX, backlog=1024)
+
     async def _stay(self) -> None:
         """Until it is `leaving`. A client counts as something to stay for, and so does all that `Core.obligations`
         names; without either it goes on for `idle_exit_s`, or not at all with an upgrade pending."""
         looked = -BLOCKS_LOOK_S
         while self.leaving is None:
+            self._changed.clear()
+            if not self.place.sock.exists():   # what cleans /tmp took it: no client would ever meet this daemon again
+                with contextlib.suppress(OSError):
+                    await self._listen()
+                    _log("its socket was gone; it is there again")
             now = time.monotonic()
             if self.clients or self.core.obligations():
                 self._quiet_since = now
@@ -470,7 +476,6 @@ class Daemon:
                 self._leave("a client of another version of hpc-bridge waits for its own")
             elif now - self._quiet_since >= self.idle_exit_s:
                 self._leave(f"no client and no work for {self.idle_exit_s:.0f} s")
-            self._changed.clear()
             with contextlib.suppress(TimeoutError):
                 async with asyncio.timeout(max(POLL_S, min(LOOK_S, self.idle_exit_s / 4))):
                     await self._changed.wait()
@@ -546,7 +551,7 @@ class Daemon:
             return {**ack, "reason": "wire_version", "notice": (
                 f"the hpc-bridge daemon that runs here (pid {os.getpid()}) is of a version this one cannot talk to, "
                 f"and it is in use ({self._in_use()}). Close its other clients and let its work end, or end it in a "
-                f"terminal: `{_command('stop', '--force')}`. Then start hpc-bridge again.")}
+                f"terminal: `{config.daemon_command('stop', '--force')}`. Then start hpc-bridge again.")}
         ceiling = hello.get("envelope_max")
         if not isinstance(hello.get("reach"), bool) or not (ceiling is None or isinstance(ceiling, str)):
             return {**ack, "reason": "hello", "notice": "the client's hello was not one hpc-bridge writes"}
@@ -596,23 +601,56 @@ def in_use(clients: int, work: Mapping[str, int]) -> str:
     return ", ".join([*said, *(f"{kind}: {many}" for kind, many in work.items())]) or "nothing"
 
 
+def _load_all() -> None:
+    """Load every module, and every script a node is sent, while the files are this version's. An update in place
+    changes them under a daemon that may have work to look after for days."""
+    import importlib
+    import pkgutil
+
+    import hpc_bridge
+
+    from . import counterpart_pool, node_install, row_engine
+
+    for module in pkgutil.walk_packages(hpc_bridge.__path__, "hpc_bridge."):
+        with contextlib.suppress(ImportError):   # (one whose own requirements are not installed fails where it is used)
+            importlib.import_module(module.name)
+    node_install.shipped()
+    for script in (row_engine.WRAPPER_FILE, counterpart_pool.SLOTS_FILE):
+        row_engine.read_wrapper(name=script)
+
+
 async def _serve_all(place: Place) -> None:
+    """The daemon's life on its event loop, and the end of its process. `asyncio.run` would first wait for every thread,
+    and the next client for this process: one may still wait minutes for nobody (a client that left while the user was
+    signing in)."""
     from . import live_work, server, swarm_nodes
     from .core import Core
 
-    server._spare_the_collector()
-    logging.getLogger("mcp").setLevel(logging.WARNING)   # else every request of every client is a line of the log
-    core = await Core.start(reach=True, stewards=server.STEWARDS, telemetry=server.TELEMETRY)
+    code = 1
     try:
-        if live_work.seen(core.app).swarms:   # an earlier server's are looked after from now on, before anyone calls
-            swarm_nodes.ensure_loop(core.app)
-        await Daemon(place, core, idle_exit_s=config._env_float("HPC_BRIDGE_DAEMON_IDLE_S", IDLE_EXIT_S)).run()
+        _load_all()
+        server._spare_the_collector()
+        logging.getLogger("mcp").setLevel(logging.WARNING)   # else every request of every client is a line of the log
+        core = await Core.start(reach=True, stewards=server.STEWARDS, telemetry=server.TELEMETRY)
+        try:
+            if live_work.seen(core.app).swarms:   # an earlier server's: looked after from now on, before anyone calls
+                swarm_nodes.ensure_loop(core.app)
+            await Daemon(place, core, idle_exit_s=config._env_float("HPC_BRIDGE_DAEMON_IDLE_S", IDLE_EXIT_S)).run()
+        finally:
+            await core.close()
+        code = 0
+    except Exception:  # noqa: BLE001 - said in the log, as a crash would be
+        traceback.print_exc()
     finally:
-        await core.close()
+        with contextlib.suppress(OSError):
+            place.dir.rmdir()
+        sys.stderr.flush()
+        os._exit(code)
 
 
 def run(directory: str) -> int:
-    """`python -m hpc_bridge.daemon <directory>`: the daemon met there, as `_start` starts it."""
+    """`python -m hpc_bridge.daemon <directory>`: the daemon met there, as `_start` starts it. Returns only where
+    another serves there."""
     place = Place(Path(directory))
     place.check()
     held = os.open(place.dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)   # to the end of this process
@@ -627,9 +665,7 @@ def run(directory: str) -> int:
         return 1
     code_hash()   # of the code as it starts: a file changed later is another version's
     asyncio.run(_serve_all(place))
-    with contextlib.suppress(OSError):
-        place.dir.rmdir()
-    return 0
+    raise AssertionError("_serve_all ends the process")
 
 
 # ---- `hpc-bridge daemon status|stop` ---------------------------------------------------------------------------------

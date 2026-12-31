@@ -11,6 +11,7 @@ from __future__ import annotations
 import math
 import os
 import re
+import shlex
 import stat
 import sys
 from pathlib import Path
@@ -92,15 +93,54 @@ _NOT_THE_SESSIONS = frozenset({
     "HPC_BRIDGE_DAEMON", "HPC_BRIDGE_DAEMON_DIR", "HPC_BRIDGE_DAEMON_IDLE_S", "HPC_BRIDGE_USER_DIR"})
 
 
+# How a process here reaches the network: the proxies, whose certificates it trusts, the Kerberos login ssh may use.
+_NETWORK = frozenset({"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "SSL_CERT_FILE", "SSL_CERT_DIR",
+                      "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "KRB5CCNAME"})
+_PATHS = ("HPC_BRIDGE_CATALOG_FILE", "HPC_BRIDGE_JOURNAL", "HPC_BRIDGE_SSH_KEY", "HPC_BRIDGE_USER_DIR",
+          "GLOBUS_COMPUTE_USER_DIR")
+
+
+def _absolute_paths() -> dict[str, str]:
+    """The settings that name a path here, made absolute: a relative one means this client's own directory."""
+    return {name: os.path.abspath(path) for name in _PATHS if (path := env(name)) and not path.startswith("~")}
+
+
 def session_settings() -> dict[str, str | bool]:
     """What two clients must have alike to share one session (hpc_bridge.daemon): every setting it takes from its
     environment (the account it bills to, the machine it starts on, the exchange, …), whose login and ssh keys it uses,
-    and whether a sign-in can open a browser here. Another account must never bill to the first client's."""
-    said = {name: value.strip() for name, value in os.environ.items()
-            if name.startswith(("HPC_BRIDGE_", "GLOBUS_")) and name not in _NOT_THE_SESSIONS and value.strip()}
+    how it reaches the network, and whether a sign-in can open a browser here. Another account must never bill to the
+    first client's. PATH is not among them: every version's own environment puts itself in it, and a new version's
+    client must find the old one's daemon (`daemons_environment` sees to the usual case)."""
+    said = {name: value.strip() for name, value in {**os.environ, **_absolute_paths()}.items()
+            if (name.startswith(("HPC_BRIDGE_", "GLOBUS_")) or name.upper() in _NETWORK)
+            and name not in _NOT_THE_SESSIONS and value.strip()}
     return {**said, "stewards": stewards(), "telemetry": telemetry(),
             "home": os.environ.get("HOME", ""), "ssh agent": os.environ.get("SSH_AUTH_SOCK", ""),
             "over ssh": bool(os.environ.get("SSH_TTY") or os.environ.get("SSH_CONNECTION"))}
+
+
+def daemons_environment(state_dir: Path) -> dict[str, str]:
+    """The environment a client starts the daemon in, whose own directory is `state_dir`: the client's, with every path
+    in it made absolute, and with the places users install programs in at the end of PATH. The first client may be an
+    app that macOS started with the system's four directories alone, and the next one's ssh may need a ProxyCommand from
+    Homebrew."""
+    said = {**os.environ, **_absolute_paths()}
+    if said.get("HPC_BRIDGE_STATE_DIR"):
+        said["HPC_BRIDGE_STATE_DIR"] = str(state_dir)
+    if paths := said.get("PYTHONPATH"):
+        said["PYTHONPATH"] = os.pathsep.join(os.path.abspath(p) for p in paths.split(os.pathsep) if p)
+    usual = (os.path.expanduser("~/.local/bin"), "/opt/homebrew/bin", "/usr/local/bin")
+    said["PATH"] = os.pathsep.join(dict.fromkeys([*(said.get("PATH") or os.defpath).split(os.pathsep), *usual]))
+    return said
+
+
+def daemon_command(*args: str) -> str:
+    """`hpc-bridge daemon …` as the user can run it in a terminal: this installation's own script (a plugin's is on no
+    PATH), on the state directory in use."""
+    exe, where = Path(sys.prefix) / "bin" / "hpc-bridge", env("HPC_BRIDGE_STATE_DIR")
+    met = env("HPC_BRIDGE_DAEMON_DIR")
+    return (f"HPC_BRIDGE_DAEMON_DIR={shlex.quote(met)} " if met else "") + shlex.join([
+        str(exe) if exe.is_file() else "hpc-bridge", "daemon", *args, *(("--state-dir", where) if where else ())])
 
 
 def reach() -> bool:
