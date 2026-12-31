@@ -142,6 +142,14 @@ class EnvelopeLimit(EnvelopeError):
     """The job passes one of the envelope's other dimensions (max_jobs, max_nodes_per_block, accounts, partitions)."""
 
 
+class SwarmFull(EnvelopeLimit):
+    """A swarm's signed terms have no room for the job: `reason`, which of them (max_nodes, max_jobs)."""
+
+    def __init__(self, reason: str, msg: str) -> None:
+        super().__init__(msg)
+        self.reason = reason
+
+
 class EnvelopeCeiling(EnvelopeError):
     """HPC_BRIDGE_ENVELOPE_MAX: the sum of the open envelopes' caps on a facility and account would pass the ceiling.
     `open_caps`: what is open already on the account it binds; `ceiling`; `account`; `clash`: why the caps cannot be
@@ -1166,6 +1174,11 @@ _ADDED_COLUMNS = {"batch": [("owner_start", "text"), ("want_at", "real"),
                             # (stage B r6) the scratch root its own login session (its qsub's) is under, until that
                             # session's cwd and env files are reset on the login node after the swarm ends
                             ("session_root", "text"),
+                            # the agent that manages it for its coordinator (`set_swarm_lead`, `claim_swarm_lead`): the
+                            # handle it claims that with, once, the agent that did, the name the coordinator gave it,
+                            # and how many leads were taken back before (what one began, the next does not finish)
+                            ("lead_handle", "text"), ("lead_id", "text"), ("lead_label", "text"),
+                            ("lead_gen", "integer not null default 0"),
                             # the telemetry pass's last read of its mailbox that succeeded (our clock): its nodes'
                             # silence counts only after one (telemetry.read_once, swarm_nodes.read_box)
                             ("read_at", "real")],
@@ -2325,13 +2338,16 @@ class Ledger:
                     source: str = "submit_job", native_id: str | None = None, state: str = "reserved",
                     ignore_owner: bool = False, now: float | None = None, blocks: int | None = None,
                     limit_blocks: int | None = None, raise_cap: bool = False, ceiling: float | None = None,
-                    ceiling_unit: str | None = None, **fields: Any) -> dict[str, Any]:
+                    ceiling_unit: str | None = None, max_nodes: int | None = None, max_jobs: int | None = None,
+                    **fields: Any) -> dict[str, Any]:
         """THE admission point of an envelope: in one BEGIN IMMEDIATE transaction, check that the envelope admits (open,
         this session's, before its deadline), that the job passes its dimensions, and that what it holds plus this
         job's worst case stays within the cap — then insert the job, holding its worst case. `ignore_owner`: an adopted
         job the user already said yes to in a session that is gone (the held-job repair). `blocks` (batch phase 3a, a
         campaign's reservation): its pool's max_blocks, which with the envelope's other live campaign reservations stays
-        within the envelope's max_concurrent_blocks — lowered by the call's `limit_blocks`, never raised. A worst case
+        within the envelope's max_concurrent_blocks — lowered by the call's `limit_blocks`, never raised. `max_nodes`
+        and `max_jobs` (a swarm's job, by its signed terms): the most nodes that the envelope's jobs which are not over
+        hold at once, and the most jobs it ever has (one the scheduler refused, or never got, is none). A worst case
         that is not a finite number is never reserved (ValueError): a -inf would make the envelope's hold -inf, room
         for everything after it. `raise_cap` (a compute block's own yes, the user's D2): a worst case the cap has no
         room for raises the cap in this same transaction (`_raise_cap`: within `ceiling`, else EnvelopeCeiling) and is
@@ -2382,6 +2398,8 @@ class Ledger:
             if e.get("max_jobs") and admitted + tasks > int(e["max_jobs"]) and not ignore_owner:
                 raise EnvelopeLimit(f"{tasks} task(s) would make {admitted + tasks}, over the envelope's max_jobs "
                                     f"{int(e['max_jobs'])}")
+            if max_nodes is not None and max_jobs is not None:
+                self._swarm_room(c, envelope_id, nodes, max_nodes=max_nodes, max_jobs=max_jobs)
             cap = float(e["cap"])
             fits = held + float(worst_case) <= cap + 1e-9   # fails closed: NaN does not fit
             if raise_cap and math.isfinite(held):
@@ -2928,17 +2946,81 @@ class Ledger:
             "job.id = (select job_id from swarm where id = ?) desc, job.created_at, job.rowid",
             (swarm_id, swarm_id, swarm_id)))
 
-    def stop_swarm_job(self, swarm_id: str, job_id: str, *, why: str, drain: bool, now: float) -> None:
+    def swarm_use(self, envelope_id: str) -> tuple[int, int]:
+        """(the nodes that the jobs of a swarm's envelope hold now, one that is being ended among them until the
+        scheduler has it no more; how many jobs it has had: one that the scheduler refused, or never got, is none)."""
+        return self._swarm_use(self._con, envelope_id)
+
+    def _swarm_use(self, c: Any, envelope_id: str) -> tuple[int, int]:
+        r = c.execute(f"select coalesce(sum(case when {self._JOB_LEFT} then nodes else 0 end), 0), "
+                      "coalesce(sum(state != 'refused'), 0) from job where envelope_id = ?", (envelope_id,)).fetchone()
+        return int(r[0]), int(r[1])
+
+    def swarm_room(self, envelope_id: str, nodes: int, *, max_nodes: int, max_jobs: int) -> None:
+        """Raises SwarmFull where one more job of `nodes` nodes has no room in the swarm's terms, as `reserve_job`
+        does, which decides."""
+        self._swarm_room(self._con, envelope_id, nodes, max_nodes=max_nodes, max_jobs=max_jobs)
+
+    def _swarm_room(self, c: Any, envelope_id: str, nodes: int, *, max_nodes: int, max_jobs: int) -> None:
+        held, had = self._swarm_use(c, envelope_id)
+        if had + 1 > max_jobs:
+            raise SwarmFull("max_jobs", f"it has had {had} of the {max_jobs} job(s) that the user confirmed")
+        if held + nodes > max_nodes:
+            raise SwarmFull("max_nodes", f"its jobs hold {held} node(s) (one being ended counts until the scheduler "
+                                         f"has it no more), and {nodes} more would pass the {max_nodes} at once that "
+                                         "the user confirmed")
+
+    def stop_swarm_job(self, swarm_id: str, job_id: str, *, why: str, drain: bool, now: float,
+                       submitted: bool = False) -> bool:
         """One job of an open swarm to end, the others untouched: its stop owed (`_stop_jobs`: a drain from now, or an
         end at once), the handles on its nodes retired (`why`), and its nodes given to nobody again — in one
-        transaction, so no node of it is given out meanwhile."""
+        transaction, so no node of it is given out meanwhile. False, with nothing done: no other job of the swarm goes
+        on, so this one's end would be the swarm's (`submitted`: no other one that the scheduler has)."""
         with self._tx(immediate=True) as c:
+            if c.execute(f"select 1 from job where {self._ITS_JOBS} and {self._JOB_LEFT} and job.id != ? and "
+                         "coalesce(job.stop, 'none') = 'none' and coalesce(job.cancel_requested, 0) = 0"
+                         + (" and job.native_id is not null" if submitted else ""),
+                         (swarm_id, swarm_id, job_id)).fetchone() is None:
+                return False
             self._stop_jobs(c, swarm_id, now, drain_at=now if drain else None, job_id=job_id)
             self._retire_handles(c, swarm_id, why, now, job_id=job_id)
             c.execute("update swarm_slice set handle = null, worker = null, state = 'draining' where swarm_id = ? and "
                       "job_id = ?", (swarm_id, job_id))
             c.execute("insert into event (at, batch_id, kind, data) values (?,?,?,?)",
                       (now, swarm_id, "swarm.job_stop", json.dumps({"job": job_id, "drain": drain, "why": why})))
+        return True
+
+    def set_swarm_lead(self, swarm_id: str, handle: str | None, label: str | None, *, now: float) -> bool:
+        """The coordinator's one lead: a new `handle` for the agent it calls `label`, which nobody has claimed yet, or
+        (both None) no lead any more. Whoever had the role or its handle before has it no more. False: the swarm is not
+        open."""
+        with self._tx(immediate=True) as c:
+            r = c.execute("select state, lead_handle, lead_id, lead_label from swarm where id = ?",
+                          (swarm_id,)).fetchone()
+            if r is None or r["state"] != "open":
+                return False
+            c.execute("update swarm set lead_handle = ?, lead_label = ?, lead_id = null, lead_gen = lead_gen + ? "
+                      "where id = ?", (handle, label, int(r["lead_handle"] is not None), swarm_id))
+            c.execute("insert into event (at, batch_id, kind, data) values (?,?,?,?)",
+                      (now, swarm_id, "swarm.lead", json.dumps({"label": label, "was": r["lead_label"],
+                                                                "was_agent": r["lead_id"]})))
+            return True
+
+    def claim_swarm_lead(self, swarm_id: str, handle: str, agent_id: str, *, now: float) -> str:
+        """The first agent to claim the lead's handle has it, in one BEGIN IMMEDIATE transaction: "ok" (it has it, from
+        this call or an earlier one) | "taken" (another agent has) | "unknown" (no such handle now, or the swarm is not
+        open)."""
+        with self._tx(immediate=True) as c:
+            r = c.execute("select lead_id from swarm where id = ? and state = 'open' and lead_handle = ?",
+                          (swarm_id, handle)).fetchone()
+            if r is None:
+                return "unknown"
+            if r["lead_id"]:
+                return "ok" if r["lead_id"] == agent_id else "taken"
+            c.execute("update swarm set lead_id = ?, coordinator_call = ? where id = ?", (agent_id, now, swarm_id))
+            c.execute("insert into event (at, batch_id, kind, data) values (?,?,?,?)",
+                      (now, swarm_id, "swarm.lead_claim", json.dumps({"agent": agent_id})))
+            return "ok"
 
     def step_stop(self, job_id: str, was: str, stop: str, now: float) -> None:
         """The next step of a job's stop, only from the one it was read at: one asked for since (an abort's) stands."""
@@ -3401,7 +3483,7 @@ class Ledger:
 
     def swarm_handles(self, swarm_id: str, *, live: bool = False) -> list[dict[str, Any]]:
         q = f"{self._HANDLE} where h.swarm_id = ?" + (" and h.released_at is null" if live else "")
-        return _dicts(self._con.execute(q + " order by h.assigned_at", (swarm_id,)))
+        return _dicts(self._con.execute(q + " order by h.assigned_at, h.rowid", (swarm_id,)))
 
     def was_given_a_node(self, swarm_id: str, agent: str, *, live: bool = False) -> bool:
         """Whether `agent` ever held a node of the swarm; `live`: whether it holds one now."""

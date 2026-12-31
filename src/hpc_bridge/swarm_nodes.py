@@ -15,6 +15,9 @@ nodes. A slice has its holder's name at the counterpart, the handle's id: its ho
 that name (`_take`), every call for it carries the name (`_named`), and the counterpart does nothing for a call that
 names another holder than the slice has. So a give-back that comes late never reaches the next holder's commands.
 
+Whatever is said here of the coordinator's calls holds for the lead that it named, too (`swarm.manages`): only the end
+of the swarm itself is the coordinator's alone.
+
 The pieces: the account (`accrue`); assignment and handles (`assign`, `node_shell`, `poll`, `release`);
 `cancel_swarm`, `cancel_job`; `status`; the owner's `tick` (renewals — their answers are all it hears of the
 counterparts —, the counterparts it has no id for, the account, takeover, the deadline, the coordinator-gone rule), on
@@ -29,6 +32,7 @@ import math
 import re
 import secrets
 import time
+from collections import Counter
 from collections.abc import Callable, Iterable, Mapping
 from typing import Any, Literal, NamedTuple
 from weakref import WeakValueDictionary
@@ -50,6 +54,7 @@ from .models import (
     SwarmWorker,
 )
 from .notices.phrases import _wall_clock
+from .swarm import manages
 from .swarm_sched import (
     CALL_TIMEOUT_S,
     START_UP_WORDS,
@@ -87,6 +92,7 @@ from .swarm_sched import (
     stopping,
     sweep,
     undecided_words,
+    walltime_s,
 )
 
 RENEW_S = 60.0                    # the owner renews every counterpart's lease this often (its tick)
@@ -126,7 +132,9 @@ def _hours(s: Any) -> float:
 
 
 def _node_info(n: dict[str, Any]) -> SwarmNode:
-    return SwarmNode(node=int(n["slice_id"]), host=n.get("host"), state=n["state"], reason=n.get("refused"),
+    return SwarmNode(node=int(n["slice_id"]), host=n.get("host"), job_id=n.get("job_id"),
+                     slice=int(n["slice_idx"]) if int(n.get("slices") or 1) > 1 else None,
+                     state=n["state"], reason=n.get("refused"),
                      worker=n.get("worker"), handle=n.get("handle"), busy_node_hours=_hours(n.get("busy_s")),
                      held_node_hours=_hours(n.get("held_s")), free_node_hours=_hours(n.get("free_s")),
                      starting_node_hours=_hours(n.get("starting_s")), lost_node_hours=_hours(n.get("lost_s")))
@@ -135,15 +143,20 @@ def _node_info(n: dict[str, Any]) -> SwarmNode:
 # ---- roles: who is calling -------------------------------------------------------------------------------------------
 
 def touch(app: AppCtx, agent: Agent, row: dict[str, Any]) -> None:
-    if agent.name and agent.name == _coordinator(row):
+    """The swarm's coordinator is there, or the lead that manages it for them: its nodes are not left for want of one
+    (D14, `COORDINATOR_LAPSE_S`)."""
+    if manages(agent, row):
         _led(app).update_swarm(row["id"], coordinator_call=_now())
 
 
 def heard(app: AppCtx, agent: Agent, handle: str) -> None:
-    """The holder of `handle` waits for a command on its node: it is there (`_active`), as a poll would say."""
+    """`agent` waits for a command on the node of `handle`. Its holder is there (`_active`), as a poll would say; the
+    swarm's lead is there for the swarm (`touch`), and says nothing of the holder."""
     led = _led(app)
-    led.update_swarm_handle(handle, last_call=_now())
-    touch(app, agent, led.swarm(str((led.swarm_handle(handle) or {}).get("swarm_id"))) or {})
+    h = led.swarm_handle(handle) or {}
+    if agent.name and h.get("agent_id") == agent.name:
+        led.update_swarm_handle(handle, last_call=_now())
+    touch(app, agent, led.swarm(str(h.get("swarm_id"))) or {})
 
 
 # ---- assignment ------------------------------------------------------------------------------------------------------
@@ -153,23 +166,40 @@ def _node_refusal(reason: str, notice: str, sid: str | None = None) -> NodeResul
 
 
 def _held_words(led: Ledger, sid: str) -> str:
-    parts = []
-    for n in led.swarm_slices(sid):
-        what = (f"{n['worker']}" if n.get("worker") else n["state"])
-        parts.append(f"node {n['slice_id']}: {what}")
-    return "; ".join(parts)
+    """Who has each node of the swarm, or its state; of a large one, how many are in each state."""
+    of = led.swarm_slices(sid)
+    if len(of) > INLINE:
+        return _state_words(Counter(n["state"] for n in of))
+    return "; ".join(f"node {n['slice_id']}: {n['worker'] or n['state']}" for n in of)
+
+
+def _state_words(counts: Mapping[str, int]) -> str:
+    """`12 busy, 3 ready, 1 lost`: how many nodes, or shares of nodes, are in each state that any is in."""
+    return ", ".join(f"{counts[k]} {word}" for k, word in _STATE_WORDS.items() if counts.get(k))
+
+
+# What a status calls each state (`SwarmStatus`'s counts)
+_STATE_WORDS = {"assigned": "busy", "free": "ready", "starting": "starting", "draining": "draining", "lost": "lost",
+                "refused": "refused", "ended": "ended"}
+
+
+def _share_words(n: Mapping[str, Any]) -> str:
+    """` (share 2 of the 4 of its node)`, where the swarm's nodes are cut."""
+    of = int(n.get("slices") or 1)
+    return f" (share {int(n['slice_idx']) + 1} of the {of} of its node)" if of > 1 else ""
 
 
 async def assign(app: AppCtx, agent: Agent, swarm_id: str, worker: str) -> NodeResult:
-    """assign_node: the coordinator gives any free node of its swarm's jobs to `worker` (a handle)."""
+    """assign_node: the coordinator, or the lead, gives any free node of the swarm's jobs to `worker` (a handle)."""
     ensure_loop(app)
     led = _led(app)
     row = led.swarm(swarm_id) if isinstance(swarm_id, str) else None
     if row is None:
         return _node_refusal("unknown_swarm", f"No swarm {swarm_id!r} in the ledger: open one with open_swarm.")
-    if _coordinator(row) != agent.name or not agent.name:
+    if not manages(agent, row):
         return _node_refusal("swarm_worker", f"Refused: only the coordinator of {swarm_id} (the agent that asked for "
-                                             "it) gives its nodes out. Ask the coordinator.", swarm_id)
+                                             "it), or the lead it named, gives its nodes out. Ask the coordinator.",
+                             swarm_id)
     touch(app, agent, row)
     t = _terms(row)
     if row["state"] != "open":
@@ -196,10 +226,13 @@ async def assign(app: AppCtx, agent: Agent, swarm_id: str, worker: str) -> NodeR
         return NodeResult(phase="refused", reason="swarm_full", swarm_id=swarm_id, notice=(
             f"No node of {swarm_id} can be given to {worker} now ({t.agents} worker(s) at most, "
             f"{t.nodes_per_agent} node(s) each): {_held_words(led, swarm_id)}. Give one back with cancel(\"hnd-…\"), "
-            "wait for a draining node, or ask for a bigger swarm with open_swarm."))
+            "wait for a draining node, or "
+            + (f"add nodes with open_swarm(swarm_id=\"{swarm_id}\", add_nodes=…)." if t.grows else
+               "ask for a bigger swarm with open_swarm.")))
     return NodeResult(phase="assigned", swarm_id=swarm_id, handle=handle, node=_node_info(data), notice=(
-        f"Node {data['slice_id']} of {swarm_id} is {worker}'s: give {worker} its handle {handle}. It runs commands "
-        f"there with run_shell(node=\"{handle}\", command=…) and gives it back with cancel(\"{handle}\")."
+        f"Node {data['slice_id']}{_share_words(data)} of {swarm_id} is {worker}'s: give {worker} its handle "
+        f"{handle}. It runs commands there with run_shell(node=\"{handle}\", command=…) and gives it back with "
+        f"cancel(\"{handle}\")."
         + (f" The swarm's job is not running yet: its commands answer cold_start until it does, and {START_UP_WORDS}."
            if data["state"] == "starting" else "")))
 
@@ -711,7 +744,8 @@ async def release(app: AppCtx, agent: Agent, handle: str, mode: str) -> CancelRe
     is signalled, and nothing is sent once another give-back has taken the handle off it (`_end_its_commands`; the
     reviews of 2026-12-08: a slow give-back's TERM hit the command of the worker the node went to next). A give-back
     that finds its handle retired — before it starts, or on its way: another give-back, a close, the job's end —
-    answers by the swarm's state (`_retired_answer`)."""
+    answers by the swarm's state (`_retired_answer`). A lead whose role was taken back while the node was asked sends
+    nothing either, and is refused."""
     ensure_loop(app)
     led = _led(app)
     h = led.swarm_handle(handle) if HANDLE.match(handle or "") else None
@@ -720,18 +754,27 @@ async def release(app: AppCtx, agent: Agent, handle: str, mode: str) -> CancelRe
             f"{handle!r} is not a node handle (hnd- and 12 hex digits; a task id hnd-….n is not one)."))
     row = led.swarm(h["swarm_id"]) or {}
     mine = agent.name and (h.get("agent_id") in (None, agent.name))
-    if agent.name != _coordinator(row) and not mine:
+    if not manages(agent, row) and not mine:
         return CancelResult(id=handle, status="refused", notice=(
-            f"Refused: node handle {handle} is another agent's; only its holder or the coordinator gives it back."))
+            f"Refused: node handle {handle} is another agent's; only its holder, the coordinator or its lead gives it "
+            "back."))
     m: Literal["drain", "abort"] = "abort" if mode == "abort" else "drain"
     if h.get("released_at") is not None:
         return _retired_answer(led, handle, m)
     touch(app, agent, row)
     accrue(led, h["swarm_id"], _now())
     node = led.swarm_slice(h["swarm_id"], int(h["idx"])) or {}
-    how, unsent = await _end_its_commands(app, led, h, node, m)
+
+    def may() -> bool:   # (asked again once the node has answered)
+        return _holds(led, h) and (bool(mine) or manages(agent, led.swarm(h["swarm_id"]) or {}))
+
+    how, unsent = await _end_its_commands(app, led, h, node, m, may)
+    if unsent and _holds(led, h):
+        return CancelResult(id=handle, status="refused", notice=(
+            f"Refused, nothing was ended: the coordinator of swarm {h['swarm_id']} took the lead's role back while "
+            f"node {h['idx']} was asked. {handle} stays with its worker."))
     draining = bool(how)
-    by = "the coordinator" if agent.name == _coordinator(row) and h.get("agent_id") != agent.name else "its worker"
+    by = _manager_words(agent, row) if manages(agent, row) and h.get("agent_id") != agent.name else "its worker"
     if unsent or not led.release_swarm_handle(handle, why=f"given back by {by}", now=_now(),
                                               slice_state="draining" if draining else "free",
                                               running=1 if draining else 0):
@@ -754,29 +797,31 @@ async def release(app: AppCtx, agent: Agent, handle: str, mode: str) -> CancelRe
 
 
 async def _end_its_commands(app: AppCtx, led: Ledger, h: dict[str, Any], node: dict[str, Any],
-                            mode: Literal["drain", "abort"]) -> tuple[str, bool]:
+                            mode: Literal["drain", "abort"], may: Callable[[], bool]) -> tuple[str, bool]:
     """A give-back's one signal to its node: abort — `reset` (its commands killed now); drain — TERM when something
-    runs (killed after the grace), else `reset`. The node is read again just before it is sent, and nothing is sent
-    once it holds the handle no more: another give-back took it off, and the node may be the next worker's (the
-    reviews of 2026-12-08). What is sent names its holder (`_to_holder`), so one that arrives after the node was handed
-    on does nothing there. (Why the node is left draining, "" when it is not: "term" — TERM sent; "left" — a reset left
-    work the node could not read in time, which it never kills blind (`_work`); "silent" — no answer, or one that it
-    could not be done. Unsent: the node left this give-back meanwhile, and nothing was done to it.)"""
+    runs (killed after the grace), else `reset`. `may` is asked again just before it is sent, and nothing is sent
+    once it says no: another give-back took the handle off the node, which may be the next worker's (the reviews of
+    2026-12-08), or the caller may give it back no more. What is sent names its holder (`_to_holder`), so one that
+    arrives after the node was handed on does nothing there. (Why the node is left draining, "" when it is not:
+    "term" — TERM sent; "left" — a reset left work the node could not read in time, which it never kills blind
+    (`_work`); "silent" — no answer, or one that it could not be done. Unsent: the node left this give-back
+    meanwhile, and nothing was done to it.)"""
     if not node.get("counterpart") or node.get("state") in ("starting", "ended"):
         return "", False
     if node.get("fence") != h["handle"] and not led.ran_unnamed(h["handle"]):
         return "", False   # it ran nothing there: the slice was never handed over to it (`_take`)
-    at = int(node["slice_idx"])
+    at, sent = int(node["slice_idx"]), False
     try:
         running = 0 if mode == "abort" else _work(_done(await _ask(app, node, "status")), at)
-        if not _holds(led, h):
+        if not may():
             return "", True
+        sent = True
         if running > 0:
-            await _to_holder(app, node, "signal", lambda: _holds(led, h), sig="TERM")
+            await _to_holder(app, node, "signal", may, sig="TERM")
             return "term", False
-        return ("left" if _work(await _to_holder(app, node, "reset", lambda: _holds(led, h)), at) else ""), False
+        return ("left" if _work(await _to_holder(app, node, "reset", may), at) else ""), False
     except Exception as exc:  # noqa: BLE001 - not known to be done, whatever the reason
-        return "silent", isinstance(exc, NotItsHolder) and not _holds(led, h)
+        return "silent", (not sent or isinstance(exc, NotItsHolder)) and not may()
 
 
 # Why a node given back is left draining, as its answer says it: from what was actually sent (review round 2 of #405)
@@ -798,7 +843,7 @@ def _holds(led: Ledger, h: dict[str, Any]) -> bool:
 def _still_billed(led: Ledger, h: dict[str, Any]) -> str:
     """The job that handle `h`'s node bills with, as an answer says it."""
     native = _native(led.job(str(h.get("job_id") or "")))
-    return f"still billed with its job{f' {native}' if native else ''} until the swarm ends"
+    return f"still billed with its job{f' {native}' if native else ''} until that job ends"
 
 
 def _retired_answer(led: Ledger, handle: str, mode: Literal["drain", "abort"]) -> CancelResult:
@@ -890,18 +935,23 @@ async def cancel_swarm(app: AppCtx, agent: Agent, swarm_id: str, mode: str) -> C
         "once the scheduler lists its job no more."))
 
 
-def of_its_coordinator(app: AppCtx, agent: Agent, job_id: str) -> bool:
-    """Whether `job_id` is a job of a swarm that `agent` coordinates: its to end (`cancel_job`)."""
+def _manager_words(agent: Agent, row: dict[str, Any]) -> str:
+    return "the coordinator" if agent.name == _coordinator(row) else "the coordinator's lead"
+
+
+def of_its_swarm(app: AppCtx, agent: Agent, job_id: str) -> bool:
+    """Whether `job_id` is a job of a swarm that `agent` manages: its to end (`cancel_job`)."""
     led = ledger_session.ledger_if_any(app)
     row = led.swarm_of_job(job_id) if led is not None else None
-    return row is not None and bool(agent.name) and _coordinator(row) == agent.name
+    return row is not None and manages(agent, row)
 
 
 async def cancel_job(app: AppCtx, agent: Agent, job_id: str, mode: str) -> CancelResult:
-    """cancel("job-…"), a job of a swarm, by the swarm's coordinator (`of_its_coordinator`): that job is ended as a
-    swarm is — drain: TERM, the grace, then its lead exits; abort: `qdel` now — and the handles on its nodes are
-    retired. The swarm stays open with its other jobs, whose nodes and handles nothing touches. Its last job is the
-    swarm's end (`cancel_swarm`)."""
+    """cancel("job-…"), a job of a swarm, by the swarm's coordinator or lead (`of_its_swarm`): that job is ended as a
+    swarm is — drain: TERM, the grace, then its first node's program exits; abort: `qdel` now — and the handles on its
+    nodes are retired. The swarm stays open with its other jobs, whose nodes and handles nothing touches. Its last job
+    is the swarm's end (`cancel_swarm`), which is the coordinator's alone: a lead is refused where no other job that the
+    scheduler has goes on (`Ledger.stop_swarm_job` decides, in the transaction that ends the job)."""
     ensure_loop(app)
     led = _led(app)
     row, j = led.swarm_of_job(job_id), led.job(job_id)
@@ -912,15 +962,27 @@ async def cancel_job(app: AppCtx, agent: Agent, job_id: str, mode: str) -> Cance
     if job_id not in {x["id"] for x in left}:
         return CancelResult(id=job_id, status="down", mode=m, notice=(
             f"Job {job_id} of swarm {sid} has ended ({j.get('sched_state') or j.get('state')}): nothing of it runs."))
-    if row["state"] != "open" or not any(x["id"] != job_id and not stopping(x) for x in left):
+    by_lead = agent.name != _coordinator(row)
+
+    async def with_the_swarm() -> CancelResult:
+        if by_lead:
+            return CancelResult(id=job_id, status="refused", mode=m, notice=(
+                f"Refused, nothing was ended: no other job of swarm {sid} that the scheduler has goes on, so the swarm "
+                f"would end with job {job_id}, and only its coordinator ends it. Ask the coordinator for "
+                f"cancel(\"{sid}\"), or add a job first."))
         out = await cancel_swarm(app, agent, sid, m)
         out.id, out.notice = job_id, f"Job {job_id} is what is left of swarm {sid}, which ends with it. {out.notice}"
         return out
+
+    if row["state"] != "open" or (not by_lead and not any(x["id"] != job_id and not stopping(x) for x in left)):
+        return await with_the_swarm()
     touch(app, agent, row)
     accrue(led, sid, _now())
     held = [h["handle"] for h in led.swarm_handles(sid, live=True) if h["job_id"] == job_id]
-    if not stopping(j) or (m == "abort" and j.get("stop") not in ("qdel_due", "qdel_sent")):   # (asked again: once)
-        led.stop_swarm_job(sid, job_id, why="its job was cancelled by the coordinator", drain=m == "drain", now=_now())
+    if (not stopping(j) or (m == "abort" and j.get("stop") not in ("qdel_due", "qdel_sent"))) and (   # (once)
+            not led.stop_swarm_job(sid, job_id, why=f"its job was cancelled by {_manager_words(agent, row)}",
+                                   drain=m == "drain", now=_now(), submitted=by_lead)):
+        return await with_the_swarm()
     line = await _stop_step(app, row, led.job(job_id) or j)
     if not line:   # (else its listing was read just now, with its qdel)
         await _read_gone(app, row, only=job_id)
@@ -944,12 +1006,24 @@ async def cancel_job(app: AppCtx, agent: Agent, job_id: str, mode: str) -> Cance
 PHASES = {"requested": "waiting", "open": "open", "closing": "draining", "closed": "closed"}   # by its record's state
 
 
-async def status(app: AppCtx, agent: Agent, swarm_id: str) -> BatchStatus:
-    """What a swarm is doing, from the ledger. While nodes of it are starting their mailbox is read first, for at most
+DETAILS = ("summary", "nodes")   # (and "services": hpc_bridge.services answers that one)
+INLINE = 16   # a swarm's nodes and workers are listed whole in its summary up to so many, as are those in trouble
+PAGE_MAX = 200
+
+
+async def status(app: AppCtx, agent: Agent, swarm_id: str, detail: str = "summary", offset: int = 0,
+                 limit: int = 50) -> BatchStatus:
+    """What a swarm is doing, from the ledger: how many of its nodes are in each state, its jobs, and what is wrong. Its
+    nodes and workers one by one only where they are few, or a page of them (`detail="nodes"`). A worker sees its own
+    nodes, always, and none of the others'. While nodes of it are starting their mailbox is read first, for at most
     HEAR_WAIT_S (`hear_starting`), so one that came up just now is there."""
     ensure_loop(app)
     led = _led(app)
     row = led.swarm(swarm_id)
+    if detail not in DETAILS:
+        return BatchStatus(kind="swarm", phase="refused", reason="bad_detail", notice=(
+            "Nothing was read: a swarm's detail is \"summary\", \"nodes\" (its nodes and workers one by one, a page "
+            f"at a time) or \"services\", not {str(detail)[:40]!r}."))
     if row is None:
         return BatchStatus(kind="swarm", phase="refused", reason="unknown_swarm",
                            notice=f"No swarm {swarm_id!r} in the ledger.")
@@ -958,8 +1032,8 @@ async def status(app: AppCtx, agent: Agent, swarm_id: str) -> BatchStatus:
     accrue(led, swarm_id, _now())
     row = led.swarm(swarm_id) or row
     t = _terms(row)
-    coord = agent.name == _coordinator(row)
-    nodes = led.swarm_slices(swarm_id)
+    coord = manages(agent, row)
+    every = nodes = led.swarm_slices(swarm_id)
     handles = led.swarm_handles(swarm_id)
     if not coord:
         mine = {h["handle"] for h in handles if h.get("agent_id") == agent.name and agent.name}
@@ -979,8 +1053,22 @@ async def status(app: AppCtx, agent: Agent, swarm_id: str) -> BatchStatus:
         w.held_node_hours = round(w.held_node_hours + _hours(h.get("held_s")), 6)
     env = led.envelope(row["envelope_id"]) if row.get("envelope_id") else None
     deadline = deadline_of(led, row)
+    offset, limit = (max(0, int(offset)), max(1, min(int(limit), PAGE_MAX))) if detail == "nodes" else (0, INLINE)
+    whole = len(every) <= INLINE or not coord   # its summary lists the nodes; and the workers, where those are few too
+    ends = [offset + limit if detail == "nodes" else None if listed else 0
+            for listed in (whole, whole and (len(workers) <= INLINE or not coord))]
+    shown, them = nodes[offset:ends[0]], list(workers.values())[offset:ends[1]]
+    states = Counter(n["state"] for n in every)
+    bad = [n for n in nodes if n["state"] in ("lost", "refused")]
     sw = SwarmStatus(swarm_id=swarm_id, state=row["state"], job=_job_info(led, row, now),
-                     nodes=[_node_info(n) for n in nodes], workers=list(workers.values()),
+                     jobs=[governance.job_info(j, now=now) for j in _jobs_shown(jobs)],
+                     nodes_total=len({(n["job_id"], n["node_idx"]) for n in every}), slices_total=len(every),
+                     ready=states["free"], busy=states["assigned"], starting=states["starting"],
+                     draining=states["draining"], lost=states["lost"], refused=states["refused"],
+                     ended=states["ended"], lead=row.get("lead_label"),
+                     anomalies=[_node_info(n) for n in bad[:INLINE]],
+                     nodes=[_node_info(n) for n in shown], nodes_omitted=len(every) - len(shown),
+                     workers=them, workers_omitted=len(workers) - len(them),
                      billed_node_hours=(round(billed, 6) if billed is not None else None) if coord else round(sum(
                          _node_info(n).busy_node_hours + _node_info(n).held_node_hours for n in nodes), 6),
                      clock_node_hours=_r6(bill.clock) if coord else None,
@@ -988,19 +1076,42 @@ async def status(app: AppCtx, agent: Agent, swarm_id: str) -> BatchStatus:
                      accounting_read_at=bill.read_at if coord else None,
                      dead_man_minutes=t.dead_man_minutes, deadline_at=deadline,
                      billed_basis=bill.basis if coord else None)  # type: ignore[arg-type]
-    queued = _queued_words(row, jobs, t, deadline)
-    return BatchStatus(kind="swarm", phase=PHASES[row["state"]], swarm=sw,  # type: ignore[arg-type]
+    queued = _queued_words(row, jobs, deadline)
+    page: dict[str, Any] = {} if detail != "nodes" else {
+        "offset": offset, "total": len(nodes),
+        "next_offset": offset + limit if offset + limit < max(len(nodes), len(workers)) else None}
+    return BatchStatus(kind="swarm", phase=PHASES[row["state"]], swarm=sw, **page,  # type: ignore[arg-type]
                        envelope=governance.envelope_info(app, env, now=now) if env else None, notice=(
-                           f"Swarm {swarm_id}: {row['state']}; {len(nodes)} node(s) shown, "
+                           f"Swarm {swarm_id}: {row['state']}; {_size_words(sw, detail == 'nodes')}"
                            + _bill_words(bill, jobs, env)
                            + _jobs_words(jobs)
                            + queued
                            + (f" Closed: {row.get('close_reason')}." if row["state"] == "closed" else "")
                            + (f" Its mailbox on the exchange ({row['mailbox']}) is not removed yet: it holds nothing "
                               "that bills." if row["state"] == "closed" and row.get("mailbox") else "")
-                           + _refused_words(nodes)
+                           + _refused_words(bad)
                            + _unheard_words(row, _renewed(led, swarm_id)[1], t) if coord else
                            f"Swarm {swarm_id}: your node(s) only.{queued}"))
+
+
+def _size_words(sw: SwarmStatus, a_page: bool) -> str:
+    """What the swarm has: `40 nodes, 160 shares of them: 150 busy, 10 ready; `, and where what a summary leaves out is
+    listed."""
+    if not sw.slices_total:
+        return "no nodes yet; "
+    cut = f", {sw.slices_total} shares of them" if sw.slices_total != sw.nodes_total else ""
+    states = _state_words({k: getattr(sw, word) for k, word in _STATE_WORDS.items()})
+    where = "" if a_page or not (sw.nodes_omitted or sw.workers_omitted) else (
+        f"{'' if sw.nodes_omitted else f', {sw.workers_omitted} workers'} "
+        f"(listed by status(\"{sw.swarm_id}\", detail=\"nodes\"))")
+    return f"{sw.nodes_total} node{'' if sw.nodes_total == 1 else 's'}{cut}: {states}{where}; "
+
+
+def _jobs_shown(jobs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The jobs of a swarm that its status names: those that are not over, and the last INLINE that are."""
+    over = [j["id"] for j in jobs if j.get("ended_at")]
+    left_out = set(over[:-INLINE])
+    return [j for j in jobs if j["id"] not in left_out]
 
 
 def _r6(v: float | None) -> float | None:
@@ -1097,32 +1208,35 @@ def _jobs_words(jobs: list[dict[str, Any]]) -> str:
     """The jobs of a swarm that has several, each with its state (its answer's `job` is the first)."""
     if len(jobs) < 2:
         return ""
+    shown = _jobs_shown(jobs)
+    earlier = f", and {len(jobs) - len(shown)} earlier ones that are over" if len(shown) < len(jobs) else ""
     return " Its jobs: " + ", ".join(f"{j['id']} ({_native(j) or 'no id yet'}, {j.get('nodes') or 1} node(s), "
                                      f"{'being ended' if stopping(j) and not j.get('ended_at') else j['state']})"
-                                     for j in jobs) + "."
+                                     for j in shown) + f"{earlier}."
 
 
-def _queued_words(row: dict[str, Any], jobs: list[dict[str, Any]], t: SwarmTerms, deadline: float | None) -> str:
+def _queued_words(row: dict[str, Any], jobs: list[dict[str, Any]], deadline: float | None) -> str:
     """While a job of the swarm is still queued: once the time left to its deadline is below its walltime, what the job
     would get if it started now (S2 of the Aurora scale scenarios, 2026-12-18: a 16-minute wait left 2.5 of 20 minutes,
     unsaid). The deadline counts from the user's sign-in, queue wait included."""
-    from .config import _parse_hhmmss
     from .swarm import span
+    from .terms import _hhmmss
 
     waiting = [j for j in jobs if not j.get("started_at") and not j.get("ended_at") and not stopping(j)
                and j.get("state") in ("queued", "reserved")]
     if row["state"] != "open" or not waiting or deadline is None:
         return ""
-    wall = float(_parse_hhmmss(t.walltime))
     left = deadline - _now()
-    if left >= wall:
+    cut = next((j for j in waiting if left < walltime_s(row, j)), None)
+    if cut is None:
         return ""
-    job = "job" if len(jobs) < 2 else f"job {waiting[0]['id']}"
+    job = "job" if len(jobs) < 2 else f"job {cut['id']}"
     if left <= 0:
         return (f" Its deadline has passed with its {job} still queued: hpc-bridge ends the swarm and its job on its "
                 "next look.")
     return (f" Its {job} is still queued and its deadline is {_wall_clock(deadline)} (it counts from the user's "
-            f"sign-in, queue wait included): if it starts now it gets {span(left)} of its {t.walltime} walltime, less "
+            f"sign-in, queue wait included): if it starts now it gets {span(left)} of its "
+            f"{_hhmmss(int(walltime_s(row, cut)))} walltime, less "
             "its counterparts' start-up.")
 
 
@@ -1133,9 +1247,12 @@ def _unknown_why(jobs: list[dict[str, Any]]) -> str:
     return "the scheduler has not been read since its job may have started, and no start time was read"
 
 
-def _refused_words(nodes: list[dict[str, Any]]) -> str:
+def _refused_words(bad: list[dict[str, Any]]) -> str:
+    """The nodes that could not start and why: the first few, each a paragraph's worth."""
+    refused = [n for n in bad if n["state"] == "refused"]
+    more = f" {len(refused) - 4} more could not start either." if len(refused) > 4 else ""
     return "".join(f" Node {n['slice_id']} could not start: {n.get('refused')}. No worker gets it, and it is billed "
-                   "with its job until that ends." for n in nodes if n["state"] == "refused")
+                   "with its job until that ends." for n in refused[:4]) + more
 
 
 def _unheard(row: dict[str, Any], nodes: list[dict[str, Any]], now: float) -> bool:

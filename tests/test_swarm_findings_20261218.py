@@ -10,7 +10,7 @@ node program's bounded /proc scan (finding 6) is tests/test_counterpart_scan.py.
 2. Two spend figures disagreed mid-run, unexplained (0.371 node-hours by the swarm's clock beside the envelope's
    0.1489): the status names both, each with its source, and its fields carry both.
 3. Giving a node back read "cancel (drain): down · 1 block may still bill" while the swarm stayed open: its headline
-   and notice say the node was given back, still billed with its job until the swarm ends — and "free" only where it
+   and notice say the node was given back, still billed with its job until that job ends — and "free" only where it
    is (review round 1 of #405: never for a node draining, or given back earlier and since another worker's).
 4. `per_agent_max` named one of the worker's two handles: it names every one.
 5. poll_task's wait on a node's command is capped at 60 s (asked 90, back at 60.2), unsaid: the tool's description
@@ -31,7 +31,6 @@ import time
 
 import pytest
 
-from hpc_bridge.models import SwarmTerms
 from tests.swarm_world import pbs_world
 from tests.test_swarm_phase2 import COORD, W1, W2, _fake_globus, _ledger, _user_confirms
 from tests.test_swarm_phase3 import _as, _ask, _assign, _clocked, _on, _open, _running
@@ -171,8 +170,7 @@ def test_a_swarms_clock_times_name_their_zone_and_the_date_of_another_day(monkey
             words = sn._bill_words(sn.Bill(0.5, 0.5, 0.1, at), [{"charged": 0.1}], env)
             assert f"accounting, read {said}, says 0.1 so far" in words, words
         monkeypatch.setattr(sn, "_now", lambda: now)
-        terms = SwarmTerms.model_construct(walltime="02:00:00")
-        words = sn._queued_words({"state": "open"}, [{"state": "queued"}], terms, now + 3600)
+        words = sn._queued_words({"state": "open"}, [{"state": "queued", "walltime_s": 7200}], now + 3600)
         assert "its deadline is 17:00 UTC (it counts" in words, words
     finally:
         monkeypatch.undo()
@@ -220,10 +218,10 @@ async def test_a_node_given_back_is_said_as_given_back_never_as_the_swarm_down(t
         assert res.status == "down" and [b.job_id for b in res.blocks_left] == [native], res   # the fields' meaning
         assert (res.node, res.swarm_id, res.swarm_state) == (idx, sid, "open"), res
         line = display.headline(res, display.Call(tool="cancel"))
-        assert line == f"{h} · node {idx} given back · still billed with its job in {sid} until the swarm ends"
+        assert line == f"{h} · node {idx} given back · still billed with its job in {sid} until that job ends"
         assert "down" not in line and "may still bill" not in line and "free" not in line, line
         assert res.notice.startswith(f"Node {idx} given back ({h}): free in swarm {sid}, and it can be given again "
-                                     f"with assign_node. It is still billed with its job {native} until the swarm "
+                                     f"with assign_node. It is still billed with its job {native} until that job "
                                      "ends."), res.notice
         assert "`down` is this node's handle, never the swarm: the swarm stays open" in res.notice, res.notice
         b = await _assign(w, sid, "w2")
@@ -235,8 +233,8 @@ async def test_a_node_given_back_is_said_as_given_back_never_as_the_swarm_down(t
         draining = await _as(w.app, W2, "cancel", id=b.handle)                # its command gets TERM
         assert draining.status == "draining", draining
         assert display.headline(draining, display.Call(tool="cancel")) == (
-            f"{b.handle} · node {b.node.node} given back — draining · still billed with its job in {sid} until the "
-            "swarm ends")
+            f"{b.handle} · node {b.node.node} given back — draining · still billed with its job in {sid} until "
+            "that job ends")
         said = _flat(draining.notice)
         assert "can be given again with" not in said and "free in swarm" not in said, said   # assign_node gives
         assert "free to be given again once nothing of it runs" in said, said                 # only a free node
@@ -394,7 +392,7 @@ def test_reach_md_has_a_swarm_section_of_domain_facts():
     head = "## Several agents on one job: `open_swarm`"
     assert head in reach
     section = _flat(reach.split(head, 1)[1].split("\n## ", 1)[0])
-    for fact in ("**A swarm is ONE scheduler job of N nodes that several agents of this harness share**",
+    for fact in ("**A swarm is a scheduler job of N nodes that several agents of this harness share**",
                  "**The user confirms the budget in their own terminal.**",
                  "A yes in this chat (`confirm_spend`) never opens a swarm.",
                  "**The deadline counts from that sign-in, queue wait included.**",
@@ -404,7 +402,7 @@ def test_reach_md_has_a_swarm_section_of_domain_facts():
                  'polled with `poll_task("hnd-….n")`, which waits at most 60 s a call',
                  "about 1–2 minutes after it starts while each node's counterpart comes up (billed)",
                  '**A worker gives its node back with `cancel("hnd-…")`**',
-                 "**A node given back still bills until the swarm ends**",
+                 "**A node given back still bills until its job ends**",
                  "**While a swarm is open, every other billed path is refused**",
                  "**The dead-man switch:** if hpc-bridge goes quiet"):
         assert fact in section, fact

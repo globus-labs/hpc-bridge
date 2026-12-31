@@ -395,8 +395,11 @@ def _batch(st: BatchStatus, call: Call) -> str:
     if st.kind == "campaign" and st.campaign is not None:
         return _join(_our_id(st.campaign.campaign_id), phase, _counts(st.counts))
     if st.kind == "swarm" and st.swarm is not None:
-        n = len(st.swarm.nodes)
-        return _join(_our_id(st.swarm.swarm_id), st.swarm.state, f"{n} node{'s' if n != 1 else ''}")
+        sw = st.swarm   # (its counts, never the length of `nodes`: a large swarm's are a page, or left out)
+        size = f"{sw.nodes_total} node{'s' if sw.nodes_total != 1 else ''}"
+        cut = f"{sw.slices_total} shares" if sw.slices_total != sw.nodes_total else None
+        return _join(_our_id(sw.swarm_id), sw.state, size, cut, f"{sw.lost} lost" if sw.lost else None,
+                     f"{sw.refused} not started" if sw.refused else None)
     more = _reason(st.reason) if st.phase in ("refused", "needs_confirmation", "needs_sizing") else _counts(st.counts)
     return _join(rid or call.tool, phase, more or (f"{st.tasks} rows" if st.tasks else None), _spend(st))
 
@@ -420,8 +423,8 @@ def _given_back(res: CancelResult, rid: str | None) -> str:
     sid = _our_id(res.swarm_id)
     if res.swarm_state == "open":
         head = f"{node} given back" + (" — draining" if res.status == "draining" else "")
-        return _join(rid, head, f"still billed with its job in {sid} until the swarm ends" if sid else
-                     "still billed with its job until the swarm ends")
+        return _join(rid, head, f"still billed with its job in {sid} until that job ends" if sid else
+                     "still billed with its job until that job ends")
     if res.swarm_state == "closing":
         return _join(rid, f"{node} retired", f"{sid or 'swarm'} closing — its job is being ended")
     return _join(rid, f"{node} retired", f"{sid or 'swarm'} closed — nothing of it bills")
@@ -448,7 +451,7 @@ def _campaign(res: CampaignResult, call: Call) -> str:
 def _swarm(res: SwarmResult, call: Call) -> str:
     sid = _our_id(res.swarm.swarm_id) if res.swarm is not None else None
     if res.phase == "needs_confirmation":
-        size = (f"{res.terms.agents} agents, {res.terms.nodes_per_job} nodes, at most {_num(res.terms.cap)} "
+        size = (f"{res.terms.agents} agents, {res.terms.max_nodes} nodes, at most {_num(res.terms.cap)} "
                 f"{_unit(res.terms.unit)}" if res.terms is not None else None)
         return _join(sid or "swarm", "needs the user's own confirmation in their terminal", size)
     if res.phase == "open":

@@ -223,16 +223,45 @@ def _swarm_question(app: AppCtx, rows: list[dict], op: str, agent: Agent) -> End
     keep = ("keeps it running to its deadline (draining, never down)" if op == "stop" else
             "tears the endpoint down and leaves the swarm's job running with no lifecycle channel from here: only its "
             "counterparts' end() and their dead-man switch end it, at the latest its walltime")
-    mine = [r["id"] for r in rows if agent.name and swarm_sched._coordinator(r) == agent.name]   # cancel_swarm's gate
+    theirs = _not_the_callers(rows, agent)
+    mine = [r["id"] for r in rows if r not in theirs]   # cancel_swarm's gate
+    end = (f"{op}_endpoint(swarms=\"cancel\") to end it (qdel of its job; down only once the scheduler lists it no "
+           "more) or " if not theirs else "")
     st = EndpointStatus(status="needs_confirmation", block_state="cold", endpoint_id=app.state.endpoint_id,
                         swarms=[swarm_sched.info_of(r) for r in rows], notice=(
         f"{op}_endpoint needs the user's choice first: a swarm's job can still bill — {named}. Ask the user, then call "
-        f"{op}_endpoint(swarms=\"cancel\") to end it (qdel of its job; down only once the scheduler lists it no more) "
-        f"or {op}_endpoint(swarms=\"keep\"), which {keep}. "
+        f"{end}{op}_endpoint(swarms=\"keep\"), which {keep}. "
+        + (f"This call cannot end {_ids(theirs)}: {_how_theirs_end(theirs)}. " if theirs else "")
         + "".join(f"As its coordinator you can also end {s} alone: cancel(\"{s}\"). " for s in mine)
         + "Nothing was changed."))
     st._asks = ("swarms",)
     return st
+
+
+def _not_the_callers(rows: list[dict], agent: Agent) -> list[dict]:
+    """The swarms among `rows` that this agent did not ask for: not its to end, whoever it is (a worker, a lead, an
+    agent of another conversation, a call that names no agent)."""
+    return [r for r in rows if not agent.name or swarm_sched._coordinator(r) != agent.name]
+
+
+def _ids(rows: list[dict]) -> str:
+    return ", ".join(str(r["id"]) for r in rows)
+
+
+def _how_theirs_end(rows: list[dict]) -> str:
+    return "; ".join(f"{r['id']} is ended by its coordinator ({swarm_sched._coordinator(r) or 'not known'}), or by the "
+                     f"user with `hpc-bridge close {r['id']}` in their own terminal" for r in rows)
+
+
+def _not_its_swarms(app: AppCtx, rows: list[dict], op: str, agent: Agent) -> EndpointStatus | None:
+    """The refusal of swarms="cancel" from an agent that is not the coordinator of every swarm it would end, before
+    anything is ended. None: they are all its own."""
+    if not (theirs := _not_the_callers(rows, agent)):
+        return None
+    return calls._refused_endpoint(app, (
+        f"Refused, nothing was ended or changed: swarms=\"cancel\" would end {_ids(theirs)}, and only the agent that "
+        f"asked for a swarm, or the user, ends it. {_how_theirs_end(theirs)}. "
+        f"{op}_endpoint(swarms=\"keep\") leaves it running."), "not_its_coordinator")
 
 
 def _swarm_jobs_words(app: AppCtx, row: dict) -> str:
@@ -259,6 +288,8 @@ async def _swarms_for_stop(app: AppCtx, swarms: str | None, op: str, agent: Agen
         return _swarm_question(app, rows, op, agent), [], [], []
     if swarms == "keep":
         return None, rows, [], []
+    if (no := _not_its_swarms(app, rows, op, agent)) is not None:   # (one that turned up since the call's first check)
+        return no, [], [], []
     ended: list[dict] = []
     short: list[dict] = []
     why = f"{op}_endpoint(swarms=\"cancel\")"
@@ -624,10 +655,11 @@ def _not_a_workers(app: AppCtx, agent: Agent, op: Literal["stop", "teardown"]) -
         st = _ledger_unread(app, op, exc)
         st.status, st.reason = "refused", "ledger_unreadable"
         return st
+    reason, who = swarm.refused_as(app, agent, swarms)
     return calls._refused_endpoint(app, (
-        f"Refused, nothing was ended or changed: {swarm.as_its_worker(swarms)} does not {_OP_WORDS[op]}; it gives back "
+        f"Refused, nothing was ended or changed: {who} does not {_OP_WORDS[op]}; it gives back "
         f"the node it holds with cancel(\"hnd-…\"), its own handle. Ask the coordinator about the rest. "
-        f"{swarm.how_they_end(swarms)}"))
+        f"{swarm.how_they_end(swarms)}"), reason)
 
 
 async def _stop_without_login(app: AppCtx, eid: str | None) -> EndpointStatus:
@@ -673,6 +705,9 @@ async def _stop_once(app: AppCtx, jobs: str | None = None, campaigns: str | None
     given = {"jobs": jobs, "campaigns": campaigns, "swarms": swarms}
     if (bad := _bad_answer(app, given)) is not None:
         return bad
+    if swarms == "cancel" and (no := _not_its_swarms(
+            app, _cold_swarms(app, agent) if eid is None else swarm_sched.for_stop(app, agent), "stop", agent)):
+        return no
     if (app.state.endpoint_id is not None and counterpart_driver.serves(app) and app.login_flow is not None
             and await asyncio.to_thread(app.login_flow.login_required)):
         # its cancel rides Globus Compute: done what needs none, said the rest (nothing bound: the cold stop names it
@@ -1312,6 +1347,8 @@ async def _teardown_once(app: AppCtx, jobs: str | None = None, campaigns: str | 
         app.teardown_task = None   # a stale result no call saw: not this endpoint's, so never a reason to skip the ask
     if app.teardown_task is not None:
         return await _teardown_endpoint_rest(app, jobs, campaigns)   # awaits it, and starts nothing new
+    if swarms == "cancel" and (no := _not_its_swarms(app, swarm_sched.for_stop(app, agent), "teardown", agent)):
+        return no
     if app.state.endpoint_id is None:   # nothing to tear down: what can still bill, named; a store we seeded, removed
         st = _teardown_unbound(app, await _teardown_endpoint_rest(app, jobs, campaigns), agent)
         return _unused_yes_ended(app, await _teardown_seeded_store(app, st), "teardown")
@@ -1435,9 +1472,11 @@ def _teardown_unbound(app: AppCtx, st: EndpointStatus, agent: Agent) -> Endpoint
         st.swarms = [swarm_sched.info_of(r) for r in rows]
         named = ", ".join(f"{r['id']} ({_swarm_jobs_words(app, r)} on {r.get('facility')})"
                           for r in rows)
-        ends = [f'cancel("{r["id"]}")' for r in rows if agent.name and swarm_sched._coordinator(r) == agent.name]
+        theirs = _not_the_callers(rows, agent)
+        ends = [f'cancel("{r["id"]}")' for r in rows if r not in theirs]
         words.append(f"A swarm of yours can still bill: {named}. A teardown with nothing bound ends none: "
-                     + (f"{' or '.join(ends)} ends it, or " if ends else "") + 'stop_endpoint(swarms="cancel").')
+                     + (f"{' or '.join(ends)} ends it, or " if ends else "")
+                     + (f"{_how_theirs_end(theirs)}." if theirs else 'stop_endpoint(swarms="cancel").'))
     if blocks:
         words.append(_earlier_teardown_unbound(blocks))
         st.block_job_id = st.block_job_id or next((b.job for b in blocks if b.job), None)

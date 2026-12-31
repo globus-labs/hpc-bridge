@@ -527,6 +527,34 @@ def test_q1_a_swarm_on_the_personal_route_asks_the_routes_gpu_where_its_partitio
     assert "--gpus-per-node" not in cpu.request, cpu.request
 
 
+def test_a_swarm_that_cuts_its_nodes_asks_for_all_their_gpus(monkeypatch):
+    """The route asks 1 GPU a node by itself. Four shares of a 4-GPU node, a GPU each, passed the check against what the
+    node has, and the job got one: its node program refused the cut once it ran, and billed. Every job of the swarm asks
+    for all of them, at the same cost: a whole node bills all its GPUs either way."""
+    from hpc_bridge import swarm, swarm_sched
+
+    app = _delta_personal()
+
+    def terms(**kw):
+        return swarm.terms_for(app, agents=4, walltime="00:30:00", queue="gpuA100x4", account=DELTA_ACCOUNT, **kw)
+
+    whole = terms()
+    for each in (1, None):
+        t = terms(slices_per_node=4, gpus_per_slice=each, max_nodes=2)
+        assert "--gpus-per-node=4" in t.request and "--gpus-per-node=1" in whole.request, t.request
+        assert t.rate == whole.rate, (t.rate, whole.rate)
+        for spec in (swarm_sched._spec(app, t), swarm_sched._spec(app, t, 1, "00:10:00")):
+            assert (spec.gpus, spec.rate) == (4, t.rate * spec.nodes), spec
+    with pytest.raises(swarm.SwarmRefusal, match="need 8, and its job has 4 on a node of gpuA100x4"):
+        terms(slices_per_node=4, gpus_per_slice=2)
+    cpu = swarm.terms_for(app, agents=4, walltime="00:30:00", queue="cpu", account=DELTA_ACCOUNT, slices_per_node=4)
+    assert "--gpus-per-node" not in cpu.request, cpu.request
+    # where the registry does not say what a node has, the job has what the route asks for
+    monkeypatch.setattr(swarm_sched.sched_jobs, "node_gpus", lambda spec: None)
+    with pytest.raises(swarm.SwarmRefusal, match="need 4, and its job has 1 on a node of gpuA100x4"):
+        terms(slices_per_node=4, gpus_per_slice=1)
+
+
 @pytest.mark.usefixtures("node_jobs")
 async def test_q1_the_session_switches_to_cpu_with_no_gpus_0_and_back_to_its_gpu():
     """Red on round 1's fix (and on main, 9c33c7e): a switch to `cpu` was refused for the route's GPU until gpus=0 was sent; switched back, the GPU

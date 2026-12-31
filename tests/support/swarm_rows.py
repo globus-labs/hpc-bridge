@@ -1,12 +1,16 @@
 """What the tests of a swarm's jobs share: a server that writes their scripts, and its nodes' rows in the ledger."""
 from __future__ import annotations
 
+import json
+import time
+import uuid
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+from hpc_bridge import services
 from hpc_bridge.context import AppCtx
-from hpc_bridge.ledger import Ledger
+from hpc_bridge.ledger import Ledger, Owner
 from hpc_bridge.models import PartitionShape
 from hpc_bridge.profile import Profile
 from tests.fakes import FakeFacility
@@ -40,6 +44,36 @@ def job_row(led: Ledger, job_id: str) -> str:
         c.execute("insert into job (id, envelope_id, state, source, worst_case, created_at) values "
                   "(?, 'env-of-it', 'running', 'swarm', 1.0, 0.0)", (job_id,))
     return job_id
+
+
+def another_swarm(led: Ledger, sid: str, *, coordinator: str, root: str | None, serves: str = "",
+                  now: float = 0.0) -> str:
+    """Another open swarm of the ledger, as `sid` is but for who asked for it (`root` None: no conversation known), its
+    id. `serves`: it has a running job of one node, where a program advertises a service of that name."""
+    row = led.swarm(sid)
+    assert row is not None
+    other = f"swm-{uuid.uuid4().hex[:12]}"
+    terms = {**json.loads(row["terms"]), "coordinator": coordinator}
+    led.ask_swarm(other, facility=row["facility"], endpoint_id=row["endpoint_id"], root_id=root, identity=row["identity"],
+                  coordinator=coordinator, terms=terms, digest=uuid.uuid4().hex, owner=Owner.here())
+    with led._tx(immediate=True) as c:   # (one that nobody confirmed is closed at the next swarm that is asked for)
+        c.execute("insert into swarm_confirm (swarm_id, digest, identity, iat, id_token, confirmed_at) values "
+                  "(?, 'd', 'someone', ?, 'made up', ?)", (other, time.time(), time.time()))
+    led.update_swarm(other, state="open", envelope_id=f"env-{other[4:]}")
+    if serves:
+        job, agent = f"job-{other[4:]}", str(uuid.uuid4())
+        with led._tx(immediate=True) as c:
+            c.execute("insert into job (id, envelope_id, state, source, worst_case, created_at, native_id, started_at) "
+                      "values (?, ?, 'running', 'swarm', 1.0, ?, '9001', ?)", (job, f"env-{other[4:]}", now, now))
+        led.update_swarm(other, job_id=job, mailbox=str(uuid.uuid4()))
+        led.add_swarm_nodes(other, job, 1)
+        set_node(led, other, 0, state="free", counterpart=agent, host="y9001")
+        assert services.take(led, "job", job, {
+            "v": 1, "kind": "services", "agent": agent, "seq": 1, "t": now - 5, "host": "y9001", "node": 0,
+            "swarm": other, "job": job, "fabric_host": "10.30.0.1", "services": [
+                {"name": serves, "port": 7000, "protocol": "http", "ready": True, "listening": True,
+                 "loopback_only": False, "meta": {}}]}, now)
+    return other
 
 
 def set_node(led: Ledger, swarm_id: str, idx: int, **fields: Any) -> None:

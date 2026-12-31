@@ -5,7 +5,8 @@ that one).
 What it is: once the user has confirmed a swarm out of band, its coordinator's next `open_swarm(swarm_id=…)` submits a
 scheduler job for it (`#PBS`/`#SBATCH` lines exactly the request the user confirmed, a job id at qsub, reserved at its
 whole worst case in the swarm's own envelope). A swarm has one envelope and one job or more, each a ledger row of
-source `swarm`: its first, and those `add_job` submits beside it, as many as the user confirmed. A job's script is
+source `swarm`: its first, and those `add_job` submits beside it, within the most nodes at once and the most jobs that
+the user confirmed. A job's script is
 `node_job.script`'s: a counterpart on each node (hpc_bridge.counterpart; the first node's, the lead, in the script's
 foreground). Each job starts, is metered and stops by itself (the row's `started_at`, `stop`). Every close path ends
 each of them through `end_job` (`qdel <its id>`, never `-u`), and the swarm stays `closing` until the scheduler lists
@@ -40,6 +41,7 @@ from . import (
     meter,
     node_install,
     node_job,
+    resources,
     sched_channel,
     sched_jobs,
     session_shell,
@@ -47,7 +49,7 @@ from . import (
 from .agents import Agent
 from .context import AppCtx, view_of
 from .exchange import exchange_of, exchange_scope
-from .ledger import SWARM_MAX_HOURS, EnvelopeCeiling, EnvelopeError, Ledger
+from .ledger import SWARM_MAX_HOURS, EnvelopeCeiling, EnvelopeError, EnvelopeExhausted, Ledger, SwarmFull
 from .models import JobInfo, ShellOutcome, SwarmInfo, SwarmTerms
 from .sched_adapter import adapter_for
 from .terms import own_columns
@@ -310,27 +312,53 @@ def _directives(sched: str, request: str) -> list[str]:
             assert_never(ad.name)
 
 
-def _spec(app: AppCtx, t: SwarmTerms) -> sched_jobs.Spec:
-    """One job of the swarm, as the user confirmed it."""
-    return sched_jobs.spec_of(app, command="true", session_id="default", account=t.account, partition=t.queue,
-                              nodes=t.nodes_per_job, cores=None, memory_gb=None, gpus=None, whole_node=True,
-                              walltime=t.walltime, array=None, depends_on=None)
+def resized(request: str, nodes: int, walltime: str) -> str:
+    """The job line the user confirmed, for `nodes` nodes and `walltime`: nothing else of it changes."""
+    for said, now in ((r"(-l select=|--nodes=)\d+(?= |$)", nodes), (r"(-l walltime=|--time=)[\d:]+(?= |$)", walltime)):
+        request, n = re.subn(said, rf"\g<1>{now}", request)
+        if n != 1:
+            raise ValueError(f"the confirmed job line {request!r} does not say its nodes and walltime once each")
+    return request
+
+
+def job_spec(app: AppCtx, *, nodes: int, walltime: str, account: str | None, queue: str | None, slices: int
+             ) -> sched_jobs.Spec:
+    """A swarm's job: whole nodes, with the GPUs that the route asks for by itself (`terms.default_gpus`). Of nodes that
+    are cut, all the GPUs they have: the shares are dealt from those the job was given, and a whole node bills all of
+    them either way."""
+    def asks(gpus: int | None) -> sched_jobs.Spec:
+        return sched_jobs.spec_of(app, command="true", session_id="default", account=account, partition=queue,
+                                  nodes=nodes, cores=None, memory_gb=None, gpus=gpus, whole_node=True,
+                                  walltime=walltime, array=None, depends_on=None)
+
+    spec = asks(None)
+    every = sched_jobs.node_gpus(spec) if slices > 1 and spec.gpus else None
+    return asks(every) if every else spec
+
+
+def _spec(app: AppCtx, t: SwarmTerms, nodes: int | None = None, walltime: str | None = None) -> sched_jobs.Spec:
+    """One job of the swarm: the first, as the user confirmed it, or a later one of `nodes` nodes and `walltime`."""
+    return job_spec(app, nodes=nodes or t.nodes_per_job, walltime=walltime or t.walltime, account=t.account,
+                    queue=t.queue, slices=t.slices_per_node)
 
 
 def _node_job(app: AppCtx, row: dict[str, Any], *, job_id: str, envelope_id: str, mailbox: str, deadline_at: float,
-              name: str = "", **program: Any) -> node_job.NodeJob:
-    """A job of the swarm as `node_job` runs it: its directives exactly the confirmed request's, under `name` (its
-    first job's: the swarm's), its nodes' lease the swarm's dead-man time, which its owner renews. `program`: what else
-    is said of the node program (`node_job.NodeJob`: a cut into slices; `lead_only` and the others, which no swarm
-    asks)."""
+              name: str = "", nodes: int | None = None, walltime: str | None = None, **program: Any
+              ) -> node_job.NodeJob:
+    """A job of the swarm as `node_job` runs it: its directives the confirmed request's (a later job's with its own
+    `nodes` and `walltime`), under `name` (its first job's: the swarm's), its nodes cut as the user confirmed, their
+    lease the swarm's dead-man time, which its owner renews. `program`: what else is said of the node program
+    (`node_job.NodeJob`: `lead_only` and the others, which no swarm asks)."""
     t, sid = _terms(row), row["id"]
     if program.get("lead_only") and t.nodes_per_job > t.nodes_per_agent:
         raise ValueError(f"lead_only: this job's {t.nodes_per_job} nodes are not one agent's")
+    request = t.request if nodes is None else resized(t.request, nodes, walltime or t.walltime)
     return node_job.NodeJob(
-        job_id, sid, _spec(app, t), mailbox, deadline_at, dead_man_s=int(t.dead_man_minutes) * 60,
+        job_id, sid, _spec(app, t, nodes, walltime), mailbox, deadline_at, dead_man_s=int(t.dead_man_minutes) * 60,
         scheduler=t.scheduler, request=(adapter_for(t.scheduler).job_name_directive(f"hpcb-{name or sid}"),
-                                        *_directives(t.scheduler, t.request)),
-        comment=f"hpc-bridge swarm {sid} (job {job_id}, envelope {envelope_id})", **program)
+                                        *_directives(t.scheduler, request)),
+        comment=f"hpc-bridge swarm {sid} (job {job_id}, envelope {envelope_id})",
+        slices_per_node=t.slices_per_node, gpus_per_slice=t.gpus_per_slice, **program)
 
 
 def job_script(app: AppCtx, row: dict[str, Any], **job: Any) -> str:
@@ -658,13 +686,12 @@ def _retry(led: Ledger, row: dict[str, Any], ids: _Ids, deadline_at: float, what
                      deadline_at=deadline_at)
 
 
-async def ensure_job(app: AppCtx, row: dict[str, Any], deadline_at: float, *, slices_per_node: int = 1,
-                     gpus_per_slice: int | None = None) -> SubmitResult:
-    """The swarm's first job: claimed in one transaction, then laid down, reserved, written, submitted; its nodes cut
-    into `slices_per_node` (hpc-bridge's own to say: no tool asks it yet). Answers its JobInfo (None while another
-    process's submit is in flight), or why it did not. A failure before the qsub is undone and leaves the swarm open,
-    its submit claimable again (`_not_sent`, reason `not_submitted`); one from the qsub on is decided by its job's full
-    name (`_submit_failed`). It is never left claimed, its coordinator never locked out."""
+async def ensure_job(app: AppCtx, row: dict[str, Any], deadline_at: float) -> SubmitResult:
+    """The swarm's first job: claimed in one transaction, then laid down, reserved, written, submitted. Answers its
+    JobInfo (None while another process's submit is in flight), or why it did not. A failure before the qsub is undone
+    and leaves the swarm open, its submit claimable again (`_not_sent`, reason `not_submitted`); one from the qsub on
+    is decided by its job's full name (`_submit_failed`). It is never left claimed, its coordinator never locked
+    out."""
     led = _led(app)
     sid = row["id"]
     claim = led.claim_swarm_submit(sid, ledger_session.owner_of(app), now=_now())
@@ -683,7 +710,7 @@ async def ensure_job(app: AppCtx, row: dict[str, Any], deadline_at: float, *, sl
     SUBMITTING.add(sid)
     ids = _Ids()
     try:
-        got = await _submit(app, led, row, deadline_at, ids, slices_per_node, gpus_per_slice)
+        got = await _submit(app, led, row, deadline_at, ids)
     except Exception as exc:  # noqa: BLE001 - whatever failed, the swarm is settled, never left 'submitting'
         got = await _submit_failed(app, led, row, ids, f"{type(exc).__name__}: {exc}"[:300], deadline_at,
                                    signin=sched_channel._login_words(exc=exc))
@@ -721,8 +748,7 @@ class _Ids:
         self.env_made = self.reserved = self.sent = False
 
 
-async def _submit(app: AppCtx, led: Ledger, row: dict[str, Any], deadline_at: float, ids: _Ids,
-                  slices_per_node: int = 1, gpus_per_slice: int | None = None) -> SubmitResult:
+async def _submit(app: AppCtx, led: Ledger, row: dict[str, Any], deadline_at: float, ids: _Ids) -> SubmitResult:
     sid = row["id"]
     t = _terms(row)
     sched = t.scheduler
@@ -766,7 +792,7 @@ async def _submit(app: AppCtx, led: Ledger, row: dict[str, Any], deadline_at: fl
     if baseline:
         led.exclude_jobs(env_id, baseline)
     try:
-        _reserve(app, led, sid, env_id, job_id, t, spec, deadline_at, slices_per_node)
+        _reserve(app, led, sid, env_id, job_id, t, spec, deadline_at)
     except EnvelopeError as exc:
         return _retry(led, row, ids, deadline_at, str(exc))
     ids.reserved = True
@@ -774,8 +800,7 @@ async def _submit(app: AppCtx, led: Ledger, row: dict[str, Any], deadline_at: fl
     # a collect undone mid-way keeps it for the next; it is terminated when the swarm closes (`end_mailbox`)
     mailbox = (led.swarm(sid) or {}).get("mailbox") or str(await _maybe(ex.new_mailbox()))
     led.update_swarm(sid, mailbox=mailbox)
-    text = job_script(app, row, job_id=job_id, envelope_id=env_id, mailbox=mailbox, deadline_at=deadline_at,
-                      slices_per_node=slices_per_node, gpus_per_slice=gpus_per_slice)
+    text = job_script(app, row, job_id=job_id, envelope_id=env_id, mailbox=mailbox, deadline_at=deadline_at)
     try:
         path, sha = await sched_jobs.write_job_script(app, job_id, text)
     except sched_channel.LoginRefusal as exc:   # no Globus login works: the user signs in first
@@ -816,16 +841,20 @@ async def _submit(app: AppCtx, led: Ledger, row: dict[str, Any], deadline_at: fl
 
 
 def _reserve(app: AppCtx, led: Ledger, sid: str, env_id: str, job_id: str, t: SwarmTerms, spec: sched_jobs.Spec,
-             deadline_at: float, slices_per_node: int) -> None:
-    """The row of a job of the swarm, at its whole worst case in the swarm's envelope, by the terms' own figures (in
-    the terms' unit: node-hours on a PBS queue with no charge weights). Its request asks no rerun (`-r n`,
-    `--no-requeue`: swarm._request_line) and whole nodes (scatter:excl, --exclusive), every GPU of them its own: the
-    node telemetry page reads it as such (never "may have re-run"). Raises what `Ledger.reserve_job` does."""
-    led.reserve_job(env_id, job_id, session=sid, worst_case=float(t.worst_case) / t.jobs, nodes=t.nodes_per_job,
+             deadline_at: float) -> float:
+    """The row of a job of the swarm, at its whole worst case in the swarm's envelope (which it answers), by the terms'
+    own rate and unit (node-hours on a PBS queue with no charge weights). One transaction decides it: the cap, the
+    nodes the swarm holds at once and the jobs it has ever had, as the user confirmed them. Its request asks no rerun
+    (`-r n`, `--no-requeue`: swarm._request_line) and whole nodes (scatter:excl, --exclusive), every GPU of them its
+    own: the node telemetry page reads it as such (never "may have re-run"). Raises what `Ledger.reserve_job` does."""
+    worst = sched_channel._up(spec.nodes * float(t.rate) * resources.billed_hours(spec.walltime_s, spec.min_charge_h))
+    led.reserve_job(env_id, job_id, session=sid, worst_case=worst, nodes=spec.nodes,
                     account=t.account, partition=t.queue, source="swarm", state="reserved", scheduler=t.scheduler,
-                    walltime_s=spec.walltime_s, rate=float(t.rate) * t.nodes_per_job, min_charge_h=spec.min_charge_h,
+                    walltime_s=spec.walltime_s, rate=float(t.rate) * spec.nodes, min_charge_h=spec.min_charge_h,
                     deadline=deadline_at, no_requeue=1, whole_node=1, node_gpus=sched_jobs.node_gpus(spec),
-                    slices=slices_per_node, **own_columns(app, t.unit, t.queue))
+                    slices=t.slices_per_node, max_nodes=t.max_nodes, max_jobs=t.max_jobs,
+                    **own_columns(app, t.unit, t.queue))
+    return worst
 
 
 def _rebound(app: AppCtx, led: Ledger, row: dict[str, Any], t: SwarmTerms, ids: _Ids) -> SubmitResult | None:
@@ -908,40 +937,66 @@ def _add_nodes(led: Ledger, sid: str, j: dict[str, Any]) -> None:
 
 # ---- a later job of the swarm ----------------------------------------------------------------------------------------
 
-async def add_job(app: AppCtx, row: dict[str, Any], *, slices_per_node: int = 1,
-                  gpus_per_slice: int | None = None) -> SubmitResult:
-    """One more job of the open swarm, beside those it has: the same request the user confirmed, in the same envelope,
-    and never more at once than they confirmed (`SwarmTerms.jobs`). No tool asks it yet. Its submit is every node job's
-    (node_job.submit): one whose answer is lost keeps its hold until a look settles it (`settle_added`). A failure
-    leaves the swarm and its other jobs as they were; only the server that runs the swarm adds to it."""
+LEAST_JOB_S = 600.0   # no job is added for less of the swarm's time than this: its nodes' start-up takes minutes
+
+
+async def add_job(app: AppCtx, row: dict[str, Any], *, nodes: int, agent: Agent | None = None) -> SubmitResult:
+    """One more job of the open swarm, of `nodes` nodes, beside those it has: the request the user confirmed, for so
+    many nodes and at most the time left to the swarm's deadline, in the same envelope and within the most nodes at
+    once and the most jobs they confirmed (`_reserve`). Asked by `agent` (None: hpc-bridge itself), which must still
+    manage the swarm when the job goes out. Its submit is every node job's (node_job.submit): one whose answer is lost
+    keeps its hold until a look settles it (`settle_added`). A failure leaves the swarm and its other jobs as they
+    were; only the server that runs the swarm adds to it."""
+    from . import swarm as swarm_mod
+    from .config import _parse_hhmmss
+    from .terms import _hhmmss
+
     led, sid = _led(app), row["id"]
     app = on_its_facility(app, row)
     t = _terms(row)
+    asker = agent.name if agent is not None else _coordinator(row)
+    by_lead = asker != _coordinator(row)
 
-    def no(why: str, reason: str = "not_submitted") -> SubmitResult:
-        goes_on = "" if (led.swarm(sid) or row)["state"] != "open" else ", and its other jobs go on"
-        return SubmitResult(None, reason, f"No job was added to swarm {sid}: {why}. Nothing was submitted{goes_on}.")
+    def no(why: str, reason: str = "") -> SubmitResult:
+        now_row = led.swarm(sid) or row
+        ended = now_row["state"] != "open"
+        return SubmitResult(None, reason or ("closed" if ended else "not_submitted"), (
+            f"No job was added to swarm {sid}: {why}. Nothing was submitted"
+            + ("." if ended or first_job(led, now_row) is None else ", and its other jobs go on.")))
 
     def cannot() -> SubmitResult | None:
-        """Why no job can be added now: asked again after the install, which can take minutes."""
-        from . import swarm as swarm_mod
-
+        """Why no job can be added now: asked again after the install, which can take minutes, and once more right
+        before the job's submit is sent."""
         now_row, dl = led.swarm(sid) or row, deadline_of(led, row)
-        if now_row["state"] != "open" or first_job(led, now_row) is None:
-            return no(f"it is {now_row['state']}" + ("" if now_row["state"] != "open" else ", with no job yet"),
-                      "closed")
+        if now_row["state"] != "open":
+            return no(f"it is {now_row['state']}", "closed")
+        if first_job(led, now_row) is None:
+            return no(f"it has no job yet. Its coordinator submits the first one: open_swarm(swarm_id=\"{sid}\")",
+                      "not_submitted")
+        if by_lead and (now_row["lead_id"], now_row["lead_gen"]) != (asker, row["lead_gen"]):
+            return no("its coordinator took the lead's role back meanwhile", "not_a_lead")
         if not _owner_is_me(app, now_row):
             return no("another hpc-bridge process runs it")
         if dl is None or dl <= _now():
             return no("its deadline has passed", "closed")
-        if (why := swarm_mod._bound_elsewhere(app, now_row, t)) is not None:
-            return SubmitResult(None, "other_facility", why)
-        if len(led.swarm_jobs(sid, left=True)) >= t.jobs:
-            return no(f"it has the {t.jobs} job(s) at once that the user confirmed")
+        again = ("Ask its coordinator to connect there again (connect_facility)" if by_lead else
+                 "Connect there again (connect_facility)") + ", then add the nodes"
+        if view_of(app, now_row.get("endpoint_id"), now_row.get("facility")) is None:
+            return no(f"{t.facility}, where it runs, is not connected here. {again}", "facility_not_connected")
+        if swarm_mod._bound_elsewhere(app, now_row, t) is not None:
+            return no(f"it runs on {t.facility} through endpoint {now_row.get('endpoint_id')}, and this server uses "
+                      f"another one now. {again}", "other_facility")
         return None
+
+    def full(exc: SwarmFull) -> SubmitResult:
+        return no(f"{exc}. For more than that, ask the user to confirm a new swarm", exc.reason)
 
     if (refused := cannot()) is not None:
         return refused
+    try:   # known before the login node is asked for anything (`_reserve` decides)
+        led.swarm_room(str(row["envelope_id"]), nodes, max_nodes=t.max_nodes, max_jobs=t.max_jobs)
+    except SwarmFull as exc:
+        return full(exc)
     deadline_at = float(deadline_of(led, row) or 0.0)
     ex = exchange_of(app)
     tok, why, _reason = _token_for(led, ex, sid, deadline_at)
@@ -951,16 +1006,33 @@ async def add_job(app: AppCtx, row: dict[str, Any], *, slices_per_node: int = 1,
         return no(f"the counterpart could not be laid down on the login node ({laid[1]})")
     if (refused := cannot()) is not None:
         return refused
+    asked, left = float(_parse_hhmmss(t.walltime)), deadline_at - _now()
+    if left < min(asked, LEAST_JOB_S):
+        return no(f"its deadline, {_when(deadline_at)}, is too near for a job's nodes to start and do any work")
+    walltime = t.walltime if left >= asked else _hhmmss(int(left // 60) * 60)
     now_row, job_id = led.swarm(sid) or row, f"job-{secrets.token_hex(6)}"
     env_id = str(now_row["envelope_id"])
     try:
         job = _node_job(app, now_row, job_id=job_id, envelope_id=env_id, mailbox=str(now_row["mailbox"]),
-                        deadline_at=deadline_at, name=job_id, slices_per_node=slices_per_node,
-                        gpus_per_slice=gpus_per_slice)
-        _reserve(app, led, sid, env_id, job_id, t, job.spec, deadline_at, slices_per_node)
+                        deadline_at=deadline_at, name=job_id, nodes=nodes, walltime=walltime)
+        worst = _reserve(app, led, sid, env_id, job_id, t, job.spec, deadline_at)
+    except SwarmFull as exc:
+        return full(exc)
+    except EnvelopeExhausted as exc:
+        return no(f"{exc}. Ask for fewer nodes, or ask the user to confirm a new swarm", "cap_reached")
     except (EnvelopeError, ValueError) as exc:
         return no(str(exc))
-    got = await node_job.submit(app, job)
+    held_back: list[SubmitResult] = []
+
+    def stands() -> str | None:
+        if (why := cannot()) is None:
+            return None
+        held_back.append(why)
+        return why.notice
+
+    got = await node_job.submit(app, job, stands=stands)
+    if held_back:
+        return held_back[0]
     if got.fate in ("refused", "not_sent"):
         return no(f"{adapter_for(t.scheduler).submit} refused it: {got.why}" if got.fate == "refused" else got.why)
     if (ended := _ended_meanwhile(led, sid, job_id, got)) is not None:
@@ -971,7 +1043,11 @@ async def add_job(app: AppCtx, row: dict[str, Any], *, slices_per_node: int = 1,
             f"Job {job_id} of swarm {sid}: its submit had no answer, so it may be queued or running. hpc-bridge looks "
             f"for it by its name (hpcb-{job_id}) and never sends it again; its worst case stays held until then."))
     _add_nodes(led, sid, j)
-    return SubmitResult(governance.job_info(j))
+    size = f"{nodes} node{'' if nodes == 1 else 's'}, walltime {walltime}"
+    short = "" if walltime == t.walltime else f", cut from {t.walltime} by the swarm's deadline"
+    return SubmitResult(governance.job_info(j), None, (
+        f"Job {got.native} was added to swarm {sid} ({size}{short}). Its worst case, "
+        f"{swarm_mod.amount(worst, t.unit)}, is held within the cap the user confirmed, so no new sign-in is needed."))
 
 
 def _ended_meanwhile(led: Ledger, sid: str, job_id: str, got: sched_jobs.JobSubmit) -> SubmitResult | None:
@@ -1237,15 +1313,13 @@ def _finished(led: Ledger, row: dict[str, Any], j: dict[str, Any], seen: Listed 
     past its start + walltime: it is never requeued), its state and exit status — CANCELLED when our stop ended it —,
     its start if no look saw it running, and why it ended (`refused`: its nodes' own word that they could not start,
     swarm_nodes._refusal; else `_ended_on_its_own`)."""
-    from .config import _parse_hhmmss
-
     sid = row["id"]
     if (now := _still(led, sid, j["id"])) is None:
         return
     row, j = now
     read = seen is not None and seen.listed and adapter_for(_terms(row).scheduler).lists_ended_jobs
     start = j.get("started_at") or (seen.start if seen is not None else None)
-    limit = _parse_hhmmss(_terms(row).walltime)
+    limit = walltime_s(row, j)
     if seen is not None and seen.end is not None:
         end = seen.end
     else:   # seen gone now; it cannot have run past its walltime
@@ -1265,20 +1339,27 @@ def _finished(led: Ledger, row: dict[str, Any], j: dict[str, Any], seen: Listed 
     if not stopping(j) and refused:
         why = refused
     elif not stopping(j) and read and seen is not None:
-        why = _ended_on_its_own(seen, _terms(row).walltime)
+        why = _ended_on_its_own(seen, limit)
     led.finish_swarm_job(sid, j["id"], reason=why, now=_now(),
                          budget_reason=f"its swarm's job {native} ended" if native else "its swarm's job ended")
 
 
-def _ended_on_its_own(seen: Listed, walltime: str) -> str:
+def walltime_s(row: dict[str, Any], j: Mapping[str, Any]) -> float:
+    """The walltime a job of the swarm asked for: its own (one added near the deadline has less than the first)."""
+    from .config import _parse_hhmmss
+
+    return float(j.get("walltime_s") or _parse_hhmmss(_terms(row).walltime))
+
+
+def _ended_on_its_own(seen: Listed, limit: float) -> str:
     """Why an open swarm's job ended with no stop of hpc-bridge's, as far as PBS says: its exit status, how long it ran
     (its walltime reached, when it was), and where its output is. No cause is guessed beyond that."""
-    from .config import _parse_hhmmss
+    from .terms import _hhmmss
 
     said = ", ".join(x for x in (f"exit {seen.exit}" if seen.exit is not None else "",
                                  f"after {_duration(seen.used_s)}" if seen.used_s is not None else "") if x)
-    limit = _parse_hhmmss(walltime)
-    reached = f"; it reached its walltime ({walltime})" if seen.used_s and limit and seen.used_s >= limit else ""
+    reached = (f"; it reached its walltime ({_hhmmss(int(limit))})"
+               if seen.used_s and limit and seen.used_s >= limit else "")
     where = f"; its output: {seen.output}" if seen.output else ""
     return f"its job ended on its own ({said or 'no exit status read'}){reached}{where}"
 

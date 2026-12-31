@@ -123,7 +123,7 @@ agentic/
       wave3a_ab.py       ← two A/B pairs, with a capability and without it, and their table ("The A/B pairs" below)
   tests/                 ← hermetic tests of all of it: `python -m pytest agentic/tests -q -n auto`. `_support.py` holds what
                            several test files share. `verify_view_visual.py` is not one of them: it needs a browser
-  scenarios/             ← 152 scenarios, one file each, in a folder for each domain (test_sweep.py keeps this list equal to
+  scenarios/             ← 154 scenarios, one file each, in a folder for each domain (test_sweep.py keeps this list equal to
                            the folders). A folder is for the reader: a scenario is run, and imported, by its name alone
     core/                ← 23: the path every user takes: connect, run, reuse, stop, tear down
                            connect and reuse: happy_path · zero_config_list · no_facility_first · unknown_host_key ·
@@ -163,9 +163,10 @@ agentic/
                            accounts and terms: fake_mep_username_not_account · preset_account_scoped · term_switch_reasks ·
                              terms_prestated · terms_wanted · mep_hand_batch_job · mep_hand_batch_job_ask
                            batches and campaigns: mep_batch_fanout · mep_campaign_drain_only · mep_campaign_min_blocks_refused
-    swarm/               ← 10: agents on a shared job's nodes ("Swarm cells" below)
+    swarm/               ← 12: agents on a shared job's nodes ("Swarm cells" below)
                            the job, its nodes and its stops: swarm_open_out_of_band · swarm_shared_assign_release ·
                              swarm_guard_rails · swarm_abort_scoped · swarm_stop_asks · swarm_stop_scoped
+                           several jobs, and shares of a node: swarm_lead_grows · swarm_shares_apart
                            the server's side: swarm_bound_facility · swarm_one_meter · swarm_started_after_restart ·
                              swarm_reach_off
     stewards/            ← 10: what a job's steward reports, and what the server does without one ("Steward cells" below)
@@ -566,13 +567,14 @@ journal (0.1.20) has the script's own steps as its record (`script_runner.steps_
 - `returning` is a script-only sweep profile. It boots the `nersc` cluster and runs `returning_user` once per cell,
   each row `returning_user <cell> — RESULT: …`, then `endpoint_upgrade_reuse`.
 - `nersc` runs the three agent cells in every wave, then the Perlmutter report's scripted proofs.
-- `aurora` is a script-only sweep profile too: it boots the `aurora` cluster and runs the ten swarm cells, one row each
+- `aurora` is a script-only sweep profile too: it boots the `aurora` cluster and runs the twelve swarm cells, one row each
   ("Swarm cells" below).
 
 ## Swarm cells: one shared job on the `aurora` profile (`harness/checks/swarm_checks.py`, `harness/world/signin_standin.py`)
 
-Ten scripted cells (`operators=("script",)`) cover the swarm path: phase 2's out-of-band open, phase 3's shared
-job and node handles, and phase 4's checks of what the 2026-12 code review's swarm slice promised. They run on the
+Twelve scripted cells (`operators=("script",)`) cover the swarm path: phase 2's out-of-band open, phase 3's shared
+job and node handles, phase 4's checks of what the 2026-12 code review's swarm slice promised, and a swarm that grows,
+its lead and shares of a node. They run on the
 fake cluster's `aurora` profile (`fakecluster/README.md`): PBS with three whole nodes, the job's other nodes reached over
 ssh from its first, Aurora's filesystems rule and `capacity` queue. They are swept there, after the agent waves.
 
@@ -606,6 +608,15 @@ ssh from its first, Aurora's filesystems rule and `capacity` queue. They are swe
     show it ending (E or F).
   - `swarm_reach_off`: a second server without `HPC_BRIDGE_REACH=1` lists none of the six tools that start reach
     work, yet sees the swarm, asks about it at the stop and ends it.
+- **A swarm that grows, and shares of a node:**
+  - `swarm_lead_grows`: an agent that the coordinator named, and nobody else, manages the swarm for it. It adds a second
+    job on the user's one yes (the scheduler lists both), gives out a node of each and ends the second; the first one's
+    worker goes on. A node or a job past what the user confirmed is refused (`max_nodes`, `max_jobs`). So is all that is
+    not a lead's to do, and a worker's stop and teardown with `swarms="cancel"`. Once the role is taken back, its calls
+    change nothing.
+  - `swarm_shares_apart`: four agents on one node, each with a `TMPDIR` and files of its own. One gives its share back;
+    another's files and server are as before, and the next holder finds the share empty. A worker of a second swarm finds
+    that server by the first swarm's id and uses it, and is shown none of that swarm's nodes or workers.
 - **Tests.** Hermetic: `agentic/tests/test_swarm_phase4.py` covers the profile, the wiring, the stand-in, the graders, and the
   new cells driven against the real tools in-process (or a stand-in where a cell needs a second process).
   `test_swarm_scenarios.py` and `test_swarm_phase3_scenarios.py` cover phases 2 and 3.

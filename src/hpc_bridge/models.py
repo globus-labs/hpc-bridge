@@ -759,8 +759,9 @@ class ShellOutcome(_OmitsNullReason):
     # env_building (block environments): NOTHING ran — the session's env is being built, or rebuilt after a purge, on
     # the login node (free); the same command can be sent again once it is ready.
     # refused (swarm phase 2): nothing ran — `reason` says why (swarm_worker: a swarm is open and this call's
-    # confirm_spend is a spend only its coordinator may start; ledger_unreadable: whether a swarm is open could not
-    # be read).
+    # confirm_spend is a spend only its coordinator may start, or poll_task was asked for a command this agent did not
+    # send; swarm_lead: a lead uses no login node and polls no command but its own nodes'; ledger_unreadable: whether a
+    # swarm is open could not be read).
     # no_answer (a swarm node's command): its counterpart did not answer in time, so what the command did is unknown —
     # not a failure; `notice` says what is known and what to do (poll it again; or send the same command to the same
     # node, which runs it once).
@@ -1200,7 +1201,9 @@ class BatchStatus(_OmitsNullFootprint):
     `envelope`; phase open | exhausted | draining | closed). With no id it lists the ledger (`kind` list, phase listed:
     `entries`, `total`, `next_offset`), and with detail="services" what the programs on its nodes advertise (`kind`
     services, phase listed: `services`, `total`, `next_offset`; a job's and a swarm's own answer has its `services`
-    too, where it has any: 16 at most, and the notice says how many there are)."""
+    too, where it has any: 16 at most, and the notice says how many there are). A swarm's answer is a summary; with
+    detail="nodes" its nodes and workers a page at a time (`total`, `next_offset`). A `detail` that no kind has, or
+    that the id's kind has not, is refused (reason bad_detail)."""
 
     phase: BatchPhase
     kind: Literal["batch", "job", "envelope", "list", "campaign", "swarm", "services"] = "batch"
@@ -1265,7 +1268,7 @@ class CancelResult(ToolAnswer):
     A swarm node given back (`cancel("hnd-…")`): `status` is the node's handle's — `down` once nothing of the worker
     runs there, `draining` while its commands end — never the swarm's. `node`, `swarm_id` and `swarm_state` say which
     node of which swarm, and whether that swarm is still open (its node then free, still billed with its job, which
-    `blocks_left` names, until the swarm ends)."""
+    `blocks_left` names, until that job ends)."""
 
     status: Literal["down", "draining", "refused"]
     mode: Literal["drain", "abort"] = "drain"
@@ -1690,7 +1693,8 @@ class ConnectFacilityResult(_OmitsNullReason):   # (its `login_footprint` too: _
         "unsupported",
         "failed",
     ]
-    reason: str | None = None   # busy: call_in_flight; omitted when None (_OmitsNullReason)
+    # busy: call_in_flight; failed: swarm_worker | swarm_lead (its coordinator connects); omitted when None
+    reason: str | None = None
     facility: str  # the id/subject that was connected (echoes connect_facility's arg)
     # True only when this connect reached an endpoint from BEFORE this session with zero SSH — reattached to it
     # (find_online_endpoint / status=running found it online, #20) or, for a proposal, probed through it — and always
@@ -1780,10 +1784,16 @@ class SwarmTerms(BaseModel):
     (1) × nodes_per_job × (the walltime + the charge allowance, at least the queue's minimum charge) × `rate` (per
     node-hour); `cap` defaults to it. `deadline_hours` counts from the user's sign-in, queue wait included (by default
     the walltime plus 2 h: `swarm.QUEUE_ALLOWANCE_H`); `deadline_counts` says so in plain words, with the queue wait
-    past which the job gets less than its walltime. `start_up`: the billed time each node's counterpart takes after the
-    job starts before it takes commands. `dead_man_minutes` (swarm phase 3, D19): how long the job runs on with no word
-    from hpc-bridge before its counterparts end it. `binds`: what the swarm's budget can and cannot bind. The user
-    confirms exactly these terms (their digest).
+    past which the job gets less than its walltime.
+    A swarm may be allowed to grow: `max_nodes`, the most nodes its jobs hold at once, and `max_jobs`, the most jobs it
+    ever starts (`jobs` and `nodes_per_job` are what it starts with). With no room to grow they are the first job's.
+    `worst_case` is then `max_nodes` busy until the deadline, and `agents` as many as those nodes have room for.
+    `slices_per_node`: each node cut into so many fixed shares, one for an agent (`nodes_per_agent` and
+    `hours_per_agent` then count shares), with `gpus_per_slice` GPUs in each (None: as many as divide evenly).
+    `start_up`: the billed time each node's counterpart takes after the job starts before it takes commands.
+    `dead_man_minutes` (swarm phase 3, D19): how long the job runs on with no word from hpc-bridge before its
+    counterparts end it. `binds`: what the swarm's budget can and cannot bind. The user confirms exactly these terms
+    (their digest).
     `max_charge` / `charge_unit` / `charge_basis`: its worst case as every terms model states it (terms.cost_line, the
     one writer BlockTerms shares; step 3 of the one spend system) — in the allocation's own unit where the registry
     states one for the partition's kind (Delta's GPU-hours: billing ÷ 1000, rounded up to the cent, its billing said in
@@ -1816,16 +1826,35 @@ class SwarmTerms(BaseModel):
     max_charge: float | None = None
     charge_unit: str | None = None
     charge_basis: str | None = None
+    max_nodes: int
+    max_jobs: int
+    slices_per_node: int = 1
+    gpus_per_slice: int | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _of_0_3_0(cls, terms: Any) -> Any:
+        """Terms that a user confirmed under 0.3.0 name no room to grow: they have none."""
+        if not isinstance(terms, dict) or "jobs" not in terms or "nodes_per_job" not in terms:
+            return terms
+        return {"max_nodes": terms["jobs"] * terms["nodes_per_job"], "max_jobs": terms["jobs"], **terms}
+
+    @property
+    def grows(self) -> bool:
+        """Whether a job may be added to the first."""
+        return self.max_jobs > self.jobs
 
 
 class SwarmInfo(BaseModel):
     """A swarm: `state` requested (waiting for the user's own confirmation) | open (confirmed: its job submitted) |
     closing (ending: its job still listed by the scheduler) | closed. `coordinator`: the agent that asked for it — the
-    only one that may start spend while it is open. Times are the wall clock (epoch seconds)."""
+    only one that may start spend while it is open, but for its lead (`lead`: the name the coordinator gave the agent
+    that manages it for them). Times are the wall clock (epoch seconds)."""
 
     swarm_id: str
     state: Literal["requested", "open", "closing", "closed"]
     coordinator: str = ""
+    lead: str | None = None
     requested_at: float
     opened_at: float | None = None
     deadline_at: float | None = None
@@ -1835,11 +1864,14 @@ class SwarmResult(_OmitsNullReason):
     """open_swarm's answer. phase: needs_confirmation (nothing is open or started: `terms`, their `digest`, and the
     `confirm_command` the USER runs in their own terminal; `reason` out_of_band — no confirmation yet — or
     confirmation_invalid — one was found that does not prove the user's fresh yes to these terms) | open (`swarm`,
-    and its `job`: the one scheduler job the swarm's nodes are) | refused (`reason`: swarm_worker, ledger_unreadable,
-    invalid, no_facility, no_login_shape, no_login, unknown_swarm, one_agent, other_facility, envelope_ceiling,
-    no_exchange, submit_failed, not_submitted — a step before its qsub failed: nothing reached the scheduler, the
-    swarm stays open and the next open_swarm(swarm_id=…) submits it, until its deadline —, closed).
-    `notice` says what to do next."""
+    and its `job`: the one it started with, or the one that add_nodes just added; `lead_handle`: what the lead that the
+    coordinator named claims its role with) | refused (`reason`: swarm_worker, swarm_lead, ledger_unreadable, invalid,
+    no_facility, no_login_shape, no_login, unknown_swarm, one_agent, other_facility, facility_not_connected,
+    envelope_ceiling, no_exchange, submit_failed, not_submitted — a step before its qsub failed: nothing reached the
+    scheduler, the swarm stays open and the next open_swarm(swarm_id=…) submits it, until its deadline —, max_nodes,
+    max_jobs, cap_reached — no room in the terms the user confirmed for the nodes asked: ask for fewer, or for a new
+    swarm —, confirmation_invalid — add_nodes could not check the user's confirmation: the swarm goes on as it was —,
+    unknown_lead, lead_taken, not_a_lead, closed). `notice` says what to do next."""
 
     phase: Literal["needs_confirmation", "open", "refused"]
     reason: str | None = None   # omitted when None (_OmitsNullReason)
@@ -1848,20 +1880,25 @@ class SwarmResult(_OmitsNullReason):
     terms: SwarmTerms | None = None
     digest: str | None = None
     job: JobInfo | None = None
+    lead_handle: str | None = None
     notice: str | None = None
 
 
 # ---- swarm phase 3 (hpc_bridge.swarm_sched, swarm_nodes; vault `Planned/Agent swarms.md` §4–§9, §13 "Phase 3") ------
 
 class SwarmNode(BaseModel):
-    """One node of a swarm's job: its index, host and `state` (starting — its counterpart not up yet | free | assigned
-    | draining — given back, its commands ending | lost — its counterpart silent while the job runs | refused — the
-    node program could not start on it, `reason` says why: it takes no command, and bills with its job | ended), the
-    worker it is assigned to and its handle, and its billed node-hours by what they were: busy (a command running),
-    held (assigned, nothing running), free, starting, lost (refused too). Every billed node-hour is in exactly one."""
+    """What one agent of a swarm holds: a node of one of its jobs or, where its nodes are cut (`slices_per_node`), a
+    share of one (`slice`: which). Its number in the swarm (`node`), job, host and `state` (starting — its counterpart
+    not up yet | free | assigned | draining — given back, its commands ending | lost — its counterpart silent while the
+    job runs | refused — the node program could not start on it, `reason` says why: it takes no command, and bills with
+    its job | ended), the worker it is assigned to and its handle, and its billed node-hours by what they were: busy (a
+    command running), held (assigned, nothing running), free, starting, lost (refused too). Every billed node-hour is in
+    exactly one. A share's are its part of its node's: of a node cut in four, a quarter of a node-hour each hour."""
 
     node: int
     host: str | None = None
+    job_id: str | None = None
+    slice: int | None = None
     state: Literal["starting", "free", "assigned", "draining", "lost", "refused", "ended"]
     reason: str | None = None
     worker: str | None = None
@@ -1874,7 +1911,8 @@ class SwarmNode(BaseModel):
 
 
 class SwarmWorker(BaseModel):
-    """A worker's account: the nodes it holds, and the node-hours it drew (busy and held)."""
+    """A worker's account: the nodes it holds, or the shares of nodes, and the node-hours it drew (busy and held; a
+    share's are its part of its node's)."""
 
     worker: str
     nodes: list[int] = Field(default_factory=list)
@@ -1883,9 +1921,17 @@ class SwarmWorker(BaseModel):
 
 
 class SwarmStatus(BaseModel):
-    """status("swm-…"): the swarm, its job (as the scheduler reads it), its nodes and workers (a worker sees only its
-    own node), and the node-hours billed since the job started (the scheduler's start time; once it ended, the
+    """status("swm-…"): the swarm, its jobs (as the scheduler reads them; `job`: the first), how many nodes they hold
+    and in what state, and the node-hours billed since the job started (the scheduler's start time; once it ended, the
     scheduler's own reading). `billed_node_hours` None: not known yet (it ran, but no start was read) — never 0.
+
+    The counts are of what agents hold: nodes, or shares of nodes (`slices_total`: as many as the nodes where they are
+    not cut), those of its jobs that are over among them (`ended`). `ready` are free to be given, `busy` are a worker's.
+    `anomalies`: the first 16 that are lost or could not start (`lost` and `refused` count them all). `nodes` and
+    `workers` are listed whole for a swarm of 16 or fewer, and left out of a larger one's summary (`nodes_omitted`,
+    `workers_omitted`: how many are not here): detail="nodes" lists them a page at a time. A worker sees the nodes it
+    holds, always, and no other's (they are counted in `nodes_omitted`). `jobs`: those that are not over, and the last
+    16 that are.
 
     The coordinator's status also names the two figures it comes from, each with its source, as its notice does: they
     differ while the job runs, and agree once it ended. `clock_node_hours`: the swarm's own clock — its nodes × the
@@ -1898,9 +1944,23 @@ class SwarmStatus(BaseModel):
 
     swarm_id: str
     state: Literal["requested", "open", "closing", "closed"]
+    nodes_total: int = 0
+    slices_total: int = 0
+    ready: int = 0
+    busy: int = 0
+    starting: int = 0
+    draining: int = 0
+    lost: int = 0
+    refused: int = 0
+    ended: int = 0
+    lead: str | None = None   # the name of the agent that manages it for its coordinator, where there is one
+    anomalies: list[SwarmNode] = Field(default_factory=list)
     job: JobInfo | None = None
+    jobs: list[JobInfo] = Field(default_factory=list)
     nodes: list[SwarmNode] = Field(default_factory=list)
+    nodes_omitted: int = 0
     workers: list[SwarmWorker] = Field(default_factory=list)
+    workers_omitted: int = 0
     billed_node_hours: float | None = 0.0
     clock_node_hours: float | None = None
     accounting_node_hours: float | None = None
@@ -1911,7 +1971,7 @@ class SwarmStatus(BaseModel):
 
 
 class NodeResult(_OmitsNullReason):
-    """assign_node's answer. phase assigned (`handle`, the `node` given) | refused (`reason`: swarm_worker,
+    """assign_node's answer. phase assigned (`handle`, the `node` given) | refused (`reason`: swarm_worker, swarm_lead,
     unknown_swarm, closed, per_agent_max — with the worker's latest `handle`, and every handle it holds in `handles` —,
     swarm_full)."""
 

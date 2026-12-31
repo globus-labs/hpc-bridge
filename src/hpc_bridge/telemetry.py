@@ -998,7 +998,8 @@ def _swarm_facts(led: Ledger | _Rows, sw: Mapping[str, Any] | None, job: Mapping
     slices = _by("node_idx", [{"node_idx": s["node_idx"], "idx": int(s["slice_idx"]), "state": _node_word(s),
                                "number": int(s["slice_id"]), "worker": s["worker"] if s["handle"] else None}
                               for s in led.swarm_slices(str(sw["id"])) if s["job_id"] == job["id"]])
-    asked = terms.get("nodes_per_job") if isinstance(terms.get("nodes_per_job"), int) else len(rows)
+    first = terms.get("nodes_per_job")
+    asked = job.get("nodes") or (first if isinstance(first, int) else len(rows))
     return {"id": str(sw["id"]), "state": str(sw.get("state") or ""), "queue": terms.get("queue"),
             "requested": int(asked or 0), "agents": terms.get("agents"), "read_at": sw.get("read_at"),
             "started_at": job.get("started_at"), "closed_at": sw.get("closed_at"),

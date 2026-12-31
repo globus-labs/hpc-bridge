@@ -1338,11 +1338,12 @@ class JobSubmit:
 
 
 async def submit_reserved(app: AppCtx, job_id: str, text: str, spec: Spec, *, session_id: str | None,
-                          deadline: float) -> JobSubmit:
+                          deadline: float, stands: Callable[[], str | None] | None = None) -> JobSubmit:
     """The frozen script `text` written and submitted for the row `job_id`, reserved in the ledger by the caller (who
     keeps it in `app.jobs_admitting` meanwhile): its fate, on the row at once. A stop or cancel that came before the
     submit wins; one that came while it was in flight is sent at once. `session_id`: whose cwd and env are copied beside
-    the script (None: nobody's)."""
+    the script (None: nobody's). `stands`: the caller's own word, asked last, right before the submit is sent: why the
+    job must not go any more (the writing took its time), or None."""
     led = _ledger(app)
 
     def not_sent(cause: Literal["login_unanswered", "login_refused", "endpoint_changed", "script_refused",
@@ -1373,6 +1374,9 @@ async def submit_reserved(app: AppCtx, job_id: str, text: str, spec: Spec, *, se
         why = "a stop or cancel came first: it was never submitted"
         led.update_job(job_id, state="refused", reason=why, script_path=path, script_hash=digest)
         return JobSubmit("not_sent", "stopped", why=why, path=path)
+    if stands is not None and (withdrawn := stands()) is not None:
+        led.update_job(job_id, state="refused", reason=withdrawn[:300])
+        return JobSubmit("not_sent", "stopped", why=withdrawn, path=path)
     try:
         native, raw = await _submit_script(app, job_id, path, spec)
     except EndpointChanged as exc:   # its qsub/sbatch not sent anywhere (refused before it went): nothing to find

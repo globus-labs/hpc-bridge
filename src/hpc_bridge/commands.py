@@ -177,6 +177,9 @@ class LoginWorker:
 
 async def _login_shell(app: AppCtx, command: str, agent: Agent = IMPLICIT) -> LoginShellResult:
     # No lock: read-only login-node command, independent of the provision/runner state machine.
+    # a hand submit in a swarm, or anything at all from a swarm's lead: never run
+    if (refused := await calls._swarm_door(app, agent, command, "login")) is not None:
+        return LoginShellResult(exit_code=1, notice=refused[1])
     login_exec = facility_ssh(app).login_exec
     if login_exec is None and not facility_caps(app).has_login_channel:
         return LoginShellResult(
@@ -188,9 +191,6 @@ async def _login_shell(app: AppCtx, command: str, agent: Agent = IMPLICIT) -> Lo
         )
     if login_exec is None:
         return LoginShellResult(exit_code=1, notice=_no_facility_notice(app))
-    # a hand submit in a swarm: never run
-    if (refused := await calls._swarm_door(app, agent, command, "login")) is not None:
-        return LoginShellResult(exit_code=1, notice=refused[1])
     sub = await _detect_submission(command, "login")  # the same login node, over SSH: a job submitted here is billed
     gate = sched_jobs.gate_envelope(app, sub)
     if gate is not None:   # review A6: a fresh SSH runs outside the hold — the envelope's jobs go through run_shell

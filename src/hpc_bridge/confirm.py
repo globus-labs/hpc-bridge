@@ -248,7 +248,7 @@ def _terms_screen(sid: str, row: dict[str, Any], terms: dict[str, Any]) -> Panel
     the end of the line, marked …)."""
     from .terms import cost_words
 
-    n_jobs = terms["jobs"]
+    n_jobs, slices = terms["jobs"], terms.get("slices_per_node") or 1
     job = Text(_shown(terms["request"]), style="cyan")
     if n_jobs != 1:
         job = Text.assemble(f"{_shown(n_jobs)} {_mark('times')} ", job)
@@ -256,8 +256,19 @@ def _terms_screen(sid: str, row: dict[str, Any], terms: dict[str, Any]) -> Panel
     where.append((f"  endpoint {_shown(row['endpoint_id'])}" if row.get("endpoint_id") else "") + ", nowhere else",
                  style="dim")
     sharing = "one job" if n_jobs == 1 else f"{_shown(n_jobs)} jobs"
-    agents = Text(f"{_shown(terms['agents'])}, {_n(terms['nodes_per_agent'], 'node')} each, sharing {sharing}; "
+    grows = terms.get("max_jobs", n_jobs) > n_jobs   # (terms asked for under 0.3.0 have neither key)
+    agents = Text(f"{'at most ' if grows else ''}{_shown(terms['agents'])}, "
+                  f"{_n(terms['nodes_per_agent'], 'node' if slices == 1 else 'share')} each, sharing "
+                  f"{'its jobs' if grows else sharing}; at most "
                   f"{_amount(terms['hours_per_agent'], 'node-hours')} per agent")
+    runs = [("facility", where), ("job" if n_jobs == 1 else "jobs", job)]
+    if grows:
+        runs += [("may grow", Text(f"to {_n(terms['max_nodes'], 'node')} at once and {_n(terms['max_jobs'], 'job')} in "
+                                   "all, with no new sign-in, within the cap below", style="bold yellow"))]
+    if slices > 1:
+        gpus = terms.get("gpus_per_slice")
+        runs += [("shares", Text(f"each node is cut into {_shown(slices)}"
+                                 + ("" if gpus is None else f", with {_n(gpus, 'GPU')} each")))]
     # in the allocation's own unit too, where the terms say it, as the agent's notice does (swarm._question)
     worst = Text.assemble((_amount(terms["worst_case"], terms["unit"]), "bold yellow"),
                           _shown(cost_words(SimpleNamespace(**terms), terms["unit"])),
@@ -270,7 +281,7 @@ def _terms_screen(sid: str, row: dict[str, Any], terms: dict[str, Any]) -> Panel
     cost = [("worst case", worst), ("cap", Text(_amount(terms["cap"], terms["unit"]), style="bold yellow"))]
     cost += [("start-up", Text(_shown(terms["start_up"])))] if terms.get("start_up") else []
     body = Group(
-        _section("What runs", [("facility", where), ("job" if n_jobs == 1 else "jobs", job), ("agents", agents)]),
+        _section("What runs", [*runs, ("agents", agents)]),
         Text(),
         _section("What it can cost", cost),
         Text(),
@@ -345,11 +356,14 @@ SESSION_MESSAGE_MAX = 255
 
 
 def sign_in_message(swarm_id: str, digest: str, terms: dict[str, Any]) -> str:
-    """What the browser's sign-in page says: the swarm, the machine, its job line, cap, deadline and the terms' digest
+    """What the browser's sign-in page says: the swarm, the machine, its job line, how far it may grow, cap, deadline
+    and the terms' digest
     — at most SESSION_MESSAGE_MAX characters in every case: the job line is shortened first, then anything else but
     the digest."""
     end = f"; terms {digest[:12]}"
-    tail = f"; cap {_amount(terms['cap'], terms['unit'])}; deadline {terms['deadline_hours']:g} h"
+    grows = terms.get("max_jobs", terms["jobs"]) > terms["jobs"]
+    tail = (f"; may grow to {_n(terms['max_nodes'], 'node')}, {_n(terms['max_jobs'], 'job')}" if grows else "") + (
+        f"; cap {_amount(terms['cap'], terms['unit'])}; deadline {terms['deadline_hours']:g} h")
     head = f"hpc-bridge: confirm swarm {swarm_id} on {_one_line(terms.get('facility'))}: {terms['jobs']} × "
     line = str(terms["request"])
     room = SESSION_MESSAGE_MAX - len(head) - len(tail) - len(end)

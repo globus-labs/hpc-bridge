@@ -1175,10 +1175,12 @@ async def status_tool(ctx: Context, id: str | None = None, detail: str = "summar
     nothing, and names any active record that looks abandoned (`stale`). A `camp-…` id (open_campaign) answers
     kind="campaign" with `campaign` (its state, window, chunk, blocks seen, rows by state) and its `envelope`; phase
     open | needs_confirmation (paused: `reason`) | draining (aborting) | closed. A `swm-…` id (open_swarm) answers
-    kind="swarm" with `swarm`: its job, each node's state and busy, held and free node-hours (a worker sees its own
-    node only). detail="services" answers kind="services" with `services`: the ports that programs on your nodes say
-    another job can use (`host`, `port`, `ready`), those up now; with an id, that one's, the ended ones too (`ended`)
-    unless `active_only`."""
+    kind="swarm" with `swarm`: its jobs, how many nodes are in each state, and what is wrong (`anomalies`); each node
+    and worker too where they are 16 or fewer, else with detail="nodes", a page at a time (`offset`/`limit`); a worker
+    sees its own nodes. detail="services" answers kind="services" with `services`: the ports that programs on your
+    nodes say another job can use (`host`, `port`, `ready`), those up now; with an id, that one's, the ended ones too
+    (`ended`) unless `active_only`. An agent of a swarm also sees, by their ids, its coordinator's other open
+    swarms'."""
     return await _heartbeat(ctx, _call(ctx).status(id, detail, offset, limit, wait_s, facility, active_only), "status")
 
 
@@ -1242,8 +1244,8 @@ async def cancel_tool(ctx: Context, id: str, mode: str = "drain",  # noqa: A002
     endpoint and its blocks only, never another campaign's, a job's or the session's block ("down" once nothing of it
     is listed or running). A `swm-…` id (open_swarm): its coordinator ends the swarm — abort: `qdel` of its job now;
     drain: its commands get TERM, then the job ends ("down" once the scheduler lists it no more); the `job-…` id of
-    one of its jobs ends that job alone. An `hnd-…` id (a node handle): the node given back — free, still billed,
-    given again with assign_node."""
+    one of its jobs ends that job alone (its lead may, but for the last one). An `hnd-…` id (a node handle): the node
+    given back — free, still billed, given again with assign_node."""
     return await _heartbeat(ctx, _call(ctx, facility).cancel(id, mode), "cancel")
 
 
@@ -1304,27 +1306,52 @@ async def open_campaign(ctx: Context, pool: CampaignPool | None = None, envelope
 async def open_swarm(ctx: Context, agents: int | None = None, walltime: str | None = None, nodes_per_agent: int = 1,
                      queue: str | None = None, account: str | None = None, cap: float | None = None,
                      deadline_hours: float | None = None, dead_man_minutes: int = 60,
-                     swarm_id: str | None = None, facility: _OnFacility = None) -> SwarmResult:
-    """Ask for a swarm: several agents of this harness, each holding its own nodes of ONE job they share, on the
-    facility bound now, under one budget the user confirms in their own terminal (a fresh Globus sign-in), never
-    through this chat.
+                     swarm_id: str | None = None,
+                     max_nodes: Annotated[int | None, Field(description=(
+                         "The most nodes the swarm may hold at once. Default: what it starts with; above that it can "
+                         "grow (add_nodes), and the user confirms the cost of all of it."))] = None,
+                     max_jobs: Annotated[int | None, Field(description=(
+                         "The most jobs it may ever start, the first one too. Default, where it can grow: max_nodes, "
+                         "at least 4."))] = None,
+                     slices_per_node: Annotated[int, Field(description=(
+                         "Cut each node into this many equal shares, one for an agent: nodes_per_agent then counts "
+                         "shares. Each has CPUs, GPUs, a TMPDIR and ports of its own; memory and /dev/shm are shared, "
+                         "so one share can use up another's."))] = 1,
+                     gpus_per_slice: Annotated[int | None, Field(description=(
+                         "The GPUs of each share. Default: the node's, divided evenly."))] = None,
+                     add_nodes: Annotated[int | None, Field(description=(
+                         "With swarm_id: add one job of this many nodes to the open swarm, within what the user "
+                         "confirmed, with no new sign-in."))] = None,
+                     delegate: Annotated[str | None, Field(description=(
+                         "With swarm_id, from the coordinator: a short name for an agent that is to manage the swarm "
+                         "(its lead). The answer's lead_handle is for that agent alone. \"\" takes the role "
+                         "back."))] = None,
+                     lead: Annotated[str | None, Field(description=(
+                         "With swarm_id: the lead-… handle that the coordinator gave you. It makes you the swarm's "
+                         "lead."))] = None,
+                     facility: _OnFacility = None) -> SwarmResult:
+    """Ask for a swarm: several agents of this harness, each holding its own nodes of a job they share, under one budget
+    the user confirms in their own terminal (a fresh Globus sign-in), never through this chat.
 
-    `agents` and `walltime` (HH:MM:SS) are required; `queue`, `account`, `cap`, `deadline_hours` (at most 47) and
-    `dead_man_minutes` (15 to 1440: how long the job outlives silence from here) have defaults. The deadline counts
-    from the user's sign-in, queue wait included: its default is the walltime plus 2 h for the queue, and a job that
-    waits longer than the deadline less the walltime gets less than its walltime.
+    `agents` and `walltime` (HH:MM:SS) are required; `queue`, `account` and `cap` are optional. `deadline_hours` (at
+    most 47) counts from the user's sign-in, queue wait included: by default the walltime plus 2 h. `dead_man_minutes`
+    (15 to 1440): how long its jobs outlive silence from here.
 
     phase="needs_confirmation": show the `terms` and ask the USER to run `confirm_command` (`hpc-bridge confirm
     swm-…`). Then open_swarm(swarm_id="swm-…") submits the job (phase="open", `job`); give nodes out with
-    assign_node. Meanwhile your other billed paths are refused (swarm_open). End it with cancel("swm-…")."""
+    assign_node. Meanwhile your other billed paths are refused (swarm_open). End one job with cancel("job-…"), the swarm
+    with cancel("swm-…")."""
     return await _call(ctx, facility).open_swarm(
         agents=agents, walltime=walltime, nodes_per_agent=nodes_per_agent, queue=queue, account=account, cap=cap,
-        deadline_hours=deadline_hours, dead_man_minutes=dead_man_minutes, swarm_id=swarm_id)
+        deadline_hours=deadline_hours, dead_man_minutes=dead_man_minutes, swarm_id=swarm_id, max_nodes=max_nodes,
+        max_jobs=max_jobs, slices_per_node=slices_per_node, gpus_per_slice=gpus_per_slice, add_nodes=add_nodes,
+        delegate=delegate, lead=lead)
 
 
 async def assign_node(ctx: Context, swarm_id: str, worker: str) -> NodeResult:
-    """Give a node of your open swarm's job to a worker: the coordinator's call. `worker` is your name for it; the
-    answer's `handle` ("hnd-…") is the worker's node — pass it to that worker.
+    """Give a node of your open swarm's jobs to a worker (a share of a node, where they are cut): the coordinator's
+    call, or its lead's. `worker` is your name for it; the answer's `handle` ("hnd-…") is the worker's node — pass it
+    to that worker.
 
     The worker runs commands there with run_shell(node="hnd-…", command=…), polls a long one with poll_task, and gives
     the node back with cancel("hnd-…"): the node is then free (still billed: it stays in the job) and can be given

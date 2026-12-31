@@ -398,7 +398,7 @@ async def test_a_swarms_terms_cap_check_and_confirm_screen_count_the_allowance(t
     t = ask.terms
     assert t.worst_case == pytest.approx(2 * 1.05 * t.rate) and t.hours_per_agent == pytest.approx(1.05), t
     assert f"× (1 h walltime + {ALLOW})" in t.basis, t.basis
-    with pytest.raises(swarm.SwarmRefusal, match="below one job's worst case"):
+    with pytest.raises(swarm.SwarmRefusal, match="below its first job's worst case"):
         swarm.terms_for(w.app, agents=2, walltime="01:00:00", cap=2 * t.rate)   # the bare walltime's figure
     row = _ledger().swarm(ask.swarm.swarm_id)
     screen = _flat(re.sub(r"[│╭╮╰╯─]", " ", confirm._plain(confirm._terms_screen(row["id"], row, t.model_dump(

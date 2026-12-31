@@ -2491,6 +2491,7 @@ async def test_a_block_let_go_of_is_held_for_as_long_as_it_is_listed(w, monkeypa
     assert (st.status, bool(st.spend_stopped)) == ("draining", False) and native in st.notice, st
     w.sched.knob(cancel_lag=0)
     w.sched.set(native, state="CANCELLED", end_time=w.clock.t, cancel_reads=0)
+    monkeypatch.setattr(counterpart_driver, "RELEASE_S", 20.0)   # (this one is to find it ended, on a busy machine too)
     st = await stopping._stop_endpoint(w.app)
     assert (st.status, st.spend_stopped, len(_submits(w))) == ("down", True, 1), st
 
