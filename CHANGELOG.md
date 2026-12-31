@@ -24,9 +24,10 @@ installed plugin only when that version changes); git tags mark releases.
   approvals for spending. Sessions whose settings differ, such as `HPC_BRIDGE_ACCOUNT`, do not share a server.
 - **Closing a session leaves its work looked after.** The server stays while a block is up or in the queue, rows of a
   batch or a campaign are out, or a swarm is open. It ends five minutes after there is nothing left and no session is
-  open. A swarm so goes on until its deadline
-  when you close the session that opened it. End it with `cancel("swm-…")` or `hpc-bridge close swm-…` if you do not want
-  that.
+  open.
+- **A swarm goes on after you close the session that opened it, for as long as something runs on its nodes.** It closes once
+  nothing runs there and none of its agents has made a call for 15 minutes, or at its deadline. To end it at once, use
+  `cancel("swm-…")` or `hpc-bridge close swm-…`.
 - **`hpc-bridge daemon status`** shows whether it runs, how many sessions it serves and what it looks after.
   **`hpc-bridge daemon stop`** ends it, and refuses while it is in use unless you add `--force`.
 - **An update does not cut running work short.** While the old version's server has a session or work, new sessions use it
@@ -69,6 +70,8 @@ installed plugin only when that version changes); git tags mark releases.
 - **A node is given to its next worker only once what had to be killed there has fully ended.** A process that had
   just been killed was no longer counted a moment before it let go of its port or its GPU, which the next worker could then
   find still in use.
+- **A swarm whose submit got no answer no longer stays open for good when nobody can ask the scheduler**, after an expired
+  sign-in for instance. It closes once its deadline and its walltime have passed, and says how to check for the job.
 - **`node_telemetry` gives a swarm's node the number that `status` and `assign_node` give it.**
 
 ### Batches

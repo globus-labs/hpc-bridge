@@ -115,7 +115,8 @@ On macOS and Linux, your sessions share one hpc-bridge server, a small backgroun
 another MCP host with the same settings, can use the facilities the first one has connected. Each session still has its
 own tools, and gives its own approvals for spending. The first session starts the server. It ends by itself five minutes
 after the last session has closed, or later while it has something to look after: a block that is up or in the queue,
-rows of a batch or a campaign that are out, a swarm.
+rows of a batch or a campaign that are out, a swarm. A swarm whose session you closed goes on while something runs on its
+nodes. It closes once nothing runs there and none of its agents has made a call for 15 minutes, or at its deadline.
 
 ```
 hpc-bridge daemon status          # is it running, for how many sessions, and what it looks after

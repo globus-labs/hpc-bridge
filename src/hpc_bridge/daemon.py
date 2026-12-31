@@ -50,6 +50,7 @@ if TYPE_CHECKING:
 WIRE_VERSION = 1       # of what follows the hello and its answer; the two lines themselves only ever gain fields
 START_S = 20.0         # the most a shim waits for a daemon; then it is a server itself, still within a host's 30 s
 BIRTH_S = 60.0         # …and for one it has started, which first binds the facility HPC_BRIDGE_MACHINE names
+STARTS = 2             # the most it starts: one that ends as soon as it listens would do so again
 HELLO_S = 10.0         # what the daemon gives a connection to say its hello
 IDLE_EXIT_S = 300.0    # a daemon with no client and nothing to look after goes on this long (HPC_BRIDGE_DAEMON_IDLE_S)
 LOOK_S = 5.0           # how often it asks itself whether it may end…
@@ -79,7 +80,7 @@ def _digest(value: str, length: int) -> str:
 def _base() -> Path:
     """The directory of this user's daemons: `hpcb-<uid>` in /tmp, short enough for a socket and the same for every
     client (XDG_RUNTIME_DIR and TMPDIR are not). HPC_BRIDGE_DAEMON_DIR names another."""
-    base = Path(config.env("HPC_BRIDGE_DAEMON_DIR") or f"/tmp/hpcb-{os.getuid()}")  # noqa: S108 - checked: `Place.check`
+    base = Path(config.daemon_dir() or f"/tmp/hpcb-{os.getuid()}")  # noqa: S108 - checked: `Place.check`
     return Path(os.path.realpath(base.parent)) / base.name
 
 
@@ -107,10 +108,12 @@ class Place:
         return self.dir / "d.sock"
 
     def make(self) -> None:
-        """The directory, and the one of all daemons, each this user's alone from the start."""
+        """The directory of all daemons, then this one's in it, each this user's alone from the start. Raises NoDaemon
+        where something else is there, before anything is made in it: a link that another user planted leads away."""
         for d in (self.dir.parent, self.dir):
             with contextlib.suppress(FileExistsError):
                 d.mkdir(mode=0o700)
+            _only_ours(d, stat.S_ISDIR, "directory")
 
     def check(self) -> None:
         """Raise NoDaemon unless both directories are this user's alone, with no parent another user could swap them
@@ -129,7 +132,7 @@ class Place:
         except OSError:   # no such directory of ours
             return False
         try:
-            state._try_lock(fd)
+            state._try_lock(fd, shared=True)   # (another that looks is no daemon)
             return False
         except BlockingIOError:
             return True
@@ -244,27 +247,31 @@ def _start_lock(state_dir: Path) -> Iterator[int | None]:
 
 def _attach(place: Place, state_dir: Path) -> Link:
     """The daemon's yes to this client, from the one that runs or one started now. One that another shim is starting is
-    waited for as long as that may take (`_start`). Raises Refused or NoDaemon."""
+    waited for as long as that may take (`_start`). However it goes, a client waits START_S + BIRTH_S at the longest,
+    and starts STARTS daemons at the most. Raises Refused or NoDaemon."""
     until = time.monotonic() + START_S
     longest = until + BIRTH_S
-    hello = _hello()
-    while time.monotonic() < until:
+    hello, starts, log = _hello(), 0, state_dir / "daemon.log"
+    while True:
         if (link := _greeted(place, hello, until)) is not None:
             return link
+        if time.monotonic() >= until:
+            raise NoDaemon(f"none answered in time (its log: {log})")
         with _start_lock(state_dir) as lock:
-            # …asked again under the lock: another shim may have started one meanwhile. One that is `alive` and does not
-            # answer is ending, and is waited for
-            if lock is not None and (link := _greeted(place, hello, until)) is not None:
-                return link
-            if lock is not None and not place.alive():
+            if lock is None:
+                if (state_dir / "daemon.lock").read_text() == place.dir.name:   # another shim is starting this one
+                    until = min(longest, time.monotonic() + START_S)
+            elif not place.alive():
+                if starts == STARTS:
+                    raise NoDaemon(f"the daemon it started ended at once, twice (its log: {log})")
                 os.write(lock, place.dir.name.encode())
-                _start(place, state_dir)
-                until = time.monotonic() + START_S
-                continue
-            if lock is None and (state_dir / "daemon.lock").read_text() == place.dir.name:
+                _start(place, state_dir, longest)
+                starts += 1
                 until = min(longest, time.monotonic() + START_S)
+                continue
+            # else one runs: another shim has started it since, or it is ending. It is asked, or waited for, without the
+            # lock, which clients with other settings need for their own
         time.sleep(POLL_S)
-    raise NoDaemon(f"none answered in time (its log: {state_dir / 'daemon.log'})")
 
 
 def _greeted(place: Place, hello: Mapping[str, Any], until: float) -> Link | None:
@@ -278,11 +285,12 @@ def _greeted(place: Place, hello: Mapping[str, Any], until: float) -> Link | Non
     raise Refused(str(link.ack.get("notice") or "the hpc-bridge daemon refused this client without a reason"))
 
 
-def _start(place: Place, state_dir: Path) -> None:
-    """Start the daemon, and wait until it listens. Only under `_start_lock`, with none alive."""
+def _start(place: Place, state_dir: Path, longest: float) -> None:
+    """Start the daemon, and wait until it listens: BIRTH_S, and never past `longest` (time.monotonic). Only under
+    `_start_lock`, with none alive."""
     from . import ledger  # (only the one shim that starts a daemon pays for it)
 
-    for path in (state_dir, place.dir.parent.parent):
+    for path in (state_dir, place.dir.parent):   # (it need not be there yet: what it would be made on is what counts)
         if ledger._network(kind := ledger.fs_type(path)):
             raise NoDaemon(f"{path} is on a network filesystem ({kind})")
     place.make()
@@ -301,12 +309,12 @@ def _start(place: Place, state_dir: Path) -> None:
                                  stderr=out, start_new_session=True)
     finally:
         os.close(out)
-    until = time.monotonic() + BIRTH_S
+    began = time.monotonic()
     while not place.sock.exists():
         if (code := child.poll()) is not None:
             raise NoDaemon(f"it ended as it started (exit {code}; its log: {log})")
-        if time.monotonic() >= until:
-            raise NoDaemon(f"it did not listen within {BIRTH_S:.0f} s (its log: {log})")
+        if time.monotonic() >= min(longest, began + BIRTH_S):
+            raise NoDaemon(f"it did not listen within {time.monotonic() - began:.0f} s (its log: {log})")
         time.sleep(POLL_S)
 
 
@@ -354,8 +362,8 @@ def _tell_the_host(notice: str) -> int:
         said = {"jsonrpc": "2.0", "id": asked["id"], "error": {"code": -32000, "message": notice}}
     except (ValueError, KeyError, TypeError):
         return 1
-    sys.stdout.write(_line(said).decode())
-    sys.stdout.flush()
+    with contextlib.suppress(OSError):   # (it is gone. Not through sys.stdout, which would try once more at the exit)
+        os.write(1, _line(said))
     return 1
 
 
@@ -459,9 +467,12 @@ class Daemon:
     async def _listen(self) -> None:
         """Take clients at the place's socket, which nothing is at yet."""
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        umask = os.umask(0o177)   # it is 0600 from its first moment
+        # this user's alone from its first moment. The mask is the whole process's: one that took the owner's x as well
+        # would take it from a directory that another thread makes just then
+        umask = os.umask(0o077)
         try:
             sock.bind(str(self.place.sock))
+            os.chmod(self.place.sock, 0o600)
         except OSError:
             sock.close()
             raise

@@ -70,6 +70,7 @@ from .swarm_sched import (
     _native,
     _now,
     _owner_is_me,
+    _past_its_life,
     _read_gone,
     _read_job,
     _record_task_id,
@@ -1388,9 +1389,11 @@ async def tick(app: AppCtx) -> None:
         try:
             if row["job_id"] == "submitting":
                 row = _record_task_id(its, row)
-                if not _submitting_here(its, row["id"]):
-                    await settle_claim(its, row)
-                _undecided_at_deadline(led, row["id"], now)
+                try:
+                    if not _submitting_here(its, row["id"]):
+                        await settle_claim(its, row)
+                finally:   # its deadline is the clock's, though its task cannot be asked for any more
+                    _undecided_at_deadline(led, row["id"], now)
                 continue
             await _tick_one(its, row, now)
         except Exception:  # noqa: BLE001 - one swarm's failed look never skips the others'; its next tick tries again
@@ -1462,14 +1465,6 @@ async def _look_at_job(app: AppCtx, row: dict[str, Any], j: dict[str, Any], now:
     elif got is not None and got.start is not None and got.state in ("R", "RUNNING", "B"):
         # once it runs (never an expected start), never after now
         led.start_swarm_job(j["id"], min(float(got.start), now))
-
-
-def _past_its_life(led: Ledger, row: dict[str, Any], now: float) -> bool:
-    """The swarm's job cannot be running any more: its deadline (its counterparts end it there) plus its walltime."""
-    from .config import _parse_hhmmss
-
-    dl = deadline_of(led, row)
-    return dl is not None and now >= dl + float(_parse_hhmmss(_terms(row).walltime))
 
 
 async def _hear_started(app: AppCtx, row: dict[str, Any], now: float, *, wait_s: float | None = None) -> None:

@@ -677,6 +677,36 @@ async def test_an_install_that_is_still_running_loses_nothing(w, monkeypatch):
         "provisioning", _row(w)["native_id"], row["id"], 1), st
 
 
+async def test_a_look_at_the_blocks_submits_nothing_though_the_client_that_asked_has_left(w, monkeypatch):
+    """The daemon's own look (`Core.look_at_blocks`) finds a submit on its way. That one ends with no job, its install
+    still running, while the look waits for its turn at the block."""
+    real, there, gate = stewards.make_ready, asyncio.Event(), asyncio.Event()
+
+    async def make_ready(app, *, walltime_s):
+        if there.is_set():
+            return await real(app, walltime_s=walltime_s)
+        there.set()
+        await gate.wait()
+        return stewards.Ready("installing", why="uv is fetching Python")
+
+    monkeypatch.setattr(stewards, "make_ready", make_ready)
+    yes = asyncio.create_task(_yes(w))
+    await there.wait()
+    yes.cancel()
+    await asyncio.wait({yes})
+    driver, session = w.app.shapes["compute"].block.driver, core.Core(w.app)
+    async with driver._turn:   # (another call of the client that leaves)
+        session.look_at_blocks()
+        look, = w.app.reconciler.running(core._LOOKING)
+        await asyncio.sleep(0.05)
+        gate.set()
+        await asyncio.wait({driver._task})
+    await look
+    assert not _submits(w) and not driver.asked and _row(w)["state"] == "reserved"
+    await driver.advance()   # a client's own call goes on with it
+    assert len(_submits(w)) == 1 and driver.asked
+
+
 async def test_a_stop_before_the_submit_bills_nothing(pbs, monkeypatch):
     async def make_ready(app, *, walltime_s):
         return stewards.Ready("installing", why="uv is fetching Python")

@@ -87,11 +87,18 @@ def daemon() -> bool:
     return True
 
 
-# What `session_settings` leaves out: a client's own (it says them itself: `daemon._hello`), the ones it takes as they
-# are read, the daemon's, and the directory of a local development endpoint, which Claude Code's plugin sets and no
-# other host does.
-_NOT_THE_SESSIONS = frozenset({
-    "HPC_BRIDGE_REACH", "HPC_BRIDGE_ENVELOPE_MAX", "HPC_BRIDGE_OMIT_INSTRUCTIONS",
+def daemon_dir() -> str | None:
+    """HPC_BRIDGE_DAEMON_DIR: the directory the daemons are met in, as an absolute path. None: the default
+    (`daemon._base`)."""
+    said = env("HPC_BRIDGE_DAEMON_DIR")
+    return None if said is None else os.path.abspath(os.path.expanduser(said))
+
+
+# What is each client's own: it says them itself (`daemon._hello`), and a daemon is started without them.
+_A_CLIENTS_OWN = frozenset({"HPC_BRIDGE_REACH", "HPC_BRIDGE_ENVELOPE_MAX", "HPC_BRIDGE_OMIT_INSTRUCTIONS"})
+# What `session_settings` leaves out: those, the ones it takes as they are read, the daemon's, and the directory of a
+# local development endpoint, which Claude Code's plugin sets and no other host does.
+_NOT_THE_SESSIONS = _A_CLIENTS_OWN | frozenset({
     "HPC_BRIDGE_STATE_DIR", "HPC_BRIDGE_STEWARDS", "HPC_BRIDGE_TELEMETRY",
     "HPC_BRIDGE_DAEMON", "HPC_BRIDGE_DAEMON_DIR", "HPC_BRIDGE_DAEMON_IDLE_S", "HPC_BRIDGE_USER_DIR"})
 
@@ -123,13 +130,15 @@ def session_settings() -> dict[str, str | bool]:
 
 
 def daemons_environment(state_dir: Path) -> dict[str, str]:
-    """The environment a client starts the daemon in, whose own directory is `state_dir`: the client's, with every path
-    in it made absolute, and with the places users install programs in at the end of PATH. The first client may be an
-    app that macOS started with the system's four directories alone, and the next one's ssh may need a ProxyCommand from
-    Homebrew."""
-    said = {**os.environ, **_absolute_paths()}
+    """The environment a client starts the daemon in, whose own directory is `state_dir`: the client's, less what is its
+    own alone, with every path in it made absolute, and with the places users install programs in at the end of PATH.
+    The first client may be an app that macOS started with the system's four directories alone, and the next one's ssh
+    may need a ProxyCommand from Homebrew."""
+    said = {name: value for name, value in {**os.environ, **_absolute_paths()}.items() if name not in _A_CLIENTS_OWN}
     if said.get("HPC_BRIDGE_STATE_DIR"):
         said["HPC_BRIDGE_STATE_DIR"] = str(state_dir)
+    if met := daemon_dir():
+        said["HPC_BRIDGE_DAEMON_DIR"] = met
     if paths := said.get("PYTHONPATH"):
         said["PYTHONPATH"] = os.pathsep.join(os.path.abspath(p) for p in paths.split(os.pathsep) if p)
     usual = (os.path.expanduser("~/.local/bin"), "/opt/homebrew/bin", "/usr/local/bin")
@@ -141,7 +150,7 @@ def daemon_command(*args: str) -> str:
     """`hpc-bridge daemon …` as the user can run it in a terminal: this installation's own script (a plugin's is on no
     PATH), on the state directory in use."""
     exe, where = Path(sys.prefix) / "bin" / "hpc-bridge", env("HPC_BRIDGE_STATE_DIR")
-    met = env("HPC_BRIDGE_DAEMON_DIR")
+    met = daemon_dir()
     return (f"HPC_BRIDGE_DAEMON_DIR={shlex.quote(met)} " if met else "") + shlex.join([
         str(exe) if exe.is_file() else "hpc-bridge", "daemon", *args, *(("--state-dir", where) if where else ())])
 

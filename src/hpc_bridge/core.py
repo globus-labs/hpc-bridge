@@ -49,6 +49,7 @@ from . import (
     stopping,
     swarm,
     swarm_nodes,
+    swarm_sched,
     telemetry_view,
     transfer,
     waits,
@@ -1053,8 +1054,7 @@ class Core:
         n["command"] = sum(not (h.future.done() or warmth._overdue(h) or (h.block is not None and h.block.over()))
                            for v in views for h in v.tasks.values())
         n["job being submitted"] = len(app.jobs_admitting)
-        n["swarm"] = _by_the_ledger(lambda: 0 if (led := ledger_session.ledger_if_any(app)) is None else
-                                    len(led.swarms_run_by(ledger_session.owner_of(app))))
+        n["swarm"] = _by_the_ledger(functools.partial(swarm_sched.swarms_out, app))
         return {kind: many for kind, many in sorted(n.items()) if many}
 
     def look_at_blocks(self) -> None:
@@ -1066,8 +1066,8 @@ class Core:
                 and _by_the_ledger(functools.partial(warmth.block_stands, v, shape, rt))]
         if held and not self.app.reconciler.running(_LOOKING):
             async def look() -> None:
-                for driver in held:
-                    await driver.advance()
+                for driver in held:   # (one whose submit was on its way may have come back with no job)
+                    await driver.advance(submit=False)
 
             self.app.reconciler.start_or_none(_LOOKING, look(), context=sched_channel.detached_context(),
                                               standing=True)

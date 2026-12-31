@@ -453,14 +453,15 @@ class NodeBlock:
 
     # -- taking it further --
 
-    async def advance(self, *, force: bool = False) -> None:
+    async def advance(self, *, force: bool = False, submit: bool = True) -> None:
         async with self._turn:
             if self._ended is not None or self._refused is not None or not self._here():
                 return
             with sched_channel.bound_call(self._app):
                 try:
                     if self.native is None and not self._unknown:
-                        if self._let_go or (not force and time.monotonic() - self._tried_at < RETRY_EVERY_S):
+                        if not submit or self._let_go or (
+                                not force and time.monotonic() - self._tried_at < RETRY_EVERY_S):
                             return
                         await self._submit()
                         self._tried_at = time.monotonic()

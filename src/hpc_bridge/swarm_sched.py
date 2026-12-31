@@ -49,7 +49,7 @@ from . import (
 from .agents import Agent
 from .context import AppCtx, view_of
 from .exchange import exchange_of, exchange_scope
-from .ledger import SWARM_MAX_HOURS, EnvelopeCeiling, EnvelopeError, EnvelopeExhausted, Ledger, SwarmFull
+from .ledger import JOB_LIVE, SWARM_MAX_HOURS, EnvelopeCeiling, EnvelopeError, EnvelopeExhausted, Ledger, SwarmFull
 from .models import JobInfo, ShellOutcome, SwarmInfo, SwarmTerms
 from .sched_adapter import adapter_for
 from .terms import own_columns
@@ -110,6 +110,31 @@ def deadline_of(led: Ledger, row: dict[str, Any]) -> float | None:
     if r is None or r[0] is None:
         return None
     return float(r[0]) + min(float(_terms(row).deadline_hours), SWARM_MAX_HOURS) * 3600.0
+
+
+def _past_its_life(led: Ledger, row: dict[str, Any], now: float) -> bool:
+    """The swarm's job cannot be running any more: its deadline (its counterparts end it there) plus its walltime. With
+    no sign-in on record its deadline is the latest there can be, from when the swarm was asked for."""
+    from .config import _parse_hhmmss
+
+    dl = deadline_of(led, row)
+    if dl is None:
+        dl = float(row["created_at"]) + SWARM_MAX_HOURS * 3600.0
+    return now >= dl + float(_parse_hhmmss(_terms(row).walltime))
+
+
+def swarms_out(app: AppCtx) -> int:
+    """How many of the swarms this process looks after may still have a job (`Core.obligations`). By the clock alone:
+    their loop closes them, and it may have stopped, or get no answer from the facility for good. One whose terms this
+    version cannot read counts for none: nothing here could look after it."""
+    led = ledger_session.ledger_if_any(app)
+    if led is None:
+        return 0
+    now, many = _now(), 0
+    for row in led.swarms_run_by(ledger_session.owner_of(app)):
+        with contextlib.suppress(ValueError):
+            many += not _past_its_life(led, row, now)
+    return many
 
 
 # ---- the counterpart, laid down over the login shape (the install itself: hpc_bridge.node_install) -------------------
@@ -1461,7 +1486,9 @@ def _unconfirmed(led: Ledger, row: dict[str, Any], j: dict[str, Any]) -> None:
     cannot be running any more — past its deadline (its counterparts end it there) plus its walltime: closed,
     unconfirmed, naming the qdel to run."""
     word = adapter_for(_terms(row).scheduler).cancel
-    named = f"job {native}" if (native := _native(j)) else f"a job named hpcb-{j['id']}"
+    # (its first job has the swarm's name, one added later its own)
+    named = (f"job {native}" if (native := _native(j)) else
+             f"a job named hpcb-{row['id'] if j['id'] == row['job_id'] else j['id']}")
     led.update_swarm(row["id"], close_reason=(
         f"{row.get('close_reason') or 'closing'}; closed unconfirmed: its job could not be read after its "
         f"deadline and walltime had passed. If the scheduler still lists {named}, run `{word} {native or '<its id>'}` "
@@ -1651,6 +1678,20 @@ def _end_sweeps(led: Ledger, now: float) -> None:
         led.end_sweep(r["id"], reason="no job of its swarm's name appeared by the swarm's deadline", now=now)
 
 
+def _end_unread(led: Ledger, now: float) -> None:
+    """A closing swarm whose claim never answered, and whose name no look could read (the sign-in expired, the endpoint
+    is gone) until a job of it would be over (`_past_its_life`): closed, unconfirmed (`_unconfirmed`)."""
+    for r in led.swarms(states=("closing",)):
+        if r.get("job_id") != "submitting" or not _past_its_life(led, r, now):
+            continue
+        j = led.job(_claim_job(led, r) or "")
+        if j is None or j["state"] not in JOB_LIVE:   # none was written, or it is over: only the swarm is left to close
+            _fail_submit(led, r["id"], None, r.get("envelope_id"), "its job never reached the scheduler")
+            continue
+        _unconfirmed(led, {**r, "job_id": j["id"]}, j)
+        led.update_swarm(r["id"], job_id=j["id"], submit_task=None)
+
+
 def _sweeping(app: AppCtx) -> bool:
     """The loop goes on for the sweeper (a swarm's undecided submit too, until its sweep has ended: `_end_sweeps`), or
     for a closed swarm's own login session still to reset, or its mailbox still to remove."""
@@ -1675,8 +1716,8 @@ async def sweep(app: AppCtx) -> None:
     """The backstop, on each of the loop's looks: a live job named for one of this ledger's swarms that is closed (or
     whose claim never answered) is ended by its id and read back from the listing — never a qdel by user, never
     `qselect | qdel`, never a name no row here carries. Its job row records it, so the envelope says what billed. A
-    claim that never answered and has no job by its deadline closes, saying none appeared; an undecided submit's hold
-    ends at its deadline (`_end_sweeps`)."""
+    claim that never answered and has no job by its deadline closes, saying none appeared, and by the clock where no
+    look says so (`_end_unread`); an undecided submit's hold ends at its deadline (`_end_sweeps`)."""
     led = _led(app)
     now = _now()
     _end_sweeps(led, now)
@@ -1712,6 +1753,7 @@ async def sweep(app: AppCtx) -> None:
                 led.update_swarm(r["id"], close_reason=_said(r, "submit outcome unknown; no job of its name ever "
                                                                 "appeared by its deadline"))
                 _fail_submit(led, r["id"], _claim_job(led, r), r.get("envelope_id"), "no job ever appeared")
+    _end_unread(led, now)
 
 
 async def _end_found(app: AppCtx, led: Ledger, r: dict[str, Any], native: str) -> None:

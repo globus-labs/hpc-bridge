@@ -17,6 +17,8 @@ import base64
 import re
 import subprocess
 
+import pytest
+
 from tests.support.runners import _Res
 from tests.swarm_world import BASH, new_server, pbs_world
 from tests.test_swarm_phase2 import COORD, _fake_globus, _ledger, _user_confirms
@@ -201,6 +203,65 @@ async def test_a_closing_swarm_whose_claim_never_answers_and_no_job_appears_clos
     await swarm_nodes.tick(w.app)
     row = _ledger().swarm(sid)
     assert row["state"] == "closed" and "no job" in row["close_reason"] and live_work.seen(w.app).swarms == [], row
+
+
+@pytest.mark.parametrize("state", ["closing", "open", "open, its task known"])
+async def test_a_claim_nobody_can_look_for_closes_unconfirmed_once_its_job_would_be_over(tmp_path, monkeypatch, state):
+    """The sign-in expired: no listing says whether a job of its name ever appeared. The clock says that it is over."""
+    from hpc_bridge import swarm_nodes, task_polls
+
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    sid = (await _ask(w)).swarm.swarm_id
+    assert _user_confirms(g, sid).ok
+    _dead_claim(sid, reached_qsub=True)
+    w2 = new_server(w)
+    _clocked(w2, monkeypatch)
+
+    def expired(command):
+        raise RuntimeError("the sign-in expired")
+
+    async def no_answer(app, task_id, collect=None):
+        raise RuntimeError("the sign-in expired")
+
+    w2.login.submit = expired
+    monkeypatch.setattr(task_polls, "poll_uuid", no_answer)
+    if state == "open, its task known":
+        _ledger().update_swarm(sid, submit_task=UUID)
+    if state == "closing":
+        await _as(w2.app, COORD, "cancel", id=sid, mode="abort")
+    w2.clock.advance(4 * 3600 + 60)                                            # past its deadline (2 h + 2 h for the queue)
+    await swarm_nodes.tick(w2.app)
+    assert (_ledger().swarm(sid)["state"], _ledger().swarm(sid)["job_id"]) == ("closing", "submitting")
+    w2.clock.advance(2 * 3600)                                                 # …and a job begun just before it is over
+    await swarm_nodes.tick(w2.app)
+    row = _ledger().swarm(sid)
+    assert row["state"] == "closed" and row["job_id"] != "submitting", row
+    assert "closed unconfirmed" in row["close_reason"] and f"a job named hpcb-{sid}," in row["close_reason"], row
+    job, = _ledger().jobs(envelope_id=row["envelope_id"])
+    assert job["state"] == "cancelled" and _ledger().envelope(row["envelope_id"])["state"] == "closed", job
+
+
+@pytest.mark.parametrize("left", ["no job", "a refused job"])
+async def test_a_claim_that_left_no_job_to_end_closes_by_the_clock_too(tmp_path, monkeypatch, left):
+    """Its server died before it wrote the job, or between the job's refusal and the swarm's close."""
+    from hpc_bridge import swarm_sched
+
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    _clocked(w, monkeypatch)
+    sid = (await _ask(w)).swarm.swarm_id
+    assert _user_confirms(g, sid).ok
+    _dead_claim(sid, reached_qsub=left == "a refused job")
+    led = _ledger()
+    for j in led.jobs(envelope_id=led.swarm(sid)["envelope_id"]) if left == "a refused job" else ():
+        led.update_job(j["id"], state="refused")
+    led.update_swarm(sid, state="closing", close_reason="cancelled")
+    for later, state in ((6 * 3600 - 60, "closing"), (120, "closed")):
+        w.clock.advance(later)
+        swarm_sched._end_unread(led, w.clock())
+        assert led.swarm(sid)["state"] == state
+    assert led.swarm(sid)["job_id"] is None
 
 
 # ---- 4. one unit rule: node-hours on a PBS queue with no charge weights --------------------------------------------------

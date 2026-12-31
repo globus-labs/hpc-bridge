@@ -8,6 +8,7 @@ Every test has a directory of daemons and a state dir of its own, and ends whate
 import asyncio
 import contextlib
 import errno
+import fcntl
 import json
 import math
 import os
@@ -29,7 +30,7 @@ from hpc_bridge.block_runner import Gone
 from hpc_bridge.core import Core
 from hpc_bridge.daemon import NoDaemon, Place
 from hpc_bridge.ledger import Ledger, Owner
-from hpc_bridge.models import ShellOutcome
+from hpc_bridge.models import ShellOutcome, SwarmTerms
 from hpc_bridge.notices import phrases
 from tests.support.sessions import _facilities, _unbound_app
 
@@ -210,6 +211,19 @@ def test_the_sockets_path_is_short_however_deep_the_state_dir(home, monkeypatch)
         Place.here().check()
 
 
+@pytest.mark.parametrize("said", ["~/d", "d", "./x/../d"])
+def test_the_daemons_directory_is_the_same_from_wherever_a_client_starts(home, monkeypatch, tmp_path, said):
+    """`~` is the user's home, and a relative path is made absolute before the daemon, which runs elsewhere, has it."""
+    monkeypatch.chdir(tmp_path)   # (which is HOME here too)
+    monkeypatch.setenv("HPC_BRIDGE_DAEMON_DIR", said)
+    there = Path(os.path.realpath(tmp_path)) / "d"
+    assert Place.here().dir.parent == there
+    assert re.search("HPC_BRIDGE_DAEMON_DIR=/.*/d ", config.daemon_command("status"))
+    monkeypatch.setenv("HPC_BRIDGE_DAEMON_DIR", config.daemons_environment(home)["HPC_BRIDGE_DAEMON_DIR"])
+    monkeypatch.chdir("/")
+    assert Place.here().dir.parent == there
+
+
 SECRET = "acct-nobody-else-may-read"
 
 
@@ -260,6 +274,13 @@ def test_the_daemon_finds_what_users_install_after_what_its_client_finds(home, m
     assert said == ["/usr/bin", "/usr/local/bin", "/bin", f"{os.environ['HOME']}/.local/bin", "/opt/homebrew/bin"]
 
 
+def test_the_daemon_is_not_started_with_what_is_one_clients_own(home, monkeypatch):
+    own = ("HPC_BRIDGE_REACH", "HPC_BRIDGE_ENVELOPE_MAX", "HPC_BRIDGE_OMIT_INSTRUCTIONS")
+    for name in own:
+        monkeypatch.setenv(name, "1")
+    assert not {*own} & {*config.daemons_environment(home)} and daemon._hello()["envelope_max"] == "1"
+
+
 def test_a_command_the_user_is_given_can_be_run_as_it_stands(home, monkeypatch):
     base = os.environ["HPC_BRIDGE_DAEMON_DIR"]
     said = config.daemon_command("stop", "--force")
@@ -305,6 +326,41 @@ def test_a_place_another_user_could_have_made_is_neither_met_nor_used(home, monk
         daemon.shim()
 
 
+def test_a_link_planted_where_the_daemons_meet_is_not_followed(home, tmp_path):
+    """Another user can make one in /tmp before this user's first daemon: nothing may be made where it leads."""
+    theirs = tmp_path / "theirs"
+    theirs.mkdir(mode=0o700)
+    place = Place.here()
+    place.dir.parent.symlink_to(theirs)
+    with pytest.raises(NoDaemon, match="is a symlink"):
+        place.make()
+    assert not list(theirs.iterdir())
+
+
+def test_a_directory_of_daemons_that_is_a_network_mount_is_not_used(home, monkeypatch):
+    """HPC_BRIDGE_DAEMON_DIR may be the mount point itself, on a local parent."""
+    base = Place.here().dir.parent
+    monkeypatch.setattr(ledger, "fs_type", lambda p: "nfs4" if Path(p) == base else "apfs")
+    monkeypatch.setattr(subprocess, "Popen", lambda *_a, **_kw: pytest.fail("it started a daemon"))
+    with pytest.raises(NoDaemon, match=f"{re.escape(str(base))} is on a network filesystem"):
+        daemon.shim()
+    assert not base.exists()
+
+
+def test_who_only_looks_whether_a_daemon_runs_is_not_taken_for_one(home):
+    """Two `hpc-bridge daemon status` at once."""
+    place = Place.here()
+    place.make()
+    looking = os.open(place.dir, os.O_RDONLY)
+    fcntl.flock(looking, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    assert not place.alive()
+    os.close(looking)
+    held = os.open(place.dir, os.O_RDONLY)
+    state._try_lock(held)
+    assert place.alive()
+    os.close(held)
+
+
 def test_another_users_directory_is_refused(home, monkeypatch):
     place = Place.here()
     place.make()
@@ -315,7 +371,7 @@ def test_another_users_directory_is_refused(home, monkeypatch):
 
 
 def _no_locks(monkeypatch) -> None:
-    def refused(_fd: int) -> None:
+    def refused(_fd: int, **_kw) -> None:
         raise OSError(errno.ENOLCK, "No locks available")
 
     monkeypatch.setattr(state, "_try_lock", refused)
@@ -596,6 +652,25 @@ async def test_a_shim_that_is_refused_tells_its_host_why(home, monkeypatch):
         assert len(d.clients) == 1
 
 
+def test_a_host_that_is_gone_before_it_is_told_why_leaves_no_traceback():
+    code = "import sys; from hpc_bridge import daemon; sys.exit(daemon._tell_the_host('there is none'))"
+    out, gone = os.pipe()
+    os.close(out)   # nobody reads what the shim writes
+    got = subprocess.run([sys.executable, "-c", code], input='{"id": 1}\n', stdout=gone, stderr=subprocess.PIPE,
+                         text=True, env={**os.environ, "PYTHONPATH": str(SRC)}, check=False)
+    os.close(gone)
+    assert (got.returncode, got.stderr) == (1, "hpc-bridge: there is none\n")
+
+
+async def test_the_socket_is_the_users_alone_and_no_other_thread_pays_for_it(home, monkeypatch):
+    """The umask is the whole process's: a directory another thread makes meanwhile must stay one its owner can enter."""
+    masks, real = [], os.umask
+    monkeypatch.setattr(os, "umask", lambda mask: (masks.append(mask), real(mask))[1])
+    async with served() as d:
+        assert stat.S_IMODE(os.stat(d.place.sock).st_mode) == 0o600
+    assert 0o077 in masks and not any(mask & 0o700 for mask in masks), masks
+
+
 @pytest.mark.slow
 async def test_status_and_stop_say_what_it_is_there_for(home, capsys):
     async def cli(*argv: str) -> tuple[int, str]:
@@ -620,7 +695,6 @@ async def test_status_and_stop_say_what_it_is_there_for(home, capsys):
         stopping = asyncio.create_task(cli("stop", "--force"))
         await soon(lambda: d.leaving is not None, "it was told to end")
         assert await client.reader.read() == b""   # its client is hung up on, once
-        os.close(os.dup(1))
     code, said = await stopping
     assert code == 0 and f"(pid {os.getpid()}) stopped" in said, said
 
@@ -643,7 +717,8 @@ class _Driver:
     """A job of hpc-bridge's own that is a block."""
 
     def __init__(self, asked: bool = True, over: bool = False) -> None:
-        self.asked, self.over, self.looks, self.late = asked, over, 0, False
+        self.asked, self.over, self.late = asked, over, False
+        self.looks: list[bool] = []   # whether each might have submitted a job
 
     def gone(self):
         return Gone("it ended") if self.over else None
@@ -651,8 +726,8 @@ class _Driver:
     def outlived(self) -> bool:
         return self.late
 
-    async def advance(self, *, force: bool = False) -> None:
-        self.looks += 1
+    async def advance(self, *, force: bool = False, submit: bool = True) -> None:
+        self.looks.append(submit)
         self.over = True
 
 
@@ -734,14 +809,14 @@ async def test_a_block_of_its_own_counts_until_the_scheduler_said_it_ended(home)
     rt.block.driver = driver = _Driver(asked=False)
     assert session.obligations() == {}   # nothing was submitted
     session.look_at_blocks()
-    assert driver.looks == 0 and not app.reconciler.running()   # and a look never submits
+    assert not driver.looks and not app.reconciler.running()
     driver.asked = True
     assert session.obligations() == {"compute block": 1}
     session.look_at_blocks()
     session.look_at_blocks()   # (one at a time)
     assert session.obligations() == {"compute block": 1}   # the look itself is nothing to stay for
     await soon(lambda: driver.looks, "it looked")
-    assert driver.looks == 1 and session.obligations() == {}
+    assert driver.looks == [False] and session.obligations() == {}   # once, and a look never submits
     await session.close()
 
 
@@ -783,12 +858,18 @@ async def test_work_with_an_end_counts_and_a_standing_loop_does_not(home):
     await session.close()
 
 
-def _swarm(led: Ledger, owner: Owner, sid: str = "swm-00000000000a", **row) -> str:
-    """An open swarm that `owner`'s process runs, its job submitted."""
+def _swarm(led: Ledger, owner: Owner, sid: str = "swm-00000000000a", *, signed: bool = True, **row) -> str:
+    """An open swarm that `owner`'s process runs, its job submitted: 1 h of walltime, and 3 h until its deadline."""
     now = time.time()
+    terms = SwarmTerms(coordinator="agent-1", agents=1, jobs=1, nodes_per_job=1, walltime="01:00:00", request="qsub",
+                       hours_per_agent=1.0, deadline_hours=3.0, cap=1.0, rate=1.0, worst_case=1.0, max_nodes=1,
+                       max_jobs=1)
     led.ask_swarm(sid, facility="crux", endpoint_id="ep-crux", root_id="r", coordinator="agent-1", identity="u@x",
-                  terms={"coordinator": "agent-1"}, digest=sid, owner=owner)
-    led.update_swarm(sid, **{"state": "open", "job_id": "job-00000000000a", "heartbeat": now, **row})
+                  terms=terms.model_dump(), digest=sid, owner=owner)
+    if signed:
+        led.add_swarm_confirm(sid, digest=sid, identity="u@x", nonce=None, id_token="x", iat=now)
+    led.update_swarm(sid, **{"state": "open", "job_id": "job-00000000000a", "heartbeat": now, "opened_at": now,
+                             "coordinator_call": now, **row})
     return sid
 
 
@@ -804,6 +885,25 @@ async def test_the_swarms_this_process_runs_count_and_no_others(home):
     assert session.obligations() == {"swarm": 1}
     led.update_swarm(sid, state="closed")
     assert session.obligations() == {}
+    await session.close()
+    led.close()
+
+
+@pytest.mark.parametrize("row", [{"state": "closing", "job_id": "submitting"}, {"state": "open"}],
+                         ids=["closing", "open"])
+@pytest.mark.parametrize(("signed", "hours"), [(True, 4), (False, 48)], ids=["signed", "no-sign-in-on-record"])
+async def test_a_swarm_nobody_closes_counts_until_its_job_can_run_no_more(home, monkeypatch, row, signed, hours):
+    """Its loop is what closes it, and that may have stopped, or may get no answer from the facility for good."""
+    led = Ledger.open(home)
+    session = Core(_unbound_app())
+    sid = _swarm(led, Owner.here(), signed=signed, **row)
+    real = time.time
+    for later, there in ((hours - 0.1, {"swarm": 1}), (hours + 0.1, {})):   # its deadline, and its walltime
+        with monkeypatch.context() as m:
+            m.setattr(time, "time", lambda later=later: real() + later * 3600)
+            assert session.obligations() == there
+    led.update_swarm(sid, terms='{"agents": "as no version here writes it"}')
+    assert session.obligations() == {}   # nothing here could look after it
     await session.close()
     led.close()
 
@@ -887,6 +987,55 @@ def test_a_daemon_that_is_slow_to_start_is_waited_for(home, monkeypatch):
     with pytest.raises(NoDaemon, match="did not listen within"):
         daemon._attach(Place.here(), home)
     until(lambda: len(started(home)) == 2, "the second one came all the same")   # (so the fixture ends it)
+
+
+def test_a_daemon_that_ends_as_soon_as_it_is_met_is_not_started_for_ever(home, monkeypatch):
+    """One that fails once it listens."""
+    monkeypatch.setattr(daemon, "_greeted", lambda *_: None)
+    longest, by = time.monotonic() + daemon.START_S + daemon.BIRTH_S, []
+
+    def start(_place, _state_dir, *until):
+        by.append(*until or [math.inf])
+        assert len(by) < 10, "one after another"
+
+    monkeypatch.setattr(daemon, "_start", start)
+    with pytest.raises(NoDaemon, match="ended at once, twice"):
+        daemon._attach(Place.here(), home)
+    assert len(by) == 2 and max(by) < longest + 1
+
+
+@pytest.mark.slow
+def test_a_client_whose_code_is_not_the_installed_one_starts_two_daemons_at_most(home, monkeypatch):
+    """Run from a checkout, its daemon (`-P`) is the installation's: each is of another version, and makes room."""
+    monkeypatch.setattr(daemon, "code_hash", lambda: "of-the-checkout")
+    real, starts = daemon._start, []
+
+    def start(*args):
+        starts.append(1)
+        assert len(starts) < 4, "one after another"
+        real(*args)
+
+    monkeypatch.setattr(daemon, "_start", start)
+    with pytest.raises(NoDaemon, match="ended at once, twice"):
+        daemon._attach(Place.here(), home)
+    assert len(started(home)) == 2
+
+
+def test_a_client_that_waits_for_a_daemon_does_not_keep_the_others_from_starting_one(home, monkeypatch):
+    """`daemon.lock` is the whole state dir's, clients with other settings among them. One that runs and answers late
+    is waited for without it."""
+    monkeypatch.setattr(daemon, "START_S", 0.3)
+    monkeypatch.setattr(Place, "alive", lambda _self: True)
+    free = []
+
+    def greeted(*_):
+        with daemon._start_lock(home) as lock:
+            free.append(lock is not None)
+
+    monkeypatch.setattr(daemon, "_greeted", greeted)
+    with pytest.raises(NoDaemon, match="none answered in time"):
+        daemon._attach(Place.here(), home)
+    assert len(free) > 1 and all(free)
 
 
 def test_a_daemon_that_another_client_starts_is_waited_for_as_long(home, monkeypatch):

@@ -127,9 +127,10 @@ class BlockDriver(Protocol):
     def runner(self, endpoint_id: str, *, walltime: float, timeout: float) -> BlockRunner:
         """A runner on this block, for commands that go out from `endpoint_id`'s session."""
 
-    async def advance(self, *, force: bool = False) -> None:
+    async def advance(self, *, force: bool = False, submit: bool = True) -> None:
         """Take the block as far as it goes now: submit its job, once; else read what the scheduler and the node say.
-        Without `force` a reading still fresh is kept. Never under app.lock. Raises nothing of the facility's."""
+        Without `force` a reading still fresh is kept. Without `submit` it only reads: a job not submitted yet stays so.
+        Never under app.lock. Raises nothing of the facility's."""
 
     def landed(self) -> bool:
         """There is something for a check to answer: the node is up, or the block is refused or gone."""
