@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import time
 
+from .. import config
 from ..context import (
     AppCtx,
     DroppedConfigError,
@@ -20,6 +21,13 @@ from ..login import LOGIN_EXPIRED, LoginExpiredError, LoginNeededError, login_ex
 # holds the session — no answer, so never a verdict (sched_channel._no_answer reads a login-shape outcome by them).
 BUSY_INTERNAL_HEAD = "the login channel is busy, not cold"
 BUSY_IN_CALL_HEAD = "Nothing was run: session "
+
+
+def unread_advice() -> str:
+    """What to do about a command a swarm's guard could not read. (A new session alone meets the same daemon again.)"""
+    first = f"`{config.daemon_command('stop', '--force')}` in a terminal, then " if config.IN_DAEMON else ""
+    return ("Send it again, or write it more simply; if this goes on, ask the user to restart hpc-bridge: "
+            f"{first}a new session.")
 
 
 def _idle_window_text(app: AppCtx) -> str:

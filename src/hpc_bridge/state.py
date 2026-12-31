@@ -74,8 +74,9 @@ def write_private(path: Path | str, text: str) -> None:
 LOCK_WAIT_S = 2.0
 
 
-def _try_lock(fd: int) -> None:
-    """Take the lock without waiting; BlockingIOError when another process holds it."""
+def _try_lock(fd: int, *, shared: bool = False) -> None:
+    """Take the lock without waiting; BlockingIOError when another process holds it. `shared`: only to see whether one
+    does, beside others that look too (not on Windows, which has no such lock)."""
     if sys.platform == "win32":
         os.lseek(fd, 0, os.SEEK_SET)
         try:
@@ -83,7 +84,7 @@ def _try_lock(fd: int) -> None:
         except OSError as exc:  # held elsewhere: msvcrt raises a plain OSError (EACCES / EDEADLOCK)
             raise BlockingIOError(str(exc)) from exc
     else:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fd, (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | fcntl.LOCK_NB)
 
 
 def _unlock(fd: int) -> None:

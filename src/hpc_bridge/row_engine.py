@@ -528,8 +528,9 @@ def admit_ok(remaining_s: float | None, task_walltime_s: float, margin_s: float 
 WRAPPER_FILE = "row_wrapper.sh"   # the wrapper's bash, shipped beside this module (package data)
 
 
+@functools.cache
 def read_wrapper(package: str = __package__ or "hpc_bridge", name: str = WRAPPER_FILE) -> str:
-    """The wrapper's text, from the installed package (`wrapper_code` reads it once)."""
+    """The wrapper's text, from the installed package, read once."""
     res = resources.files(package).joinpath(name)
     try:
         return res.read_text(encoding="utf-8")

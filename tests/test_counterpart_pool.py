@@ -439,6 +439,52 @@ def test_a_campaign_an_earlier_build_opened_keeps_the_idle_time_its_terms_state(
     assert (node.idle_s, node.min_life_s) == (7200.0, 0.0)
 
 
+def test_a_server_stays_for_what_a_campaign_has_out_and_never_past_its_deadline(site, scheduler):
+    """What the local daemon asks before it ends (`Core.obligations`). A campaign whose client has left starts nothing,
+    and nothing closes it once its blocks cannot be read."""
+    def out() -> int:
+        return work_queue.campaigns_out(site.app)
+
+    site.open()
+    assert out() == 0
+    site.rows(1, "sleep 600; echo {x}")
+    site.until(site.queued, "a block submitted")
+    assert out() == 1
+    site.start()
+    site.until(lambda: site.counts().get("in_flight"), "the row is out")
+    assert out() == 1
+    site.w.clock.t = float(site.camp()["deadline"]) - 1
+    assert out() == 1   # as far as its record says
+    site.w.clock.advance(2)
+    assert out() == 0 and site.camp()["state"] != "closed"
+
+
+def test_a_server_never_stays_for_a_campaigns_loop_nor_for_what_that_starts(site):
+    """The loop goes on until something closes the campaign, and reads the scheduler every half a minute: a read that
+    hangs, the sign-in expired, is on at most looks of the local daemon."""
+    site.open()
+    site.rows(1, "sleep 600; echo {x}")
+    site.until(site.queued, "a block submitted")
+    session, hung = Core(site.app), asyncio.Event()
+
+    async def hang(*_a, **_kw) -> None:
+        hung.set()
+        await asyncio.Event().wait()
+
+    async def looked() -> None:
+        site.mp.setattr(site.app, "batch_autoloop", True)
+        site.mp.setattr(site.pool, "passed", lambda app, _q: site.pool._beside(app, "read", hang))
+        work_queue._start_loop(site.app, work_queue._queue(site.app, site.cid))
+        await asyncio.wait_for(hung.wait(), 30)
+        assert {"campaign", "campaign's"} <= {k for k, _ in site.app.reconciler._tasks.values()}
+        assert session.obligations() == {"campaign": 1}   # its block, in the queue
+        site.w.clock.t = float(site.camp()["deadline"]) + 1
+        assert session.obligations() == {}
+        await site.app.reconciler.close()
+
+    asyncio.run(looked())
+
+
 def test_a_drains_words_say_that_a_block_stays_for_its_queues_minimum_charge(site):
     site.open({"partition": "minq", "walltime": "04:00:00"})
     site.rows(1)

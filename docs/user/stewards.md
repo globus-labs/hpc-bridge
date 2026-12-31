@@ -280,9 +280,10 @@ whether or not a steward reports. A facility that would rather have none can ask
 | `HPC_BRIDGE_TELEMETRY=0` | stewards still run and report their events, and the services your jobs name; no node samples |
 
 `false`, `no` and `off` work as well as `0`. Set it where every hpc-bridge server you run starts — the `env` block of
-Claude Code's `settings.json`, or your other MCP host's settings for the server ([Other MCP hosts](other-hosts.md));
-each session runs a server of its own — and restart them: hpc-bridge reads both when it starts. A server still running
-with them on keeps going as it was.
+Claude Code's `settings.json`, or your other MCP host's settings for the server ([Other MCP hosts](other-hosts.md)) —
+and start your sessions again: hpc-bridge reads both when it starts, and sessions with other settings than before get
+another server. One still running with them on keeps going as it was, until its sessions and its work are over
+([`hpc-bridge daemon status`](install.md#one-server-for-all-your-sessions) shows it).
 
 A change applies to jobs and blocks started after that; stewards already running keep reporting their events until
 their jobs end. For the samples, in the words the node-health page and `hpc-bridge dashboard --help` use:

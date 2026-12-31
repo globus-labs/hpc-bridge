@@ -816,7 +816,8 @@ def test_agy_is_configured_as_its_docs_say(tmp_path, monkeypatch):
     home = Path(extra["HOME"])
     assert json.loads((home / ".gemini/antigravity-cli/settings.json").read_text()) == {"modelProvider": "gemini"}
     srv = json.loads((home / ".gemini/config/mcp_config.json").read_text())["mcpServers"]["hpc-bridge"]
-    assert srv["command"].endswith("uv") and srv["args"][-1] == "hpc-bridge" and srv["timeoutSeconds"] == 600
+    assert srv["command"].endswith("uv") and srv["args"][-2:] == ["hpc-bridge", "--no-daemon"]
+    assert srv["timeoutSeconds"] == 600
     # the server gets the jail's own HOME (known_hosts, uv's cache), what it needs by name, and never the model's key
     assert srv["env"]["HOME"] == "/home/agent" and srv["env"]["HPC_BRIDGE_JOURNAL"] == "/work/run/j.jsonl"
     assert srv["env"]["HPC_BRIDGE_CANARY_TIMEOUT_S"] == "45" and "UNRELATED" not in srv["env"]

@@ -53,7 +53,7 @@ from .models import (
     SwarmTerms,
     SwarmWorker,
 )
-from .notices.phrases import _wall_clock
+from .notices.phrases import _wall_clock, unread_advice
 from .swarm import manages
 from .swarm_sched import (
     CALL_TIMEOUT_S,
@@ -70,6 +70,7 @@ from .swarm_sched import (
     _native,
     _now,
     _owner_is_me,
+    _past_its_life,
     _read_gone,
     _read_job,
     _record_task_id,
@@ -364,10 +365,9 @@ class CommandUnread(Exception):
     (`hand_submit`). `advice`: what the agent can do — send it again after a reading that failed, or write it more
     simply when the reading cannot analyse it (sent again, it reads the same)."""
 
-    def __init__(self, why: str,
-                 advice: str = "Send it again, or write it more simply; if this goes on, restart hpc-bridge.") -> None:
+    def __init__(self, why: str, advice: str = "") -> None:
         super().__init__(why)
-        self.advice = advice
+        self.advice = advice or unread_advice()
 
 
 async def hand_submit(command: str, *, inside_job: bool) -> str | None:
@@ -1389,9 +1389,11 @@ async def tick(app: AppCtx) -> None:
         try:
             if row["job_id"] == "submitting":
                 row = _record_task_id(its, row)
-                if not _submitting_here(its, row["id"]):
-                    await settle_claim(its, row)
-                _undecided_at_deadline(led, row["id"], now)
+                try:
+                    if not _submitting_here(its, row["id"]):
+                        await settle_claim(its, row)
+                finally:   # its deadline is the clock's, though its task cannot be asked for any more
+                    _undecided_at_deadline(led, row["id"], now)
                 continue
             await _tick_one(its, row, now)
         except Exception:  # noqa: BLE001 - one swarm's failed look never skips the others'; its next tick tries again
@@ -1463,14 +1465,6 @@ async def _look_at_job(app: AppCtx, row: dict[str, Any], j: dict[str, Any], now:
     elif got is not None and got.start is not None and got.state in ("R", "RUNNING", "B"):
         # once it runs (never an expected start), never after now
         led.start_swarm_job(j["id"], min(float(got.start), now))
-
-
-def _past_its_life(led: Ledger, row: dict[str, Any], now: float) -> bool:
-    """The swarm's job cannot be running any more: its deadline (its counterparts end it there) plus its walltime."""
-    from .config import _parse_hhmmss
-
-    dl = deadline_of(led, row)
-    return dl is not None and now >= dl + float(_parse_hhmmss(_terms(row).walltime))
 
 
 async def _hear_started(app: AppCtx, row: dict[str, Any], now: float, *, wait_s: float | None = None) -> None:
@@ -1862,4 +1856,5 @@ def ensure_loop(app: AppCtx) -> None:
             await _until_next_tick(app)
 
     # (None from a synchronous caller: the next async call starts it)
-    app.swarm_loop = app.reconciler.start_or_none("swarm loop", run(), context=sched_channel.detached_context())
+    app.swarm_loop = app.reconciler.start_or_none("swarm loop", run(), context=sched_channel.detached_context(),
+                                                  standing=True)

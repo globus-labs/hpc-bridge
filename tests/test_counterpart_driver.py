@@ -677,6 +677,36 @@ async def test_an_install_that_is_still_running_loses_nothing(w, monkeypatch):
         "provisioning", _row(w)["native_id"], row["id"], 1), st
 
 
+async def test_a_look_at_the_blocks_submits_nothing_though_the_client_that_asked_has_left(w, monkeypatch):
+    """The daemon's own look (`Core.look_at_blocks`) finds a submit on its way. That one ends with no job, its install
+    still running, while the look waits for its turn at the block."""
+    real, there, gate = stewards.make_ready, asyncio.Event(), asyncio.Event()
+
+    async def make_ready(app, *, walltime_s):
+        if there.is_set():
+            return await real(app, walltime_s=walltime_s)
+        there.set()
+        await gate.wait()
+        return stewards.Ready("installing", why="uv is fetching Python")
+
+    monkeypatch.setattr(stewards, "make_ready", make_ready)
+    yes = asyncio.create_task(_yes(w))
+    await there.wait()
+    yes.cancel()
+    await asyncio.wait({yes})
+    driver, session = w.app.shapes["compute"].block.driver, core.Core(w.app)
+    async with driver._turn:   # (another call of the client that leaves)
+        session.look_at_blocks()
+        look, = w.app.reconciler.running(core._LOOKING)
+        await asyncio.sleep(0.05)
+        gate.set()
+        await asyncio.wait({driver._task})
+    await look
+    assert not _submits(w) and not driver.asked and _row(w)["state"] == "reserved"
+    await driver.advance()   # a client's own call goes on with it
+    assert len(_submits(w)) == 1 and driver.asked
+
+
 async def test_a_stop_before_the_submit_bills_nothing(pbs, monkeypatch):
     async def make_ready(app, *, walltime_s):
         return stewards.Ready("installing", why="uv is fetching Python")
@@ -2954,6 +2984,22 @@ async def test_a_command_the_block_s_end_cut_says_so(w, monkeypatch, tmp_path, e
     got = await _polled(w, out.task_id)
     assert (got.phase, got.exit_code) == ("complete", 143), got
     assert ends in (got.notice or "") and "block" in got.notice, got
+
+
+@pytest.mark.parametrize("ends", ["walltime", "deadline"])
+async def test_a_block_whose_scheduler_cannot_be_read_stands_until_it_can_run_no_more(w, monkeypatch, ends):
+    """What a daemon with no client stays for (`Core.obligations`): never for good."""
+    _both_clocks(monkeypatch)
+    await _up(w)
+    _kill_logins(monkeypatch, lambda _cmd: True)
+    rt = w.app.shapes["compute"]
+    if ends == "deadline":
+        ledger_of(w.app).update_job(_row(w)["id"], deadline=time.time() + 600)
+    left = {"walltime": HOUR, "deadline": 600}[ends]
+    for later, stands in ((left - 60, True), (120, False)):
+        w.clock.advance(later)
+        await rt.block.driver.advance(force=True)
+        assert rt.block.driver.gone() is None and warmth.block_stands(w.app, "compute", rt) is stands
 
 
 @pytest.mark.slow

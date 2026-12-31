@@ -24,9 +24,8 @@ def _flat(text: str) -> str:
 
 
 def _skill_dir():
-    p = server._skill_path()
-    assert p is not None
-    return p.parent
+    """The skill as this installation has it: from the repo, the source tree's (a wheel has its own copy)."""
+    return next(p for p in server._SKILL_CANDIDATES if p.is_file()).parent
 
 
 def test_omit_instructions_env_parsing(monkeypatch):
@@ -53,19 +52,11 @@ def test_guidance_resource_serves_skill_verbatim():
     txt = server._guidance_text()
     assert "Driving HPC with hpc-bridge" in txt           # the real SKILL.md content
     assert txt == server._operations_guidance()           # the resource function returns it
-    p = server._skill_path()
-    assert p is not None and txt == p.read_text()          # verbatim: byte-for-byte the resolved file, so zero drift
-
-
-def test_skill_resolves_from_source_tree_today():
-    # running from the repo, the source-tree candidate exists (the wheel copy won't in a dev checkout)
-    p = server._skill_path()
-    assert p is not None and p.is_file() and p.name == "SKILL.md"
+    assert txt == (_skill_dir() / "SKILL.md").read_text()                     # verbatim: byte-for-byte the resolved file, so zero drift
 
 
 def test_guidance_text_falls_back_when_skill_missing(monkeypatch, tmp_path):
     monkeypatch.setattr(server, "_SKILL_CANDIDATES", (tmp_path / "does-not-exist.md",))
-    assert server._skill_path() is None
     txt = server._guidance_text()
     assert "unavailable" in txt.lower()                   # graceful, never crashes the server
 

@@ -3106,6 +3106,11 @@ class Ledger:
             args += st
         return [dict(r) for r in self._con.execute(q + " order by created_at", args)]
 
+    def swarms_run_by(self, owner: Owner) -> list[dict[str, Any]]:
+        """The swarms `owner`'s process looks after: open or closing, with a job (or one being submitted)."""
+        return [r for r in self.swarms(states=("open", "closing"))
+                if r.get("job_id") and owner.same_as((held := _held(r)).host, held.pid, held.started)]
+
     def update_swarm(self, swarm_id: str, **fields: Any) -> None:
         if fields:
             with self._tx(immediate=True) as c:

@@ -453,14 +453,15 @@ class NodeBlock:
 
     # -- taking it further --
 
-    async def advance(self, *, force: bool = False) -> None:
+    async def advance(self, *, force: bool = False, submit: bool = True) -> None:
         async with self._turn:
             if self._ended is not None or self._refused is not None or not self._here():
                 return
             with sched_channel.bound_call(self._app):
                 try:
                     if self.native is None and not self._unknown:
-                        if self._let_go or (not force and time.monotonic() - self._tried_at < RETRY_EVERY_S):
+                        if not submit or self._let_go or (
+                                not force and time.monotonic() - self._tried_at < RETRY_EVERY_S):
                             return
                         await self._submit()
                         self._tried_at = time.monotonic()
@@ -837,6 +838,9 @@ class NodeBlock:
         if (left := self.remaining_s()) is not None:
             ends.append(("walltime", left))
         return min(ends, key=lambda e: e[1])
+
+    def outlived(self) -> bool:
+        return self.ends_in()[1] <= 0
 
     def _time_up(self, least_s: float | None = None) -> tuple[str, float] | None:
         """What ends the block within `least_s` (LEAST_S), and in how many seconds. None: it has longer."""
@@ -1638,11 +1642,12 @@ def leaving_note(app: AppCtx) -> str:
 
 def watch_leaving(app: AppCtx) -> None:
     """The blocks let go of are looked at in the background until their jobs are over (`end_switched`): no call has to
-    come for that. One such task for each facility."""
+    come for that. One such task for each facility. It has no end of its own where nobody can read the scheduler any
+    more, so it is `standing`: `Core.obligations` counts the blocks themselves, for as long as they can run."""
     kind, here = "session-block-leaving", app.on(app.here)
     if app.leaving and not app.reconciler.running(kind, app.here.key):
         app.reconciler.start_or_none(kind, _watch_leaving(here), key=app.here.key,
-                                     context=sched_channel.detached_context())
+                                     context=sched_channel.detached_context(), standing=True)
 
 
 async def _watch_leaving(app: AppCtx) -> None:

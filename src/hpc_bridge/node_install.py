@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import functools
 import gzip
 import hashlib
 import json
@@ -63,8 +64,10 @@ _CAN_RUN = ("import sys, _ssl, importlib.util as u; "
             'sys.exit(sys.version_info < (3, 10) or None in map(u.find_spec, ("asyncio", "http")))')
 
 
+@functools.cache
 def shipped() -> bytes:
-    """The node program as the install writes it: hpc_bridge/counterpart.py, as it is."""
+    """The node program as the install writes it: hpc_bridge/counterpart.py, as it is. Read once: a node gets the
+    program of the version that runs here, whatever an update has put in its place meanwhile."""
     from . import counterpart
 
     return Path(counterpart.__file__).read_bytes()

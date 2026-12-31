@@ -621,6 +621,20 @@ def blocks_up(app: AppCtx, camp: dict[str, Any]) -> list[dict[str, Any]]:
     return governance.can_bill(_led(app).campaign_blocks(camp["id"], states=JOB_LIVE), _now())
 
 
+def campaigns_out(app: AppCtx) -> int:
+    """How many of the campaigns this process runs, on any facility, still have something out: a block whose job can
+    bill, or a row on one. None past its deadline, before which every block's walltime ends: one whose blocks nobody can
+    read any more would never be closed. (One with nothing out starts nothing by itself once its client has left.)"""
+    out = 0
+    for view in app.views():
+        for cid in view.campaigns:
+            camp = _led(view).campaign(cid)
+            if (camp is not None and camp["state"] != "closed" and _runs_it(view, camp)
+                    and _now() < float(camp["deadline"])):
+                out += bool(blocks_up(view, camp) or _led(view).campaign_holding(cid))
+    return out
+
+
 def _up_words(app: AppCtx, camp: dict[str, Any], up: list[dict[str, Any]]) -> str:
     """Which blocks of the campaign can still bill, until when, and what ends them from here. "" with none."""
     if not up:
@@ -1942,8 +1956,10 @@ def _start_loop(app: AppCtx, q: Queue | None) -> None:
     if q is None or not app.batch_autoloop or (q.loop is not None and not q.loop.done()):
         return
     # never the starting call's ride list: what the loop reads later is said by no answer
-    # (sched_channel.SSH_RIDES, r2 S4)
-    q.loop = app.reconciler.start_or_none(_kind(q.id), _loop(app, q.id), key=q.id, context=detached_context())
+    # (sched_channel.SSH_RIDES, r2 S4). A campaign's goes on until something closes it, so it is no work of its own to
+    # stay for (`campaigns_out`)
+    q.loop = app.reconciler.start_or_none(_kind(q.id), _loop(app, q.id), key=q.id, context=detached_context(),
+                                          standing=_is_campaign(q))
 
 
 async def _loop(app: AppCtx, qid: str) -> None:

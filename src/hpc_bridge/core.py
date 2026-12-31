@@ -16,9 +16,12 @@ import asyncio
 import contextlib
 import contextvars
 import functools
+import math
 import secrets
+import sqlite3
 import sys
 import time
+from collections import Counter
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from typing import Any, Literal, TypeVar, cast
@@ -46,6 +49,7 @@ from . import (
     stopping,
     swarm,
     swarm_nodes,
+    swarm_sched,
     telemetry_view,
     transfer,
     waits,
@@ -56,6 +60,7 @@ from .agents import CLIENT_PREFIX, IMPLICIT, Agent
 from .binding import (
     SESSION_KEY,
 )
+from .block_runner import BlockDriver
 from .catalog.entry import CatalogSummary
 from .context import (
     DEFAULT_SHAPE,
@@ -72,7 +77,7 @@ from .context import (
     view_of,
 )
 from .facility_manager import FacilityContext, FacilityManager, OtherFacility, UnknownFacility
-from .ledger import LedgerError
+from .ledger import LedgerBusy, LedgerError, _busy
 from .lifecycle import EndpointState
 from .login import LoginFlow, LoginMode
 from .models import (
@@ -898,6 +903,24 @@ class ToolCall:
 
 # ---- the server without its transport ------------------------------------------------------------------------------
 
+_LOOKING = "look at the session's own blocks"   # `Core.look_at_blocks`' kind among the background work
+_WORK_S = 3600.0   # how long background work counts with no block to run on any more (`Core.obligations`)
+
+
+def _by_the_ledger(count: Callable[[], int]) -> int:
+    """`count`, for `Core.obligations`. While another process writes to the ledger it is not known, which is not none:
+    one. A ledger that cannot be read at all (a damaged file) holds nothing this process could look after: none, or
+    the process would never end for it."""
+    try:
+        return count()
+    except (LedgerError, sqlite3.Error) as exc:
+        return int(isinstance(exc, LedgerBusy) or _busy(exc) is not None)
+
+
+def _can_run(driver: BlockDriver) -> bool:
+    return driver.gone() is None and not driver.outlived()
+
+
 class Core:
     """One hpc-bridge session from its start to its shutdown: its facilities, its ledger and its background tasks (all
     on `app`), and the entry of every tool call (`call`). It starts with one client (`app.client`) and may serve more at
@@ -906,6 +929,7 @@ class Core:
 
     def __init__(self, app: AppCtx) -> None:
         self.app = app
+        self._ran_at = -math.inf   # when `obligations` last saw something out on a facility (time.monotonic)
 
     @classmethod
     async def start(cls, *, reach: bool, stewards: bool, telemetry: bool) -> Core:
@@ -1004,6 +1028,49 @@ class Core:
         call.app.call.named = context.key if facility is not None else None
         _CURRENT.set(call)
         return call
+
+    def obligations(self) -> dict[str, int]:
+        """What this process still looks after, by kind, with how many of each: compute blocks up or on their way,
+        commands out, the swarms it runs, campaigns with something out, jobs being submitted, and background work with
+        an end of its own (a batch's loop, a teardown). Empty: it can end with nothing cut short. A job `submit_job` has
+        submitted is none: it runs without a server, and the next one reads of it in the ledger.
+
+        Each stops counting by the clock, whatever nobody can read any more. Nothing brings a block up with no client:
+        the yes to a batch's next block, and a campaign's, go with the client that gave them. So a campaign counts for
+        what it has out, and background work for as long as a block can run and _WORK_S after, or after it began: what
+        still waits then waits for an answer that will not come (a command's or a batch row's, from a block whose end
+        the expired sign-in hides)."""
+        app, views = self.app, self.app.views()
+        n: Counter[str] = Counter()
+        n["compute block"] = sum(_by_the_ledger(functools.partial(warmth.block_stands, v, shape, rt))
+                                 for v in views for shape, rt in v.shapes.items())
+        n["block being given up"] = sum(_by_the_ledger(functools.partial(_can_run, d))
+                                        for v in views for d in v.leaving)
+        n["campaign"] = _by_the_ledger(functools.partial(work_queue.campaigns_out, app))
+        now = time.monotonic()
+        if n.total():
+            self._ran_at = now
+        n.update(app.reconciler.finite(math.inf if now - self._ran_at < _WORK_S else _WORK_S))
+        n["command"] = sum(not (h.future.done() or warmth._overdue(h) or (h.block is not None and h.block.over()))
+                           for v in views for h in v.tasks.values())
+        n["job being submitted"] = len(app.jobs_admitting)
+        n["swarm"] = _by_the_ledger(functools.partial(swarm_sched.swarms_out, app))
+        return {kind: many for kind, many in sorted(n.items()) if many}
+
+    def look_at_blocks(self) -> None:
+        """Ask, in the background, what became of the blocks that are jobs of hpc-bridge's own. While no client calls,
+        nothing else does, and a block that gave itself back would count as up for good (`obligations`). A look
+        submits nothing, and is no command on the block: it does not keep it from going idle."""
+        held = [rt.block.driver for v in self.app.views() for shape, rt in v.shapes.items()
+                if rt.block.driver is not None
+                and _by_the_ledger(functools.partial(warmth.block_stands, v, shape, rt))]
+        if held and not self.app.reconciler.running(_LOOKING):
+            async def look() -> None:
+                for driver in held:   # (one whose submit was on its way may have come back with no job)
+                    await driver.advance(submit=False)
+
+            self.app.reconciler.start_or_none(_LOOKING, look(), context=sched_channel.detached_context(),
+                                              standing=True)
 
     async def close(self) -> None:
         """The server is going away: the background tasks end, then the runners close. What was sent runs on: the next

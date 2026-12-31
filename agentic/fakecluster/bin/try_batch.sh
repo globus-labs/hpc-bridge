@@ -119,14 +119,15 @@ mkdir -p "$STATE"
 echo "Prompts written to $DEMO/PROMPTS.md"
 echo "The demo's hpc-bridge state: $STATE (your ~/.hpc-bridge is not used)"
 echo
-echo "To start:  cd \"$DEMO\" && HPC_BRIDGE_STATE_DIR=\"$STATE\" claude --plugin-dir \"$REPO\""
+echo "To start:  cd \"$DEMO\" && HPC_BRIDGE_DAEMON=0 HPC_BRIDGE_STATE_DIR=\"$STATE\" claude --plugin-dir \"$REPO\""
 echo "In the session, /mcp should list plugin:hpc-bridge:endpoint as connected."
 echo "If you also have the hpc-bridge plugin installed from the marketplace, disable it for this session (/plugin)"
 echo "so only this checkout's tools are loaded."
 echo "When done:  $0 --down"
 if [ -n "$LAUNCH" ]; then
   # this shell's own hpc-bridge settings stay out (an HPC_BRIDGE_SSH_HOST or endpoint id would bypass the new facility);
-  # only the demo's state dir goes in. The MCP server inherits claude's environment.
+  # only the demo's state dir goes in, and that its server ends with the session (no daemon goes on after the cluster is
+  # taken down). The MCP server inherits claude's environment.
   STRIP=(); for v in $(env | grep -oE '^HPC_BRIDGE_[A-Z_]+' || true); do STRIP+=(-u "$v"); done
-  cd "$DEMO" && exec env ${STRIP[@]+"${STRIP[@]}"} HPC_BRIDGE_STATE_DIR="$STATE" claude --plugin-dir "$REPO"
+  cd "$DEMO" && exec env ${STRIP[@]+"${STRIP[@]}"} HPC_BRIDGE_DAEMON=0 HPC_BRIDGE_STATE_DIR="$STATE" claude --plugin-dir "$REPO"
 fi

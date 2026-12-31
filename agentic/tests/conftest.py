@@ -50,6 +50,8 @@ _REAL_CM = {str(Path.home() / ".hpc-bridge" / "cm"), os.path.realpath(Path.home(
 if hasattr(os, "getuid"):
     _TMP_CM = f"/tmp/hpcb-cm-{os.getuid()}"  # noqa: S108 - the product's own path, watched, never used
     _REAL_CM |= {_TMP_CM, os.path.realpath(_TMP_CM)}
+    _TMP_D = f"/tmp/hpcb-{os.getuid()}"  # noqa: S108 - as above: the developer's own daemons
+    _REAL_CM |= {_TMP_D, os.path.realpath(_TMP_D)}
 _CM_TOUCHED: list[tuple[str, str]] = []
 
 # The real ssh is out of these tests' reach, and of every process they start: first on PATH stands one that refuses and
@@ -68,6 +70,7 @@ exit 255
 os.environ["PATH"] = os.pathsep.join([str(_REFUSING), os.environ.get("PATH", os.defpath)])
 
 os.environ["HPC_BRIDGE_TEST_GUARD"] = "1"
+os.environ["HPC_BRIDGE_DAEMON"] = "0"   # a server a test starts ends with it (as tests/conftest.py)
 # The run's own state dir, always: two runs at once never share one, even when both were given the same
 # HPC_BRIDGE_STATE_DIR (a shell that exports it). Made by the process pytest started in (under pytest-xdist the
 # controller, whose workers inherit it), which removes it as it ends. Inside a dir the caller gave, it is kept to be read. As tests/conftest.py.

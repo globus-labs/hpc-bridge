@@ -33,6 +33,8 @@ _GC_TOUCHED: list[tuple[str, str]] = []
 _REAL_CM = {str(Path.home() / ".hpc-bridge" / "cm"), os.path.realpath(Path.home() / ".hpc-bridge" / "cm")}
 if hasattr(os, "getuid"):
     _REAL_CM |= {f"/tmp/hpcb-cm-{os.getuid()}", os.path.realpath(f"/tmp/hpcb-cm-{os.getuid()}")}
+    # ...and the directory of the developer's own daemons (hpc_bridge.daemon), which a test never meets or stops
+    _REAL_CM |= {f"/tmp/hpcb-{os.getuid()}", os.path.realpath(f"/tmp/hpcb-{os.getuid()}")}
 _CM_TOUCHED: list[tuple[str, str]] = []
 
 os.environ["HPC_BRIDGE_TEST_GUARD"] = "1"
@@ -55,6 +57,9 @@ if _worker := os.environ.get("PYTEST_XDIST_WORKER"):
 # registers every tool, since many tests call the reach tools through it. tests/test_reach_opt_in.py builds servers of
 # its own to test the default, reach off. An AppCtx a test builds is reach off (its default) unless the test says so.
 os.environ["HPC_BRIDGE_REACH"] = "1"
+# A server a test starts as a process is one of its own, and ends with it: no daemon outlives a test. tests/test_daemon.py
+# turns the daemon on, for a directory of its own, and ends what it started.
+os.environ["HPC_BRIDGE_DAEMON"] = "0"
 # Shared fixtures in tests/support/ (moved out of test files) keep pytest's assertion rewriting, as they had in a test
 # module: registered before anything imports them.
 pytest.register_assert_rewrite("tests.support")
@@ -152,7 +157,7 @@ def _never_the_real_globus_compute_store():
 @pytest.fixture(autouse=True, scope="session")
 def _never_the_real_control_dir():
     yield
-    assert not _CM_TOUCHED, f"tests touched the real SSH control dir: {sorted(set(_CM_TOUCHED))[:10]}"
+    assert not _CM_TOUCHED, f"tests touched the real SSH control dir, or daemons': {sorted(set(_CM_TOUCHED))[:10]}"
 
 
 @pytest.fixture(autouse=True)

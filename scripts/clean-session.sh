@@ -69,6 +69,7 @@ INFO
 
 # neutral cwd (no project CLAUDE.md / .claude settings); env -i so no stray ANTHROPIC_API_KEY outranks
 # the token. HOME stays so ~/.ssh/config, the shared master, and ~/.globus_compute (your login) resolve.
+# HPC_BRIDGE_DAEMON=0: its server ends with the session, and never goes on with the sandbox's state behind the next one.
 cd /tmp
 env -i \
   HOME="$HOME" PATH="$PATH" TERM="${TERM:-xterm-256color}" \
@@ -77,6 +78,7 @@ env -i \
   ANTHROPIC_API_KEY= \
   CLAUDE_CODE_DISABLE_AUTO_MEMORY=1 \
   HPC_BRIDGE_STATE_DIR="$STATE" \
+  HPC_BRIDGE_DAEMON=0 \
   claude --plugin-dir "$REPO" || true
 
 echo "session ended — throwaway Claude config removed (sandbox state kept at $STATE)."

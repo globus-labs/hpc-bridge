@@ -55,7 +55,7 @@ from .config import _parse_hhmmss
 from .context import AppCtx, _no_facility_bound, facility_caps, facility_key, scheduler_of, view_of
 from .ledger import SWARM_MAX_HOURS, Ledger, LedgerError
 from .models import JobInfo, SwarmInfo, SwarmResult, SwarmTerms
-from .notices.phrases import personal_route_pointer
+from .notices.phrases import personal_route_pointer, unread_advice
 from .sched_adapter import adapter_for
 
 MAX_DEADLINE_H = SWARM_MAX_HOURS   # 47 h: inside the 48 h life of the exchange token minted at its submit
@@ -725,8 +725,7 @@ def spend_refusal(app: AppCtx, agent: Agent) -> tuple[str, str] | None:
 
 
 def submit_refusal(app: AppCtx, agent: Agent, submit: str | None, *, unread: str = "",
-                   advice: str = "Send it again, or write it more simply; if this goes on, restart hpc-bridge.",
-                   ) -> tuple[str, str] | None:
+                   advice: str = "") -> tuple[str, str] | None:
     """A scheduler job a command submits by hand (`submit`: sbatch, qsub, …) while a swarm is open: refused for every
     agent of it, its coordinator too — the job would bill outside the swarm's budget, the one the user confirmed. With
     `submit` None the command could not be read for one (`unread`: why; `advice`: what to do, swarm_nodes.
@@ -740,6 +739,7 @@ def submit_refusal(app: AppCtx, agent: Agent, submit: str | None, *, unread: str
     if role is None:
         return None
     reason, sid = role
+    advice = advice or unread_advice()
     if reason == "swarm_worker" and _is_ending(app, sid):
         what = (f"the command runs `{submit}`, a scheduler job submitted by hand" if submit is not None else
                 f"hpc-bridge could not read the command to check it for a scheduler job submitted by hand ({unread})")

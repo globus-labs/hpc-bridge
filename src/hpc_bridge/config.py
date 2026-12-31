@@ -4,17 +4,22 @@ Slurm template as `account: ""` because callers disagreed on that (code-quality 
 they are used instead (the state directory, the journal, the envelope ceiling, …). The vault's
 Reference/Configuration.md is the human-readable twin of the accessors below, and its note "Where these are read"
 names every variable read elsewhere, and where (tests/test_spend_followups_leftovers.py holds it to that).
+It imports the standard library alone: `daemon.py` reads it in every client's process, which must start at once.
 """
 from __future__ import annotations
 
 import math
 import os
 import re
+import shlex
 import stat
 import sys
 from pathlib import Path
 
-from .catalog.search import PUBLIC_REGISTRY_INDEX
+# The public registry of HPC facilities (Globus Search index `hpc-bridge-test`, entries `visible_to: public`,
+# read ANONYMOUSLY). Baked in so `list_facilities()` works out of the box; HPC_BRIDGE_SEARCH_INDEX overrides
+# it (a private/staging registry). A purpose-named production index is an open V1 item — swap the id here.
+PUBLIC_REGISTRY_INDEX = "6ff95fb8-1113-42be-a811-3d1cb5a67bd5"
 
 
 def env(name: str) -> str | None:
@@ -61,6 +66,93 @@ def omit_instructions() -> bool:
 
 _ON = ("1", "true", "yes", "on")
 _OFF = ("0", "false", "no", "off")
+
+
+IN_DAEMON = False   # this process is the daemon, and serves every client: `daemon.run` says so
+
+
+def daemon() -> bool:
+    """HPC_BRIDGE_DAEMON: whether an MCP host's `hpc-bridge` is served by this user's one daemon (hpc_bridge.daemon), as
+    is the default, or is a server of its own (0/false/no/off). Always the latter on Windows. Anything else is the
+    default, said on stderr."""
+    if sys.platform == "win32":
+        return False
+    v = env("HPC_BRIDGE_DAEMON")
+    if v is None or v.lower() in _ON:
+        return True
+    if v.lower() in _OFF:
+        return False
+    print(f"hpc-bridge: ignoring invalid HPC_BRIDGE_DAEMON={v!r}; the daemon is used (set 0 for a server of this "
+          "client's own)", file=sys.stderr)
+    return True
+
+
+def daemon_dir() -> str | None:
+    """HPC_BRIDGE_DAEMON_DIR: the directory the daemons are met in, as an absolute path. None: the default
+    (`daemon._base`)."""
+    said = env("HPC_BRIDGE_DAEMON_DIR")
+    return None if said is None else os.path.abspath(os.path.expanduser(said))
+
+
+# What is each client's own: it says them itself (`daemon._hello`), and a daemon is started without them.
+_A_CLIENTS_OWN = frozenset({"HPC_BRIDGE_REACH", "HPC_BRIDGE_ENVELOPE_MAX", "HPC_BRIDGE_OMIT_INSTRUCTIONS"})
+# What `session_settings` leaves out: those, the ones it takes as they are read, the daemon's, and the directory of a
+# local development endpoint, which Claude Code's plugin sets and no other host does.
+_NOT_THE_SESSIONS = _A_CLIENTS_OWN | frozenset({
+    "HPC_BRIDGE_STATE_DIR", "HPC_BRIDGE_STEWARDS", "HPC_BRIDGE_TELEMETRY",
+    "HPC_BRIDGE_DAEMON", "HPC_BRIDGE_DAEMON_DIR", "HPC_BRIDGE_DAEMON_IDLE_S", "HPC_BRIDGE_USER_DIR"})
+
+
+# How a process here reaches the network: the proxies, whose certificates it trusts, the Kerberos login ssh may use.
+_NETWORK = frozenset({"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "SSL_CERT_FILE", "SSL_CERT_DIR",
+                      "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "KRB5CCNAME"})
+_PATHS = ("HPC_BRIDGE_CATALOG_FILE", "HPC_BRIDGE_JOURNAL", "HPC_BRIDGE_SSH_KEY", "HPC_BRIDGE_USER_DIR",
+          "GLOBUS_COMPUTE_USER_DIR")
+
+
+def _absolute_paths() -> dict[str, str]:
+    """The settings that name a path here, made absolute: a relative one means this client's own directory."""
+    return {name: os.path.abspath(path) for name in _PATHS if (path := env(name)) and not path.startswith("~")}
+
+
+def session_settings() -> dict[str, str | bool]:
+    """What two clients must have alike to share one session (hpc_bridge.daemon): every setting it takes from its
+    environment (the account it bills to, the machine it starts on, the exchange, …), whose login and ssh keys it uses,
+    how it reaches the network, and whether a sign-in can open a browser here. Another account must never bill to the
+    first client's. PATH is not among them: every version's own environment puts itself in it, and a new version's
+    client must find the old one's daemon (`daemons_environment` sees to the usual case)."""
+    said = {name: value.strip() for name, value in {**os.environ, **_absolute_paths()}.items()
+            if (name.startswith(("HPC_BRIDGE_", "GLOBUS_")) or name.upper() in _NETWORK)
+            and name not in _NOT_THE_SESSIONS and value.strip()}
+    return {**said, "stewards": stewards(), "telemetry": telemetry(),
+            "home": os.environ.get("HOME", ""), "ssh agent": os.environ.get("SSH_AUTH_SOCK", ""),
+            "over ssh": bool(os.environ.get("SSH_TTY") or os.environ.get("SSH_CONNECTION"))}
+
+
+def daemons_environment(state_dir: Path) -> dict[str, str]:
+    """The environment a client starts the daemon in, whose own directory is `state_dir`: the client's, less what is its
+    own alone, with every path in it made absolute, and with the places users install programs in at the end of PATH.
+    The first client may be an app that macOS started with the system's four directories alone, and the next one's ssh
+    may need a ProxyCommand from Homebrew."""
+    said = {name: value for name, value in {**os.environ, **_absolute_paths()}.items() if name not in _A_CLIENTS_OWN}
+    if said.get("HPC_BRIDGE_STATE_DIR"):
+        said["HPC_BRIDGE_STATE_DIR"] = str(state_dir)
+    if met := daemon_dir():
+        said["HPC_BRIDGE_DAEMON_DIR"] = met
+    if paths := said.get("PYTHONPATH"):
+        said["PYTHONPATH"] = os.pathsep.join(os.path.abspath(p) for p in paths.split(os.pathsep) if p)
+    usual = (os.path.expanduser("~/.local/bin"), "/opt/homebrew/bin", "/usr/local/bin")
+    said["PATH"] = os.pathsep.join(dict.fromkeys([*(said.get("PATH") or os.defpath).split(os.pathsep), *usual]))
+    return said
+
+
+def daemon_command(*args: str) -> str:
+    """`hpc-bridge daemon …` as the user can run it in a terminal: this installation's own script (a plugin's is on no
+    PATH), on the state directory in use."""
+    exe, where = Path(sys.prefix) / "bin" / "hpc-bridge", env("HPC_BRIDGE_STATE_DIR")
+    met = daemon_dir()
+    return (f"HPC_BRIDGE_DAEMON_DIR={shlex.quote(met)} " if met else "") + shlex.join([
+        str(exe) if exe.is_file() else "hpc-bridge", "daemon", *args, *(("--state-dir", where) if where else ())])
 
 
 def reach() -> bool:

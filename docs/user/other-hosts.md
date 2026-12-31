@@ -124,5 +124,6 @@ environment, then restart the host:
 ## Updating
 
 `uvx` keeps the build it made on first use. To pick up a newer hpc-bridge, run the command once with `--refresh`
-(`uvx --refresh --python 3.13 --from git+https://github.com/globus-labs/hpc-bridge hpc-bridge`), or restart your host
-after `uv cache clean hpc-bridge`. The facility registry needs no update — hpc-bridge reads it live.
+(`uvx --refresh --python 3.13 --from git+https://github.com/globus-labs/hpc-bridge hpc-bridge`), then start your host
+again. Do not run `uv cache clean` while hpc-bridge is running: it takes away the files that
+[the server your sessions share](install.md#one-server-for-all-your-sessions) runs from. The facility registry needs no update — hpc-bridge reads it live.

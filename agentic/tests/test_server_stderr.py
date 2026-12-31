@@ -31,7 +31,7 @@ from agentic.tests._support import add_scenarios, forget, scenario_source
 HERE = Path(__file__).resolve().parent
 
 REPO = "/work/hpc-bridge"
-UV_CMD = ["run", "--directory", REPO, "--extra", "integration", "hpc-bridge"]
+UV_CMD = ["run", "--directory", REPO, "--extra", "integration", "hpc-bridge", "--no-daemon"]
 
 STUB_SERVER = r'''
 import os, signal, sys, time
