@@ -19,7 +19,9 @@ The vault (`docs/hpc-bridge-vault/`) holds the why. This file holds the now. His
   (`docs/hpc-bridge-vault/Modules/daemon.md`).
   Then tokens for the daemon (Wave 3C-3b, #487): an agent that a program starts is held to one role in one swarm, and a
   socket of its own that can be mounted in a sandbox (`docs/hpc-bridge-vault/Modules/grants.md`).
-- **Next** is Wave 3C-4, the evaluation harness.
+- **Next** is Wave 3C-4, the evaluation harness. Its first layer is there: `python -m agentic stress` measures the daemon
+  and its swarms under load and faults, with no model (`agentic/README.md`, "The stress run"). The second layer, a
+  comparison with models on the fake cluster (3C-4b), waits for the user's word.
 - **What 0.2.0 changed most:** on a personal route, compute blocks are now batch jobs of hpc-bridge's own. The Parsl pilot
   path, `export_handoff` and the two trial flags are gone.
 

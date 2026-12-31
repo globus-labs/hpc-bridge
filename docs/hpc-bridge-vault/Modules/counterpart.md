@@ -66,7 +66,7 @@
   - A whole node may have a holder too. Its reset with a `next_fence` clears it as a slice's does, files included; without one it is the reset it always was, unless the last hand-over has yet to clear the node.
   - A new holder's `request` ids start afresh, also where the same name comes back later.
   - A call with no `fence` is taken as ever. This keeps a late call out, not a hostile one: it is no secret.
-- **What a sample and the services say.** A sample has `custom_slices`, a row for each slice that wrote metrics, instead of `custom` (`sliced_metrics`). The services of all slices are one list, each with its `slice`.
+- **What a sample and the services say.** A sample has `custom_slices`, a row for each slice that wrote metrics, instead of `custom` (`sliced_metrics`). The services of all slices are one list, each with its `slice`, and on any swarm's node with its holder's name (`fence`, by which hpc-bridge knows whose they are: [[services]]). `Advertiser._holders` reads the names before the files, and leaves out a slice that is being cleared, so a last holder's service never gets the next one's name.
 
 > [!note] What is not done here
 > - **On Intel, a program that uses Level Zero directly still sees the node's GPUs from a slice with none.** The slice's `ZE_AFFINITY_MASK` is empty, which Intel's driver reads as no mask at all (`isAffinityMaskSet`, read in its source on 2026-12-29). `ONEAPI_DEVICE_SELECTOR` hides them from SYCL programs only: Intel documents it for SYCL, and names other variables for OpenMP offload (`LIBOMPTARGET_DEVICETYPE`, `OMP_TARGET_OFFLOAD`), so OpenMP programs may see them too. Not tried on a real node.
