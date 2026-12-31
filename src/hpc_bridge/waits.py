@@ -48,7 +48,6 @@ from .governance import tick
 from .ledger import JOB_ENDED, JOB_LIVE, Ledger, LedgerError
 from .models import WaitItem, WaitKind, WaitResult
 from .sched_channel import CallEndpoint
-from .swarm_sched import _coordinator
 from .warmth import _past_ceiling
 
 MAX_IDS = 20
@@ -368,16 +367,21 @@ def _count(rows: list[dict[str, Any]], state: str) -> int:
 
 
 class _Swarm(_Watch):
-    """A swarm as its coordinator sees it; any other agent sees the nodes given to it (as status does)."""
+    """A swarm as its coordinator or its lead sees it; any other agent sees the nodes given to it (as status does)."""
 
     kind = "swarm"
 
     def __init__(self, ident: str, app: AppCtx, on: AppCtx | None, facility: str | None, agent: Agent) -> None:
         super().__init__(ident, app, on, facility)
-        row = self.led.swarm(ident) or {}
-        self.holder = None if agent.name == _coordinator(row) else agent.name
-        swarm_nodes.touch(app, agent, row)   # a coordinator that waits is there (the dead-man's switch)
+        self.agent = agent
+        # a coordinator that waits is there (the dead-man's switch)
+        swarm_nodes.touch(app, agent, self.led.swarm(ident) or {})
         swarm_nodes.ensure_loop(app)
+
+    @property
+    def holder(self) -> str | None:
+        """Whose nodes it counts: None, all of them, for who manages it now (a lead's role can be taken back)."""
+        return None if swarm.manages(self.agent, self.led.swarm(self.ident) or {}) else self.agent.name
 
     async def hear(self) -> None:
         """Its nodes that are starting, listened for: the ledger then says which are ready. Quiet once all are known,
@@ -444,6 +448,7 @@ class _Command(_Watch):
     def __init__(self, ident: str, app: AppCtx, on: AppCtx | None, facility: str | None, agent: Agent) -> None:
         super().__init__(ident, app, on, facility)
         self.handle, _, self.ticket = ident.partition(".")
+        self.agent = agent
         self.got: dict[str, Any] = {}
         self.asked = False
         swarm_nodes.heard(self.app, agent, self.handle)
@@ -453,7 +458,10 @@ class _Command(_Watch):
         return self.led.swarm_slice(str(h.get("swarm_id")), int(h.get("idx") or 0)) or {}
 
     def _now(self) -> _Said:
-        """How it is, by the node's word and the ledger's. A lost node may be heard of again: its command may go on."""
+        """How it is, by the node's word and the ledger's. A lost node may be heard of again: its command may go on. No
+        more is said of another agent's command to a lead whose role was taken back."""
+        if not _may_hear(self.led, self.agent, self.ident):
+            return _Said("unknown", True, "it is another agent's, and this one no longer manages its swarm")
         if swarm_nodes._ended_with_its_job(self.led, self.handle, self.ticket, self.ident) is not None:
             return _Said("failed", True, "its swarm's job ended before its outcome was read")
         read = f"poll_task('{self.ident}')"
@@ -491,8 +499,9 @@ class _Command(_Watch):
 
 @dataclass(frozen=True)
 class _Own:
-    """A swarm's worker, and all it may ask about: its swarm, the commands on its nodes and its own sessions' commands
-    on the login node. Anything else is answered as an id that does not exist."""
+    """A swarm's worker, or its lead, and all it may ask about: its swarm, the commands on its nodes (a lead's: every
+    node of the swarm it manages) and its own sessions' commands on the login node. Anything else is answered as an id
+    that does not exist."""
 
     agent: Agent
     swarms: frozenset[str]
@@ -501,27 +510,29 @@ class _Own:
         if ident in self.swarms:
             return True
         if swarm_nodes.TASK.match(ident):
-            return _is_holder(led, self.agent, ident)
+            return _may_hear(led, self.agent, ident)
         if self.agent.implicit:   # (its sessions' names are not its own: anyone's could be)
             return False
         return any(h.session_id.startswith(self.agent.session("")) for v in app.views()
                    if (h := v.tasks.get(ident)) is not None)
 
 
-def _is_holder(led: Ledger, agent: Agent, command: str) -> bool:
+def _may_hear(led: Ledger, agent: Agent, command: str) -> bool:
+    """Whether a command on a swarm's node is the agent's to wait for: its holder's, and the swarm's lead's."""
     h = led.swarm_handle(command.partition(".")[0])
-    return bool(agent.name) and h is not None and h.get("agent_id") == agent.name
+    return bool(agent.name) and h is not None and agent.name in (
+        h.get("agent_id"), (led.swarm(str(h["swarm_id"])) or {}).get("lead_id"))
 
 
 def _own(app: AppCtx, agent: Agent) -> _Own | None:
-    """What a swarm's worker may ask about; None for any other agent."""
+    """What a swarm's worker, or its lead, may ask about; None for any other agent."""
     held = swarm.worker_in(app, agent)
     return _Own(agent, held) if held else None
 
 
 def outside(app: AppCtx, agent: Agent, ident: str) -> bool:
-    """Whether `ident` is none of what a swarm's worker may ask about, so that its status is refused before anything of
-    it is read or taken over (`core._status`). Never so for any other agent."""
+    """Whether `ident` is none of what a swarm's worker or lead may ask about, so that its status is refused before
+    anything of it is read or taken over (`core._status`). Never so for any other agent."""
     own = _own(app, agent)
     led = ledger_session.ledger_if_any(app)
     return own is not None and (led is None or not own.has(app, led, ident))
@@ -576,7 +587,7 @@ def _watch(app: AppCtx, agent: Agent, ident: str, home: _Home, adopt: bool) -> _
         return _Envelope(ident, app, on, env.get("facility"))
     if swarm.SWARM_ID.match(ident) and (row := led.swarm(ident)) is not None:
         return _Swarm(ident, app, on, row.get("facility"), agent)
-    if (m := swarm_nodes.TASK.match(ident)) and _is_holder(led, agent, ident) \
+    if (m := swarm_nodes.TASK.match(ident)) and _may_hear(led, agent, ident) \
             and led.request_by_ticket(m.group(1), m.group(2)) is not None:
         sid = str((led.swarm_handle(m.group(1)) or {}).get("swarm_id"))
         return _Command(ident, app, on, (led.swarm(sid) or {}).get("facility"), agent)
@@ -590,7 +601,7 @@ def _watch_for(app: AppCtx, agent: Agent, ident: str, home: _Home, own: _Own | N
     if own is not None and (led is None or not own.has(app, led, ident)):
         return _Unknown(ident, app, "nothing of yours has this id. While its swarm is open, a worker waits for its "
                                     "swarm, for the commands on its nodes and for its own login-node commands")
-    if own is None and led is not None and (row := led.swarm(ident)) is not None and agent.name != _coordinator(row):
+    if own is None and led is not None and (row := led.swarm(ident)) is not None and not swarm.manages(agent, row):
         return _Unknown(ident, app, _NO_SUCH)
     return _watch(app, agent, ident, home, adopt)
 

@@ -1,14 +1,17 @@
-"""A swarm of several jobs, and nodes cut into slices (Wave 3C-2b; vault `Planned/Agent swarms.md`, `Modules/ledger.md`).
+"""A swarm of several jobs, and nodes cut into slices (Waves 3C-2b and 2c; vault `Planned/Agent swarms.md`,
+`Modules/ledger.md`).
 
 What it is: a swarm's envelope holds one or more jobs (`job` rows, source "swarm"), each with its own nodes
 (`swarm_node`, by the job and the node's number in it), each node cut into one or more slices (`swarm_slice`, by the
-swarm and a number of its own there): what a worker is given, by a handle. No tool asks for a second job or for a cut
-yet, so these tests ask as hpc-bridge will: `swarm_sched.add_job`, and `ensure_job`'s own arguments.
+swarm and a number of its own there): what a worker is given, by a handle. An agent asks for both through open_swarm
+(`max_nodes`, `slices_per_node`, then `add_nodes`); its lead's part is in tests/test_swarm_lead.py.
 
 - a ledger of 0.2.0 is split on opening, with nothing lost, once, and not under a server of that version that runs a
   swarm;
 - two jobs of one swarm: each node is adopted for its own job, one job is cancelled and the other's work goes on, and
   whatever reads a swarm's job reads both;
+- growth: the terms say all it can cost, and a job is added within them, atomically, or refused by name;
+- a large swarm's status: counted, and listed a page at a time;
 - slices: one worker each, a hand-over that clears that slice alone, one write for the whole accounting.
 
 The world is tests/swarm_world.py: real counterparts, a fake PBS, a fake exchange.
@@ -31,7 +34,9 @@ import pytest
 
 from hpc_bridge import confirm, node_job, sched_channel, sched_jobs, swarm, swarm_nodes, swarm_sched, telemetry
 from hpc_bridge import counterpart as cp
-from hpc_bridge.ledger import Ledger, LedgerError, Owner, proc_start
+from hpc_bridge.agents import Agent
+from hpc_bridge.ledger import EnvelopeError, Ledger, LedgerError, Owner, job_hold, proc_start
+from hpc_bridge.terms import _hhmmss
 from tests.swarm_world import BASH, pbs_world
 from tests.test_swarm_phase2 import COORD, W1, W2, _fake_globus, _ledger
 from tests.test_swarm_phase3 import W3, _as, _assign, _clocked, _node_env, _on, _open
@@ -218,31 +223,25 @@ def _native(job_id: str) -> str:
     return str((_ledger().job(job_id) or {})["native_id"])
 
 
-async def _swarm(tmp_path, monkeypatch, *, jobs: int = 2, slices: int = 1, start: bool = True) -> tuple[Any, str]:
-    """An open swarm whose terms let it have `jobs` jobs of two nodes each at once, for four agents; its first job's
-    nodes cut into `slices`, started where `start` says so."""
+async def _swarm(tmp_path, monkeypatch, *, jobs: int = 2, slices: int = 1, start: bool = True,
+                 **asked: Any) -> tuple[Any, str]:
+    """An open swarm that may hold `jobs` jobs of two nodes each at once, each node cut into `slices`, one for an agent;
+    its first job started where `start` says so. `asked`: more of open_swarm's own arguments."""
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
     _clocked(w, monkeypatch)
     _node_env(w, monkeypatch)
-    terms_for, ensure_job = swarm.terms_for, swarm_sched.ensure_job
-
-    def terms(*a: Any, **kw: Any) -> Any:
-        t = terms_for(*a, **kw)
-        return t.model_copy(update={"agents": 4, "jobs": jobs, "cap": t.cap * jobs, "worst_case": t.worst_case * jobs})
-
-    monkeypatch.setattr(swarm, "terms_for", terms)
-    monkeypatch.setattr(swarm_sched, "ensure_job", lambda *a: ensure_job(*a, slices_per_node=slices))
-    sid = (await _open(w, g, agents=2)).swarm.swarm_id
+    grow = {"max_nodes": 2 * jobs, "max_jobs": 20} if jobs > 1 else {}
+    sid = (await _open(w, g, agents=2 * slices, slices_per_node=slices, **{**grow, **asked})).swarm.swarm_id
     if start:
         w.exchange.start(w, hosts=("n0", "n1"))
         await swarm_nodes.tick(w.app)
     return w, sid
 
 
-async def _add(w, sid: str, *, start: bool = True, slices: int = 1) -> str:
-    """One more job of the swarm: its id."""
-    got = await swarm_sched.add_job(w.app, _row(sid), slices_per_node=slices)
+async def _add(w, sid: str, *, start: bool = True) -> str:
+    """One more job of the swarm, of two nodes: its id."""
+    got = await swarm_sched.add_job(w.app, _row(sid), nodes=2)
     assert got.job is not None and got.reason is None, got
     if start:
         w.exchange.start(w, hosts=("m0", "m1"), native=_native(got.job.job_id).split(".")[0])
@@ -279,10 +278,10 @@ async def test_a_second_job_is_a_row_of_its_own_in_the_swarms_one_envelope(tmp_p
     assert _row(sid)["job_id"] == j1                                     # the first stays the swarm's own column
     env = led.envelope(_row(sid)["envelope_id"])
     terms = json.loads(_row(sid)["terms"])
-    held = sum(float(j["charged"] or 0) + float(j["committed"] or 0) for j in rows)
-    assert env is not None and held == pytest.approx(terms["worst_case"]) and held <= env["cap"]
-    more = await swarm_sched.add_job(w.app, _row(sid))                   # never more at once than the user confirmed
-    assert more.job is None and "2 job(s) at once" in (more.notice or ""), more
+    held = sum(job_hold(j) for j in rows)
+    assert env is not None and held == pytest.approx(2 * 4.1) and held <= terms["cap"]
+    more = await swarm_sched.add_job(w.app, _row(sid), nodes=1)          # never more at once than the user confirmed
+    assert (more.job, more.reason) == (None, "max_nodes") and "4 node" in (more.notice or ""), more
     assert len(_ledger().swarm_jobs(sid)) == 2 and len(w.sched.calls("qsub")) == 2
 
 
@@ -450,7 +449,7 @@ async def test_a_job_the_scheduler_refused_is_none_of_the_swarms(tmp_path, monke
     w, sid = await _swarm(tmp_path, monkeypatch, start=False)
     j1 = _row(sid)["job_id"]
     w.sched.knob(refuse=True)
-    got = await swarm_sched.add_job(w.app, _row(sid))
+    got = await swarm_sched.add_job(w.app, _row(sid), nodes=2)
     assert got.job is None and "qsub refused it" in got.notice and "its other jobs go on" in got.notice, got
     [refused] = [j["id"] for j in _ledger().jobs() if j["state"] == "refused"]
     assert [j["id"] for j in _ledger().swarm_jobs(sid)] == [j1] and (_ledger().swarm_of_job(refused) or {})["id"] == sid
@@ -653,14 +652,14 @@ async def _lost_submit(w, sid: str, monkeypatch) -> str:
     """A second job whose submit was never answered: its id."""
     real = node_job.submit
 
-    async def lost(app: Any, job: Any) -> Any:
-        got = await real(app, job)
+    async def lost(app: Any, job: Any, **kw: Any) -> Any:
+        got = await real(app, job, **kw)
         _ledger().update_job(job.job_id, native_id=None, state="submit_unknown")
         return replace(got, fate="unknown", native=None)
 
     with monkeypatch.context() as m:
         m.setattr(node_job, "submit", lost)
-        got = await swarm_sched.add_job(w.app, _row(sid))
+        got = await swarm_sched.add_job(w.app, _row(sid), nodes=2)
     assert got.job is not None, got
     return got.job.job_id
 
@@ -678,7 +677,7 @@ async def test_a_swarm_that_closes_as_a_job_is_added_gets_none(tmp_path, monkeyp
         return real(*a, **kw)
 
     monkeypatch.setattr(swarm_sched, "_node_job", closed_first)
-    got = await swarm_sched.add_job(w.app, _row(sid))
+    got = await swarm_sched.add_job(w.app, _row(sid), nodes=2)
     assert got.job is None and "is closing: it admits nothing more" in (got.notice or ""), got
     assert "go on" not in (got.notice or "") and len(w.sched.calls("qsub")) == 1, got
     for _ in range(4):
@@ -799,7 +798,7 @@ async def test_a_job_ended_while_its_submit_was_in_flight_is_said_to_be(tmp_path
 
     monkeypatch.setattr(sched_jobs, "_submit_script", meanwhile)
     monkeypatch.setattr(sched_channel, "_scancel", scancel if qdel == "taken" else failed)
-    got = await swarm_sched.add_job(w.app, _row(sid))
+    got = await swarm_sched.add_job(w.app, _row(sid), nodes=2)
     j2 = _ledger().swarm_jobs(sid)[-1]
     assert got.reason == ("cancelled" if what == "the job" else "closed") and got.job.job_id == j2["id"], got
     assert _native(j2["id"]) in got.notice and ("on its next look" in got.notice) == (qdel == "failed"), got.notice
@@ -819,15 +818,15 @@ async def test_a_job_cancelled_whose_submit_had_no_answer_is_said_to_be(tmp_path
     w, sid = await _swarm(tmp_path, monkeypatch)
     real = node_job.submit
 
-    async def lost(app: Any, job: Any) -> Any:
-        got = await real(app, job)
+    async def lost(app: Any, job: Any, **kw: Any) -> Any:
+        got = await real(app, job, **kw)
         _ledger().update_job(job.job_id, native_id=None, state="submit_unknown")
         await _as(w.app, COORD, "cancel", id=job.job_id, mode="abort")
         return replace(got, fate="unknown", native=None, cancelled=sched_channel.Cancelled(text="HPCB_CANCEL_END"))
 
     with monkeypatch.context() as m:
         m.setattr(node_job, "submit", lost)
-        got = await swarm_sched.add_job(w.app, _row(sid))
+        got = await swarm_sched.add_job(w.app, _row(sid), nodes=2)
     assert got.reason == "cancelled" and f"hpcb-{got.job.job_id}" in got.notice and "ends it" in got.notice, got.notice
     assert (_ledger().job(got.job.job_id) or {})["stop"] == "qdel_due"
     w.clock.advance(120)
@@ -848,7 +847,7 @@ async def test_a_job_cancelled_while_it_is_submitted_leaves_no_node_behind(tmp_p
         return got
 
     monkeypatch.setattr(sched_jobs, "submit_reserved", cancelled)
-    await swarm_sched.add_job(w.app, _row(sid))
+    await swarm_sched.add_job(w.app, _row(sid), nodes=2)
     j2 = _ledger().swarm_jobs(sid)[-1]["id"]
     await swarm_nodes.tick(w.app)
     assert [j["id"] for j in _ledger().swarm_jobs(sid, left=True)] == [_row(sid)["job_id"]], _ledger().job(j2)
@@ -875,7 +874,300 @@ async def test_a_swarm_whose_later_job_is_never_found_closes_once_nothing_of_it_
     assert f"hpcb-{j2}" in row["close_reason"], row
 
 
+# ---- a swarm that grows, through the tool ----------------------------------------------------------------------------
+
+async def _grow(w, sid: str, nodes: Any, by: str = COORD) -> Any:
+    return await _as(w.app, by, "open_swarm", swarm_id=sid, add_nodes=nodes)
+
+
+async def _terms(tmp_path, monkeypatch, **asked: Any) -> Any:
+    _fake_globus(monkeypatch)
+    return await _as(pbs_world(tmp_path).app, COORD, "open_swarm",
+                     **{"agents": 2, "walltime": "02:00:00", "queue": "capacity", **asked})
+
+
+@needs_bash
+async def test_an_added_job_is_shown_with_its_own_size_and_a_swarm_with_no_job_yet_is_not_called_closed(
+        tmp_path, monkeypatch):
+    w, sid = await _swarm(tmp_path, monkeypatch, jobs=3)
+    out = await _grow(w, sid, 4)
+    seen = telemetry._record(_ledger(), "job", out.job.job_id, w.clock.t)["swarm"]
+    assert (seen["requested"], len(seen["nodes"])) == (4, 4), seen
+    con = _ledger()._con
+    con.execute("update swarm set job_id = null where id = ?", (sid,))   # as after a first submit that did not go out
+    con.commit()
+    out = await _grow(w, sid, 1)
+    assert (out.phase, out.reason) == ("refused", "not_submitted") and _row(sid)["state"] == "open", out
+    assert f'open_swarm(swarm_id="{sid}")' in out.notice and "other jobs" not in out.notice, out.notice
+
+
+@pytest.mark.parametrize("asked, size, cost", [
+    # (the most nodes, the most jobs, the agents), the worst case: 1 a node-hour, 0.05 h past each job's end
+    ({}, (2, 1, 2), 2 * 2.05),
+    ({"max_nodes": 4}, (4, 4, 4), 4 * (4 + 4 * 0.05)),                   # 4 nodes until the 4 h deadline
+    ({"max_nodes": 6}, (6, 6, 6), 6 * (4 + 6 * 0.05)),
+    ({"max_nodes": 4, "max_jobs": 2, "deadline_hours": 40}, (4, 2, 4), 4 * 2 * 2.05),   # two jobs, one after another
+    ({"max_jobs": 3}, (2, 3, 2), 2 * (4 + 3 * 0.05)),                    # as many nodes, a job after the first ended
+    ({"agents": 8, "slices_per_node": 4, "max_nodes": 3}, (3, 4, 12), 3 * (4 + 4 * 0.05)),
+])
+async def test_the_terms_say_how_far_a_swarm_may_grow_and_all_it_can_cost(tmp_path, monkeypatch, asked, size, cost):
+    out = await _terms(tmp_path, monkeypatch, **asked)
+    t = out.terms
+    assert (t.max_nodes, t.max_jobs, t.agents) == size and (t.jobs, t.nodes_per_job) == (1, 2), t
+    assert t.worst_case == pytest.approx(cost, abs=0.011) and t.cap == t.worst_case and t.deadline_hours <= 47, t
+    assert t.grows is (t.max_jobs > 1) and ("may grow to" in out.notice) is t.grows, out.notice
+    assert ("/dev/shm" in t.binds and "memory" in t.binds) is (t.slices_per_node > 1), t.binds
+    assert t.hours_per_agent * t.agents <= t.worst_case + 0.011, t       # (a share's hours are its part of its node's)
+
+
+@pytest.mark.parametrize("asked, said", [
+    ({"max_nodes": 1}, "below the 2 node(s)"), ({"max_nodes": 0}, "max_nodes"), ({"max_nodes": True}, "max_nodes"),
+    ({"max_nodes": 4, "max_jobs": 1}, "leaves no job"), ({"max_jobs": 0}, "max_jobs"),
+    ({"slices_per_node": 0}, "slices_per_node"), ({"slices_per_node": 257}, "256"),
+    ({"slices_per_node": 5}, "4 cores"), ({"gpus_per_slice": 1}, "goes with slices_per_node"),
+    ({"slices_per_node": 2, "gpus_per_slice": -1}, "gpus_per_slice"), ({"max_nodes": 4, "cap": 1}, "first job's"),
+    ({"add_nodes": 1}, "name it (swarm_id)"), ({"delegate": "gpu"}, "name it (swarm_id)"),
+])
+async def test_growth_and_cuts_that_cannot_be_are_refused_before_the_user_is_asked(tmp_path, monkeypatch, asked, said):
+    out = await _terms(tmp_path, monkeypatch, **asked)
+    assert (out.phase, out.reason) == ("refused", "invalid") and said in out.notice, out
+    assert _ledger().swarms(states=("requested", "open")) == []
+
+
+def test_terms_that_were_signed_before_a_swarm_could_grow_have_no_room_to():
+    old = {"agents": 2, "nodes_per_agent": 1, "jobs": 1, "nodes_per_job": 2, "walltime": "02:00:00", "request": "qsub",
+           "hours_per_agent": 2.05, "deadline_hours": 4.0, "cap": 4.1, "rate": 1.0, "worst_case": 4.1}
+    t = swarm.SwarmTerms.model_validate(old)
+    assert (t.max_nodes, t.max_jobs, t.slices_per_node, t.gpus_per_slice, t.grows) == (2, 1, 1, None, False)
+
+
+@needs_bash
+async def test_nodes_are_added_as_one_job_within_the_users_one_yes(tmp_path, monkeypatch):
+    w, sid = await _swarm(tmp_path, monkeypatch)
+    signed = _row(sid)
+    out = await _grow(w, sid, 1)
+    assert (out.phase, out.reason) == ("open", None) and out.job is not None and "no new sign-in" in out.notice, out
+    assert "3 of at most 4 nodes" in out.notice and "2 of at most 20 jobs" in out.notice, out.notice
+    row = _ledger().job(out.job.job_id) or {}
+    assert (row["nodes"], row["source"], row["envelope_id"]) == (1, "swarm", signed["envelope_id"]), row
+    assert job_hold(row) == pytest.approx(2.05) and len(w.sched.calls("qsub")) == 2, row   # nodes × hours × the rate
+    assert (_row(sid)["terms"], _row(sid)["digest"]) == (signed["terms"], signed["digest"])
+    w.exchange.start(w, hosts=("m0",), native=_native(out.job.job_id).split(".")[0])
+    await swarm_nodes.tick(w.app)
+    held = await _given(w, sid, W1, W2, W3)
+    assert (await _assign(w, sid, "w4")).reason == "swarm_full"
+    st = (await _as(w.app, COORD, "status", id=sid)).swarm
+    assert (st.nodes_total, st.slices_total, st.busy, len(st.jobs)) == (3, 3, 3, 2) and st.job.job_id == signed["job_id"]
+    assert st.job.job_id == st.jobs[0].job_id and {n.job_id for n in st.nodes} == {j.job_id for j in st.jobs}, st
+    # one job ended alone makes room for the next, and the first's workers go on
+    end = await _as(w.app, COORD, "cancel", id=out.job.job_id, mode="abort")
+    assert end.status in ("down", "draining"), end
+    await swarm_nodes.tick(w.app)
+    assert (await _on(w, W1, held[W1], "hostname")).phase == "complete" and _row(sid)["state"] == "open"
+    again = await _grow(w, sid, 2)
+    assert again.phase == "open" and "4 of at most 4 nodes" in again.notice and "3 of at most 20" in again.notice, again
+
+
+@needs_bash
+@pytest.mark.parametrize("asked, nodes, reason, said", [
+    ({"max_nodes": 4}, 3, "max_nodes", "pass the 4 at once"), ({"max_nodes": 4, "max_jobs": 2}, 1, "max_jobs", "2 job(s)"),
+    ({"max_nodes": 4, "cap": 7.0}, 2, "cap_reached", "Ask for fewer nodes"),
+    ({"max_nodes": 2, "max_jobs": 1}, 1, "max_jobs", "1 job(s)")])
+async def test_what_the_user_did_not_confirm_is_refused_with_no_submit_and_no_hold(
+        tmp_path, monkeypatch, asked, nodes, reason, said):
+    w, sid = await _swarm(tmp_path, monkeypatch, **asked)
+    if reason == "max_jobs" and asked["max_jobs"] == 2:
+        got = await _grow(w, sid, 1)
+        assert got.phase == "open", got
+    jobs, sent = _ledger().swarm_jobs(sid), len(w.sched.calls("qsub"))
+    out = await _grow(w, sid, nodes)
+    assert (out.phase, out.reason) == ("refused", reason) and said in out.notice, out
+    assert "Nothing was submitted, and its other jobs go on" in out.notice, out.notice
+    assert _ledger().swarm_jobs(sid) == jobs and len(w.sched.calls("qsub")) == sent
+
+
+@needs_bash
+@pytest.mark.parametrize("nodes", [0, -1, True, "two", 1.5])
+async def test_a_count_of_nodes_that_is_none_is_refused(tmp_path, monkeypatch, nodes):
+    w, sid = await _swarm(tmp_path, monkeypatch, start=False)
+    out = await swarm.open_swarm(w.app, Agent(id=COORD, root="conv-root"), swarm_id=sid, add_nodes=nodes)
+    assert (out.phase, out.reason) == ("refused", "invalid") and "Nothing was changed" in out.notice, out
+
+
+@needs_bash
+@pytest.mark.parametrize("limit", ["max_nodes", "max_jobs", "cap"])
+async def test_two_that_add_at_once_never_pass_what_the_user_confirmed(tmp_path, monkeypatch, limit):
+    """Two processes each with a ledger of its own, both past the look before: the write decides, one after another."""
+    _w, sid = await _swarm(tmp_path, monkeypatch, start=False)
+    env = str(_row(sid)["envelope_id"])
+    room = {"max_nodes": 3 if limit == "max_nodes" else 50, "max_jobs": 2 if limit == "max_jobs" else 50}
+    if limit == "cap":
+        led = _ledger()
+        led._con.execute("update envelope set cap = ? where id = ?", (3.5 * 2.05, env))   # (the first job's two nodes, and one)
+        led.close()
+    ready, got = threading.Barrier(6), []
+
+    def add(i: int) -> None:
+        led = Ledger.open()
+        try:
+            ready.wait(10)
+            led.reserve_job(env, f"job-{i:012x}", session=sid, worst_case=2.05, partition="capacity", nodes=1, source="swarm",
+                            **room)
+            got.append("ok")
+        except EnvelopeError as exc:
+            got.append(getattr(exc, "reason", "cap"))
+        finally:
+            led.close()
+
+    threads = [threading.Thread(target=add, args=(i,)) for i in range(6)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join(30)
+    assert sorted(got) == sorted(["ok"] + [limit] * 5), got
+
+
+@needs_bash
+@pytest.mark.parametrize("what", ["another endpoint", "another facility", "both", "the deadline", "a close"])
+async def test_a_job_is_not_sent_where_its_swarm_is_not_any_more(tmp_path, monkeypatch, what):
+    """Between the job's reservation and its submit this server is connected elsewhere, or the swarm's time is over:
+    the last look before the submit says so, nothing is sent and nothing stays held (`ensure_job` looks there too)."""
+    w, sid = await _swarm(tmp_path, monkeypatch)
+    real, seen = swarm_sched._reserve, []
+
+    def then(*a: Any, **kw: Any) -> Any:
+        worst = real(*a, **kw)
+        seen.append(worst)
+        if what in ("another endpoint", "both"):
+            w.app.state.endpoint_id = "00000000-0000-4000-8000-000000000001"
+        if what in ("another facility", "both"):
+            w.app.machine = "elsewhere"
+        if what == "the deadline":
+            w.clock.advance(5 * 3600)
+        if what == "a close":
+            _ledger().close_swarm(sid, reason="the user closed it", now=w.clock())
+        return worst
+
+    monkeypatch.setattr(swarm_sched, "_reserve", then)
+    out = await _grow(w, sid, 2)
+    assert seen and out.phase == "refused" and "Nothing was submitted" in out.notice, out
+    assert out.reason == {"another endpoint": "other_facility", "another facility": "other_facility",
+                          "both": "facility_not_connected"}.get(what, "closed"), out
+    assert len(w.sched.calls("qsub")) == 1
+    assert [(j["state"], job_hold(j), j["native_id"]) for j in _ledger().swarm_jobs(sid)[1:]] in (
+        [], [("refused", 0, None)]), _ledger().swarm_jobs(sid)
+    assert _ledger().swarm_use(str(_row(sid)["envelope_id"]))[1] == 1    # a job never sent is none of those it may have
+
+
+@needs_bash
+async def test_a_job_added_late_asks_for_the_time_that_is_left(tmp_path, monkeypatch):
+    w, sid = await _swarm(tmp_path, monkeypatch)
+    w.clock.advance(3 * 3600)                                            # 1 h of the 4 h to the deadline is left
+    monkeypatch.setattr(swarm_nodes, "COORDINATOR_LAPSE_S", 1e9)
+    out = await _grow(w, sid, 1)
+    assert out.phase == "open" and "cut from 02:00:00 by the swarm's deadline" in out.notice, out
+    row = _ledger().job(out.job.job_id) or {}
+    assert 3400 <= row["walltime_s"] <= 3600 and row["walltime_s"] % 60 == 0, row
+    assert job_hold(row) == pytest.approx(row["walltime_s"] / 3600 + 0.05, abs=0.011), row
+    script = Path(w.sched.calls("qsub")[-1][-1]).read_text()
+    assert f"walltime={_hhmmss(int(row['walltime_s']))}" in script, script
+    w.clock.advance(3300)
+    out = await _grow(w, sid, 1)
+    assert (out.phase, out.reason) == ("refused", "not_submitted") and "too near" in out.notice, out
+
+
+# ---- how a large swarm is shown --------------------------------------------------------------------------------------
+
+@needs_bash
+async def test_a_large_swarm_is_counted_and_its_nodes_listed_a_page_at_a_time(tmp_path, monkeypatch):
+    """24 shares of 6 nodes: the summary has the counts, the jobs and what is wrong, and says where the rest is."""
+    w, sid = await _swarm(tmp_path, monkeypatch, slices=4, jobs=3)
+    for _ in range(2):
+        await _add(w, sid)
+    held = await _given(w, sid, W1, W2)
+    led = _ledger()
+    rows = led.swarm_slices(sid)
+    j3 = led.swarm_jobs(sid)[-1]["id"]
+    led.update_swarm_nodes(sid, {(j3, 1): {"state": "lost"}}, {r["slice_id"]: {"state": "lost"} for r in rows if (
+        r["job_id"], r["node_idx"]) == (j3, 1)})
+    st = await _as(w.app, COORD, "status", id=sid)
+    sw = st.swarm
+    assert (sw.nodes_total, sw.slices_total, len(sw.jobs)) == (6, 24, 3), sw
+    assert (sw.busy, sw.ready, sw.lost, sw.starting, sw.draining, sw.refused) == (2, 18, 4, 0, 0, 0), sw
+    assert (sw.nodes, sw.workers, sw.nodes_omitted, sw.workers_omitted) == ([], [], 24, 2), sw
+    assert [(n.job_id, n.state) for n in sw.anomalies] == [(j3, "lost")] * 4, sw.anomalies
+    assert 'detail="nodes"' in st.notice and "24 shares" in st.notice and len(st.notice) < 1500, st.notice
+    assert len(st.model_dump_json(exclude_defaults=True)) < 8000
+    from hpc_bridge import display
+
+    line = display.headline(st, display.Call("status"))
+    assert "6 nodes" in line and "24 shares" in line and "4 lost" in line, line
+    # a worker sees its own, whatever the size, and how many others there are
+    own = (await _as(w.app, W1, "status", id=sid)).swarm
+    assert [n.handle for n in own.nodes] == [held[W1]] and own.nodes_omitted == 23 and own.anomalies == [], own
+    assert [x.worker for x in own.workers] == [W1], own.workers
+    # a page at a time, each node once
+    got, at = [], 0
+    while at is not None:
+        page = await _as(w.app, COORD, "status", id=sid, detail="nodes", offset=at, limit=10)
+        assert (page.total, page.offset) == (24, at) and page.swarm.slices_total == 24, page
+        assert page.swarm.nodes_omitted == 24 - len(page.swarm.nodes), page
+        got += page.swarm.nodes
+        at = page.next_offset
+    assert [n.node for n in got] == list(range(24)) and {n.slice for n in got} == {0, 1, 2, 3}
+
+
+@needs_bash
+async def test_a_swarm_of_sixteen_is_listed_whole_and_one_more_is_not(tmp_path, monkeypatch):
+    w, sid = await _swarm(tmp_path, monkeypatch, slices=4, jobs=3)
+    await _add(w, sid)
+    sw = (await _as(w.app, COORD, "status", id=sid)).swarm
+    assert (len(sw.nodes), sw.nodes_omitted) == (16, 0), sw
+    got = await _grow(w, sid, 1)
+    w.exchange.start(w, hosts=("z0",), native=_native(got.job.job_id).split(".")[0])
+    await swarm_nodes.tick(w.app)
+    sw = (await _as(w.app, COORD, "status", id=sid)).swarm
+    assert (len(sw.nodes), sw.nodes_omitted, sw.slices_total) == (0, 20, 20), sw
+
+
+@needs_bash
+@pytest.mark.parametrize("ident", ["the swarm", "its job", "a batch", None])
+async def test_a_detail_there_is_none_of_is_refused_by_name(tmp_path, monkeypatch, ident):
+    w, sid = await _swarm(tmp_path, monkeypatch, start=False)
+    of = {"the swarm": sid, "its job": _row(sid)["job_id"], "a batch": "batch-000000000000"}.get(str(ident))
+    for detail in ("everything", "") + (("page", "failed") if ident == "the swarm" else ()):
+        st = await _as(w.app, COORD, "status", id=of, detail=detail)
+        assert (st.phase, st.reason) == ("refused", "bad_detail") and "services" in st.notice, (detail, st)
+
+
 # ---- slices ----------------------------------------------------------------------------------------------------------
+
+@needs_bash
+async def test_four_agents_on_one_node_are_apart_through_the_tools(tmp_path, monkeypatch):
+    """`slices_per_node=4`, as an agent asks for it: a share given back is cleared alone; what its neighbour on the node
+    has up, a server that listens, and the files its programs name their numbers and services in, are as they were."""
+    w, sid = await _swarm(tmp_path, monkeypatch, jobs=1, slices=4)
+    who = a, b, *_ = [W1, W2, W3, W4]
+    held = await _given(w, sid, *who)
+    nodes = {n.handle: n for n in (await _as(w.app, COORD, "status", id=sid)).swarm.nodes if n.handle}
+    assert {(nodes[h].host, nodes[h].slice) for h in held.values()} == {("n0", i) for i in range(4)}, nodes
+    files = [(await _on(w, x, held[x], "echo $HPCB_METRICS_FILE $HPCB_SERVICES_FILE $TMPDIR")).stdout.split() for x in who]
+    assert len({f for three in files for f in three}) == 12, files
+    serve = ("import os,socket,time; s=socket.socket(); s.bind((\"127.0.0.1\",0)); s.listen(); "
+             "open(os.environ[\"TMPDIR\"]+\"/port\",\"w\").write(str(s.getsockname()[1])); time.sleep(120)")
+    up = await _on(w, b, held[b], f"nohup {sys.executable} -c '{serve}' >/dev/null 2>&1 & echo $!")
+    assert up.phase == "complete", up
+    ask = (f"for i in $(seq 100); do [ -s $TMPDIR/port ] && break; sleep 0.1; done; {sys.executable} -c 'import socket,os;"
+           "socket.create_connection((\"127.0.0.1\",int(open(os.environ[\"TMPDIR\"]+\"/port\").read())),5);"
+           "print(\"up\")'")
+    assert (await _on(w, b, held[b], ask)).stdout.strip() == "up"
+    assert (await _as(w.app, a, "cancel", id=held[a], mode="abort")).status == "down"
+    assert (await _on(w, b, held[b], ask)).stdout.strip() == "up"        # its neighbour's server still answers
+    assert (await _on(w, a, held[a], "true")).reason == "node_released"
+    fifth = await _given(w, sid, "conv-worker-0005")                     # the share cleared is the next agent's
+    assert len(fifth) == 1
+    assert (await _on(w, b, held[b], "kill " + up.stdout.strip())).phase == "complete"
+
 
 @needs_bash
 async def test_four_workers_share_two_nodes_and_one_given_back_leaves_the_others_alone(tmp_path, monkeypatch):
@@ -1017,7 +1309,7 @@ async def test_the_accounting_takes_a_row_as_it_finds_it(tmp_path, monkeypatch):
 @needs_bash
 async def test_the_accounting_of_every_slice_is_one_write_and_a_renewal_one_more(tmp_path, monkeypatch):
     w, sid = await _swarm(tmp_path, monkeypatch, slices=2)
-    await _add(w, sid, slices=2)
+    await _add(w, sid)
     await _given(w, sid, W1, W2, W3)
     led, began = w.app.ledger, []
     led._con.set_trace_callback(lambda q: began.append(q) if q.lower().startswith("begin") else None)
@@ -1242,7 +1534,7 @@ async def test_whatever_the_order_no_other_job_is_ended_and_nothing_is_left_held
 
     async def add(_a: str) -> None:
         if _row(sid)["state"] == "open" and len(_ledger().swarm_jobs(sid, left=True)) < 2:
-            got = await swarm_sched.add_job(w.app, _row(sid), slices_per_node=2)
+            got = await swarm_sched.add_job(w.app, _row(sid), nodes=2)
             if got.job is not None and got.reason is None:
                 k = len(ended) + len(_ledger().swarm_jobs(sid))
                 w.exchange.start(w, hosts=(f"x{k}a", f"x{k}b"), native=_native(got.job.job_id).split(".")[0])

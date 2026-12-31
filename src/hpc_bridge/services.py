@@ -411,13 +411,42 @@ def _look(app: AppCtx, led: Ledger, agent: Agent, ident: str | None, facility: s
 
 
 def _scope(look: _Look) -> tuple[_Scope, bool]:
-    """What the call may see, and whether its agent is a swarm's worker. As node_telemetry decides it, but for one
-    thing: a worker sees the services on every node of ITS swarm, for that is what they are for (a model served on one
-    node, its clients on the others). Any other id, of another worker's node or of nothing at all, gets one answer."""
+    """What the call may see, and whether its agent is a swarm's worker, or its lead. As node_telemetry decides it, but
+    for two things: a worker sees the services on every node of ITS swarm, for that is what they are for (a model served
+    on one node, its clients on the others), and both see those of a sibling of their swarm (`_sibling`), by its id. Any
+    other id, of another worker's node or of nothing at all, gets one answer."""
+    if (leads := look.leads()) is not None:
+        return _sibling(look, [look.led.swarm(leads) or {}]) or look.scope(), True
     held = look._held()
     if held is None:
         return look.scope(), False
-    return _workers_scope(look, held), True
+    return _sibling(look, [h["sw"] for h in held]) or _workers_scope(look, held), True
+
+
+def _sibling(look: _Look, own: Sequence[Mapping[str, Any]]) -> _Scope | None:
+    """Every node of the open swarm that the call names, where it has the coordinator, or is of the conversation, of one
+    of `own`: the swarms that the caller holds a node of now, or manages. A coordinator that splits its work over two
+    swarms has one serve the other. Never by a name or a conversation that neither has."""
+    from . import swarm, telemetry_view
+
+    sid = look.ask.id or ""
+    if any(s.get("id") == sid for s in own):
+        return None   # (its own: as ever)
+    row = look.led.swarm(sid) if swarm.SWARM_ID.match(sid) else None
+    if row is None or row["state"] != "open" or not any(_related(row, s) for s in own):
+        return None
+    look._at(sid, row.get("facility"))
+    return telemetry_view._Scope(
+        only=frozenset(("job", str(j["id"])) for j in look.led.swarm_jobs(sid)), boxes=frozenset({("swarm", sid)}),
+        empty=f"No service is up on the nodes of {sid}.")
+
+
+def _related(a: Mapping[str, Any], b: Mapping[str, Any]) -> bool:
+    from . import swarm
+
+    coordinator = swarm._coordinator(dict(a))
+    return bool((coordinator and coordinator == swarm._coordinator(dict(b)))
+                or (a.get("root_id") and a.get("root_id") == b.get("root_id")))
 
 
 def _workers_scope(look: _Look, held: Sequence[dict[str, Any]]) -> _Scope:
@@ -441,8 +470,8 @@ def _workers_scope(look: _Look, held: Sequence[dict[str, Any]]) -> _Scope:
         else:
             raise telemetry_view._Refused("unknown_id", (
                 f"No {telemetry_view._echo(ident)} that is yours. While its swarm is open, a worker sees the services "
-                "on the nodes of the swarm it holds a node of, and nothing else: leave id out, or give that swarm's "
-                f"id. {telemetry_view._BINDS}"))
+                "on the nodes of the swarm it holds a node of, and of the same coordinator's other open swarms, and "
+                f"nothing else: leave id out, or give such a swarm's id. {telemetry_view._BINDS}"))
     at = ""
     if look.ask.facility is not None:
         at = f" at {telemetry_view._echo(look.ask.facility)}"
@@ -588,12 +617,13 @@ def _no_use(node: Node) -> str:
 def _none_words(look: _Look, scope: _Scope, worker: bool, unwatched: bool) -> str:
     """Said where the answer has no service. `unwatched`: some may be up that are not seen (`_unwatched` said so), so
     it is never said that there is none."""
-    from . import telemetry_view
+    from . import swarm, telemetry_view
 
     if scope.only is not None and not scope.only and scope.empty:
         return scope.empty   # (nothing is in scope: no facility is connected; a worker holds no node)
     if worker:
-        return "No service is advertised on your swarm's nodes now."
+        of = f"the nodes of {look.ask.id}" if swarm.SWARM_ID.match(look.ask.id or "") else "your swarm's nodes"
+        return f"No service is advertised on {of} now."
     if unwatched:
         return "" if look.ask.id is not None else "No service is seen here now."
     if look.ask.id is not None:

@@ -768,7 +768,7 @@ class _Real:
     """hpc-bridge's own tools (FastMCP's tool manager; a call's `_meta` the request's own) on tests/swarm_world.py's
     PBS world. The world is bound already, so connect_facility answers needs_account. The endpoint stop is the real
     tool where the cell is about it (`real_stop`), else answers down (those cells end the swarm first). "PBS" starts
-    the swarm's job the first time the swarm's status is read with it queued, and the core's tick then collects the
+    a swarm's job the first time a swarm's status is read with it queued, and the core's tick then collects the
     counterparts. Globus is faked as in phase 2."""
 
     def __init__(self, tmp_path, monkeypatch, *, real_stop: bool = False):
@@ -778,6 +778,7 @@ class _Real:
         self.w = pbs_world(tmp_path)
         self.w.app.stewards = config.stewards()   # as the server would carry it (R4: CI runs this with it on)
         self.real_stop = real_stop
+        self.hosts_used = 0
         for k, v in self.w.sched.env().items():
             monkeypatch.setenv(k, v)
         self.signed: dict[str, dict] = {}
@@ -816,7 +817,6 @@ class _Real:
         from mcp.server.fastmcp.exceptions import ToolError
 
         from hpc_bridge import server
-        from tests.swarm_world import swarm_job
 
         if name == "connect_facility":
             return self.connect(args)
@@ -825,10 +825,11 @@ class _Real:
         args = dict(args)
         meta = args.pop("_meta", None)
         if name == "status" and str(args.get("id") or "").startswith("swm-"):
-            with contextlib.suppress(AssertionError):
-                if swarm_job(self.w)["state"] == "PENDING":
-                    self.w.exchange.start(self.w, hosts=("x4102c0s0b0n0", "x4102c0s1b0n0", "x4102c0s2b0n0",
-                                                         "x4102c0s3b0n0")[: int(swarm_job(self.w)["nodes"])])
+            for job in self.w.sched.submitted():
+                if str(job.get("name") or "").startswith(("hpcb-swm-", "hpcb-job-")) and job["state"] == "PENDING":
+                    n = self.hosts_used = self.hosts_used + int(job["nodes"])    # no two jobs on one host
+                    self.w.exchange.start(self.w, native=str(job["id"]),
+                                          hosts=tuple(f"x4102c0s{i}b0n0" for i in range(n - int(job["nodes"]), n)))
             await self.nodes.tick(self.w.app)
         try:
             out = await server.mcp._tool_manager.call_tool(name, args, context=_RequestCtx(self.w.app, meta))

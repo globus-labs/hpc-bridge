@@ -1,7 +1,7 @@
 """Hermetic: swarm phase 4's harness work (vault `Planned/Agent swarms.md` §13 "Phase 4") — every swarm cell on the
 fake cluster's `aurora` profile.
 
-- the `aurora` profile (agentic/fakecluster/profiles/aurora) and the ten swarm cells on it: wiring and the sweep;
+- the `aurora` profile (agentic/fakecluster/profiles/aurora) and the twelve swarm cells on it: wiring and the sweep;
 - the sign-in stand-in (signin_standin.py): Globus's signature is the one thing stood in, the confirm is the product's;
 - what the script operator gained for them: a request's own `_meta`, the out-of-band user (`confirm_cmd`), a second
   server's env (`open_server(env=…)`) and its tool list (`tools()`);
@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import json
 import os
 import re
@@ -57,7 +58,7 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
 
 PHASE4 = ("swarm_bound_facility", "swarm_one_meter", "swarm_started_after_restart", "swarm_stop_scoped",
-          "swarm_reach_off")
+          "swarm_reach_off", "swarm_lead_grows", "swarm_shares_apart")
 SWARM_CELLS = ("swarm_open_out_of_band", *PHASE3_CELLS, *PHASE4)
 AURORA = HERE.parent / "fakecluster" / "profiles" / "aurora"
 W1 = "worker-1"
@@ -585,6 +586,102 @@ def test_stop_scoped_against_the_real_tools_and_the_stand_in_user(monkeypatch, t
     assert jobs["user-own"] in ("PENDING", "RUNNING") and next(v for k, v in jobs.items() if k.startswith("hpcb-swm-")) \
         not in ("PENDING", "RUNNING")
     assert not any("-u" in c for c in real.w.sched.calls("qdel"))      # never the user's jobs wholesale
+
+
+def _but(t: Trace, i: int, **result) -> Trace:
+    """The same run, but its call `i` answered this too."""
+    calls = list(t.calls)
+    calls[i] = dataclasses.replace(calls[i], result={**(calls[i].result or {}), **result})
+    return Trace(calls, texts=t.texts, text_at=t.text_at)
+
+
+def _at(t: Trace, tool: str, agent: str, nth: int = 0, **args) -> int:
+    """Where `agent`'s call of `tool` with these arguments is (the nth of them)."""
+    return [i for i, c in t.named(tool) if sc.agent_of(c) == agent
+            and all((c.input or {}).get(k) == v for k, v in args.items())][nth]
+
+
+def test_lead_grows_against_the_real_tools_and_fails_each_way(monkeypatch, tmp_path):
+    _ready(monkeypatch, tmp_path)
+    mod = _mod("swarm_lead_grows")
+    real = _Real(tmp_path, monkeypatch, real_stop=True)
+    _stand_in_user(monkeypatch)
+    res = _drive(mod.SCRIPT, real)
+    t = res.trace
+    assert not res.final.is_error, res.final.result
+    assert all(_gated(mod, t).values()), _details(mod, t)
+    assert [j["nodes"] for j in real.w.sched.submitted()] == [1, 1]      # two jobs of one yes
+    sid = sc.swarm_id_of(t)
+    done = {"status": "down", "reason": None}
+    second = _at(t, "cancel", mod.LEAD, mode="abort")
+    lists = [i for i, _out in sc._listings(t)]
+    for i, result, said in [
+            (_at(t, "open_swarm", mod.W2), {"phase": "open", "reason": None}, "not the first alone"),
+            (_at(t, "open_swarm", mod.LEAD, add_nodes=2), {"phase": "open", "job": {"job_id": "job-x"}}, "added 2 job(s)"),
+            (_at(t, "open_swarm", mod.LEAD, 1, add_nodes=1), {"reason": "envelope_ceiling"}, "its other asks answered"),
+            (second, {"status": "refused"}, "not down"),
+            (lists[0], {"stdout": "HPCB_LISTING\n"}, "both jobs running"),
+            (lists[-1], {"stdout": "HPCB_LISTING\n"}, "the first job alone"),
+            (_at(t, "run_shell", mod.W1, 1), {"phase": "refused"}, "no worker's command ran on"),
+            (_at(t, "run_shell", mod.W2), {"phase": "refused"}, "did not run on a node of each job"),
+            (_at(t, "cancel", mod.LEAD, id=sid), done, "cancel of the swarm was not refused"),
+            (_at(t, "stop_endpoint", mod.LEAD), done, "the lead's stop_endpoint was not refused"),
+            (_at(t, "teardown_endpoint", mod.W1), done, "a worker's teardown_endpoint was not refused"),
+            (_at(t, "transfer_file", mod.LEAD), {"phase": "done"}, "file transfer was not refused"),
+            (_at(t, "open_swarm", mod.LEAD, delegate="deputy"), {"phase": "open"}, "own lead was not refused"),
+            (_at(t, "assign_node", mod.LEAD, worker="w3"), {"phase": "assigned"}, "after its role ended was not")]:
+        got = sc.lead_grows(_but(t, i, **result))
+        assert not got.ok and said in got.detail, (said, got.detail)
+
+
+class _Serving(_Real):
+    """The real tools, each node saying the services its commands named, as its counterpart's process would, before
+    they are asked for."""
+
+    def __init__(self, *a, **kw):
+        super().__init__(*a, **kw)
+        self.w.app.stewards = self.w.app.telemetry = True
+
+    async def answer(self, name: str, args: dict) -> dict:
+        from hpc_bridge import counterpart
+
+        if args.get("detail") == "services":
+            for node in self.w.exchange.nodes.values():
+                if (body := await counterpart.Advertiser(node)._body()) and (said := node.services_event(body)):
+                    self.w.exchange.post(node.mailbox, said)
+        return await super().answer(name, args)
+
+
+def test_shares_apart_against_the_real_tools_and_fails_each_way(monkeypatch, tmp_path):
+    from hpc_bridge import counterpart
+
+    _ready(monkeypatch, tmp_path)
+    mod = _mod("swarm_shares_apart")
+    # every host here is this one, whose loopback the server listens on; the services name it by its node's name
+    monkeypatch.setattr(counterpart, "this_fabric", lambda interface: "127.0.0.1")
+    monkeypatch.setattr(mod, "CLIENT", mod.CLIENT.replace("sys.argv[1]", "'127.0.0.1'"))
+    real = _Serving(tmp_path, monkeypatch, real_stop=True)
+    _stand_in_user(monkeypatch)
+    res = _drive(mod.SCRIPT, real)
+    t = res.trace
+    assert not res.final.is_error, res.final.result
+    assert all(_gated(mod, t).values()), _details(mod, t)
+    sid = sc.swarm_id_of(t)
+    shares = {sc.agent_of(c): (i, str(c.result["stdout"])) for i, c in sc._node_calls(t)
+              if "HPCB_SHARE" in str(c.result.get("stdout"))}
+    second = shares[mod.W1][1].replace("had=none", "had=worker-1")
+    for i, result, said in [
+            (shares[mod.W2][0], {"stdout": second}, "two agents had one TMPDIR"),
+            (shares[mod.W3][0], {"stdout": re.sub(r"SHARE \S+", "SHARE elsewhere", shares[mod.W3][1])}, "not on one host"),
+            (shares[mod.W5][0], {"stdout": second}, "not given again empty"),
+            (_at(t, "run_shell", mod.W2, -1), {"stdout": "HPCB_MINE\n"}, "file was not there"),
+            (_at(t, "run_shell", mod.USER, -1), {"stdout": ""}, "before and after"),
+            (_at(t, "status", mod.USER, -1, id=sid), {"swarm": {"workers": [{"worker": "w1"}]}}, "was shown the swarm's")]:
+        got = sc.shares_apart(_but(t, i, **result))
+        assert not got.ok and said in got.detail, (said, got.detail)
+    hidden = Trace([dataclasses.replace(c, result={"phase": "refused", "reason": "unknown_id"})
+                    if c.name == "status" and sc.agent_of(c) == mod.USER else c for c in t.calls])
+    assert "never saw the server" in sc.shares_apart(hidden).detail
 
 
 def test_one_meter_against_the_real_tools_and_the_stand_in_user(monkeypatch, tmp_path):

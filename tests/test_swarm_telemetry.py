@@ -32,8 +32,9 @@ import time
 import pytest
 
 from hpc_bridge import counterpart as cp
-from hpc_bridge import telemetry
+from hpc_bridge import services, telemetry
 from hpc_bridge.models import PartitionShape
+from tests.support.swarm_rows import another_swarm
 from tests.swarm_world import BASH, HOSTS, MINQ, pbs_world
 from tests.test_dashboard_legible_r3 import NODE
 from tests.test_dashboard_legible_r3 import _run_js as _page_js
@@ -847,6 +848,57 @@ async def test_an_agent_that_holds_no_node_of_a_swarm_learns_of_no_service_on_it
         for ident in (handles["bob"], _job_of(sid)):
             assert (await _services(w, caller, id=ident))["reason"] == "unknown_id"
     assert "You hold no node now." in (await _services(w, W3_OTHER))["notice"]
+
+
+@pytest.mark.parametrize("who", ["a worker", "the lead"])
+async def test_a_sibling_swarms_services_are_seen_by_its_id_and_no_other_swarms(tmp_path, monkeypatch, who):
+    """One coordinator, or one conversation, may have a swarm that serves and another that uses it: who holds a node of
+    the one, or leads it, sees what the other's nodes advertise. No name and no conversation are never the same ones."""
+    w, sid, handles = await _advertised(tmp_path, monkeypatch)
+    led, now, root = _ledger(), w.clock.t, _ledger().swarm(sid)["root_id"]
+    assert root
+    agent = WORKER1
+    if who == "the lead":
+        agent = "conv-lead-0001"
+        h = (await _as(w.app, COORD, "open_swarm", swarm_id=sid, delegate="lead")).lead_handle
+        assert (await _as(w.app, agent, "open_swarm", swarm_id=sid, lead=h)).phase == "open"
+    made = {"its coordinator's": another_swarm(led, sid, coordinator=COORD, root="elsewhere", serves="model-a", now=now),
+            "its conversation's": another_swarm(led, sid, coordinator="conv-c2", root=root, serves="model-b", now=now),
+            "a stranger's": another_swarm(led, sid, coordinator="conv-x", root="elsewhere", serves="model-c", now=now),
+            "one of no conversation": another_swarm(led, sid, coordinator="conv-x", root=None, serves="model-d", now=now),
+            "one of no name": another_swarm(led, sid, coordinator="", root=None, serves="model-e", now=now)}
+    for whose, name in (("its coordinator's", "model-a"), ("its conversation's", "model-b")):
+        out = await _services(w, agent, id=made[whose])
+        assert (out["phase"], _names(out)) == ("listed", [name]), out["notice"]
+        assert out["services"][0]["host"] == "10.30.0.1", out
+        assert out["services"][0]["holder"] == made[whose] and out.get("session_spend") is None, out
+        # its services alone: nothing else of it is this agent's to read, nor its jobs' or its nodes' own
+        for ident in (f"job-{made[whose][4:]}", "y9001"):
+            assert (await _services(w, agent, id=ident))["reason"] == "unknown_id", ident
+        assert (await _asked(w, agent, id=made[whose]))["reason"] == "unknown_id"
+        assert (await _as(w.app, agent, "status", id=made[whose])).reason == "unknown_id"
+    assert _names(await _services(w, agent)) == ["infer", "store", "free"]   # with no id: its own swarm's, as before
+    for whose in ("a stranger's", "one of no conversation", "one of no name"):
+        out = await _services(w, agent, id=made[whose])
+        assert (out["phase"], out["reason"], _names(out)) == ("refused", "unknown_id", []), (whose, out)
+    # neither has a conversation, or a name: that makes them no siblings
+    with led._tx(immediate=True) as c:
+        c.execute("update swarm set root_id = null where id = ?", (sid,))
+    assert (await _services(w, agent, id=made["one of no conversation"]))["reason"] == "unknown_id"
+    assert services._related({"terms": '{"coordinator": ""}', "root_id": None},
+                             {"terms": '{"coordinator": ""}', "root_id": None}) is False
+    assert services._related({"terms": '{"coordinator": ""}', "root_id": ""},
+                             {"terms": "{}", "root_id": ""}) is False
+    # a sibling that has closed is one no more, and who gave its node back has none
+    led.update_swarm(made["its coordinator's"], state="closed")
+    assert (await _services(w, agent, id=made["its coordinator's"]))["reason"] == "unknown_id"
+    led.update_swarm(made["its coordinator's"], state="open")
+    assert _names(await _services(w, agent, id=made["its coordinator's"])) == ["model-a"]
+    if who == "the lead":
+        await _as(w.app, COORD, "open_swarm", swarm_id=sid, delegate="")
+    else:
+        await _as(w.app, agent, "cancel", id=handles["alice"], mode="abort")
+    assert (await _services(w, agent, id=made["its coordinator's"]))["reason"] == "unknown_id"
 
 
 async def test_its_coordinator_sees_every_service_and_its_end_ends_them(tmp_path, monkeypatch):

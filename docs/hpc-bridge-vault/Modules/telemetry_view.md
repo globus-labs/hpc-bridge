@@ -36,6 +36,8 @@ An answer gives each block the first of those names that shows that block and no
 - it sees nothing of the job (its id, its scheduler id, its bill), and of its node only what was sampled since the node was given to it: OOM kills counted before, and numbers a program wrote before, are the previous holder's (`_since`). A kill counted between the last sample before the hand-over and the first after it may be either's: it is shown, and, where the node had another holder before, the notice says so (`_killed_around`).
 - a node is its own from its first command on it (`Ledger.bind_handle`); the answer says so.
 
+**A swarm's lead** ([[swarm]]) is shown its swarm, one of its jobs or one of its nodes, and nothing else; without an id, the swarm.
+
 **Any other agent** is not shown a swarm it does not coordinate: it is left out of the answer without an id (the notice says that one is), and an id of it gets the answer of an unknown one.
 
 ### What bounds the answer

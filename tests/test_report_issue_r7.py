@@ -240,7 +240,7 @@ _NOT_PRIVATE: dict[str, str] = {
         "itask.ticket job.id "
         "job.envelope_id job.session_id job.approved_by job.hand job.depends_on job.campaign_job meter_reading.envelope_id "
         "slot_token.token swarm.id "
-        "swarm.job_id swarm.envelope_id swarm.submit_task swarm_confirm.swarm_id swarm_handle.handle "
+        "swarm.job_id swarm.envelope_id swarm.submit_task swarm.lead_handle swarm_confirm.swarm_id swarm_handle.handle "
         "swarm_handle.swarm_id swarm_node.swarm_id swarm_node.job_id swarm_slice.swarm_id swarm_slice.job_id "
         "swarm_slice.handle swarm_slice.fence swarm_request.request "
         "swarm_request.handle swarm_request.session swarm_request.ticket task.batch_id task.chunk tgroup.batch_id "
@@ -250,7 +250,7 @@ _NOT_PRIVATE: dict[str, str] = {
         "campaign.endpoint_id campaign.uep_id envelope.endpoint_id itask.task_id itask.endpoint_id job.endpoint_id "
         "job.mailbox job.lead_agent "
         "retired.endpoint_id slot_token.endpoint_id swarm.endpoint_id swarm.root_id "
-        "swarm.coordinator swarm.mailbox swarm_handle.agent_id steward.agent steward_box.mailbox node_sample.agent "
+        "swarm.coordinator swarm.lead_id swarm.mailbox swarm_handle.agent_id steward.agent steward_box.mailbox node_sample.agent "
         "node_service.agent task.task_id tgroup.group_id swarm_node.counterpart"),
     "hashes, digests and nonces": (
         "batch.uec_hash batch.script_hash block.uec_hash block_measure.uec_hash block_workers.uec_hash "
@@ -269,7 +269,7 @@ _NOT_PRIVATE: dict[str, str] = {
         "job.source job.scheduler job.state job.sched_state job.reason job.came_to_nothing job.meter_source "
         "meter_reading.source "
         "retired.why steward.kind steward.state steward.reason steward_box.kind steward_box.why_none "
-        "steward_box.read_error swarm.state swarm.close_reason job.stop swarm_handle.worker swarm_handle.released_why "
+        "steward_box.read_error swarm.state swarm.close_reason swarm.lead_label job.stop swarm_handle.worker swarm_handle.released_why "
         "swarm_node.state swarm_slice.state swarm_slice.worker task.state task.settled_by task.unheld task.why "
         "node_sample.kind node_service.kind"),
     "hpc-bridge's own words, naming a host that `swarm_node.host` holds too (swarm_nodes._mark_refused)": (

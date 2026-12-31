@@ -386,7 +386,7 @@ async def test_a_stop_whose_qdel_failed_never_says_the_swarm_ended(tmp_path, mon
 
 
 async def test_a_teardown_whose_qdel_failed_never_says_the_swarm_ended(tmp_path, monkeypatch):
-    from hpc_bridge import server, swarm_sched
+    from hpc_bridge import swarm_sched
     from hpc_bridge.models import EndpointStatus
 
     g = _fake_globus(monkeypatch)
@@ -401,7 +401,7 @@ async def test_a_teardown_whose_qdel_failed_never_says_the_swarm_ended(tmp_path,
         return EndpointStatus(status="down", block_state="cold", endpoint_id=None)
 
     monkeypatch.setattr("hpc_bridge.stopping._teardown_endpoint_rest", delete)
-    st = await server._teardown_endpoint(w.app, swarms="cancel")
+    st = await _as(w.app, COORD, "teardown_endpoint", swarms="cancel")
     assert swarm_job(w)["state"] == "RUNNING"
     notice = st.notice or ""
     assert "ended (qdel of the job)" not in notice and st.status != "down", (st.status, notice)
@@ -483,7 +483,7 @@ async def test_a_teardown_whose_tries_never_reach_the_login_node_quotes_no_earli
     """Review round 3 of the PR (S1): the abort met "qdel: Server busy"; later every try of a teardown's wait fails
     before the login node answers. Its answer had quoted the abort's words as the qdel's state now — each try clears
     them as it starts, so the plain words are said."""
-    from hpc_bridge import server, swarm_sched
+    from hpc_bridge import swarm_sched
     from hpc_bridge.models import EndpointStatus
 
     g = _fake_globus(monkeypatch)
@@ -507,7 +507,7 @@ async def test_a_teardown_whose_tries_never_reach_the_login_node_quotes_no_earli
         return EndpointStatus(status="down", block_state="cold", endpoint_id=None)
 
     monkeypatch.setattr("hpc_bridge.stopping._teardown_endpoint_rest", delete)
-    st = await server._teardown_endpoint(w.app, swarms="cancel")
+    st = await _as(w.app, COORD, "teardown_endpoint", swarms="cancel")
     notice = st.notice or ""
     assert tries and _ledger().swarm_jobs(sid)[0]["stop"] == "qdel_due"
     assert "Server busy" not in notice, notice

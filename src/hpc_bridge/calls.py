@@ -363,10 +363,12 @@ async def _swarm_door(app: AppCtx, agent: Agent, command: str, shape: str,
     the functions it defines too), the refusal naming it (`swarm.submit_refusal`). A command that reading fails on, or
     cannot finish (nested too deep to read), is refused too, saying it could not be read and what to do: the door
     fails closed (review round 2). (reason, notice), or None: no swarm open for this agent — a hand submit then keeps
-    #176's advisory —, or a free login-shape command."""
+    #176's advisory —, or a free login-shape command, of which a swarm's lead has none (`swarm.lead_refusal`)."""
     got = await _swarm_refusal(app, agent)
     if got is None or shape == DEFAULT_SHAPE:
         return got
+    if got[0] == "swarm_lead":
+        return got[0], swarm.lead_refusal(app, agent) or got[1]
     try:
         sub = await swarm_nodes.hand_submit(command, inside_job=shape != "login")
     except swarm_nodes.CommandUnread as exc:

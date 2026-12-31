@@ -264,10 +264,11 @@ def script(app: AppCtx, job: NodeJob) -> str:
         slices_per_node=job.slices_per_node, gpus_per_slice=job.gpus_per_slice)]) + "\n"
 
 
-async def submit(app: AppCtx, job: NodeJob) -> sched_jobs.JobSubmit:
+async def submit(app: AppCtx, job: NodeJob, *, stands: Callable[[], str | None] | None = None) -> sched_jobs.JobSubmit:
     """The job's script written and submitted, once: its fate, on its row at once. An `unknown` one keeps its
     reservation, is found by its name at the meter's next reading, and must not be submitted again. A stop or cancel
-    that came first wins; one that came meanwhile is sent at once."""
+    that came first wins; one that came meanwhile is sent at once. `stands`: asked right before the submit is sent; it
+    is not where that answers why not."""
     led = ledger_of(app)
     try:
         text = script(app, job)
@@ -278,7 +279,7 @@ async def submit(app: AppCtx, job: NodeJob) -> sched_jobs.JobSubmit:
     app.jobs_admitting.add(job.job_id)
     try:
         out = await sched_jobs.submit_reserved(app, job.job_id, text, job.spec, session_id=None,
-                                               deadline=job.deadline_at)
+                                               deadline=job.deadline_at, stands=stands)
     finally:
         if ours:
             app.jobs_admitting.discard(job.job_id)

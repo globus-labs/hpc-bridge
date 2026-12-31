@@ -28,7 +28,6 @@ from .context import AppCtx, facility_key
 from .facility_manager import FacilityContext, UnknownFacility
 from .ledger import JOB_LIVE, Ledger, LedgerError
 from .models import TelemetryHolder, TelemetryNode, TelemetrySeries, TelemetryView
-from .swarm_sched import _coordinator
 from .telemetry import Holding, Point
 
 HOURS_MAX = telemetry.KEEP_S / 3600.0   # no sample is kept longer
@@ -216,6 +215,8 @@ class _Look:
     ask: _Ask
 
     def scope(self) -> _Scope:
+        if (leads := self.leads()) is not None:
+            return self._leads_scope(leads)
         held = self._held()
         if held is not None:
             return self._workers(held)
@@ -239,8 +240,8 @@ class _Look:
             f"No job, block or campaign at {at} runs now or was sampled in the last {_back(self.ask.hours)}."))
 
     def _mine(self, sw: Mapping[str, Any]) -> bool:
-        """This agent coordinates the swarm (as swarm_nodes.status decides it)."""
-        return self.agent.name == _coordinator(dict(sw))
+        """This agent coordinates the swarm, or leads it (as swarm_nodes.status decides it)."""
+        return swarm.manages(self.agent, dict(sw))
 
     def _bound(self, name: str) -> FacilityContext | None:
         try:
@@ -252,6 +253,25 @@ class _Look:
         """Every name of the facility the call named."""
         ctx = self._bound(name)
         return {name} if ctx is None else {name, ctx.key, *ctx.names}
+
+    # -- the lead of a swarm
+    def leads(self) -> str | None:
+        """The swarm this agent manages for its coordinator, where it does."""
+        role = swarm._role(self.app, self.agent)
+        return role[1] if role is not None and role[0] == "swarm_lead" else None
+
+    def _leads_scope(self, sid: str) -> _Scope:
+        """A lead's: the swarm it manages, one of its jobs or one of its nodes, and nothing else."""
+        ident, sw = self.ask.id or sid, self.led.swarm(sid)
+        if ident == sid:
+            return self._swarm(ident, sw)
+        handle = self.led.swarm_handle(ident.partition(".")[0])
+        if handle is not None and handle["swarm_id"] == sid:
+            return self._swarm(ident, sw, handle)
+        if (self.led.swarm_of_job(ident) or {}).get("id") == sid:
+            return self._swarm(ident, sw, job=ident)
+        raise _Refused("unknown_id", f"No {_echo(ident)} that is yours. A lead sees the swarm it manages and nothing "
+                       f"else: leave id out, or give {sid}, or the id of one of its jobs or nodes.")
 
     # -- a worker of an open swarm
     def _held(self) -> list[dict[str, Any]] | None:

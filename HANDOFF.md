@@ -12,9 +12,10 @@ The vault (`docs/hpc-bridge-vault/`) holds the why. This file holds the now. His
 - **What it carries:** the consolidation of `agentic/` in seven stages (#446 to #453, #457, #458), node telemetry, services
   and waits (Wave 3A, #460 to #467), a node program on the standard library alone (Wave 3B, #465, #469), `transfer_file`
   (#470), Expanse's minimum charge (#473, #475), and one session for many clients (Wave 3C, #477, #478).
-- **Built, and used by nothing yet:** the node program can cut its node into slices (`counterpart.py --slices N`, #479).
-- **Next:** Wave 3C-2b, the ledger and the swarm code for several jobs a swarm and several slices a node. After it come
-  elastic swarms (3C-2c) and the local daemon (3C-3).
+- **On `main` since, not released:** a swarm can grow by jobs added within what the user confirmed, a node can be shared by
+  several agents (`slices_per_node`), and an agent can manage a swarm for the one that opened it (its lead). That is
+  Wave 3C-2 (#479, #481, #483 and the elastic swarms PR).
+- **Next:** the local daemon (Wave 3C-3).
 - **What 0.2.0 changed most:** on a personal route, compute blocks are now batch jobs of hpc-bridge's own. The Parsl pilot
   path, `export_handoff` and the two trial flags are gone.
 
@@ -26,7 +27,7 @@ The vault (`docs/hpc-bridge-vault/`) holds the why. This file holds the now. His
 | Expanse, over SSH | 2026-12-28 | Passed. It showed the minimum charge and the shared CPU accounting that #473 handles. |
 | Crux | 2026-12-26 and 2026-12-27 | Passed, before the node program lost its environment (#469). |
 
-Not checked live: slices, GPUs, and more than one node on this release; an upgrade over a block that 0.2.0 started.
+Not checked live: slices, a swarm of several jobs, GPUs, and more than one node on this release; an upgrade over a block that 0.2.0 started.
 
 ### Live checks of Stage 11 (2026-12-25, one small block each)
 
@@ -102,7 +103,7 @@ scripts/fresh_user_session.sh                  # as a brand-new user (scratch to
 |---|---|
 | Unit tests | 12,403 collected: 11,455 not marked `slow`, 948 marked |
 | `agentic/tests` | 4,083 passed |
-| Live-agent tier (`agentic/scenarios/`) | 152 scenarios in eight folders by domain, of which 80 define a script (no model); `python -m agentic sweep --tier smoke` runs a dozen of them on two clusters |
+| Live-agent tier (`agentic/scenarios/`) | 154 scenarios in eight folders by domain, of which 82 define a script (no model); `python -m agentic sweep --tier smoke` runs a dozen of them on two clusters |
 | Fake cluster | 18 profiles (`agentic/fakecluster/profiles/`); 4 network topologies |
 
 The `returning` sweep profile also runs one scenario once for each of the 22 rows of

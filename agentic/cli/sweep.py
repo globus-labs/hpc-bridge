@@ -137,7 +137,8 @@ SCHEDULE: dict[str, Profile] = {
     "topology": Profile(scripted=_cells("topology_roundtrip lb_login_teardown")),   # a cluster for each topology: Sweep._topologies
     "aurora": Profile(scripted=_cells("""
         swarm_open_out_of_band swarm_shared_assign_release swarm_guard_rails swarm_abort_scoped swarm_stop_asks
-        swarm_bound_facility swarm_one_meter swarm_started_after_restart swarm_stop_scoped swarm_reach_off""")),
+        swarm_bound_facility swarm_one_meter swarm_started_after_restart swarm_stop_scoped swarm_reach_off
+        swarm_lead_grows swarm_shares_apart""")),
     "stewards": Profile(scripted=(*_STEWARD_JOBS, "steward_rotation", "steward_shared_node", "telemetry_custom_metrics")),
     "stewards_pbs": Profile(scripted=_STEWARD_JOBS),
     "stewards_pbs_mep": Profile(scripted=_cells("steward_end_drains_first steward_block_idles_out"), needs_email=True),

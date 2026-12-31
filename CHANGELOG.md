@@ -12,12 +12,29 @@ installed plugin only when that version changes); git tags mark releases.
   one, and its workers keep their handles. While a process of an earlier version still runs a swarm on that ledger, the new
   one does not open it. It says which process and which swarm: end the swarm there, or start that session again.
 - **An earlier version cannot run swarms on a ledger that this one has opened.**
+- **`stop_endpoint(swarms="cancel")` and `teardown_endpoint(swarms="cancel")` end a swarm only for the agent that opened
+  it.** Any agent could end it that way before. You can still end it yourself, with `hpc-bridge close swm-…` in your own
+  terminal.
 
 ### Swarms
 
-- **`cancel("job-…")` on the job of a swarm ends that job**, when the agent that opened the swarm asks. It was refused, with
-  `cancel("swm-…")` as the only way. A swarm still has one job, so this ends the swarm; once a swarm can have several, the
-  others go on.
+- **A swarm can grow without a new sign-in.** Open it with `max_nodes` above what it starts with, and
+  `open_swarm(swarm_id=…, add_nodes=N)` adds a job of N nodes later. You confirm the cost of all of it at the start: the
+  terms and the confirm screen show the most nodes at once (`max_nodes`), the most jobs in all (`max_jobs`) and the worst
+  case of all of them together. Past any of these, a new job is refused.
+- **Several agents can share a node.** `slices_per_node=4` cuts each node into four equal shares, and each agent gets one,
+  with CPUs, GPUs, a `TMPDIR` and ports of its own. Memory and `/dev/shm` are not divided, so one share can use up
+  another's. The terms say so. A worker's share of a node counts as that fraction of the node's hours.
+- **Another agent can manage the swarm for the one that opened it.** `open_swarm(swarm_id=…, delegate="name")` gives a handle
+  for that agent, its lead. A lead gives nodes out, adds jobs and ends them. It cannot end the swarm or its last job, name
+  another lead, or start, stop, connect or copy anything else. The agent that opened the swarm can take the role back at any
+  time.
+- **`cancel("job-…")` ends one job of a swarm**, and its other jobs go on. The end of the last job is the end of the swarm.
+- **A worker can find what another swarm of the same agent, or of the same conversation, serves**:
+  `status(detail="services", id="swm-…")`. It sees nothing else of that swarm there.
+- **The status of a large swarm is short.** It always has the totals and the nodes in trouble. Above 16 nodes or shares it
+  leaves the full list out, and `status(id, detail="nodes", offset=…, limit=…)` reads it in pages. A `detail` that does not
+  exist is refused (`bad_detail`).
 - **A node given to another worker is cleared once more at that worker's first command**, by name: what the last one left
   running is ended, and its metrics and service files are taken away. A call that the last worker sent and that arrives late
   is refused. The first command on a node takes one more message for it.
@@ -37,8 +54,7 @@ installed plugin only when that version changes); git tags mark releases.
 
 ### For people who work on hpc-bridge
 
-- **A swarm can hold several jobs, and a node of it can be cut into slices, inside hpc-bridge.** No tool asks for either yet.
-  Each job is submitted, metered and ended by itself in the swarm's one envelope, with the code that every node job uses
+- **A swarm can hold several jobs, and a node of it can be cut into slices, inside hpc-bridge.** Each job is submitted, metered and ended by itself in the swarm's one envelope, with the code that every node job uses
   (`node_job.py`, `governance.py`). The ledger keeps a job's nodes (`swarm_node`) apart from what a worker holds
   (`swarm_slice`), and splits an earlier ledger when it opens it. `swarm.job_id` is still the first job;
   `Ledger.swarm_jobs` lists them all, and `Ledger.swarm_of_job` finds the swarm of any of them.

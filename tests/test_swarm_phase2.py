@@ -805,6 +805,7 @@ def test_open_swarm_is_the_one_new_tool_with_few_flat_arguments():
     props = schema["properties"]
     assert set(props) == {"agents", "walltime", "nodes_per_agent", "queue", "account", "cap",
                           "deadline_hours", "dead_man_minutes", "swarm_id",          # phase 3: D19's
+                          "max_nodes", "max_jobs", "slices_per_node", "gpus_per_slice", "add_nodes", "delegate", "lead",
                           "facility"}, sorted(props)          # consolidation Stage 7: on which connected facility
     assert sorted(schema.get("required", [])) == []      # swarm_id alone collects; the rest is checked in the tool
     flat = {"string", "integer", "number", "boolean", "null"}

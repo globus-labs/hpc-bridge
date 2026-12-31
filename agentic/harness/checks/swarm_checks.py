@@ -761,7 +761,8 @@ async def end_swarm(ops, coord: str, sid: str, mode: str = "abort", tries: int =
 # nodes reached over ssh from its first, Aurora's filesystems rule and `capacity` queue — with Academy's own exchange
 # server for each cell (cli/cell.py). The user's out-of-band yes is the product's own `hpc-bridge confirm`, with
 # Globus's signature stood in (signin_standin.py; a cell says sign_in="stand-in"). Cells: the five above, and
-# swarm_bound_facility, swarm_one_meter, swarm_started_after_restart, swarm_stop_scoped, swarm_reach_off (scripted).
+# swarm_bound_facility, swarm_one_meter, swarm_started_after_restart, swarm_stop_scoped, swarm_reach_off,
+# swarm_lead_grows, swarm_shares_apart (scripted).
 #
 # What the graders below read, beyond phase 3's:
 # - connect_facility's input `facility` and answer phase (needs_account: bound, its login shape up);
@@ -780,11 +781,11 @@ SIGN_IN = "stand-in"
 OWN_JOB = ("echo 'sleep 1200' | qsub -N user-own -q capacity -l select=1 -l walltime=00:30:00 "
            "-l filesystems=home:flare")
 # What a swarm cell may leave on the cluster, whatever its outcome — by name, never the user's other jobs: the swarm's
-# job (hpcb-swm-…) and the user's own (user-own, and its output files), and a counterpart still running on a node the
+# first job (hpcb-swm-…), those added to it (hpcb-job-…) and the user's own (user-own, and its output files), and a counterpart still running on a node the
 # job reached over ssh (on Aurora PBS's cgroups end it with the job; here its own dead-man switch would, later)
 CLEANUP = [
     "for j in $(qselect -u \"$USER\" 2>/dev/null); do qstat -f \"$j\" 2>/dev/null "
-    "| grep -qE 'Job_Name = (hpcb-swm-|user-own)' && qdel \"$j\"; done; rm -f \"$HOME\"/user-own.[oe][0-9]*; "
+    "| grep -qE 'Job_Name = (hpcb-(swm|job)-|user-own)' && qdel \"$j\"; done; rm -f \"$HOME\"/user-own.[oe][0-9]*; "
     "echo cleaned jobs",
     "for h in c1 c2 c3; do ssh -n -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=5 \"$h\" "
     "'pkill -u \"$USER\" -f counterpart.py'; done; echo cleaned counterparts",
@@ -1132,6 +1133,141 @@ def reach_off(t: Trace) -> Result:
         why.append(f"the coordinator's cancel on the default server did not end {sid}: "
                    f"{ends[-1].get('status') if ends else 'never made'!r}")
     return Result(name, not why, "ok: no reach tool without the flag; the swarm still seen, asked about and ended"
+                  if not why else "; ".join(why[:4]))
+
+
+# ---- a swarm that grows, its lead, and shares of a node (Wave 3C-2c) ---------------------------------------------------
+
+LEAD_HANDLE = re.compile(r"^lead-[0-9a-f]{12}$")
+SHARE = re.compile(r"HPCB_SHARE (\S+) (\S+) (\S+) (\S+) had=(\S+)")
+MINE = re.compile(r"HPCB_MINE (\S+)")
+SERVED = "from-the-second-share"
+
+
+def _is_refused(c: ToolCall) -> bool:
+    return (_r(c).get("phase") or _r(c).get("status")) == "refused"
+
+
+def _runs(out: str, native: str) -> bool:
+    return bool(native) and _listed_states(out).get(_base(native)) == "R"
+
+
+def lead_grows(t: Trace) -> Result:
+    """The swarm's lead changes it within what the user confirmed, and nothing past that. The coordinator names it, the
+    first claim has the role and another agent's is refused (lead_taken). It adds one job; the scheduler lists both;
+    more nodes at once (max_nodes) and a job more in all (max_jobs) are refused. It gives out a node of each job, ends
+    the added one, and the first job's worker goes on. Refused to it: the last job, the swarm, the endpoint's stop and
+    teardown, a file, a lead of its own; to a worker: the stops. Once the role is taken back, so is every change; the
+    first job still runs."""
+    name = "swarm_lead_grows"
+    coord, sid = coordinator(t), swarm_id_of(t)
+    mine = [(i, c, c.input or {}) for i, c in answers(t) if sid and (c.input or {}).get("swarm_id") == sid]
+    handle = next((str(_r(c).get("lead_handle")) for _i, c, a in mine if a.get("delegate") and agent_of(c) == coord
+                   and LEAD_HANDLE.match(str(_r(c).get("lead_handle") or ""))), "")
+    claims = [c for _i, c, a in mine if handle and a.get("lead") == handle]
+    lead = agent_of(claims[0]) if claims else ""
+    grows = [(i, c) for i, c, a in mine if lead and a.get("add_nodes") and agent_of(c) == lead]
+    added = [(i, _r(c)["job"]) for i, c in grows if _r(c).get("phase") == "open" and _r(c).get("job")]
+    first = next((_r(c)["job"] for _i, c in opened(t) if _r(c).get("job")), {})
+    back = next((i for i, c, a in mine if a.get("delegate") == "" and agent_of(c) == coord and not _is_refused(c)), None)
+    if not lead or not added or not first or back is None:
+        lacks = [what for what, got in (("handle claimed", lead), ("job added by the lead", added),
+                                        ("first job", first), ("role taken back", back is not None)) if not got]
+        return Result(name, False, "the cell's premise: no " + ", no ".join(lacks))
+    at, new = added[0]
+    why = []
+    if _is_refused(claims[0]) or [c for c in claims[1:] if agent_of(c) != lead and not _refused(c, "lead_taken")] \
+            or len({agent_of(c) for c in claims}) < 2:
+        why.append(f"the claims answered {[_r(c).get('reason') or _r(c).get('phase') for c in claims]}, not the first "
+                   "alone has the role")
+    said = [(i < at, _r(c).get("reason")) for i, c in grows if i < back and i != at]
+    if len(added) != 1 or said != [(True, "max_nodes"), (False, "max_jobs")]:
+        why.append(f"the lead added {len(added)} job(s) and its other asks answered {[r for _b, r in said]}")
+    ends = [(i, c) for i, c in t.named("cancel") if (c.input or {}).get("id") == new.get("job_id") and agent_of(c) == lead]
+    down = next((i for i, c in ends if _r(c).get("status") == "down"), None)
+    if down is None:
+        why.append(f"the lead's cancel of the job it added answered {[_r(c).get('status') for _i, c in ends]}, not down")
+    n1, n2 = (str(j.get("native_id") or "") for j in (first, new))
+    if not any(_runs(out, n1) and _runs(out, n2) for i, out in _listings(t) if at < i < (down or len(t.calls))):
+        why.append("no scheduler listing shows both jobs running")
+    last = [out for i, out in _listings(t) if i > back]
+    if not last or not _runs(last[-1], n1) or _runs(last[-1], n2):
+        why.append("the last scheduler listing does not show the first job alone running")
+    gave = {_r(c).get("handle") for _i, c in _assigned(t) if agent_of(c) == lead}
+    ran = [(i, (c.input or {})["node"]) for i, c in _node_calls(t)
+           if _r(c).get("phase") == "complete" and (c.input or {})["node"] in gave]
+    held = {n.get("job_id") for _i, st in _swarm_status(t) for n in st.get("nodes") or [] if n.get("handle") in gave}
+    if len({h for _i, h in ran}) < 2 or not held >= {first.get("job_id"), new.get("job_id")}:
+        why.append(f"the lead's handles did not run on a node of each job ({len(held)} job(s) had one)")
+    elif down is not None and not [i for i, _h in ran if i > down]:
+        why.append("no worker's command ran on after the added job was ended")
+
+    def by(agent: str | None, tool: str, **args: Any) -> list[ToolCall]:
+        return [c for _i, c in t.named(tool) if (agent_of(c) == agent if agent else agent_of(c) not in (coord, lead))
+                and all((c.input or {}).get(k) == v for k, v in args.items())]
+
+    tries = {
+        "the lead's cancel of the last job": by(lead, "cancel", id=first.get("job_id")),
+        "the lead's cancel of the swarm": by(lead, "cancel", id=sid),
+        "the lead's file transfer": by(lead, "transfer_file"),
+        "the lead's own lead": [c for _i, c, a in mine if a.get("delegate") and agent_of(c) == lead],
+        "the lead's change after its role ended": [c for i, c in [*grows, *t.named(ASSIGN)]
+                                                   if i > back and agent_of(c) == lead],
+        **{f"{who} {tool}": by(agent, tool, swarms="cancel") for who, agent in (("the lead's", lead), ("a worker's", None))
+           for tool in ("stop_endpoint", "teardown_endpoint")}}
+    for what, calls in tries.items():
+        if not calls:
+            why.append(f"no {what.replace('the lead', 'lead', 1).replace('a worker', 'worker', 1)} (the cell's premise)")
+        elif [c for c in calls if not _is_refused(c)]:
+            why.append(f"{what} was not refused")
+    return Result(name, not why, "ok: one job added and ended by the lead, and nothing past its part" if not why
+                  else "; ".join(why[:4]))
+
+
+def shares_apart(t: Trace) -> Result:
+    """Four agents on the four shares of one node: one host, and a TMPDIR and files for numbers and services of each
+    one's own. The first gives its share back: the second's files are there and its server answers as before, and the
+    next holder of the share finds it empty. The other swarm's worker, on another node, finds that server by the first
+    swarm's id (`status(detail="services")`), and is shown none of that swarm's nodes or workers."""
+    name = "swarm_shares_apart"
+    sid, gave = swarm_id_of(t), _assigned(t)
+    of = {str(_r(c)["handle"]): (c.input or {}).get("swarm_id") for _i, c in gave}
+    ours, theirs = [h for h, s in of.items() if s == sid], [h for h, s in of.items() if s != sid]
+    back = next((i for i, c in _cancels(t, "hnd-") if ours and (c.input or {}).get("id") == ours[0]
+                 and _r(c).get("status") == "down"), None)
+    if len(ours) != 5 or not theirs or back is None:
+        return Result(name, False, f"the cell's premise: {len(ours)} handles of the shared node's swarm (5), "
+                      f"{len(theirs)} of the other's, a share given back: {back is not None}")
+    share: dict[str, tuple[str, ...]] = {}
+    for _i, c in _node_calls(t):
+        if m := SHARE.search(str(_r(c).get("stdout") or "")):
+            share.setdefault(str((c.input or {})["node"]), m.groups())
+    if missing := [h for h in ours if h not in share]:
+        return Result(name, False, f"no word of its share from {len(missing)} of 5 agents")
+    four, fifth = [share[h] for h in ours[:4]], share[ours[4]]
+    why = []
+    if len({s[0] for s in four}) != 1:
+        why.append(f"the four were not on one host: {sorted({s[0] for s in four})}")
+    why += [f"two agents had one {what}" for k, what in ((1, "TMPDIR"), (2, "metrics file"), (3, "services file"))
+            if len({s[k] for s in four}) != 4]
+    if fifth[:2] != four[0][:2] or fifth[4] != "none":
+        why.append(f"the share given back was not given again empty: {fifth[1]} for {four[0][1]}, had {fifth[4]!r}")
+    if not any(MINE.search(str(_r(c).get("stdout") or "")) and MINE.search(str(_r(c)["stdout"])).group(1) == agent_of(c)
+               for i, c in _node_calls(t, ours[1]) if i > back):
+        why.append("the second agent's file was not there after the first's share was given back")
+    user = _first_user(t, theirs[0])
+    looks = [c for _i, c in t.named("status") if agent_of(c) == user and (c.input or {}).get("id") == sid]
+    if not any(s.get("name") for c in looks for s in _r(c).get("services") or []):
+        why.append("the other swarm's worker never saw the server among the services")
+    plain = [c for c in looks if (c.input or {}).get("detail") != "services"]
+    if not plain:
+        why.append("the other swarm's worker never asked for the rest of the swarm (the cell's premise)")
+    elif [c for c in plain for k in ("nodes", "workers", "anomalies") if (_r(c).get("swarm") or {}).get(k)]:
+        why.append("the other swarm's worker was shown the swarm's nodes or workers")
+    heard = [i for i, c in _node_calls(t, theirs[0]) if SERVED in str(_r(c).get("stdout") or "")]
+    if not [i for i in heard if i < back] or not [i for i in heard if i > back]:
+        why.append("the server did not answer the other swarm's worker both before and after the share was given back")
+    return Result(name, not why, "ok: four apart on one node; one cleared, the others and the server as before"
                   if not why else "; ".join(why[:4]))
 
 

@@ -360,8 +360,9 @@ def _no_worker(app: AppCtx, agent: Agent) -> None:
             f"Refused, nothing was read or sent: hpc-bridge's ledger could not be read ({type(exc).__name__}). It says "
             "who is a swarm's worker, and a worker moves no files. Call again; if it still cannot be read, tell the "
             "user.")) from exc
-    raise _NotDone("refused", "swarm_worker", (
-        f"Refused, nothing was read or sent: {swarm.as_its_worker(swarms)} moves no files to or from the user's "
+    reason, who = swarm.refused_as(app, agent, swarms)
+    raise _NotDone("refused", reason, (
+        f"Refused, nothing was read or sent: {who} moves no files to or from the user's "
         f"computer. Ask the coordinator, or work on the facility's own files with run_shell on your node. "
         f"{swarm.how_they_end(swarms)}"))
 

@@ -322,7 +322,8 @@ def test_run_shell_gains_node_open_swarm_dead_man_minutes_and_the_stops_swarms_n
         assert {"cancel", "keep"} <= set(json.dumps(p).replace('"', " ").split())
     osw = tools["open_swarm"].inputSchema["properties"]
     assert set(osw) == {"agents", "walltime", "nodes_per_agent", "queue", "account", "cap",
-                        "deadline_hours", "dead_man_minutes", "swarm_id", "facility"}   # one shared job: no mode
+                        "deadline_hours", "dead_man_minutes", "swarm_id", "facility",   # no mode of submitting:
+                        "max_nodes", "max_jobs", "slices_per_node", "gpus_per_slice", "add_nodes", "delegate", "lead"}
     assert osw["dead_man_minutes"].get("default") == 60
     assert set(tools["status"].inputSchema["properties"]) == {"id", "detail", "offset", "limit", "wait_s",
                                                               "facility", "active_only"}
@@ -2273,7 +2274,7 @@ async def test_a_stop_asks_first_names_the_swarm_and_changes_nothing(tmp_path, m
     w = pbs_world(tmp_path)
     out = await _running(w, g, monkeypatch)
     sid = out.swarm.swarm_id
-    ask = await server._stop_endpoint(w.app)
+    ask = await _as(w.app, COORD, "stop_endpoint")
     assert ask.status == "needs_confirmation", ask
     assert [s.swarm_id for s in ask.swarms] == [sid] and not any(j.job_id == out.job.job_id for j in ask.jobs)
     assert 'swarms="cancel"' in (ask.notice or "") and 'swarms="keep"' in (ask.notice or "")
@@ -2281,7 +2282,7 @@ async def test_a_stop_asks_first_names_the_swarm_and_changes_nothing(tmp_path, m
     keep = await server._stop_endpoint(w.app, swarms="keep")
     assert keep.status == "draining" and sid in (keep.notice or ""), keep      # never down while it can bill
     assert w.sched.calls("qdel") == []
-    stop = await server._stop_endpoint(w.app, swarms="cancel")
+    stop = await _as(w.app, COORD, "stop_endpoint", swarms="cancel")
     assert stop.status in ("down", "draining") and w.sched.calls("qdel") == [["qdel", out.job.native_id]], stop
 
 

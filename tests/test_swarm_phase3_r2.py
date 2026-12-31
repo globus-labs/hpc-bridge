@@ -54,7 +54,7 @@ def _offline(monkeypatch, *, hang_s: float = 0.0) -> None:
 # ---- 1. a teardown that cancels a swarm; a swarm whose endpoint is gone -------------------------------------------------
 
 async def test_a_teardown_that_cancels_a_swarm_waits_for_its_job_to_be_gone_before_deleting(tmp_path, monkeypatch):
-    from hpc_bridge import live_work, server, swarm_sched
+    from hpc_bridge import live_work, swarm_sched
     from hpc_bridge.models import EndpointStatus
 
     g = _fake_globus(monkeypatch)
@@ -69,7 +69,7 @@ async def test_a_teardown_that_cancels_a_swarm_waits_for_its_job_to_be_gone_befo
         return EndpointStatus(status="down", block_state="cold", endpoint_id=None)
 
     monkeypatch.setattr("hpc_bridge.stopping._teardown_endpoint_rest", delete)
-    await server._teardown_endpoint(w.app, swarms="cancel")
+    await _as(w.app, COORD, "teardown_endpoint", swarms="cancel")
     assert at_delete == ["closed"], at_delete                                  # gone before the endpoint was deleted
     assert live_work.seen(w.app).swarms == []
     _reset_all(w)

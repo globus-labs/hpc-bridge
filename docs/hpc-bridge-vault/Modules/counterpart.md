@@ -45,7 +45,7 @@
 
 ## A node cut into slices
 
-(Wave 3C-2a, 2026-12-29.) A node of 64 cores and 4 GPUs is often more than one agent needs. With `--slices N` the node's program cuts it into N fixed shares, each the shell of an agent of its own. **No tool asks for this yet** (Wave 3C-2c): hpc-bridge can submit a swarm job cut so, and give its slices to agents ([[swarm_nodes]]). Without `--slices`, a node is one slice and works exactly as described above: the same files, marker, answers and events.
+(Wave 3C-2a, 2026-12-29.) A node of 64 cores and 4 GPUs is often more than one agent needs. With `--slices N` the node's program cuts it into N fixed shares, each the shell of an agent of its own. `open_swarm(slices_per_node=…)` asks for it ([[swarm]]), and hpc-bridge gives its slices to agents ([[swarm_nodes]]). Without `--slices`, a node is one slice and works exactly as described above: the same files, marker, answers and events.
 
 - **What each slice has** (`slice_layout`, settled once as the program starts; `Slice`):
   - **CPUs** (`slice_cpus`): the ones the program itself may use, dealt out in order by whole cores, so two slices never share a core's hardware threads (`thread_siblings_list`) unless there are fewer cores than slices. Cores that do not divide evenly go one each to the first slices.

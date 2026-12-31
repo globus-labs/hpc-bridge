@@ -330,6 +330,12 @@ async def _run_batch(
 async def _status(app: AppCtx, id: str | None = None, detail: str = "summary", offset: int = 0,  # noqa: A002
                   limit: int = 50, wait_s: float = 0.0, facility: str | None = None,
                   active_only: bool = False, *, agent: Agent = IMPLICIT) -> BatchStatus:
+    known = {"swm": swarm_nodes.DETAILS, "batch": work_queue.DETAILS}.get(
+        str(id).partition("-")[0], (*swarm_nodes.DETAILS, *work_queue.DETAILS))   # (another kind has one answer)
+    if detail not in (*known, "services"):
+        return BatchStatus(phase="refused", reason="bad_detail", notice=(
+            f"Nothing was read or waited for: detail is {', '.join(sorted({*known, 'services'}))} here, not "
+            f"{str(detail)[:40]!r}."))
     if detail == "services":   # what programs on the nodes advertise: of one id, or of all this session holds
         return await services.answer(app, agent, id, facility=facility, active_only=active_only, offset=offset,
                                      limit=limit)
@@ -354,12 +360,11 @@ async def _status(app: AppCtx, id: str | None = None, detail: str = "summary", o
     if waits.outside(app, agent, id):   # before all else: a status reads what it answers for, and may take it over
         return BatchStatus(phase="refused", reason="unknown_id", notice=(
             "Refused, nothing was read or waited for: nothing of yours has this id. Until its swarm has closed, a "
-            "worker has the status of its own swarm and of nothing else; ask its coordinator about the rest."))
-    # the wait comes first, on its own: what answers below may count as a call in flight, which a teardown waits for
-    ended = (await waits.for_status(app, agent, id, wait_s, home=_home_of)
-             if detail in work_queue.DETAILS or not str(id).startswith("batch-") else waits.Ended())
-    if isinstance(id, str) and id.startswith("swm-"):   # swarm phase 3: its job and its nodes
-        out = services.attach(app, agent, id, await swarm_nodes.status(app, agent, id))
+            "worker, or the swarm's lead, has the status of that swarm and of nothing else; ask its coordinator about "
+            "the rest."))
+    ended = await waits.for_status(app, agent, id, wait_s, home=_home_of)
+    if isinstance(id, str) and id.startswith("swm-"):   # swarm phase 3: its jobs and its nodes
+        out = services.attach(app, agent, id, await swarm_nodes.status(app, agent, id, detail, offset, limit))
     elif isinstance(id, str) and id.startswith(("job-", "env-")):   # batch phase 2a: Jobs mode and the envelope
         out = services.attach(app, agent, id, await sched_jobs.status(app, id))
     elif isinstance(id, str) and id.startswith("camp-"):   # batch phase 3a: a campaign
@@ -374,30 +379,39 @@ async def _status(app: AppCtx, id: str | None = None, detail: str = "summary", o
     return out
 
 
-def _not_its_to_end(app: AppCtx, agent: Agent, ident: str) -> bool:
-    """Whether a swarm's worker asks to end something else than a node of its own, by that node's handle. One given and
-    never used is nobody's yet: it is whose it was told to, as for `swarm_nodes.release`. An agent that held a node is
-    a worker until the swarm has closed (`swarm._role`), as for its status, its waits and its spend. Never so for any
-    other agent."""
+def _not_its_to_end(app: AppCtx, agent: Agent, ident: str) -> str | None:
+    """Why not, where a swarm's worker asks to end something else than a node of its own, by that node's handle, or a
+    swarm's lead something else than a node or a job of that swarm. A node given and never used is nobody's yet: it is
+    whose it was told to, as for `swarm_nodes.release`. An agent that held a node is a worker until the swarm has closed
+    (`swarm._role`), as for its status, its waits and its spend. None for any other agent, and for what is theirs."""
     role = swarm._role(app, agent)
-    if role is None or role[0] != "swarm_worker":
-        return False
-    led = ledger_session.ledger_if_any(app)
+    if role is None or role[0] not in ("swarm_worker", "swarm_lead"):
+        return None
+    led, by_lead = ledger_session.ledger_if_any(app), role[0] == "swarm_lead"
     h = led.swarm_handle(ident) if led is not None and swarm_nodes.HANDLE.match(str(ident)) else None
-    return h is None or not agent.name or h.get("agent_id") not in (None, agent.name)
+    if h is not None and ((by_lead and h["swarm_id"] == role[1])
+                          or (agent.name and h.get("agent_id") in (None, agent.name))):
+        return None
+    if not by_lead:
+        return ("Refused, nothing was ended or changed: until its swarm has closed, a worker gives back the node it "
+                "holds (cancel(\"hnd-…\"), its own handle) and ends nothing else. Ask its coordinator about the rest.")
+    if led is not None and str(ident).startswith("job-") and (led.swarm_of_job(ident) or {}).get("id") == role[1]:
+        return None
+    return (f"Refused, nothing was ended or changed: this agent manages swarm {role[1]} for its coordinator. It takes "
+            "that swarm's nodes back (cancel(\"hnd-…\")) and ends its jobs (cancel(\"job-…\")), and ends nothing else, "
+            "the swarm itself neither. Ask its coordinator about the rest.")
 
 
 async def _cancel(app: AppCtx, id: str, mode: str = "drain", *,  # noqa: A002 - the tool's own name
                   agent: Agent = IMPLICIT) -> CancelResult:
-    if _not_its_to_end(app, agent, id):   # before all else, and in the same words whether there is such an id or not
-        return CancelResult(id=id, status="refused", notice=(
-            "Refused, nothing was ended or changed: until its swarm has closed, a worker gives back the node it holds "
-            "(cancel(\"hnd-…\"), its own handle) and ends nothing else. Ask its coordinator about the rest."))
+    # before all else, and in the same words whether there is such an id or not
+    if (why := _not_its_to_end(app, agent, id)) is not None:
+        return CancelResult(id=id, status="refused", notice=why)
     if isinstance(id, str) and id.startswith("swm-"):   # its coordinator ends the swarm (and its job)
         return await swarm_nodes.cancel_swarm(app, agent, id, mode)
     if isinstance(id, str) and id.startswith("hnd-"):   # a node given back (exactly a handle: never a task id)
         return await swarm_nodes.release(app, agent, id, mode)
-    if isinstance(id, str) and id.startswith("job-") and swarm_nodes.of_its_coordinator(app, agent, id):
+    if isinstance(id, str) and id.startswith("job-") and swarm_nodes.of_its_swarm(app, agent, id):
         return await swarm_nodes.cancel_job(app, agent, id, mode)   # one job of its swarm, the others left as they are
     if isinstance(id, str) and id.startswith(("job-", "env-")):
         return await sched_jobs.cancel(app, id, mode, cancel_campaign=work_queue.cancel_in_envelope)
@@ -596,17 +610,25 @@ class ToolCall:
 
     async def authenticate(self, force: bool = False, mode: LoginMode | None = None,
                            stewards: bool = False) -> LoginStatus:
+        if (no := swarm.lead_refusal(self.app, self.agent)) is not None:
+            return LoginStatus(phase="failed", notice=no)
         return await login_gate._authenticate(self.app, force=force, mode=mode, stewards=stewards)
 
     async def complete_login(self, code: str, stewards: bool | None = None) -> LoginStatus:
+        if (no := swarm.lead_refusal(self.app, self.agent)) is not None:
+            return LoginStatus(phase="failed", notice=no)
         return await login_gate._complete_login(self.app, code, stewards=stewards)
 
     async def complete_preauth(self, code: str, facility: str | None = None) -> PreauthStatus:
+        if (no := swarm.lead_refusal(self.app, self.agent)) is not None:
+            return PreauthStatus(phase="failed", notice=no)
         return await _complete_preauth(self.app, code, facility)
 
     async def connect_facility(self, facility: str, ssh_host: str | None = None,
                                details: FacilityDetails | None = None,
                                route: str | None = None) -> ConnectFacilityResult:
+        if (no := swarm.lead_refusal(self.app, self.agent)) is not None:
+            return ConnectFacilityResult(phase="failed", reason="swarm_lead", facility=facility, notice=no)
         self.app.call.tells_spend = calls._may_know_the_spend(self.app, self.agent)
         res = await _connect_facility(self.app, facility, ssh_host=ssh_host, details=details, route=route)
         if self.app.call.bound is not None:   # what is said around the answer is of the facility it bound
@@ -625,8 +647,9 @@ class ToolCall:
         env: EnvRequest | None = None, wait_s: float = 0.0,
     ) -> EndpointStatus:
         app, agent = self._on(), self.agent
-        if shape == DEFAULT_SHAPE and (got := await calls._swarm_refusal(app, agent)) is not None:
-            # a swarm is open: a billed block is not this agent's to start
+        got = await calls._swarm_refusal(app, agent)
+        if got is not None and (shape == DEFAULT_SHAPE or got[0] == "swarm_lead"):
+            # a swarm is open: a billed block is not this agent's to start (nor a lead's to bring any endpoint up)
             return calls._refused_endpoint(app, got[1], got[0])
         t0 = time.monotonic()
         first = await bring_up._ensure_endpoint_up(app, shape, partition, confirm_spend, account, cores, memory_gb,
@@ -728,8 +751,9 @@ class ToolCall:
     async def reset_session(self, session_id: str = "default", shape: str = DEFAULT_SHAPE) -> ShellOutcome:
         app, agent = self._on(), self.agent
         try:
-            if shape == DEFAULT_SHAPE and (got := await calls._swarm_refusal(app, agent)) is not None:
-                # the block's session needs the block: refused at once
+            got = await calls._swarm_refusal(app, agent)
+            if got is not None and (shape == DEFAULT_SHAPE or got[0] == "swarm_lead"):
+                # the block's session needs the block: refused at once (and a lead runs nothing on the login node)
                 return calls._refused_shell(app, shape, got[1], got[0])
             if agent.foreign(session_id):
                 return calls._foreign_session_outcome(app, shape)
@@ -819,7 +843,7 @@ class ToolCall:
 
     async def cancel(self, id: str, mode: str = "drain") -> CancelResult:  # noqa: A002
         try:
-            app = self._on() if _not_its_to_end(self.app, self.agent, id) else self._on(id)
+            app = self._on() if _not_its_to_end(self.app, self.agent, id) is not None else self._on(id)
             return await _cancel(app, id, mode, agent=self.agent)
         except Exception as exc:  # noqa: BLE001
             return CancelResult(id=str(id), status="refused", notice=_failure("cancel", exc)[1])
