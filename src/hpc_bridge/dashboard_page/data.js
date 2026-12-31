@@ -5,7 +5,8 @@
    steward samples (`notSampled`); a swarm's job its `swarm` (its id, queue, nodes asked, and each node's host, worker
    and state, its counterparts' samples its nodes' series) — and one per-minute series per node heard, from the
    stewards' samples, over the window
-   (the last minute is now). 255 is a minute with no reading: a gap, never interpolated. The flag rules are
+   (the last minute is now). 255 is a minute with no reading: a gap, never interpolated — or, after the last sample of
+   a node that is not silent, a minute whose sample is not in yet (`notInYet`). The flag rules are
    telemetry.py's, their thresholds passed in the payload: every GPU under 10 % (or the job's CPUs under 5 %, its GPUs
    quiet) for 5 samples in a row while billed, memory >= 90 % of its limit, an OOM kill, and silence (no sample for 3
    minutes) shown as unknown. Times are shown in the reader's local time, its zone named. */
@@ -92,7 +93,8 @@ function fromPayload() {
 
 /* The flag rules, per node per minute (bits in nd.fl), and its state now (nd.now). A node whose run ended (t1 before
    now) is not silent: after its end it is not held. Nor is one that reports without its CPU (B_CUNK): its CPU is
-   unknown then, never idle. */
+   unknown then, never idle. One that has sent nothing yet is silent as many minutes after its start as another is after
+   its last sample. */
 function deriveFlags(nd) {
   const h = nd.h, fl = nd.fl;
   const present = (t) => nd.cpu[t] !== NA || !!(fl[t] & B_CUNK);
@@ -130,7 +132,7 @@ function deriveFlags(nd) {
   let lastP = -1;
   for (let t = nd.t1; t >= nd.t0; t--) if (present(t)) { lastP = t; break; }
   const ended = nd.t1 < T - 1;
-  const silent = !ended && lastP < T - SILENT_N;
+  const silent = !ended && Math.max(lastP, nd.t0 - 1) < T - SILENT_N;
   const now = {lastP, silent, ended, heardAgo: lastP < 0 ? null : T - 1 - lastP, waste: null, mem: null, oom: null};
   if (!silent && !ended) {
     const run = nd.runs.filter((x) => x.end === lastP).sort((a, b) => a.bit - b.bit)[0];
@@ -145,6 +147,13 @@ function deriveFlags(nd) {
   if (nd.oom.length) now.oom = {at: nd.oom[nd.oom.length - 1], kills: nd.oomKills};
   nd.now = now;
 }
+
+/* Whether a node reports now: its run goes on, it has sent a sample, and the last is not SILENT_N minutes old. */
+function reportsNow(nd) { return nd.now.lastP >= 0 && !nd.now.ended && !nd.now.silent; }
+/* Whether the sample of minute `t` is waited for: it would come after the node's last one, and the node runs and is not
+   silent. A node samples once a minute, and hpc-bridge reads what it sent once a minute, so its newest minute is often
+   not read yet: shown empty, never as a gap. */
+function notInYet(nd, t) { return t > nd.now.lastP && !nd.now.ended && !nd.now.silent; }
 
 const DATA = fromPayload();
 
@@ -231,7 +240,7 @@ function valueAt(nd, metric, t) {
   if (metric === "mem") return nd.mem[t];
   return nd.cpu[t];
 }
-/* One bucket of a node: {v (mean or NA or -1), fl (OR of its minutes' bits)} */
+/* One bucket of a node: {v (mean or NA or -1), fl (OR of its minutes' bits), due (nothing of it is in yet)} */
 function nodeBucket(nd, metric, bk) {
   let s = 0, n = 0, fl = 0, held = 0;
   for (let t = bk.a; t < bk.b; t++) {
@@ -240,7 +249,7 @@ function nodeBucket(nd, metric, bk) {
     if (v >= 0 && v !== NA) { s += v; n++; }
   }
   const v = held === 0 ? -1 : n ? s / n : (metric === "gpu" && !nd.g ? -1 : NA);
-  return {v, fl};
+  return {v, fl, due: v === NA && notInYet(nd, bk.a)};
 }
 
 /* Idle while billed, accrued by a node in a window: in its holder's bill unit where a node's rate is known, else in
@@ -264,11 +273,15 @@ function nodeNowValue(nd, metric) {
 
 /* Whether a part of a node (B_GUNK its GPUs, B_CUNK its CPU) is unknown at its newest sample. */
 function unreadNow(nd, bit) { return nd.now.lastP >= 0 && !!(nd.fl[nd.now.lastP] & bit); }
-/* A minute with no figure for `metric`, by its bits: a CPU the node could not read, or no report. */
-function unreadGap(metric, fl) { return metric === "cpu" && !!(fl & B_CUNK); }
-function gapWords(metric, fl) { return unreadGap(metric, fl) ? "not read" : "no report"; }
+/* A bucket with no figure for `metric` (a node's, or a holder's): not in yet, or by its bits a CPU or GPUs the node could
+   not read, or no report. */
+function unreadGap(metric, fl) { return !!(fl & (metric === "cpu" ? B_CUNK : metric === "gpu" ? B_GUNK : 0)); }
+function gapWords(metric, b) { return b.due ? "not in yet" : unreadGap(metric, b.fl) ? "not read" : "no report"; }
 /* …and why a node shows none now. */
-function gapNow(nd, metric) { return gapWords(metric, nd.now.silent ? 0 : nd.fl[nd.now.lastP]); }
+function gapNow(nd, metric) {
+  const n = nd.now;
+  return gapWords(metric, {due: n.lastP < 0 && !n.silent, fl: n.silent ? 0 : nd.fl[n.lastP]});
+}
 
 /* A node's memory near its limit in a window: its first minute at or above MEM_NEAR there (the B_MEM bit, never where
    its job sets no limit) and its highest share then, or null. */
@@ -316,7 +329,7 @@ function holderSummary(h, win) {
    highest share in the window — of the job's limit, the figure the memory flag judges (`holderSummary`); or a share of
    the node's memory (`memPeakNode` says why: its cgroup unread, or its job sets no limit — then no limit is near). */
 function holderNow(h, win) {
-  const on = h.nodes.filter((nd) => !nd.now.ended && !nd.now.silent);
+  const on = h.nodes.filter(reportsNow);
   const stat = (m) => {
     const v = on.map((nd) => nodeNowValue(nd, m)).filter((x) => x >= 0 && x !== NA).sort((a, b) => a - b);
     return v.length ? {v: v[Math.floor((v.length - 1) / 2)], lo: v[0], hi: v[v.length - 1], n: v.length} : null;
@@ -337,11 +350,12 @@ function holderNow(h, win) {
 }
 
 /* Per-bucket roll-up of a holder: median/min/max of reporting nodes, the share of its held nodes in a waste state, at
-   risk, without a sample, its nodes' bits together (`fl`), and whether an OOM kill fell in the bucket. */
+   risk, without a sample, its nodes' bits together (`fl`), whether an OOM kill fell in the bucket, and whether every
+   node with no figure in it is only waited for (`due`). */
 function holderBuckets(h, metric, win, nodesSubset) {
   const nodes = nodesSubset || h.nodes;
   return win.buckets.map((bk) => {
-    const vals = []; let held = 0, waste = 0, risk = 0, miss = 0, oom = 0, fl = 0;
+    const vals = []; let held = 0, waste = 0, risk = 0, miss = 0, due = 0, oom = 0, fl = 0;
     for (const nd of nodes) {
       if (bk.b <= nd.t0 || bk.a > nd.t1) continue;                      // not held then
       const b = nodeBucket(nd, metric, bk);
@@ -349,12 +363,13 @@ function holderBuckets(h, metric, win, nodesSubset) {
       if (b.fl & (B_WG | B_WC)) waste++;
       if (b.fl & B_MEM) risk++;
       if (b.fl & B_OOM) oom++;
-      if (b.v === NA) miss++; else if (b.v >= 0) vals.push(b.v);
+      if (b.v === NA) { miss++; if (b.due) due++; } else if (b.v >= 0) vals.push(b.v);
     }
     vals.sort((a, b) => a - b);
     const q = (p) => (vals.length ? vals[Math.min(vals.length - 1, Math.floor(p * (vals.length - 1) + 0.5))] : null);
     return {bk, held, min: vals.length ? vals[0] : null, med: q(0.5), max: vals.length ? vals[vals.length - 1] : null,
-            waste: held ? waste / held : 0, risk: held ? risk / held : 0, miss: held ? miss / held : 0, oom, nWaste: waste, fl};
+            waste: held ? waste / held : 0, risk: held ? risk / held : 0, miss: held ? miss / held : 0, oom, nWaste: waste, fl,
+            due: miss > 0 && due === miss};
   });
 }
 

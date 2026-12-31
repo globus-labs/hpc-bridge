@@ -238,6 +238,9 @@ its `node_telemetry` tool, which reads the newest samples from the exchange firs
   CPU and memory now and its flag; each node sampled has its own row in the chart.
 - **No report** (grey hatch): a steward was heard there and has sent nothing for 3 minutes. Unknown, not idle; the
   job still bills.
+- **Not in yet** (an empty cell at the right end of a row): a node sends a sample once a minute, and hpc-bridge reads
+  them once a minute, so the newest one is often not read yet. The node still counts as reporting. A minute missed
+  between two samples is hatched.
 - **Ended, not confirmed** (a collapsed group): a job last seen running (by a reading of the scheduler, or when you
   adopted it) whose walltime has run out since. It is in no figure of now, but the scheduler has not said how it
   ended, and where it could have run it again (a job you adopted, or one whose script allowed a rerun) the page says
