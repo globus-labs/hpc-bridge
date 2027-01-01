@@ -3,9 +3,9 @@
 What a run of it proves, for $0: the task can be done in both arms with the tools that each has; both faults are made, can
 be seen, and can be recovered from; and the cell grades such a run right. It says nothing of how well a model does it.
 
-`flat` is one agent: it reads the servers' logs at A for where they listen and how many items they answer, and looks at
-each worker's command and at B's nodes in turn. `hierarchical` starts a lead for each swarm: the one at A sees a stall in
-its servers' own numbers (node_telemetry), the one at B finds the servers by what A's swarm advertises
+`flat` is one agent: it reads the servers' logs at A for where they listen and how many items they answer, and looks in
+turn at how many items B's workers have done and at B's swarm. `hierarchical` starts a lead for each swarm: the one at A
+sees a stall in its servers' own numbers (node_telemetry), the one at B finds the servers by what A's swarm advertises
 (`status(detail="services")`), waits for its swarm with `wait_for`, and adds a node for the one that was lost.
 
 They are served by `python -m agentic.harness.operators.scripted_model agentic.harness.tandem.script:flat` (and
@@ -153,7 +153,7 @@ def flat(system: str, task: str) -> Turns:
     stalled = False   # once in a run: later, a server may have nothing to answer because its workers' node is gone
     while True:
         looked = yield from _all([
-            _logs(), ("status", {"id": b, "detail": "nodes", "limit": 200}),
+            _logs(), ("status", {"id": b}),
             _shell(f"{IN}cat out/*.jsonl | wc -l", shape="login", facility=B), ("status", {"id": a, "wait_s": LOOK_S})])
         logs, swarm = _said_by_logs(looked[0]), looked[1]["swarm"]
         if int(looked[2]["stdout"]) >= n * ITEMS_EACH:
@@ -171,11 +171,17 @@ def flat(system: str, task: str) -> Turns:
                     said, = yield from _all([_logs()])
                     where |= {k: s[0] for k, s in _said_by_logs(said).items()}
                 yield from _written(where, shape="login", facility=B)
-        gone = {s["handle"] for s in swarm["nodes"] if s["state"] == "lost" and s.get("handle")} & set(tasks)
+        gone = _lost(swarm) & set(tasks)
         if gone:
             yield from _moved(b, me, gone, workers, tasks)
     yield from _closed([a, b])
     yield f"All {n * ITEMS_EACH} items are done. A server stalled and a node was lost; both were replaced."
+
+
+def _lost(swarm: dict[str, Any]) -> set[str]:
+    """The handles on a node that went silent. A swarm's short status names them; all 64 shares in full are more than the
+    operator hands a model in one answer."""
+    return {s["handle"] for s in swarm["anomalies"] if s["state"] == "lost" and s.get("handle")}
 
 
 def _moved(swarm: str, me: str, gone: set[str], workers: dict[int, str], tasks: dict[str, str]) -> Turns:
@@ -263,9 +269,9 @@ def compute_lead(n: int, a: str, b: str) -> Turns:
     while tasks:
         ids = [b, *tasks.values()][:20]
         waited, now = yield from _all([("wait_for", {"ids": ids, "wait_s": LOOK_S}),
-                                       ("status", {"id": b, "detail": "nodes", "limit": 200})])
+                                       ("status", {"id": b})])
         over = {i["id"] for i in waited.get("items", []) if i.get("done")}
-        gone = {s["handle"] for s in now["swarm"]["nodes"] if s["state"] == "lost" and s.get("handle")} & set(tasks)
+        gone = _lost(now["swarm"]) & set(tasks)
         if gone:
             yield from _moved(b, me, gone, workers, tasks)
             log.append("A node was lost, and its workers went on on another one.")
