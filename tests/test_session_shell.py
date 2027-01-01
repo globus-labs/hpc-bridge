@@ -879,19 +879,19 @@ def test_a_command_waits_for_its_own_jobs_and_not_for_the_wrapper_s(tmp_path, mo
         pytest.skip("this bash has no wait -n")
     if tee == "late":
         _reads_late(tmp_path / "bin", monkeypatch)
-    out, err = tmp_path / "stdout", tmp_path / "stderr"
+    out, err, tail = tmp_path / "stdout", tmp_path / "stderr", tmp_path / "sessions/default/results/k1/tail"
+    kept = says.replace("tidied\n", "")  # a trap of its own runs when the shell ends, past the wrapper's `tee`
     with open(out, "w") as fh, open(err, "w") as efh:
         p = subprocess.Popen(["bash", "-c", wrap(does, Session("default", str(tmp_path)), result_key="k1")], stdout=fh,
                              stderr=efh, start_new_session=True)
         try:
             assert p.wait(timeout=20) == rc
-            said = out.read_text()
+            assert (out.read_text(), err.read_text()) == (says, "")
+            # (before the kill: the shell waits for its `tee`, and not for the `tail` that writes this a moment later)
+            _Running.until(lambda: tail.exists() and tail.read_text() == kept)
         finally:
             with contextlib.suppress(ProcessLookupError, PermissionError):
                 os.killpg(p.pid, signal.SIGKILL)
-    assert (said, err.read_text()) == (says, "")
-    kept = says.replace("tidied\n", "")  # a trap of its own runs when the shell ends, past the wrapper's `tee`
-    _Running.until(lambda: (tmp_path / "sessions/default/results/k1/tail").read_text() == kept)
 
 
 @bash_only
