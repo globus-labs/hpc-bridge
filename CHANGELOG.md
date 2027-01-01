@@ -50,6 +50,9 @@ installed plugin only when that version changes); git tags mark releases.
 - **A program that starts its own agents can hold each to its part of a swarm.** `hpc-bridge daemon mint-token` prints a
   token for one agent, as a worker or as the swarm's lead. Set it as `HPC_BRIDGE_DAEMON_TOKEN` for that agent's
   hpc-bridge. The agent then has the tools of that role in that swarm and no others, whatever it says of itself.
+- **The nodes you name for a worker's token (`--handle`) are that worker's at once**, so no other agent can take one before
+  its first command. If another agent already has one of them, or they are more than one agent may hold in that swarm, no
+  token is made and none of the nodes changes hands.
 - **A token ends** after the time you give it (47 hours at most), when its swarm closes, when the shared server ends, with
   `hpc-bridge daemon revoke-token`, and, for a lead, when the coordinator takes the role back. An agent that is connected
   is refused from its next call on.

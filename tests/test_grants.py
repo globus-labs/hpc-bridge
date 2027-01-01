@@ -7,6 +7,7 @@ sockets, whatever it says of itself, is tests/test_daemon.py's.
 The world is tests/swarm_world.py: real counterparts, a fake PBS, a fake exchange."""
 from __future__ import annotations
 
+import threading
 import time
 from typing import Any
 
@@ -17,7 +18,7 @@ from hpc_bridge import grants, sched_jobs, server, swarm, swarm_nodes, swarm_sch
 from hpc_bridge.agents import Agent
 from hpc_bridge.core import Core
 from hpc_bridge.grants import TTL_MAX_S, Grant, Grants, NotGranted, mint
-from hpc_bridge.ledger import LedgerError
+from hpc_bridge.ledger import Ledger, LedgerError
 from tests.support.swarm_rows import another_swarm
 from tests.swarm_world import BASH, new_server
 from tests.test_swarm_jobs import _acts, _add, _given, _qdels, _row, _swarm
@@ -87,7 +88,7 @@ def test_a_token_leads_to_its_grant_until_it_is_over_and_is_not_kept():
     ({"root": ""}, "cannot be a conversation's id"),
     *(({"ttl_s": t}, "a number of seconds above 0") for t in (0, -1, float("nan"), float("inf"), "60", True)),
     ({"handles": "hnd-000000000000"}, "a list of their handles"), ({"handles": ["hnd-000000000000"]}, "no node of swarm"),
-    ({"handles": [None]}, "no node of swarm"), ({"handles": ["W2's"]}, "no node of swarm"),
+    ({"handles": [None]}, "no node of swarm"), ({"handles": ["W2's"]}, "is another agent's already"),
     ({"handles": ["given back"]}, "no node of swarm"),
     ({"role": "swarm_lead"}, "has named no lead"), ({"role": "swarm_lead", "handles": ["W2's"]}, "are a worker's")],
     ids=str)
@@ -116,6 +117,117 @@ async def test_a_workers_token_is_for_the_swarms_conversation_and_at_most_47_hou
         c.execute("update swarm set root_id = null")
     assert mint(w.app, role="worker", swarm_id=sid, agent=ME).root is None
     assert mint(w.app, role="worker", swarm_id=sid, agent=ME, root="mine").root == "mine"
+
+
+async def _four_nodes(tmp_path, monkeypatch) -> tuple[Any, str]:
+    """A swarm of two agents that may hold two nodes each, all four up."""
+    w, sid = await _swarm(tmp_path, monkeypatch, jobs=1, nodes_per_agent=2, start=False)
+    w.exchange.start(w, hosts=("n0", "n1", "n2", "n3"))
+    await swarm_nodes.tick(w.app)
+    return w, sid
+
+
+def _whose(*handles: str) -> list[str | None]:
+    return [_ledger().swarm_handle(h)["agent_id"] for h in handles]
+
+
+async def test_the_nodes_a_workers_token_names_are_its_own_before_its_first_command(tmp_path, monkeypatch):
+    """A command there, of the lead that had the token made or of the coordinator, takes none of them."""
+    w, sid = await _four_nodes(tmp_path, monkeypatch)
+    await _delegate(w, sid, "the-lead")
+    lead = mint(w.app, role="swarm_lead", swarm_id=sid, agent="the-lead")
+    one, other = [(await _assign(w, sid, "w1", by="the-lead")).handle for _ in range(2)]
+    asked = {"role": "worker", "swarm_id": sid, "agent": ME, "handles": [one, other]}
+    first = mint(w.app, **asked)
+    assert _whose(one, other) == [ME, ME]
+    for node in (one, other):
+        for out in (await _with(w, lead, "run_shell", command="id", node=node),
+                    *[await _on(w, who, node, "id") for who in ("the-lead", COORD, W1)]):
+            assert (out.phase, out.reason) == ("refused", "not_your_node"), out
+    assert (await _with(w, first, "run_shell", command="echo mine", node=one)).stdout == "mine\n"
+    again = mint(w.app, **asked)   # (its program starts it anew: one node it has used, one not)
+    assert again.handles == {one, other} and _whose(one, other) == [ME, ME]
+    assert (await _with(w, again, "run_shell", command="echo still", node=other)).stdout == "still\n"
+    assert (await _with(w, lead, "cancel", id=one)).status == "down"   # the lead may still take it back
+    with pytest.raises(NotGranted, match=f"'{one}' is no node of swarm"):
+        mint(w.app, **asked)
+
+
+@pytest.mark.parametrize("who", ["the-lead", COORD, W2])
+async def test_no_token_names_a_node_that_another_agent_has_and_the_others_it_names_stay_free(
+        tmp_path, monkeypatch, who):
+    w, sid = await _four_nodes(tmp_path, monkeypatch)
+    await _delegate(w, sid, "the-lead")
+    mint(w.app, role="swarm_lead", swarm_id=sid, agent="the-lead")
+    free, theirs, back = [(await _assign(w, sid, name)).handle for name in ("w1", "w1", "w2")]
+    assert (await _on(w, who, theirs, "true")).exit_code == 0
+    assert (await _as(w.app, COORD, "cancel", id=back)).status == "down"
+    sibling = another_swarm(_ledger(), sid, coordinator=COORD, root="elsewhere", serves="model", now=w.clock.t)
+    assert _ledger().assign_swarm_slice(sibling, "w", "hnd-51b11e000000", per_agent=1, agents=9, now=w.clock.t)[1]
+    asked, before = {"role": "worker", "swarm_id": sid, "agent": ME}, _ledger().swarm_handles(sid)
+    for bad, why in ((theirs, "is another agent's already"), (back, "is no node of swarm"),
+                     ("hnd-51b11e000000", "is no node of swarm"), ("hnd-000000000000", "is no node of swarm")):
+        for handles in ([free, bad], [bad, free]):
+            with pytest.raises(NotGranted, match=f"{bad}'? {why}") as said:
+                mint(w.app, **asked, handles=handles)
+            assert (f'cancel("{bad}")' in str(said.value)) is (bad == theirs)
+            assert _ledger().swarm_handles(sid) == before, "none of them was changed"
+    assert (await _as(w.app, COORD, "cancel", id=theirs)).status == "down"   # what the refusal says to do
+    another = (await _assign(w, sid, "w1")).handle
+    mint(w.app, **asked, handles=[free, another])
+    assert _whose(free, another) == [ME, ME]
+
+
+async def test_a_token_names_no_more_nodes_than_one_agent_may_hold(tmp_path, monkeypatch):
+    """The swarm's yes says how many: its agents would else hold more by tokens than by commands."""
+    w, sid = await _swarm(tmp_path, monkeypatch)
+    one, other = (await _assign(w, sid, "w1")).handle, (await _assign(w, sid, "w2")).handle
+    asked = {"role": "worker", "swarm_id": sid, "agent": ME}
+    with pytest.raises(NotGranted, match=f"may hold 1 node.* and {other} would be one more"):
+        mint(w.app, **asked, handles=[one, other])
+    assert _whose(one, other) == [None, None]
+    assert mint(w.app, **asked, handles=[one, one]).handles == {one}   # (one node, named twice)
+    with pytest.raises(NotGranted, match="would be one more"):
+        mint(w.app, **asked, handles=[other])
+    assert _whose(one, other) == [ME, None]
+    assert (await _as(w.app, COORD, "cancel", id=one)).status == "down"
+    mint(w.app, **asked, handles=[other])
+    assert _whose(other) == [ME]
+
+
+async def test_a_token_that_names_no_node_leaves_each_to_its_first_user(tmp_path, monkeypatch):
+    w, sid = await _swarm(tmp_path, monkeypatch)
+    one, other = (await _assign(w, sid, "w1")).handle, (await _assign(w, sid, "w2")).handle
+    g = mint(w.app, role="worker", swarm_id=sid, agent=ME, handles=[])
+    assert _whose(one, other) == [None, None]
+    assert (await _on(w, COORD, other, "true")).exit_code == 0
+    assert (await _with(w, g, "run_shell", command="true", node=one)).exit_code == 0
+    assert _whose(one, other) == [ME, COORD]
+
+
+async def test_a_token_and_another_agents_first_command_at_the_same_moment_never_share_the_nodes(tmp_path, monkeypatch):
+    """The token gets all of its nodes, or the command gets its own and the token none."""
+    w, sid = await _four_nodes(tmp_path, monkeypatch)
+    one, other = [(await _assign(w, sid, "w1")).handle for _ in range(2)]
+    start, got = threading.Barrier(2), {}
+
+    def at_once(name: str, bind: Any) -> None:
+        led = Ledger.open()
+        start.wait(10)
+        got[name] = bind(led)
+
+    for _ in range(25):
+        both = [threading.Thread(target=at_once, args=a) for a in (
+            ("token", lambda led: led.bind_handles(sid, [one, other], ME, per_agent=2)),
+            ("command", lambda led: led.bind_handle(other, W2, per_agent=2)))]
+        for t in both:
+            t.start()
+        for t in both:
+            t.join(30)
+        assert (got["token"], got["command"], _whose(one, other)) in (
+            (("ok", ""), "other", [ME, ME]), (("other", other), "ok", [None, W2]))
+        for handle in (one, other):
+            _ledger().update_swarm_handle(handle, agent_id=None)
 
 
 async def test_a_leads_token_takes_the_role_the_coordinator_gave_out_and_ends_with_it(tmp_path, monkeypatch):
@@ -246,11 +358,11 @@ async def test_a_worker_with_a_token_works_on_the_login_node_of_its_swarm_and_su
 
 async def test_a_token_for_one_node_shows_and_opens_that_one_alone(tmp_path, monkeypatch):
     """The agent holds another node too, by the word of a client without a token."""
-    w, sid = await _swarm(tmp_path, monkeypatch)
+    w, sid = await _four_nodes(tmp_path, monkeypatch)
     held, other = (await _given(w, sid, W1))[W1], (await _assign(w, sid, "more")).handle
     g = mint(w.app, role="worker", swarm_id=sid, agent=W1, handles=[other])
     seen = await _with(w, g, "status", id=sid)
-    assert held not in seen.model_dump_json() and seen.swarm.workers == [], seen
+    assert held not in seen.model_dump_json() and [x.worker for x in seen.swarm.workers] == ["more"], seen
     with pytest.raises(ToolError, match="no node that this agent's token lets it use"):
         await _with(w, g, "run_shell", command="id", node=held)
     everything = mint(w.app, role="worker", swarm_id=sid, agent=W1)
@@ -266,9 +378,7 @@ async def test_a_worker_with_a_token_is_not_shown_the_swarms_budget(tmp_path, mo
 
 async def _two_nodes(tmp_path, monkeypatch) -> tuple[Any, str, str, str]:
     """A swarm of four nodes, two of which W1 has used, a command that ended with 7 the last (`.2`) on each."""
-    w, sid = await _swarm(tmp_path, monkeypatch, jobs=1, nodes_per_agent=2, start=False)
-    w.exchange.start(w, hosts=("n0", "n1", "n2", "n3"))
-    await swarm_nodes.tick(w.app)
+    w, sid = await _four_nodes(tmp_path, monkeypatch)
     _on_telemetry(w)
     monkeypatch.setattr(telemetry, "_now", w.clock)
     one, other = [(await _given(w, sid, W1))[W1] for _ in range(2)]

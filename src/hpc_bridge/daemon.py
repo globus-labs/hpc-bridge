@@ -916,7 +916,8 @@ def cli(argv: list[str]) -> int:
     mint.add_argument("--agent", required=True, metavar="NAME", help="the agent's name: what hpc-bridge knows it by")
     mint.add_argument("--root", default=None, metavar="ID", help="its conversation's id (default: the swarm's)")
     mint.add_argument("--handle", action="append", default=[], metavar="HANDLE",
-                      help="a node that a worker may use (hnd-…); may be repeated (default: every node given to it)")
+                      help="a node for a worker (hnd-…), its own from now on; may be repeated (default: every node "
+                           "given to it)")
     mint.add_argument("--ttl", type=float, default=None, metavar="SECONDS",
                       help="how long the token is good (default, and at most: 47 h)")
     revoke = of.add_parser("revoke-token", parents=[common], help="end a token now, for a connected agent too")
