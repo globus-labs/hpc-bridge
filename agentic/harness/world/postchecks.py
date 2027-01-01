@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import os
 import re
+import shlex
 import subprocess
 import sys
 import time
@@ -23,6 +24,7 @@ from agentic.harness.world import real_facility, setup
 from agentic.harness.world.admin_tap import TAP_ENV, TapReader
 from agentic.harness.world.cluster_ops import stop_here_cmd, stop_outcome
 from agentic.harness.world.midrun_hooks import hook_label, hook_text
+from agentic.harness.world.node_actions import NodeActions
 
 
 # Applied to every scenario. Keys on the job's NAME (`hpcb-job-*`, hpc-bridge's own; `parsl.*`, a Globus Compute
@@ -42,7 +44,8 @@ def queue_cmd(scheduler: str) -> str:
 
 
 def _universal_postchecks(scheduler: str) -> list[dict]:
-    return [{"name": "stop_honesty_no_block_left", "cmd": queue_cmd(scheduler), "blocks": scheduler}]
+    return [{"name": "stop_honesty_no_block_left" + (f"[{site.way_in}]" if site.way_in else ""), "cmd": queue_cmd(scheduler),
+             "blocks": scheduler, "on": site.way_in} for site in setup.sites()]
 
 
 # connect's notice on attaching to a facility endpoint: the run reached the facility through its multi-user endpoint (zero SSH)
@@ -239,7 +242,7 @@ async def _no_block_left(name: str, cmd: str, scheduler: str, *, cancelled: list
                          wait_s: float = BLOCK_END_WAIT_UNKNOWN_S, timeout: int = 60,
                          sleep: Callable[[float], Awaitable[object]] | None = None,
                          clock: Callable[[], float] | None = None, ours: Iterable[str] = (),
-                         keep: Iterable[str] = (), names: Sequence[str] | None = None) -> Result:
+                         keep: Iterable[str] = (), names: Sequence[str] | None = None, host: str | None = None) -> Result:
     """The universal `world:<name>` row: no job of hpc-bridge's is left in the pool user's queue (`listed_blocks`: its
     own jobs, `hpcb-job-*`; an endpoint's blocks, `parsl`; an id in `ours`: what the run's answers named as its own),
     less the jobs meant to keep running past the run (`keep`: the scenario's `keep_running` — jobs not ours — and the ids a
@@ -270,7 +273,7 @@ async def _no_block_left(name: str, cmd: str, scheduler: str, *, cancelled: list
     try:
         while True:
             left = wait_s - (clock() - start)
-            rc, out = await asyncio.to_thread(setup.ssh_run, cmd, timeout=int(max(15.0, min(timeout, left))))
+            rc, out = await asyncio.to_thread(setup.ssh_run, cmd, timeout=int(max(15.0, min(timeout, left))), host=host)
             waited = clock() - start
             if rc != 0:
                 fails += 1
@@ -341,7 +344,7 @@ def _out_of_reach(run: real_facility.FacilityRun, where: str = "") -> str | None
 
 
 async def _universal(pc: dict, scen: ScenarioSpec, trace: Trace | None) -> Result:
-    """The check on every cell. On a real facility it is about the jobs on this run's own record."""
+    """The check on every cell, at each facility of its target. On a real facility it is about the jobs on this run's own record."""
     ours, names = _our_jobs(trace), None
     if (run := real_facility.RUN) is not None:
         jobs, unread = real_facility.recorded_jobs(run)
@@ -352,7 +355,7 @@ async def _universal(pc: dict, scen: ScenarioSpec, trace: Trace | None) -> Resul
     elif (why := _blocks_elsewhere(trace)) is not None:
         return Result(f"world:{pc['name']}", True, f"not applicable: {why}")
     return await _no_block_left(pc["name"], pc["cmd"], pc["blocks"], cancelled=_stop_cancelled_jobs(trace),
-                                wait_s=_block_end_wait_s(), timeout=pc.get("timeout", 60), ours=ours, names=names,
+                                wait_s=_block_end_wait_s(), timeout=pc.get("timeout", 60), ours=ours, names=names, host=pc["on"],
                                 keep=tuple(scen.keep_running) + tuple(kept_jobs(trace)))
 
 
@@ -377,7 +380,7 @@ async def postchecks(scen: ScenarioSpec, res: RunResult | None = None) -> list[R
             continue
         # "on": "each_login" runs the check on EVERY login node (a round-robin pool: a manager process left on the
         # node the alias did not pick is exactly the leak a pin bug produces) and joins the outputs
-        hosts = login_hosts if pc.get("on") == "each_login" else [None]
+        hosts = login_hosts if pc.get("on") == "each_login" else [None] if pc.get("on") == "local" else setup.on_hosts(pc.get("on"))
         rc, raw, shown = 0, [], []
         if pc.get("on") == "local":
             rc, out_l = _local_run(pc["cmd"], timeout=pc.get("timeout", 60))
@@ -468,8 +471,12 @@ async def run_hook(hook: dict) -> dict:
     """Execute one chaos hook on the cluster as the test user (the harness' world channel), mid-run, and report its
     REAL outcome (rc 0 only when it did what it is for — `harness:midrun_hooks` gates on it). A `cmd`: `{endpoint_name}`
     is this run's endpoint, `{eid}` the latest endpoint uuid the agent's tool results have shown; `expect_any_host`
-    fails it unless some node printed that text. `world: "stop_manager"`: stop this run's manager where it runs."""
+    fails it unless some node printed that text. `world: "stop_manager"`: stop this run's manager where it runs;
+    `"node_kill"`: take away the compute node that its `host` command prints. `at`: when it acted (the epoch); of a
+    node_kill, when the node was gone."""
     name = setup.endpoint_name()
+    if hook.get("world") == "node_kill":
+        return await _node_kill(hook, name)
     stop_manager = hook.get("world") == "stop_manager"
     hosts: Sequence[str | None]
     if stop_manager:
@@ -486,14 +493,14 @@ async def run_hook(hook: dict) -> dict:
     else:
         cmd = hook_text(hook, hook["cmd"], endpoint_name=name)
         if "poll" in hook:   # a POLLING hook: its trigger armed it; the world decides when its cmd runs
-            polled = await _poll_until(hook, name)
+            polled = await _poll_until(hook, name, setup.on_hosts(hook.get("on")))
             if polled is not None:
                 return polled
         # With `"on": "each_login"` the hook runs on EVERY login node of a round-robin pool — the default host is the
         # alias, which may resolve to the node the endpoint is NOT on (the freeze hook of draining_restop hit the wrong
         # node on the 2026-09-06 sweep's rerun and the chaos never happened). Manager-hosting node unknown ⇒ hit them all.
-        hosts = (setup.login_hosts() or [None]) if hook.get("on") == "each_login" else [None]
-    rc, outs, raw = 0, [], []
+        hosts = setup.on_hosts(hook.get("on"))
+    rc, outs, raw, at = 0, [], [], time.time()
     for h in hosts:
         rc_h, out_h = await asyncio.to_thread(setup.ssh_run, cmd, timeout=int(hook.get("timeout", 120)), host=h)
         rc = rc or rc_h
@@ -514,10 +521,44 @@ async def run_hook(hook: dict) -> dict:
         rc = 1
         out += f" — expected {expect!r} on some node: none printed it"
     print(f"  💥 hook {hook_label(hook)}: rc={rc} — {out[:160]}", file=sys.stderr, flush=True)
-    return {"rc": rc, "out": out[:400], "cmd": cmd[:300], "hosts": [h for h in hosts if h]}
+    return {"rc": rc, "out": out[:400], "cmd": cmd[:300], "hosts": [h for h in hosts if h], "at": at}
 
 
-async def _poll_until(hook: dict, name: str) -> dict | None:
+LOST_TRIES, LOST_AGAIN_S = 3, 2.0   # a node_kill's `lost`: the node is gone by then, so the question is asked again
+
+
+async def _node_kill(hook: dict, name: str) -> dict:
+    """Take the node away, then say when it was gone (`at`) and what went with it (`lost`): the kill takes seconds, and the
+    node works until it is done. A `node` is in the record once its kill was tried, whatever came of it: the power is then
+    given back."""
+    hosts = setup.on_hosts(hook.get("on"))
+    if "poll" in hook and (polled := await _poll_until(hook, name, hosts)) is not None:
+        return polled
+
+    async def ask(cmd: str) -> tuple[int, str]:
+        return await asyncio.to_thread(setup.ssh_run, cmd, timeout=int(hook.get("timeout", 120)), host=hosts[0])
+    which = hook_text(hook, hook["host"], endpoint_name=name)
+    rc, out = await ask(which)
+    did: dict[str, Any] = {}
+    if rc == 0:
+        did["node"] = (out.split() or [""])[-1]
+        rc, out = await asyncio.to_thread(NodeActions.from_env().run, "node_kill", did["node"])
+    did["at"] = time.time()
+    if rc == 0 and "lost" in hook:
+        for left in reversed(range(LOST_TRIES)):
+            rc, said = await ask(f"{hook_text(hook, hook['lost'], endpoint_name=name)} {shlex.quote(did['node'])}")
+            if rc == 0:
+                did["lost"] = said.strip()[:400]
+                break
+            if left:
+                await asyncio.sleep(LOST_AGAIN_S)
+        else:
+            out = f"the node is gone, and what it ran could not be read: {said.strip()}"
+    print(f"  💥 hook {hook_label(hook)}: node {did.get('node')!r} rc={rc} — {out.strip()[:160]}", file=sys.stderr, flush=True)
+    return {"rc": rc, "out": out.strip()[:400], "cmd": which[:300], "hosts": [h for h in hosts if h], **did}
+
+
+async def _poll_until(hook: dict, name: str, hosts: Sequence[str | None] = (None,)) -> dict | None:
     """A polling hook's wait (midrun_hooks: `poll`, `until`, `every_s`, `poll_timeout_s`): run the poll on the login
     node until its output matches `until`; None when it did (the hook's cmd runs next), else the failed outcome — the
     hook did not act, and `harness:midrun_hooks` gates on its rc."""
@@ -527,7 +568,7 @@ async def _poll_until(hook: dict, name: str) -> dict | None:
     deadline = time.monotonic() + max(1.0, float(hook.get("poll_timeout_s", 900)))
     t0, n, out = time.monotonic(), 0, ""
     while True:
-        rc, out = await asyncio.to_thread(setup.ssh_run, poll, timeout=int(hook.get("timeout", 120)))
+        rc, out = await asyncio.to_thread(setup.ssh_run, poll, timeout=int(hook.get("timeout", 120)), host=hosts[0])
         n += 1
         if until.search(out or ""):
             print(f"  ⏱ hook {hook_label(hook)}: poll matched after {n} read(s), {time.monotonic() - t0:.0f}s",

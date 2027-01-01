@@ -42,7 +42,8 @@ a tool whose answer carries the field: `when_phase` on the tools that answer a `
 could never fire is refused by `hook_problems`, review of e126f41).
 
 And one or more ACTIONS — what the hook carries:
-- `cmd` — a shell command run on the cluster as the pool user (postchecks.py `run_hook`; `"on": "each_login"` fans it out).
+- `cmd` — a shell command run on the cluster as the pool user (postchecks.py `run_hook`; `"on": "each_login"` fans it
+  out, `"on": "<login node>"` runs it, and its `poll`, at that one: the second facility of a stack of two).
   `expect_any_host` (a substring) makes it report its REAL outcome: the hook fails unless some node printed it.
 - `poll` (with a `cmd`) — a POLLING hook: once its trigger fires, run.py runs the `poll` command on the cluster every
   `every_s` seconds (default 5) until its output matches the regex `until`, then runs the `cmd`; past `poll_timeout_s`
@@ -55,7 +56,10 @@ And one or more ACTIONS — what the hook carries:
   (cluster_ops.stop_here_cmd on every login node, each acting only if the manager is in its own `ps`); it fails unless
   some node actually stopped it. A plain `cmd` sent to a round-robin alias can land on the other node, act on the
   NFS-shared daemon.pid there and leave the manager running — while its own echo says it worked (orphaned_task,
-  live 2026-10-13).
+  live 2026-10-13). `"node_kill"`: kill a compute node's container, as a power cut (node_actions.py: the scenario needs
+  `node_actions=True`, and the node is given back when the cell ends). Its `host` is a command that prints the node's
+  name; it may wait for its `poll` like a `cmd`. Its `lost`, where it has one, is a command that is given the name as its
+  last argument once the node is gone, and prints what went with it: the record has that as the hook's `lost`.
 - `interject` — the user's text: the SDK interrupt (what Esc does in Claude Code), then that text as the user's next
   turn of the same session. An MCP call in flight is cancelled with it: the server gets notifications/cancelled and
   ends the command with its call (esc_mid_call).
@@ -287,7 +291,7 @@ ANSWER_PHASES: dict[str, tuple[str, ...]] = {
     "run_batch": _BATCH_PHASES, "status": _BATCH_PHASES,
 }
 ENDPOINT_ANSWERS = ("ensure_endpoint_up", "stop_endpoint", "teardown_endpoint")
-WORLD_ACTIONS = ("stop_manager",)   # `world` hooks: the harness builds the command (postchecks.py `run_hook`); they count as cmd
+WORLD_ACTIONS = ("stop_manager", "node_kill")   # `world` hooks: the harness builds the command (postchecks.py `run_hook`); they count as cmd
 DURING_TOOL = "during_tool"   # a need, beside the actions: a trigger only a live view of call STARTS can serve
 
 # What each operator can serve: the actions, and DURING_TOOL for a hook timed from a call's start.
@@ -370,6 +374,10 @@ def hook_problems(hooks: Iterable[dict] | None) -> list[str]:
             out.append(f"{who}: unknown world action {h['world']!r} (known: {list(WORLD_ACTIONS)})")
         if "world" in h and "cmd" in h:
             out.append(f"{who}: carries both a cmd and a world action — one command per hook")
+        if (h.get("world") == "node_kill") != bool(str(h.get("host") or "").strip()):
+            out.append(f"{who}: `host`, the command that prints the node to kill, belongs to a node_kill, and it needs one")
+        if "lost" in h and (h.get("world") != "node_kill" or not str(h["lost"] or "").strip()):
+            out.append(f"{who}: `lost`, the command that prints what the node ran, belongs to a node_kill, and is not empty")
         if "poll" in h:
             out += _poll_problems(who, h)
         elif any(key in h for key in ("until", "every_s", "poll_timeout_s")):
@@ -417,8 +425,8 @@ def _poll_problems(who: str, h: dict) -> list[str]:
     out: list[str] = []
     if not str(h.get("poll") or "").strip():
         out.append(f"{who}: poll is the command to repeat (non-empty)")
-    if "cmd" not in h:
-        out.append(f"{who}: a polling hook acts with a cmd once its poll matches")
+    if "cmd" not in h and h.get("world") != "node_kill":
+        out.append(f"{who}: a polling hook acts with a cmd (or a node_kill) once its poll matches")
     if is_during(h):
         out.append(f"{who}: a polling hook is armed by a tool result (after_tool), not during a call")
     until = h.get("until")
@@ -494,6 +502,10 @@ def _input_matches(want: Any, inp: dict, tool: str = "") -> bool:
         return all(str(args.get(k)).lower() == str(v).lower() for k, v in want.items())   # True/"true" alike
     blob = "\n".join(v if isinstance(v, str) else json.dumps(v, default=str) for v in (inp or {}).values())
     return re.search(str(want), blob) is not None
+
+
+NEVER_DUE = "the run ended while the hook was waiting"   # a `background` hook's `out`, with rc 1
+NEVER_FIRED = "NEVER FIRED"                              # …and the `out` of one whose trigger never came, with rc None
 
 
 def fired_record(hook: dict, outcome: dict | None) -> dict:
@@ -625,7 +637,7 @@ class HookWatcher:
         return [h for k, h in enumerate(self.hooks) if k not in self._fired]
 
     def unfired_records(self) -> list[dict]:
-        return [fired_record(h, {"rc": None, "out": "NEVER FIRED"}) for h in self.unfired]
+        return [fired_record(h, {"rc": None, "out": NEVER_FIRED}) for h in self.unfired]
 
 
 class JsonlTail:

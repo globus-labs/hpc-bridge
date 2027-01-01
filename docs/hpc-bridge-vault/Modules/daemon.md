@@ -83,6 +83,8 @@ docker run --user "$(id -u)" -v /tmp/hpcb-501/…/worker.sock:/run/hpcb.sock \
 
 > [!note] How it holds up
 > `python -m agentic stress` runs this daemon with up to 200 agents, each on a shim of its own, while slices change hands, agents try what they may not, and the daemon is killed (`agentic/README.md`, "The stress run"). A small one is in CI. Its tables are in the PR that added it (Wave 3C-4a).
+>
+> The live-agent tier uses it as a harness would (Wave 3C-4b): a model on the `alcf` operator can start agents of its own, each a client with a token for one role ([[grants]]), and the Tandem Fault A/B compares that with one agent alone (`agentic/README.md`, "The Tandem Fault A/B").
 
 > [!warning] The shim must stay light, and the daemon must never wait before it counts a client
 > A hundred shims start at once, so nothing at this module's top may import MCP, pydantic or [[server]] (`test_the_shim_loads_nothing_heavy`). And `_connected` counts a client in before its first await: a daemon that decided to end in between would drop it.

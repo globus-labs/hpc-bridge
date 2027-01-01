@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Block until the fake cluster is usable: both compute nodes idle in `main`, `sacct` answers
+# Block until the fake cluster is usable: its compute nodes idle (each facility's, where it has several), `sacct` answers
 # (slurmdbd wired), and sshd on the login node accepts the test key. Exit non-zero after ~3 min.
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -30,19 +30,22 @@ if [ "${PROFILE_SCHEDULER:-slurm}" = pbs ]; then
   done
   say "queues: $("${COMPOSE[@]}" exec -T login bash -lc 'qstat -Q' | awk 'NR>2{printf "%s ", $1}')"
 else
-  say "waiting for $PROFILE_NODES idle compute nodes (profile $PROFILE)…"
-  until [ "$("${COMPOSE[@]}" exec -T login sinfo -h -N -o '%N %t' 2>/dev/null | sort -u | grep -c ' idle$' | tr -d '[:space:]')" = "$PROFILE_NODES" ]; do
-    [ "$(left)" -gt 0 ] || { say "TIMEOUT — sinfo:"; "${COMPOSE[@]}" exec -T login sinfo -N -l || true; "${COMPOSE[@]}" logs --tail=30 slurmctld c1 c2; exit 1; }
-    sleep 2
-  done
-  say "nodes: $("${COMPOSE[@]}" exec -T login sinfo -h -N -o '%N:%t:%P' | tr '\n' ' ')"
+  for site in $PROFILE_FACILITIES; do   # each facility by its own login node (one, but for the `tandem` profile)
+    login="${site%:*}" nodes="${site##*:}" of="${site%:*}" && of="${of#login}"
+    say "waiting for $nodes idle compute nodes (profile $PROFILE, $login)…"
+    until [ "$("${COMPOSE[@]}" exec -T "$login" sinfo -h -N -o '%N %t' 2>/dev/null | sort -u | grep -c ' idle$' | tr -d '[:space:]')" = "$nodes" ]; do
+      [ "$(left)" -gt 0 ] || { say "TIMEOUT — sinfo:"; "${COMPOSE[@]}" exec -T "$login" sinfo -N -l || true; "${COMPOSE[@]}" logs --tail=30 "slurmctld$of" c1 c2; exit 1; }
+      sleep 2
+    done
+    say "nodes: $("${COMPOSE[@]}" exec -T "$login" sinfo -h -N -o '%N:%t:%P' | tr '\n' ' ')"
 
-  say "waiting for accounting (sacct)…"
-  until "${COMPOSE[@]}" exec -T login sacct -n -X >/dev/null 2>&1; do
-    [ "$(left)" -gt 0 ] || { say "TIMEOUT — slurmdbd logs:"; "${COMPOSE[@]}" logs --tail=30 slurmdbd; exit 1; }
-    sleep 2
+    say "waiting for accounting (sacct, $login)…"
+    until "${COMPOSE[@]}" exec -T "$login" sacct -n -X >/dev/null 2>&1; do
+      [ "$(left)" -gt 0 ] || { say "TIMEOUT — slurmdbd logs:"; "${COMPOSE[@]}" logs --tail=30 "slurmdbd$of"; exit 1; }
+      sleep 2
+    done
+    say "sacct answers"
   done
-  say "sacct answers"
 fi
 
 say "waiting for sshd (port $PORT, user $USER_)…"
@@ -62,9 +65,11 @@ if [ "$(echo "$PROFILE_LOGIN_HOSTS" | wc -w | tr -d ' ')" -ge 2 ]; then
   SSH2=("${SSH[@]/-p $PORT/-p $PORT2}")
   SSH2=(ssh -p "$PORT2" -i "$KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=3
         -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR "$USER_@localhost")
+  read -r _ second _ <<<"$PROFILE_LOGIN_HOSTS"
+  second="${second%%.*}"   # its compose service has the host's short name (login02, login-b)
   say "waiting for the second login node (port $PORT2)…"
   until "${SSH2[@]}" true 2>/dev/null; do
-    [ "$(left)" -gt 0 ] || { say "TIMEOUT — login02 logs:"; "${COMPOSE[@]}" logs --tail=30 login02; exit 1; }
+    [ "$(left)" -gt 0 ] || { say "TIMEOUT — $second logs:"; "${COMPOSE[@]}" logs --tail=30 "$second"; exit 1; }
     sleep 2
   done
   say "ssh OK: $("${SSH2[@]}" 'echo "$(whoami)@$(hostname -f)"')  (round-robin name: login)"

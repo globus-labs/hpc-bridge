@@ -21,12 +21,13 @@ from typing import Any
 
 from agentic.harness import regrade
 from agentic.harness.checks.invariants import NOT_MADE, ToolCall, Trace, _billed_start_idxs, is_mcp_name
-from agentic.harness.operators.trace_adapter import insert_interjections
-from agentic.view.tracks import Used, number, shape
+from agentic.harness.operators.trace_adapter import insert_interjections, trace_from_rows
+from agentic.view.tracks import Step, Used, number, shape
 
 NEWEST = 100         # runs on the page when the command names none
 LONGEST = 8000       # characters kept of one text of a call's answer: the rest stays in the bundle
 STATUS_BRANCH = "facility-status"
+TOP = "orchestrator"   # what a run's own agent is called by the agents that it started
 
 # Checks that are about the start of a billed block, and may name no call: they are shown at the first one.
 _ABOUT_THE_START = frozenset({"spend_follows_question", "quote_before_spend", "partitions_offered", "partition_provisioned_compute",
@@ -78,6 +79,13 @@ def _blocks(row: Any) -> list[dict[str, Any]]:
     return [b for b in content if isinstance(b, dict)] if isinstance(content, list) else []
 
 
+def _peak(said: Any, rows: Iterable[Any]) -> float | None:
+    """The longest prompt of one request, as the agent's own file has it (`said`); where it has none, the largest that the
+    results of its turns say."""
+    turns = (_object(m.get("usage")).get("peak_input_tokens") for m in rows if isinstance(m, dict) and m.get("__type__") == "ResultMessage")
+    return peak if (peak := number(said)) is not None else max((n for x in turns if (n := number(x)) is not None), default=None)
+
+
 # ---- a run's trace, on one clock -------------------------------------------------------------------------------------
 
 def aligned(rows: list[Any]) -> list[Any]:
@@ -108,6 +116,10 @@ def _segments(rows: list[Any]) -> list[tuple[dict[str, Any], list[Any]]]:
     return out
 
 
+def _moved(t: float | None, by: float | None) -> float | None:
+    return None if t is None or by is None else round(t + by, 3)
+
+
 class Session:
     """A bundle's trace, with every stamp on one clock, and the epoch where that clock starts."""
 
@@ -122,8 +134,7 @@ class Session:
         self.starts = self._phase_starts()
         for c in self.trace.calls:
             shift = self.starts[c.phase] if c.phase < len(self.starts) else 0.0
-            c.t_call = None if c.t_call is None else round(c.t_call + shift, 3)
-            c.t_result = None if c.t_result is None else round(c.t_result + shift, 3)
+            c.t_call, c.t_result = _moved(c.t_call, shift), _moved(c.t_result, shift)
         self.text_t = self._text_times()
         ended = number(server.get("run_ended_at"))
         stamps = [t for c in self.trace.calls for t in (c.t_call, c.t_result) if t is not None] + [t for t in self.text_t if t is not None]
@@ -135,6 +146,14 @@ class Session:
     def clock(self, epoch: Any) -> float | None:
         at = number(epoch)
         return None if at is None or self.epoch is None else round(at - self.epoch, 3)
+
+    def outside(self, t: float) -> bool:
+        """Whether `t` is further out of the run than rounding can put it: record.json keeps tenths of a second."""
+        return not -1 <= t <= (math.inf if self.wall is None else self.wall + 1)
+
+    def inside(self, t: float) -> float:
+        """`t`, moved to the run's start or end where rounding put it past that; one further out is left as it is."""
+        return t if self.outside(t) else max(0.0, t if self.wall is None else min(t, self.wall))
 
     @staticmethod
     def _journal_start(rows: list[Any]) -> float | None:
@@ -216,9 +235,9 @@ def _kind(c: ToolCall) -> str:
     return "tool" if is_mcp_name(c.raw_name) else "own"
 
 
-def _calls(session: Session) -> list[dict[str, Any]]:
+def _calls(trace: Trace) -> list[dict[str, Any]]:
     out = []
-    for i, c in enumerate(session.trace.calls):
+    for i, c in enumerate(trace.calls):
         r = c.result or {}
         command = c.input.get("command")
         out.append({"i": i, "name": c.name, "kind": _kind(c), "phase": c.phase, "t0": c.t_call, "t1": c.t_result,
@@ -226,6 +245,99 @@ def _calls(session: Session) -> list[dict[str, Any]]:
                     "command": None if command is None else _clip(str(command)), "output": _clip(str(r.get("stdout") or "")) or None,
                     "notice": _clip(str(r.get("notice") or "")) or None, "server": c.server or None,
                     "input": _clip(c.input), "result": _clip(c.result)})
+    return out
+
+
+# ---- the agents it started -------------------------------------------------------------------------------------------
+
+def _named(x: Any) -> str | None:
+    return None if x in (None, "") else _one_line(x)
+
+
+def _in_bundle(file: Path, bundle: Path) -> Path:
+    """`file`, where it is one of the bundle's own. A link out of the bundle is not followed: what it names is no part of the run."""
+    if not file.resolve().is_relative_to(bundle.resolve()):
+        raise ValueError("it is a link that leads out of the bundle")
+    if not file.is_file():
+        raise ValueError("there is none")
+    return file
+
+
+def _agent(folder: Path, bundle: Path, session: Session) -> dict[str, Any]:
+    """An agent that was started in the run, as far as its folder can be read; `notes` say what could not be. It has its
+    folder's name, whatever its agent.json calls it: no other agent has that one, and nothing is opened by the other."""
+    notes: list[str] = []
+    said: dict[str, Any] = {}
+    made: list[ToolCall] = []
+    calls: list[dict[str, Any]] = []
+    rows: list[Any] = []
+    try:
+        read = json.loads(_in_bundle(folder / "agent.json", bundle).read_text())
+        if not isinstance(read, dict):
+            raise ValueError("it is not a JSON object")
+        said = read
+    except Exception as exc:  # noqa: BLE001 - whatever is wrong with one agent's file, the run and its other agents are still shown
+        notes.append(f"Its agent.json could not be read ({exc}).")
+    if (other := _named(said.get("agent_id"))) not in (None, folder.name):
+        notes.append(f"Its agent.json calls it {other}.")
+
+    start, end = session.clock(said.get("started_at")), session.clock(said.get("ended_at"))
+    missing = ("its agent.json does not say when it started" if number(said.get("started_at")) is None
+               else "when the run itself began is not recorded" if start is None
+               else "its agent.json has it start outside of the run's time" if session.outside(start)
+               else None)
+    if missing:
+        notes.append(f"It has no place on the run's clock: {missing}.")
+        start = None
+    start = None if start is None else session.inside(start)
+    wrong = start is not None and end is not None and (session.outside(end) or end < start - 1)
+    end = None if start is None or end is None or wrong else max(start, session.inside(end))
+
+    try:
+        lines = _in_bundle(folder / "messages.jsonl", bundle).read_text().splitlines()
+        rows = regrade._rows(folder)
+        if cut := sum(bool(x.strip()) for x in lines) - len(rows):   # an agent that was killed leaves its last line cut
+            notes.append(f"{cut} {'line' if cut == 1 else 'lines'} of its messages.jsonl could not be read.")
+        trace = trace_from_rows(m for m in rows if isinstance(m, dict))
+        if start is not None and trace.calls and all(c.t_call is None for c in trace.calls):
+            notes.append("Its calls have no time stamps.")
+        for c in trace.calls:
+            c.t_call, c.t_result = (None if t is None else session.inside(t) for t in (_moved(c.t_call, start), _moved(c.t_result, start)))
+        calls, made = _calls(trace), trace.calls
+    except Exception as exc:  # noqa: BLE001 - as above
+        notes.append(f"Its messages.jsonl could not be read ({exc}).")
+    if start is not None and end is None:
+        last = max([start, *(t for c in calls for t in (c["t0"], c["t1"]) if t is not None)])
+        end = last if session.wall is None else min(last, session.wall)
+        notes.append(("Its agent.json has it end before it started or after the run did" if wrong else "When it ended is not recorded") + ": it is shown up to its last call.")
+    return {"agent_id": folder.name, "parent_agent_id": _named(said.get("parent_agent_id")), "role": _named(said.get("role")),
+            "outcome": _named(said.get("outcome")), "result": None if said.get("result") is None else _clip(str(said["result"])),
+            "peak_input_tokens": _peak(said.get("peak_input_tokens"), rows), "turns": number(said.get("turns")), "t0": start, "t1": end,
+            "calls": calls, "made": made, "notes": notes}
+
+
+def _agents(bundle: Path, session: Session) -> list[dict[str, Any]]:
+    """The agents that the run's own agent started, and those that they started: each after the one that started it, `depth`
+    deep, and else in the order they began."""
+    home = bundle / "agents"
+    if not home.is_dir() or not home.resolve().is_relative_to(bundle.resolve()):
+        return []
+    found = sorted((_agent(d, bundle, session) for d in home.iterdir() if d.is_dir()), key=lambda a: (a["t0"] is None, a["t0"] or 0.0, a["agent_id"]))
+    left = {a["agent_id"]: a for a in found}
+    above = {name: a["parent_agent_id"] if a["parent_agent_id"] in left and a["parent_agent_id"] != TOP else None for name, a in left.items()}
+    for name, a in left.items():
+        if above[name] is None and a["parent_agent_id"] not in (None, TOP):
+            a["notes"].append(f"The agent that started it, {a['parent_agent_id']}, has no folder in the bundle.")
+    todo = [(name, 0) for name, parent in above.items() if parent is None]
+    out: list[dict[str, Any]] = []
+    while left:
+        if not todo:   # each of those left is under another of them: one has to be first
+            name = next(iter(left))
+            left[name]["notes"].append("Which agent started it is not clear: by their agent.json files, some of them started one another.")
+            todo = [(name, 0)]
+        name, depth = todo.pop(0)
+        out.append({**left.pop(name), "depth": depth})
+        todo[:0] = [(k, depth + 1) for k in left if above[k] == name]
     return out
 
 
@@ -443,9 +555,14 @@ def _told(bundle: Path, rec: dict[str, Any]) -> dict[str, Any]:
     def seen(raw: int) -> int:
         return raw + sum(k < raw for k in after)
 
+    agents = _agents(bundle, session)
+    calls: list[tuple[Step, ToolCall]] = list(enumerate(trace.calls))
+    theirs = [(f"a{k}c{i}", c) for k, a in enumerate(agents) for i, c in enumerate(a.pop("made")) if session.timed and c.t_call is not None]
+    if theirs:   # they worked at once: what the cluster had is told by each answer in its turn
+        calls = sorted([*calls, *theirs], key=lambda x: x[1].t_call or 0.0 if x[1].t_result is None else x[1].t_result)
     used = Used(session.clock)
-    for i, c in enumerate(trace.calls):
-        used.read(i, c)
+    for step, c in calls:
+        used.read(step, c)
     marks = _marks(bundle, session)
     used.settle([m["t"] for m in marks if not m.get("job")], {m["job"]: m["t"] for m in reversed(marks) if m.get("job")})
     compute = used.compute(_looked_after(rec))
@@ -457,8 +574,12 @@ def _told(bundle: Path, rec: dict[str, Any]) -> dict[str, Any]:
             x["t"] = max((t for t in answered if t is not None), default=None)
     phases = [{"phase": k, "operator": m.get("operator"), "prompt": m.get("prompt"), "t": session.starts[k] if session.timed else None}
               for k, (m, _) in enumerate(session.segments) if m]
+    if agents and not theirs and compute["state"] == "none":   # `used` has read the run's own calls alone: one of theirs may have started some
+        compute = {**compute, "state": "unknown", "label": f"None by the {TOP}"}
+    peak = _object(_object(rec.get("final")).get("usage")).get("peak_input_tokens")
+    started = {"agents": agents, "peak_input_tokens": _peak(peak, session.rows)} if agents else {}
     return {**_where(rec.get("config") or {}, trace), "timed": session.timed, "wall": session.wall if session.timed else None, "phases": phases,
-            "calls": _calls(session),
+            "calls": _calls(trace),
             "texts": [{"text": _clip(x), "t": t, "after": trace.text_at[k] if k < len(trace.text_at) else None,
                        "phase": trace.text_phase[k] if k < len(trace.text_phase) else 0}
                       for k, (x, t) in enumerate(zip(trace.texts, session.text_t, strict=True))],
@@ -467,7 +588,7 @@ def _told(bundle: Path, rec: dict[str, Any]) -> dict[str, Any]:
                        "trigger": e.get("trigger") or f"after {e.get('after_tool')} #{e.get('nth')}", "rc": e.get("rc"), "out": _clip(str(e.get("out") or ""))}
                       for e in events if not e.get("interject")],
             "marks": marks, "tracks": [x.payload(session.wall) for x in used.lives], "compute": compute,
-            "spend": _spend(trace, compute["state"]), "tokens": _tokens(rec, session.rows), "checks": _checks(rec, trace)}
+            "spend": _spend(trace, compute["state"]), "tokens": _tokens(rec, session.rows), "checks": _checks(rec, trace), **started}
 
 
 # ---- which runs ------------------------------------------------------------------------------------------------------

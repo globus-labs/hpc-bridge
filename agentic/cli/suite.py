@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import itertools
 import math
 import os
 import signal
@@ -455,6 +456,7 @@ class Suite:
         self.left = {name: sum(job.scenario == name for job in jobs) for name in self.locks}   # cells still to run
         self.gate = NodeGate(target)
         self.gated = {name for name, s in specs.items() if s.needs_nodes > 0}
+        self.numbers = itertools.count(1)   # of its cells: no two of them share a run id
         self.inflight: dict[str, str] = {}   # run id -> its pool user: the cells to clean up after, if it comes to that
 
     def announce(self) -> None:
@@ -548,7 +550,7 @@ class Suite:
             return CellResult(job, user, SKIPPED, "SKIPPED (rate-limit halt)")
         await self.stagger.wait()
         say(f"▶ start  {label}")
-        runid = f"{int(time.time())}-{os.getpid()}-{abs(hash((job, user, time.monotonic()))) % 100000}"
+        runid = f"{int(time.time())}-{os.getpid()}-{next(self.numbers)}"
         self.inflight[runid] = user
         started = asyncio.create_task(self._start(job, user, runid))
         try:   # shielded: an interrupt stops the cell below, never its start or the reading of its output
@@ -576,17 +578,22 @@ class Suite:
 
 def emergency_cleanup(inflight: Mapping[str, str], target: Target) -> None:
     """Clean up after the cells that did not end by themselves: cancel each one's jobs, and stop and delete its endpoint, as
-    its pool user. Never anything else of the user's, and never an exception."""
+    its pool user, at each facility of the target. Never anything else of the user's, and never an exception."""
     key = setting("HPCB_TEST_SSH_KEY") or target.default_key
+    others = list(target.capabilities.get("facilities") or [])[1:]   # each by its login node (the `tandem` profile's second)
     for runid, user in inflight.items():
-        name = f"{target.endpoint_prefix}-{runid}"
-        say(f"🧹 cleanup {user}: endpoint {name} + its blocks (abandoned cell {runid})")
         stop_admin_tap(runid)
-        try:
-            clean_up_cell(target.cleanup_argv(user, key), name, started=int(runid.split("-")[0]),
-                          scheduler=str(target.capabilities.get("scheduler", "slurm")))
-        except Exception as exc:  # noqa: BLE001 - the other cells' clean-up must still run
-            say(f"   cleanup failed: {type(exc).__name__}: {exc}")
+        for host in [None, *others]:
+            name = f"{target.endpoint_prefix}-{runid}" + (f"-{host}" if host else "")   # as `setup.sites` names them
+            say(f"🧹 cleanup {user}: endpoint {name} + its blocks (abandoned cell {runid})")
+            try:
+                ssh = target.cleanup_argv(user, key)
+                if host:   # the port its login node has on this machine
+                    ssh[ssh.index("-p") + 1] = os.environ.get("HPCB_FAKE_SSH_PORT2", "2223")
+                clean_up_cell(ssh, name, started=int(runid.split("-")[0]),
+                              scheduler=str(target.capabilities.get("scheduler", "slurm")))
+            except Exception as exc:  # noqa: BLE001 - the other clean-ups must still run
+                say(f"   cleanup failed: {type(exc).__name__}: {exc}")
 
 
 def clean_up_cell(ssh: list[str], name: str, started: int, scheduler: str) -> None:

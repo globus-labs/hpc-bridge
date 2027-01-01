@@ -236,7 +236,8 @@ def _choose(scenario: str, model: str, effort: str | None, persona: str | None, 
         except InferenceRefused as exc:
             print(f"RESULT: SETUP FAILED — {exc.reason}")
             return None
-        run_agent = functools.partial(_alcf_run, endpoint=endpoint, hide=scen.hide)
+        run_agent = functools.partial(_alcf_run, endpoint=endpoint, hide=scen.hide, subagents=scen.allow_subagents,
+                                      approves=scen.approves, **setup.signin_cmds(scen))
         model = endpoint.model
     elif operator in CLI_OPERATORS:
         # Codex / Pi / Hermes at their LATEST releases, headless, on the ALCF open model, configured as the user docs
@@ -285,6 +286,7 @@ def _config(plan: _Plan) -> dict[str, Any]:
         "trust_host_key": scen.trust_host_key,
         "extra_env": setup.scenario_server_env(scen),
         "hide": list(scen.hide),
+        "allow_subagents": scen.allow_subagents,
         "seed_facility_cache": sorted(scen.seed_facility_cache),
         "seed_login_pins": [f"{r.get('alias')}::{r.get('name')} -> {r.get('login_host')}"
                             for r in scen.seed_login_pins],
@@ -514,8 +516,8 @@ def _check_leftovers(scen: ScenarioSpec, cell: _Cell, exit_path: bool) -> None:
         final_probe = None
         name_ = os.environ.get("HPC_BRIDGE_ENDPOINT_NAME", "").strip()
         if exit_path and name_ and real_facility.RUN is None:   # there the teardown's own look was the last thing it did
-            final_probe = teardown.probe_leftovers(name_, postchecks.run_endpoint_ids(cell.res), tries=1, pause_s=0,
-                                                   timeout=int(teardown.EXIT_FINAL_PROBE_S))
+            final_probe = teardown.probe_sites(postchecks.run_endpoint_ids(cell.res), tries=1, pause_s=0,
+                                               timeout=int(teardown.EXIT_FINAL_PROBE_S))
         leak, leak_gates = teardown.no_manager_after_teardown(scen, final_probe or cell.probe,
                                                               postchecks.run_endpoint_ids(cell.res), quick=True)
         print(f"after teardown: [{leak.mark}] {leak.name}: {leak.detail}", file=sys.stderr, flush=True)
@@ -552,6 +554,7 @@ def _write_bundle(scen: ScenarioSpec, cell: _Cell, config: dict[str, Any], runs_
         arrivals=(getattr(res, "arrivals", None) if res else None),
         metrics=cell.metrics,
         server=cell.watch.summary(),
+        subagents=(res.subagents if res else []),
     )
     try:   # the server's own stderr, redacted and capped; the raw log never leaves the jail
         if rec is not None:

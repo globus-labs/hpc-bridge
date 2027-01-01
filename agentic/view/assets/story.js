@@ -69,17 +69,17 @@ function story(r) {
   const bad = r.checks.filter((g) => g.tier === "failed" || g.tier === "flagged");
   const list = el("ol", {class: "steps"}), parts = [];   // the headings of a chain's phases, each with the steps under it
 
-  function step(id, t0, t1, head, body, dialogueNote) {
+  function step(id, t0, t1, head, body, dialogueNote, into = list) {
     const time = t0 == null ? null : [clock(t0), t1 != null && t1 - t0 >= 0.95 ? el("span", null, span(t1 - t0)) : null];
     const node = el("li", {class: "step", id: "step-" + id, onpointerenter: () => hover(id, "story"), onpointerleave: () => hover(null, "story")},
       el("div", {class: "when"}, time), el("div", null, el("div", {class: "head"}, el("button", {class: "pick", type: "button", onclick: () => pick(id, "story")}, head[0]), head.slice(1), dialogueNote ? el("span", {class: "meta"}, dialogueNote) : null), body));
     const before = steps[steps.length - 1];
     steps.push({id, t0, t1: t1 == null ? t0 : t1, near: t0 == null && before ? before.near : t0, node});
     if (parts.length && id !== "end") parts[parts.length - 1].steps.push(steps[steps.length - 1]);
-    list.append(node);
+    into.append(node);
   }
 
-  const cfg = [["Goal of the simulated user", r.goal], ["Persona", r.persona], ["Tokens", r.tokens.input ? r.tokens.input.toLocaleString() + " in, " + r.tokens.output.toLocaleString() + " out" : null], ["Commit", r.commit],
+  const cfg = [["Goal of the simulated user", r.goal], ["Persona", r.persona], ["Tokens", r.tokens.input ? r.tokens.input.toLocaleString() + " in, " + r.tokens.output.toLocaleString() + " out" : null], ["Peak input", r.peak_input_tokens == null || !r.agents ? null : r.peak_input_tokens.toLocaleString() + " tokens, by the orchestrator"], ["Commit", r.commit],
     ["Scheduler", r.scheduler], ["Model", r.model], ["Bundle", DATA.runsDir + "/" + r.id]].filter(([, v]) => v);
   step("p0", r.timed ? 0 : null, null, [r.phases.length > 1 ? "A run of " + r.phases.length + " phases" : "The task"], [r.phases.length > 1 || !r.prompt ? null : el("div", {class: "bubble"}, prose(r.prompt)),
     el("details", {class: "raw"}, el("summary", null, "Run details"), el("div", {class: "box"}, el("dl", {class: "qa", style: "margin:0"}, cfg.map(([k, v]) => [el("dt", {class: "muted"}, k), el("div", null, inline(String(v)))]))))]);
@@ -119,6 +119,19 @@ function story(r) {
   }
   marksBefore(Infinity);
 
+  /* the agents that were started in the run, each with its calls in a list of its own: they ran at once, so no one order is that of the run */
+  if (r.agents) {
+    parts.push({steps: [], node: el("li", {class: "sep"}, "The agents that were started")});
+    list.append(parts[parts.length - 1].node);
+  }
+  for (const [k, a] of (r.agents || []).entries()) {
+    const made = el("ol", {class: "steps"}), id = "a" + k;
+    step(id, a.t0, a.t1, [a.agent_id, failedAgent(a) ? chip("failed", a.outcome) : null, el("span", {class: "meta"}, [startedBy(a), ...usedBy(a)].filter(Boolean).join(" · "))],
+      [a.notes.map((n) => el("p", null, icon("risk"), " " + n)), a.result ? prose(a.result) : null, a.calls.length ? el("details", {class: "raw"}, el("summary", null, plural(a.calls.length, "call")), made) : el("p", {class: "muted"}, "No call of it is recorded.")]);
+    steps[steps.length - 1].near = a.t0;   // one with no time is no later than the last step: a zoom leaves it
+    for (const c of a.calls) step(id + "c" + c.i, c.t0, c.t1, [c.name, el("span", {class: "meta"}, a.agent_id + ", call " + c.i), ...callHead(c)], callBody(c), null, made);
+  }
+
   /* after the run: the checks about all of it, and those that passed */
   const loose = bad.filter((g) => !g.calls.length), skipped = r.checks.filter((g) => g.tier === "skipped"), passed = r.checks.filter((g) => g.tier === "passed");
   const lines = (gs) => el("ul", {class: "passed"}, gs.map((g) => el("li", null, el("b", null, g.name), el("span", {class: "muted"}, " " + (g.detail === "ok" ? "" : broken(g.detail))))));
@@ -138,10 +151,14 @@ function story(r) {
       sel = find(id) || null;
       if (!sel) return;
       sel.node.classList.add("sel");
-      if (scroll) { sel.node.hidden = false; node.scrollTop += sel.node.getBoundingClientRect().top - node.getBoundingClientRect().top - 12; }
+      for (let up = sel.node; up !== node; up = up.parentElement) {   // a call of a started agent is in that agent's own step
+        if (up.tagName === "DETAILS") up.open = true;
+        if (scroll) up.hidden = false;
+      }
+      if (scroll) node.scrollTop += sel.node.getBoundingClientRect().top - node.getBoundingClientRect().top - 12;
     },
     hover(id) { if (hot) hot.node.classList.remove("hot"); hot = find(id) || null; if (hot) hot.node.classList.add("hot"); },
-    at(t) { let last = null; for (const s of steps) if (s.t0 != null && s.t0 <= t) last = s; return last && last.id; },   // the step that was under way at `t`
+    at(t) { let last = null; for (const s of steps) if (s.t0 != null && s.t0 <= t && s.id[0] !== "a") last = s; return last && last.id; },   // the run's own step that was under way at `t`
     passed() { if (passedBox) passedBox.open = true; pick("end"); },
     zoom() {
       const z = zoomed();

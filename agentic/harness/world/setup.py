@@ -12,7 +12,7 @@ import subprocess
 import sys
 from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from agentic.harness import provenance
 from agentic.harness.spec import ScenarioSpec
@@ -29,8 +29,10 @@ def scenario_server_env(scen: ScenarioSpec) -> dict[str, str]:
     The one place every run path (an agent, a chain phase, a script) reads. The run's record keeps it
     (config["extra_env"]), so nothing secret goes here: the sign-in stand-in's key is `signin_cmds`'s `secret_env`."""
     env = dict(scen.extra_env)
-    if scen.reach:
+    if scen.reach or scen.allow_subagents:
         env.setdefault("HPC_BRIDGE_REACH", "1")
+    if scen.allow_subagents:   # its agents meet in one daemon, which says what each may do
+        env.setdefault("HPC_BRIDGE_DAEMON", "1")
     if str(capabilities().get("stewards") or "") == "on":
         env.setdefault("HPC_BRIDGE_STEWARDS", "1")
         env.setdefault("HPC_BRIDGE_TELEMETRY", "0")
@@ -39,14 +41,15 @@ def scenario_server_env(scen: ScenarioSpec) -> dict[str, str]:
     return env
 
 
-# A swarm cell's out-of-band user (`sign_in="stand-in"`, script operator only): its server and the user's confirm
+# A swarm cell's out-of-band user (`sign_in="stand-in"`, the script and the alcf operator): its server and the user's confirm
 # command run through signin_standin.py, which stands in for Globus's signature on the sign-in and nothing else.
 SIGN_IN_STAND_IN = "stand-in"
 
 
 def signin_cmds(scen: ScenarioSpec) -> dict[str, Any]:
-    """The script operator's server_cmd and confirm_cmd for a `sign_in="stand-in"` scenario, and `secret_env`: the
-    stand-in's key, which only those two processes get (never the record, a log or the harness's own env); else {}."""
+    """The server_cmd and confirm_cmd for a `sign_in="stand-in"` scenario, and `secret_env`: the
+    stand-in's key, which only those two processes get (never the record, a log or the harness's own env); else {}. No
+    server_cmd where the server is the local daemon: that loads the stand-in itself (operators/local_daemon.py)."""
     if scen.sign_in != SIGN_IN_STAND_IN:
         return {}
     from agentic.harness.operators.cli_runner import _UV
@@ -54,7 +57,10 @@ def signin_cmds(scen: ScenarioSpec) -> dict[str, Any]:
 
     tool = str(provenance.REPO_ROOT / "agentic" / "harness" / "world" / "signin_standin.py")
     base = [_UV, "run", "--directory", str(provenance.REPO_ROOT), "--extra", "integration", "python", tool]
-    return {"server_cmd": [*base, "serve"], "confirm_cmd": [*base, "confirm"], "secret_env": signin_env()}
+    user = {"confirm_cmd": [*base, "confirm"], "secret_env": signin_env()}
+    if scenario_server_env(scen).get("HPC_BRIDGE_DAEMON") == "1":
+        return user
+    return {"server_cmd": [*base, "serve"], **user}
 
 
 def capabilities() -> dict:
@@ -92,6 +98,24 @@ except Exception:  # noqa: BLE001 - a malformed capabilities blob: the live read
 def login_hosts() -> list[str]:
     """The round-robin pool's login nodes: the value captured at import, else a live read (tests set the env late)."""
     return _LOGIN_HOSTS or list(capabilities().get("login_hosts") or [])
+
+
+class Site(NamedTuple):
+    """One facility of the target: the name of this run's endpoint there, the login node to act through (None: the usual
+    one) and the login nodes the endpoint may run on."""
+    endpoint: str
+    way_in: str | None
+    hosts: Sequence[str | None]
+
+
+def sites() -> list[Site]:
+    """The target's facilities: one, but for a stack of several (the `tandem` profile's `facilities`, each by its login
+    node). There the first has the run's own endpoint name and the others `<that name>-<login node>`."""
+    name = endpoint_name()
+    facilities = [str(h) for h in capabilities().get("facilities") or []]
+    if not facilities:
+        return [Site(name, None, login_hosts() or [None])]
+    return [Site(f"{name}-{host}" if name and i else name, host, [host]) for i, host in enumerate(facilities)]
 
 
 # The fake cluster's NETWORK TOPOLOGY (harness/world/topology.py): where the jail sits relative to the cluster. Its plan rides
@@ -208,7 +232,7 @@ def trust_host_key(scen: ScenarioSpec) -> bool:
     if not scen.trust_host_key:
         print("host key: NOT pre-trusted (scenario tests the unknown-key refusal)", file=sys.stderr, flush=True)
         return False
-    rc, out = ssh_run("true", timeout=45)
+    rc, out = max((ssh_run("true", timeout=45, host=site.way_in) for site in sites()), key=lambda done: done[0])
     ok = rc == 0
     print(f"host key: {'trusted via the harness channel' if ok else f'pre-trust ssh failed rc={rc}: {out.strip()[:120]}'}",
           file=sys.stderr, flush=True)
@@ -253,17 +277,21 @@ def _seed_plain_host_keys(hosts: list[str], port: str, known_hosts: Path | None 
 
 
 def world_cmds(entries: Iterable[str | dict[str, Any]] | None) -> list[tuple[str, str | None]]:
-    """`setup`/`cleanup` entries are shell strings (run on the default login host) or dicts {"cmd", "on": "each_login"} that
-    fan out to every login node of a round-robin pool (fail2ban / per-node state). Returns (cmd, host|None) pairs."""
-    hosts: Sequence[str | None] = login_hosts() or [None]
-    out: list[tuple[str, str | None]] = []
-    for c in entries or []:
-        if isinstance(c, dict):
-            for h in (hosts if c.get("on") == "each_login" else [None]):
-                out.append((str(c["cmd"]), h))
-        else:
-            out.append((str(c), None))
-    return out
+    """`setup`/`cleanup` entries are shell strings (run on the default login host) or dicts {"cmd", "on"}, run on the login
+    nodes that `on` names (`on_hosts`). Returns (cmd, host|None) pairs."""
+    return [(str(c["cmd"]), h) if isinstance(c, dict) else (str(c), None)
+            for c in entries or [] for h in (on_hosts(c.get("on")) if isinstance(c, dict) else [None])]
+
+
+def on_hosts(on: str | None) -> Sequence[str | None]:
+    """The login nodes a command's `on` names: "each_login" is all of them (fail2ban, per-node state), a login node's own
+    name is that one (the second facility of the `tandem` profile), and none is the default host."""
+    hosts = login_hosts()
+    if on == "each_login":
+        return hosts or [None]
+    if on and on not in hosts:
+        raise ValueError(f"the target has no login node {on!r} (it has: {', '.join(hosts) or 'one, unnamed'})")
+    return [on or None]
 
 
 def is_pool_user(user: str | None = None) -> bool:
@@ -288,8 +316,10 @@ def preclean_token_store(scen: ScenarioSpec) -> None:
         print("pre-run: token store left alone (untrusted-host-key scenario, or not a harness pool user)",
               file=sys.stderr, flush=True)
         return
-    rc, out = ssh_run(token_store_cleanup_cmd(), timeout=60)
-    print(f"pre-run: {out.strip()[:120] if rc == 0 else f'token store cleanup rc={rc}'}", file=sys.stderr, flush=True)
+    for site in sites():
+        rc, out = ssh_run(token_store_cleanup_cmd(), timeout=60, host=site.way_in)
+        where = f" [{site.way_in}]" if site.way_in else ""
+        print(f"pre-run{where}: {out.strip()[:120] if rc == 0 else f'token store cleanup rc={rc}'}", file=sys.stderr, flush=True)
 
 
 def setup(scen: ScenarioSpec) -> bool:

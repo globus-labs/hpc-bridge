@@ -22,6 +22,7 @@ from agentic.harness.operators.human_sim import Exchange, HumanSim
 from agentic.harness.operators.result import RunResult, _AbortedResult, _EndedByHook
 from agentic.harness.operators.trace_adapter import build_trace, insert_interjections
 from agentic.harness.world.midrun_hooks import (
+    NEVER_DUE,
     HookRunner,
     HookWatcher,
     fired_record,
@@ -37,14 +38,14 @@ def _say(line: str) -> None:
     print(f"  {line}", file=sys.stderr, flush=True)
 
 
-def show_calls(msg: Any) -> None:
+def show_calls(msg: Any, who: str = "") -> None:
     """One line per tool call of a message, on stderr as the agent works: progress interleaves with the container's
-    logs, and the graded trace goes to stdout."""
+    logs, and the graded trace goes to stdout. `who`: the agent that makes it, where it is not the run's own."""
     content = getattr(msg, "content", None)
     for b in content if isinstance(content, list) else []:
         if hasattr(b, "name") and hasattr(b, "input") and hasattr(b, "id"):   # a ToolUseBlock
             args = json.dumps(b.input or {}, default=str)
-            _say(f"→ {logical_name(b.name or '')}({args if len(args) <= 90 else args[:89] + '…'})")
+            _say(f"{who}→ {logical_name(b.name or '')}({args if len(args) <= 90 else args[:89] + '…'})")
 
 
 class UserSide:
@@ -141,7 +142,7 @@ class UserSide:
 
     async def _in_background(self, hook: dict) -> None:
         """A `background` hook's action, off the message stream (recorded like a during hook's)."""
-        await self._recorded(hook, "the run ended while the hook was waiting")
+        await self._recorded(hook, NEVER_DUE)
 
     async def _recorded(self, hook: dict, if_cancelled: str) -> None:
         try:

@@ -31,6 +31,9 @@ REPLACED = "replaced"   # how a block ended that nothing says the end of: by the
 _OWN_TRACK = frozenset({"pool_block", "campaign", "swarm"})   # a job of these sources is drawn with what it belongs to
 
 
+Step = int | str   # a call, as the page finds it: the run's own by its number, one of an agent that was started by its step ("a0c5")
+
+
 def number(x: Any) -> float | None:
     """`x` as a number; None for anything else, NaN and infinity among them."""
     try:
@@ -59,7 +62,7 @@ class Life:
     def state(self) -> str | None:
         return self.stretches[-1]["state"] if self.stretches else None
 
-    def enter(self, state: str, t: float | None, call: int, words: str = "") -> None:
+    def enter(self, state: str, t: float | None, call: Step, words: str = "") -> None:
         """From `t` on it is in `state`. The same state again only takes the newer words, but for a node: there they name
         the worker that holds it, and another worker is another stretch."""
         self.end = None
@@ -123,7 +126,7 @@ class Used:
 
     # ---- reading -----------------------------------------------------------------------------------------------------
 
-    def read(self, i: int, c: ToolCall) -> None:
+    def read(self, i: Step, c: ToolCall) -> None:
         r = c.result or {}
         named = c.input.get("facility")
         if named and (c.name == "connect_facility" or not self._facility):
@@ -160,7 +163,7 @@ class Used:
             self.lives.append(life)
         return life
 
-    def _login(self, i: int, c: ToolCall, r: dict[str, Any], facility: str) -> None:
+    def _login(self, i: Step, c: ToolCall, r: dict[str, Any], facility: str) -> None:
         """The endpoint's login node: free, and there on a route over ssh only (`compute_only` is a facility's own)."""
         if (r.get("block") or {}).get("compute_only"):
             return
@@ -176,7 +179,7 @@ class Used:
         if r.get("login_footprint"):
             self._get("login", facility, facility).learn(node=r["login_footprint"].get("node"))
 
-    def _block(self, i: int, c: ToolCall, r: dict[str, Any], facility: str) -> None:
+    def _block(self, i: Step, c: ToolCall, r: dict[str, Any], facility: str) -> None:
         said, job = r.get("block_state"), r.get("block_job_id")
         life = self._now.get(("block", facility))
         if said == "cold":
@@ -201,7 +204,7 @@ class Used:
         if said == "warm":   # a command's answer: the block was up while it ran
             life.enter("running", c.t_result if c.name == "ensure_endpoint_up" else c.t_call, i)
 
-    def _stop(self, i: int, c: ToolCall, r: dict[str, Any], facility: str) -> None:
+    def _stop(self, i: Step, c: ToolCall, r: dict[str, Any], facility: str) -> None:
         status = r.get("status")
         for (kind, key), life in self._now.items():
             if key != facility or life.end or kind not in ("block", "login") or (kind == "login" and c.name == "stop_endpoint"):
@@ -211,7 +214,7 @@ class Used:
             elif status in ("draining", "tearing_down"):
                 life.enter("draining", c.t_call, i, str(r.get("notice") or ""))
 
-    def _command(self, i: int, c: ToolCall, r: dict[str, Any], facility: str, on: str) -> None:
+    def _command(self, i: Step, c: ToolCall, r: dict[str, Any], facility: str, on: str) -> None:
         """A command on the block (or `on` a swarm's node), from the call that sent it to the answer that says it is over: `run_shell` alone, or
         with the `poll_task` calls that followed it."""
         phase, task = r.get("phase"), r.get("task_id") or c.input.get("task_id")
@@ -234,7 +237,7 @@ class Used:
             life.learn(exit_code=r.get("exit_code"))
             life.finish(c.t_result, "failed" if phase == "failed" else "done")
 
-    def _batch(self, i: int, c: ToolCall, r: dict[str, Any], facility: str) -> None:
+    def _batch(self, i: Step, c: ToolCall, r: dict[str, Any], facility: str) -> None:
         phase = r.get("phase")
         if phase not in ("admitting", "waiting", "done", "cancelled"):
             return
@@ -257,7 +260,7 @@ class Used:
         if phase in ("done", "cancelled"):
             life.finish(c.t_result, phase)
 
-    def _block_of_batch(self, i: int, c: ToolCall, job: str, facility: str) -> None:
+    def _block_of_batch(self, i: Step, c: ToolCall, job: str, facility: str) -> None:
         """A block that a batch says it ran on: the session's, which it may have asked for itself, or the one that took the
         place of a block whose walltime ran out."""
         if any(x.kind == "block" and x.facts.get("job") == job for x in self.lives):
@@ -280,7 +283,7 @@ class Used:
             if isinstance(job, dict) and job.get("job_id") and job.get("source") not in _OWN_TRACK:
                 yield job
 
-    def _job(self, i: int, c: ToolCall, job: dict[str, Any], facility: str, phase: Any) -> None:
+    def _job(self, i: Step, c: ToolCall, job: dict[str, Any], facility: str, phase: Any) -> None:
         said = str(job.get("state") or "").upper()
         if phase in ("needs_confirmation", "needs_account", "refused", "busy") or said == "UNKNOWN":
             return
@@ -297,7 +300,7 @@ class Used:
                 life.enter("queued", c.t_result, i)
             life.finish(c.t_result, said.lower() or "over")
 
-    def _campaign(self, i: int, c: ToolCall, camp: dict[str, Any], facility: str) -> None:
+    def _campaign(self, i: Step, c: ToolCall, camp: dict[str, Any], facility: str) -> None:
         life = self._get("campaign", str(camp.get("campaign_id")), facility)
         state, blocks = camp.get("state"), camp.get("blocks_seen") or []
         life.learn(blocks=len(blocks), counts=camp.get("counts"), batches=[str(b) for b in camp.get("batch_ids") or []])
@@ -309,7 +312,7 @@ class Used:
         else:
             life.enter("running" if blocks else "queued", t, i)
 
-    def _swarm(self, i: int, c: ToolCall, swarm: dict[str, Any], job: Any, facility: str) -> None:
+    def _swarm(self, i: Step, c: ToolCall, swarm: dict[str, Any], job: Any, facility: str) -> None:
         state, nodes = swarm.get("state"), [n for n in swarm.get("nodes") or [] if isinstance(n, dict)]
         if state == "requested":
             return   # the user has not confirmed it: there is no job
@@ -339,7 +342,7 @@ class Used:
         else:
             life.enter("running" if up else "queued", c.t_result if life.stretches else c.t_call, i)
 
-    def _cancel(self, i: int, c: ToolCall, r: dict[str, Any]) -> None:
+    def _cancel(self, i: Step, c: ToolCall, r: dict[str, Any]) -> None:
         ident, status = str(r.get("id") or c.input.get("id") or ""), r.get("status")
         for (kind, key), life in self._now.items():
             if key != ident or kind not in ("batch", "job", "campaign", "swarm") or r.get("node") is not None:

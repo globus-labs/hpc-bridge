@@ -44,7 +44,9 @@ def _fake(monkeypatch, profile):
 
 def test_every_cluster_profile_is_swept_and_can_run_what_the_sweep_puts_on_it(monkeypatch):
     clusters = {name: profile.cluster or name for name, profile in SCHEDULE.items() if name != "topology"}
-    assert set(clusters.values()) == {p.name for p in (AGENTIC / "fakecluster" / "profiles").iterdir() if p.is_dir()}
+    by_hand = {"tandem"}   # the Tandem Fault A/B's, which is no check of hpc-bridge
+    assert set(clusters.values()) | by_hand == {
+        p.name for p in (AGENTIC / "fakecluster" / "profiles").iterdir() if p.is_dir()}
     for name, cluster in clusters.items():
         target = _fake(monkeypatch, cluster)
         for scenario in (*SCHEDULE[name].agent, *SCHEDULE[name].scripted):

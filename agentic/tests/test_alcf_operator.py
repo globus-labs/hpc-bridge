@@ -14,6 +14,7 @@ import pytest
 from agentic.harness import run
 from agentic.harness.checks import batch_checks
 from agentic.harness.checks.invariants import (
+    NOT_MADE,
     _never_made,
     agent_engaged,
     compute_ran,
@@ -137,7 +138,7 @@ def test_the_model_has_the_servers_tools_and_nothing_else_and_its_calls_run_in_o
     final = got.res.final
     assert (final.is_error, final.result, final.num_turns, final.stop_reason) == (False, "It ran on node-1.", 2, "stop")
     assert got.failed_calls == [False, False]
-    assert final.usage == {"input_tokens": 20, "output_tokens": 10}
+    assert final.usage == {"input_tokens": 20, "output_tokens": 10, "peak_input_tokens": 10}
 
 
 def test_the_question_tool_is_there_only_with_a_user(play, user_says):
@@ -181,6 +182,7 @@ def test_the_model_is_told_what_the_cell_is_about(play):
     ("Run it. Then `look_at(id)`, which is free. Then stop.", "Run it. Then stop.", ["Then `look_at(id)`, which is free."]),
     ("`wait_s` waits for the end\n    (look_at shows the\n    nodes). It bills nothing.", "`wait_s` waits for the end. It bills nothing.",
      ["(look_at shows the\n    nodes)"]),
+    ("Give it out once it is up (look_at([\"a\"])). Next.", "Give it out once it is up. Next.", ["(look_at([\"a\"]))"]),
     ("A page (its nodes only). mode=\"ports\" lists the ports, those\n    up now (`ended`). It reads.", "A page (its nodes only). It reads.",
      ['mode="ports" lists the ports, those\n    up now (`ended`).']),
     # an abbreviation ends no sentence; a word is hidden only where it is a value, and a name only as a whole
@@ -205,7 +207,8 @@ def test_the_guidance_the_model_is_given_keeps_no_word_of_what_is_hidden():
 HIDING = {"hide": ["look_at", "ports"], "answers": {"run_shell": [DONE], "status": [{"kind": "job"}], "look_at": [{"nodes": []}]},
           "told": {"status": {"description": "How a job stands. detail=\"ports\" lists its ports. It only reads.", "inputSchema": {
               "type": "object", "properties": {"detail": {"type": "string", "enum": ["summary", "ports"],
-                                                          "description": "How much. look_at has the nodes."}}}}}}
+                                                          "description": "How much. look_at has the nodes."},
+                                               "ports": {"type": "integer", "description": "How many to list."}}}}}}
 
 
 def test_a_hidden_tool_is_not_the_model_s_and_nothing_tells_it_of_it(play, tmp_path, capsys):
@@ -215,16 +218,51 @@ def test_a_hidden_tool_is_not_the_model_s_and_nothing_tells_it_of_it(play, tmp_p
     tools = {t["function"]["name"]: t["function"] for t in got.sent[0]["tools"]}
     assert list(tools) == ["run_shell", "status"]
     assert tools["status"]["description"] == "How a job stands. It only reads."
-    assert tools["status"]["parameters"]["properties"]["detail"] == {
-        "type": "string", "enum": ["summary"], "description": "How much."}
+    assert tools["status"]["parameters"]["properties"] == {   # …nor a parameter that is hidden by its own name
+        "detail": {"type": "string", "enum": ["summary"], "description": "How much."}}
     assert "look_at" not in json.dumps(got.sent[0])
     assert [c["tool"] for c in got.served] == ["status"] and got.names == ["look_at", "status"]
     assert "there is no tool named 'look_at'. The tools are: run_shell, status" in got.results()[0]
     init = got.res.messages[0].data
     assert init["tools"] == ["run_shell", "status"]
-    assert init["hidden"] == {"names": ["look_at", "ports"], "tools": ["look_at"],
+    assert init["hidden"] == {"names": ["look_at", "ports"], "tools": ["look_at"], "answers": 0,
                               "left_out": ['detail="ports" lists its ports.', "look_at has the nodes."]}
     assert "hidden from the model: look_at, ports" in capsys.readouterr().out
+
+
+def test_a_call_that_uses_what_is_hidden_is_not_made(play):
+    """A model can guess what it was not told of. A parameter that is hidden, and a value that the tool's own text offers
+    for a parameter, are refused before the server hears of them; the same word elsewhere is only a word."""
+    calls = [("status", {"id": "job-1", "detail": "ports"}), ("status", {"id": "job-1", "ports": 3}),
+             ("run_shell", {"command": "ports"}), ("status", {"id": "ports", "detail": "summary"})]
+    told = {"status": {**HIDING["told"]["status"], "inputSchema": {"type": "object", "properties": {
+        "detail": {"type": "string", "default": "summary"}, "ports": {"type": "integer"}}}}}   # (named in the tool's text alone)
+    for listed in (HIDING["told"], told):
+        got = play([completion("", calls=[(name, json.dumps(args)) for name, args in calls]), completion("Done.")],
+                   **{**HIDING, "told": listed})
+        assert [c["args"] for c in got.served[-2:]] == [calls[2][1], calls[3][1]] and len(got.served) % 2 == 0   # (of both runs)
+        refused = got.results()[:2]
+        assert all(said.startswith(NOT_MADE) for said in refused)
+        assert "'ports' is no value of 'detail'" in refused[0] and "takes no argument 'ports'" in refused[1]
+
+
+def test_an_answer_is_handed_to_the_model_without_what_is_hidden(play):
+    """The server's answer is on the record as it came. The model gets it without the fields that are hidden by their name,
+    and without the sentences of a notice that name one. What a command printed is the command's own."""
+    answer = {"kind": "swarm", "notice": "It runs. 2 of the 9 ports of job-1 are here: status(detail=\"ports\", id=\"job-1\") lists "
+              "them all. Wait for it (look_at(job-1)).", "ports": [{"host": "10.0.0.7", "port": 4242}],
+              "jobs": [{"id": "job-1", "ports": [{"port": 4243}], "ends": "später"}]}
+    printed = {"phase": "complete", "stdout": "ports and look_at\n"}
+    got = play([completion("", calls=[("status", '{"id": "job-1"}'), ("run_shell", '{"command": "cat notes"}')]), completion("Done.")],
+               **{**HIDING, "answers": {"run_shell": [printed], "status": [answer], "look_at": [{}]}})
+    status, shell = (json.loads(m["content"]) for m in got.sent[1]["messages"] if m["role"] == "tool")
+    assert status == {"kind": "swarm", "notice": "It runs. Wait for it.", "jobs": [{"id": "job-1", "ends": "später"}]}
+    assert shell == printed
+    assert got.res.trace.calls[0].result == answer
+    assert got.res.messages[0].data["hidden"]["answers"] == 1
+    whole = play([completion("", calls=[("status", '{"id": "job-1"}')]), completion("Done.")],
+                 **{**HIDING, "hide": [], "answers": {"status": [answer]}})
+    assert [json.loads(m["content"]) for m in whole.sent[1]["messages"] if m["role"] == "tool"] == [answer]
 
 
 def test_the_guidance_is_told_without_what_is_hidden(play):

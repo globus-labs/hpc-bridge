@@ -75,9 +75,11 @@ role_slurmctld() {
   wait_tcp slurmdbd 6819 "slurmdbd"
   # Register the cluster + a pool account/users in the accounting DB (idempotent; sacctmgr exits
   # non-zero when the row already exists). No enforcement, so this is for `sacctmgr show` realism.
+  local cluster
+  cluster="$(sed -n 's/^ClusterName=//p' /etc/slurm/slurm.conf)"
   for _ in $(seq 1 30); do
-    sacctmgr -i add cluster fake >/dev/null 2>&1 && break
-    sacctmgr -n show cluster fake 2>/dev/null | grep -q fake && break
+    sacctmgr -i add cluster "$cluster" >/dev/null 2>&1 && break
+    sacctmgr -n show cluster "$cluster" 2>/dev/null | grep -q "$cluster" && break
     sleep 2
   done
   sacctmgr -i add account hpcb description="hpc-bridge test pool" organization=hpcb >/dev/null 2>&1 || true
