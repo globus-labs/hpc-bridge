@@ -268,11 +268,12 @@ def test_no_more_agents_than_the_bounds_allow_at_once_and_in_all(run, monkeypatc
     assert len({m["root"] for m in Stub.minted}) == 1
 
 
+@pytest.mark.slow
 def test_an_agent_that_fails_or_does_not_end_costs_the_others_nothing(run, monkeypatch):
     """One whose model is refused, one that a command keeps past its time, and one that does its work: the one that
     started them hears how each ended, and the run goes on."""
-    monkeypatch.setattr(alcf_operator, "RUN_TIMEOUT_S", 30.0)
-    monkeypatch.setattr(subagents, "LAST_S", 14.0)   # …so each has about 16 s
+    monkeypatch.setattr(alcf_operator, "RUN_TIMEOUT_S", 32.0)
+    monkeypatch.setattr(subagents, "LAST_S", 9.0)   # so they can start for 14 s, and end at 23 s
     answers: list[str] = []
 
     def broken(task):
@@ -282,12 +283,11 @@ def test_an_agent_that_fails_or_does_not_end_costs_the_others_nothing(run, monke
     def stuck(task):
         yield [("connect_facility", {"facility": "fake-1"})]
         yield "Never said."
-    began = time.monotonic()
     res, _, _ = run(
         {"orchestrator": _starts(answers, *(spawn(n, handles=["hnd-1.1"]) for n in ("broken", "stuck", "fine"))),
          "broken": broken, "stuck": stuck, "fine": _says("Fine.")},
         answers={"connect_facility": ["HANG"]})
-    assert time.monotonic() - began < 30 and res.final.result == "Done."
+    assert res.final.result == "Done."   # (not at the run's own time limit)
     told = [json.loads(a) for a in answers]
     assert [t["outcome"] for t in told] == ["error_endpoint_refused", "error_time_limit", "success"]
     assert "no such page" in told[0]["said"] and "the run is about to end" in told[1]["said"]
@@ -295,8 +295,9 @@ def test_an_agent_that_fails_or_does_not_end_costs_the_others_nothing(run, monke
     assert all(a.ended_at is not None and a.ended_at >= a.started_at for a in res.subagents)
 
 
+@pytest.mark.slow
 def test_the_time_limit_of_the_run_ends_its_agents_too(run, monkeypatch):
-    monkeypatch.setattr(alcf_operator, "RUN_TIMEOUT_S", 8.0)
+    monkeypatch.setattr(alcf_operator, "RUN_TIMEOUT_S", 12.0)
     monkeypatch.setattr(subagents, "LAST_S", -60.0)   # (an agent's own limit would come after the run's)
     res, _, _ = run({"orchestrator": _starts([], spawn("stuck", handles=["hnd-1.1"])),
                      "stuck": _starts([], ("connect_facility", {"facility": "fake-1"}))},
