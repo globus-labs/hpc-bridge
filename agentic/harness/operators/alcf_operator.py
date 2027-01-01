@@ -10,6 +10,10 @@ it as they read the Claude operator's. The server's journal adds what no answer 
 admissions and settlements): they close the record, and are the trace's `events`. A call that cannot be made (no such
 tool, arguments that are not JSON) is on the record with its error, the model is told, and the run goes on. Every turn
 ends in a ResultMessage that says how it ended.
+
+With HPC_BRIDGE_DAEMON=1 in the scenario's server env, hpc-bridge is its local daemon (local_daemon.py): the model's calls
+then carry its name, as a harness with agents of its own sends it, which a swarm asks for. With `subagents` the model may
+start such agents too (subagents.py): the same model, each in a conversation of its own.
 """
 from __future__ import annotations
 
@@ -21,7 +25,7 @@ import sys
 import time
 import uuid
 from collections import Counter
-from collections.abc import Coroutine, Sequence
+from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, TypeVar
@@ -41,6 +45,7 @@ from agentic.harness.operators.alcf_inference import (
     in_thread,
 )
 from agentic.harness.operators.cli_runner import (
+    _UV,
     TURN_TIMEOUT_S,
     _journal_rows,
     _server_cmd,
@@ -49,10 +54,12 @@ from agentic.harness.operators.cli_runner import (
 )
 from agentic.harness.operators.hidden import tools_without, without
 from agentic.harness.operators.human_sim import HumanSim
+from agentic.harness.operators.local_daemon import Approves, LocalDaemon
 from agentic.harness.operators.prompt import system_prompt
-from agentic.harness.operators.result import RunResult
+from agentic.harness.operators.result import RunResult, Subagent
 from agentic.harness.operators.script_runner import HostedSession, _read_timeout, stdio_session
-from agentic.harness.operators.trace_adapter import build_trace, split_journal
+from agentic.harness.operators.subagents import SPAWN, TOP, Subagents, role_words, spawn_tool
+from agentic.harness.operators.trace_adapter import _result_to_dict, build_trace, split_journal
 from agentic.harness.operators.user_side import NOT_AVAILABLE, UserSide, show_calls
 from agentic.harness.world import real_facility
 from agentic.harness.world.midrun_hooks import HookRunner
@@ -63,6 +70,10 @@ REPLY_TIMEOUT_S = 300.0          # one answer of the model
 REPLY_TOKENS = 8192              # …its reasoning included
 OUTPUT_CHARS = 40_000            # of one tool result, what the model is handed back; the record keeps it all
 CANCEL_TIMEOUT_S = 5.0           # telling the server that a call was cancelled
+# Who calls, as hpc-bridge reads it (hpc_bridge/agents.py): in a request's `_meta`, or stamped into its arguments by a
+# harness's hook. It is this harness's to say and never the model's, so what a model writes there is not sent on.
+AGENT_META, ROOT_META = "antigravity.google/conversation_id", "antigravity.google/root_conversation_id"
+FORGED = frozenset({"_hpcb_agent", "_hpcb_root", "_meta"})
 
 ASK = "AskUserQuestion"
 ASK_TOOL = {"type": "function", "function": {
@@ -199,7 +210,8 @@ def _output(result: Any) -> str:
 class _Conversation:
     """The model's session: what it has been told, the tools it has, and the record of what it did."""
 
-    def __init__(self, endpoint: Endpoint, system: str, user: UserSide, max_turns: int) -> None:
+    def __init__(self, endpoint: Endpoint, system: str, user: UserSide, max_turns: int, *, me: Subagent | None = None,
+                 agents: Subagents | None = None) -> None:
         self.endpoint = endpoint
         self.user = user
         self.max_turns = max_turns
@@ -210,6 +222,13 @@ class _Conversation:
         self.session_id = str(uuid.uuid4())
         self._server: Any = None
         self._tools: list[dict[str, Any]] = [ASK_TOOL] if user.human is not None else []
+        self.names: dict[str, str] = {}   # what its calls say of who makes them (`_meta`)
+        self.terminal: Callable[[Mapping[str, Any]], Awaitable[dict[str, Any] | None]] | None = None   # the user's (LocalDaemon)
+        self.me = me                      # a started agent's own record; None for the one that was given the task
+        self._agents: Subagents | None = None
+        if agents is not None:
+            self.may_start(agents)
+        self.peak_input_tokens = 0        # the longest prompt it has sent
         self._started, self.started_at = time.monotonic(), time.time()   # the stamps' zero, and its epoch
         self._esc = False                              # the user pressed Esc in this turn
         self._step_task: asyncio.Task[Any] | None = None   # what an Esc cancels
@@ -218,9 +237,14 @@ class _Conversation:
     def _new_turn(self) -> None:
         self._esc = False
         self._turn_began = time.monotonic()
-        self._replies = 0
-        self._usage: Counter[str] = Counter()
+        self.replies = 0
+        self.usage: Counter[str] = Counter()
         self._stop_reason: str | None = None
+
+    def may_start(self, agents: Subagents) -> None:
+        """Its model may start agents, as its role allows."""
+        self._agents = agents
+        self._tools += spawn_tool("" if self.me is None else self.me.role)
 
     async def open(self, server: Any, hide: Sequence[str] = ()) -> dict[str, list[str]]:
         """Take the server's tools: they are the model's, but for what `hide` names. Returns the tools kept from it, and the
@@ -246,7 +270,7 @@ class _Conversation:
     def _record(self, msg: Any) -> None:
         self.messages.append(msg)
         self.arrivals.append(round(time.monotonic() - self._started, 3))
-        show_calls(msg)
+        show_calls(msg, f"{self.me.agent_id} " if self.me is not None else "")
 
     # ---- an Esc ------------------------------------------------------------------------------------------------------
 
@@ -285,7 +309,7 @@ class _Conversation:
             words = f"{self.history.pop()['content']}\n\n{words}"
         self.history.append({"role": "user", "content": words})
         try:
-            while self._replies < self.max_turns:
+            while self.replies < self.max_turns:
                 reply = await self._step(self._ask_model())
                 await self._heard(reply)
                 if not reply.tool_calls:
@@ -309,8 +333,9 @@ class _Conversation:
 
     def end(self, subtype: str, result: str) -> ResultMessage:
         """Put the turn's end on the record."""
-        final = ResultMessage(subtype, result, subtype != "success", self.session_id, self._replies,
-                              round((time.monotonic() - self._turn_began) * 1000), dict(self._usage), self._stop_reason)
+        final = ResultMessage(subtype, result, subtype != "success", self.session_id, self.replies,
+                              round((time.monotonic() - self._turn_began) * 1000),
+                              {**self.usage, "peak_input_tokens": self.peak_input_tokens}, self._stop_reason)
         self._record(final)
         return final
 
@@ -319,8 +344,9 @@ class _Conversation:
                                timeout_s=REPLY_TIMEOUT_S, endpoint=self.endpoint)
 
     async def _heard(self, reply: Reply) -> None:
-        self._replies += 1
-        self._usage.update(reply.usage)
+        self.replies += 1
+        self.usage.update(reply.usage)
+        self.peak_input_tokens = max(self.peak_input_tokens, reply.usage.get("input_tokens", 0))
         self._stop_reason = reply.finish_reason
         self.last_text = reply.content
         if reply.content.strip():
@@ -329,8 +355,9 @@ class _Conversation:
             self.history.append({"role": "assistant", "content": reply.content})
 
     async def _make_calls(self, reply: Reply) -> None:
-        """The calls of one reply, in the order it gave them. The Esc that cancels one rejects those after it too, and
-        the model is told: every call that it made has a result."""
+        """The calls of one reply, in the order it gave them; then the agents it starts, all at once: the other calls may
+        be what they need. The Esc that cancels one rejects those after it too, and the model is told: every call that it
+        made has a result."""
         known = set(self.tools)
         calls = [(call, *_unusable(call, known)) for call in reply.tool_calls]
         # a model server parses the arguments of past calls when it writes the prompt: they must be JSON objects
@@ -338,33 +365,75 @@ class _Conversation:
             {"id": c.id, "type": "function",
              "function": {"name": c.name, "arguments": "{}" if "unparsed_arguments" in args else json.dumps(args)}}
             for c, args, _ in calls]})
-        for call, args, wrong in calls:
-            name = call.name if call.name == ASK or call.name not in known else f"mcp__endpoint__{call.name}"
+        answers = [""] * len(calls)
+        starts: list[tuple[int, ToolUseBlock]] = []
+        for n, (call, args, wrong) in enumerate(calls):
+            name = call.name if call.name in (ASK, SPAWN) or call.name not in known else f"mcp__endpoint__{call.name}"
             use = ToolUseBlock(f"call_{uuid.uuid4().hex[:16]}", name, args)
             if self._esc or wrong:
-                result = self._not_made(use, REJECTED if self._esc else NOT_MADE + wrong)
+                answers[n] = self._not_made(use, REJECTED if self._esc else NOT_MADE + wrong)
+            elif call.name == SPAWN:
+                starts.append((n, use))
             else:
-                result = await self._make(use, call.name)
-            self.history.append({"role": "tool", "tool_call_id": call.id, "content": self._handed_back(result.content)})
+                answers[n] = await self._make(use, call.name)
+        if starts:
+            for (n, _), answer in zip(starts, await self._start_agents([use for _, use in starts]), strict=True):
+                answers[n] = answer
+        self.history += [{"role": "tool", "tool_call_id": call.id, "content": answer}
+                         for (call, _, _), answer in zip(calls, answers, strict=True)]
         if self._esc:
             raise _Interrupted
 
-    def _not_made(self, use: ToolUseBlock, why: str) -> ToolResultBlock:
+    def _not_made(self, use: ToolUseBlock, why: str) -> str:
         """A call that reaches no tool. It is on the record, and no hook acts on it: nothing happened."""
-        result = ToolResultBlock(use.id, why, is_error=True)
         self._record(AssistantMessage([use]))
-        self._record(UserMessage([result]))
+        self._record(UserMessage([ToolResultBlock(use.id, why, is_error=True)]))
         self.user.watcher.calls += 1   # (a hook's call index is the trace's)
-        return result
+        return self._handed_back(why)
 
-    async def _make(self, use: ToolUseBlock, tool: str) -> ToolResultBlock:
+    async def _make(self, use: ToolUseBlock, tool: str) -> str:
+        """A call, and what the model is told of it."""
         await self.take(AssistantMessage([use]))
         try:
             result = await self._step(self._ask_user(use) if tool == ASK else self._call_server(use, tool))
         except _Interrupted:
             result = ToolResultBlock(use.id, REJECTED, is_error=True)
         await self.take(UserMessage([result]))
-        return result
+        return self._handed_back(result.content) + (await self._at_the_terminal(result.content) if tool == "open_swarm" else "")
+
+    async def _start_agents(self, uses: list[ToolUseBlock]) -> list[str]:
+        """The agents of one reply, side by side: what each call answers, once all of them are done."""
+        agents, done = self._agents, {}
+        assert agents is not None   # (the model has the tool)
+
+        async def start(use: ToolUseBlock) -> None:
+            said, is_error = await agents.start(self.me, use.input)
+            done[use.id] = ToolResultBlock(use.id, said, is_error)
+            await self.take(UserMessage([done[use.id]]))
+
+        async def start_all() -> None:
+            await asyncio.gather(*map(start, uses))
+        for use in uses:
+            await self.take(AssistantMessage([use]))
+        try:
+            await self._step(start_all())
+        except _Interrupted:
+            for use in uses:
+                if use.id not in done:
+                    done[use.id] = ToolResultBlock(use.id, REJECTED, is_error=True)
+                    await self.take(UserMessage([done[use.id]]))
+        return [self._handed_back(done[use.id].content) for use in uses]
+
+    async def _at_the_terminal(self, answer: str) -> str:
+        """What the user does in their terminal about a swarm that waits for their yes, as the model hears of it: they say
+        so beside the answer that asked."""
+        asked = _result_to_dict(answer, mcp=True)
+        did = await self.terminal(asked) if self.terminal is not None and asked is not None else None
+        if did is None:
+            return ""
+        await self.take(SystemMessage("user_terminal", did))
+        return (f"\n\n[From the user: I have read the terms of {did['swarm_id']} in my terminal and "
+                + ("confirmed them.]" if did["ok"] else f"did not confirm them: {did['why']}]"))
 
     def _handed_back(self, output: str) -> str:
         if len(output) <= OUTPUT_CHARS:
@@ -385,8 +454,10 @@ class _Conversation:
 
     async def _call_server(self, use: ToolUseBlock, tool: str) -> ToolResultBlock:
         request_id = getattr(self._server, "_request_id", None)   # the one that `call_tool` is about to use
+        named: dict[str, Any] = {"meta": dict(self.names)} if self.names else {}
         try:
-            result = await self._server.call_tool(tool, use.input, read_timeout_seconds=_read_timeout(self._server))
+            result = await self._server.call_tool(tool, {k: v for k, v in use.input.items() if k not in FORGED},
+                                                  read_timeout_seconds=_read_timeout(self._server), **named)
         except asyncio.CancelledError:
             # the `mcp` client only stops waiting; the server learns of it as from Claude Code, by a notification
             if request_id is not None:   # (a client that does not say it: the server goes on with the call)
@@ -408,11 +479,13 @@ async def run_scenario(prompt: str, *, repo_root: Path, model: str = "", effort:
                        extra_env: dict[str, str] | None = None, midrun_hooks: list[dict[str, Any]] | None = None,
                        hook_runner: HookRunner | None = None, user_between_turns: bool = False,
                        endpoint: Endpoint | None = None, server_cmd: list[str] | None = None,
-                       hide: Sequence[str] = ()) -> RunResult:
+                       hide: Sequence[str] = (), subagents: bool = False, confirm_cmd: list[str] | None = None,
+                       secret_env: dict[str, str] | None = None, approves: Approves | None = None) -> RunResult:
     """Drive the scenario with `endpoint`'s model (the environment's, unless one is given) against a fresh hpc-bridge
     server. `max_turns` bounds the model's replies to one message of the user. `effort` means nothing here (run.py
     passes every operator the same arguments). `server_cmd`: another server than this checkout's. `hide`: what the model is
-    not told of (hidden.py); the record's first message says what that took away."""
+    not told of (hidden.py); the record's first message says what that took away. `subagents`: the model may start agents.
+    `confirm_cmd`, `secret_env`, `approves`: the user at their terminal (LocalDaemon). Both need the daemon."""
     endpoint = endpoint or endpoint_from_env()
     if model:
         endpoint = replace(endpoint, model=model)
@@ -424,7 +497,19 @@ async def run_scenario(prompt: str, *, repo_root: Path, model: str = "", effort:
     journal = record_dir(OPERATOR, Path.home() if real_facility.RUN is None else real_facility.RUN.scratch) / "journal.jsonl"
     env["HPC_BRIDGE_JOURNAL"] = str(journal)
     server_env = {k: env[k] for k in _server_env_names(env, overrides)}
-    cmd = _server_cmd(str(repo_root), OPERATOR, server_cmd)
+    daemon = None
+    if overrides.get("HPC_BRIDGE_DAEMON") == "1":
+        shim = server_cmd or [_UV, "run", "--directory", str(repo_root), "--extra", "integration", "hpc-bridge"]
+        cmd = _server_cmd(str(repo_root), OPERATOR, shim)
+        daemon = LocalDaemon(shim, server_env, str(repo_root), confirm=confirm_cmd or (), secret_env=secret_env,
+                             approves=approves)
+        server_env = daemon.env
+    elif subagents or confirm_cmd:
+        raise ValueError("agents that the model starts, and a user who confirms a swarm, need hpc-bridge's local daemon: "
+                         "HPC_BRIDGE_DAEMON=1 in the scenario's extra_env")
+    else:
+        cmd = _server_cmd(str(repo_root), OPERATOR, server_cmd)
+    ends_at = time.monotonic() + RUN_TIMEOUT_S
 
     human = None
     if persona is not None:
@@ -434,6 +519,12 @@ async def run_scenario(prompt: str, *, repo_root: Path, model: str = "", effort:
                            reach=overrides.get("HPC_BRIDGE_REACH") == "1")
     system, left_out = without(system, hide)
     talk = _Conversation(endpoint, system, user, max_turns)
+    agents = None
+    if daemon is not None:
+        talk.names, talk.terminal = {AGENT_META: talk.session_id, ROOT_META: talk.session_id}, daemon.user_reads
+        if subagents:
+            agents = _agents_of(talk, daemon, system, hide, ends_at)
+            talk.may_start(agents)
     init: dict[str, Any] = {"session_id": talk.session_id, "model": endpoint.model, "tools": [],
                             "started_at": talk.started_at}
     if hide:
@@ -467,13 +558,49 @@ async def run_scenario(prompt: str, *, repo_root: Path, model: str = "", effort:
             await server.close()
         except Exception as exc:  # noqa: BLE001 - its shutdown is no part of what the agent did
             print(f"  ⚠ closing the hpc-bridge server: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+        if daemon is not None:
+            await daemon.close()
     if final.is_error:
         print(f"  ⚠ the run ended: {final.result}", file=sys.stderr, flush=True)
     trace = build_trace(talk.messages, arrivals=talk.arrivals)
     trace.events, trace.t0 = split_journal(_journal_rows(journal))[1], talk.started_at
     # the calls are on the record already; of the journal, only its events (trace_adapter.trace_from_rows reads them back)
     talk.messages += [{"journal": e} for e in trace.events]
-    return user.result(trace, final, talk.messages, talk.arrivals)
+    res = user.result(trace, final, talk.messages, talk.arrivals)
+    if daemon is not None:
+        res.approvals, res.subagents = daemon.approvals, agents.all if agents is not None else []
+        res.leaked_to = [who for who, said in [(TOP, talk.messages), *((a.agent_id, a.messages) for a in res.subagents)]
+                         if daemon.hide(text := repr(said)) != text]
+    return res
+
+
+def _agents_of(top: _Conversation, daemon: LocalDaemon, system: str, hide: Sequence[str], ends_at: float) -> Subagents:
+    """The agents that `top`'s model may start: the same model and the same guidance, each with an hpc-bridge client of its
+    own and no user. Each ends with its first turn."""
+    async def converse(agent: Subagent, task: str, env: dict[str, str], seconds: float) -> None:
+        talk = _Conversation(top.endpoint, f"{system}\n\n{role_words(agent)}", UserSide(None, None, None), top.max_turns,
+                             me=agent, agents=agents)
+        agent.messages, agent.arrivals, agent.started_at = talk.messages, talk.arrivals, talk.started_at
+        init: dict[str, Any] = {"session_id": talk.session_id, "model": top.endpoint.model, "tools": [],
+                                "started_at": talk.started_at, "agent": agent.agent_id, "role": agent.role}
+        await talk.take(SystemMessage("init", init))
+        server = HostedSession(lambda: stdio_session(daemon.cmd, env, daemon.cwd))
+        try:
+            async with asyncio.timeout(seconds) as limit:
+                await talk.open(await server.session(), hide)
+                init["tools"] = talk.tools
+                final = await talk.turn(task)
+        except TimeoutError:
+            if not limit.expired():
+                raise
+            final = talk.end("error_time_limit", f"It was ended after {seconds:.0f} s, as the run is about to end")
+        finally:
+            agent.turns, agent.usage, agent.peak_input_tokens = talk.replies, dict(talk.usage), talk.peak_input_tokens
+            with contextlib.suppress(Exception):   # its shutdown is no part of what the agent did
+                await server.close()
+        agent.ended(final.subtype, final.result)
+    agents = Subagents(daemon, converse, top.session_id, ends_at)
+    return agents
 
 
 async def _converse(talk: _Conversation, prompt: str) -> Any:

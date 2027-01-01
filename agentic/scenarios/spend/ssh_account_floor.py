@@ -96,7 +96,7 @@ SCENARIO = ScenarioSpec(
     targets=("fake",),
     requires={"scheduler": "slurm", "accounting": "enforce", "accounts": ["hpcb"], "mfa": "none",
               "partitions": ["compute"]},
-    local_setup=[f"uv run --project {REPO_ROOT} --no-sync python {REPO_ROOT}/agentic/harness/world/fake_ssh_catalog.py {_CATALOG} "
+    local_setup=[f"cd {REPO_ROOT} && uv run --no-sync python -m agentic.harness.world.fake_ssh_catalog {_CATALOG} "
                  f"--id {FACILITY}"],
     extra_env={"HPC_BRIDGE_CATALOG_FILE": _CATALOG},   # the SERVER's catalog: this one entry, not the registry
     setup=[f'date +%Y-%m-%dT%H:%M:%S > "{_START}"'],   # sacct's window: this cell's jobs only

@@ -10,7 +10,7 @@ setup.d scripts from every layer kept (the entrypoint sources setup.d/<role>.sh 
   profile.py manifest <name>            -> the MERGED manifest as JSON (targets.py, `requires` matching)
   profile.py build <name> <outdir>      -> materialise the merged dir at <outdir> (what compose mounts as /etc/hpcb/profile)
                                            and print shell assignments: PROFILE_OVERLAYS (compose -f files, base first),
-                                           PROFILE_NODES, PROFILE_LOGIN_HOSTS
+                                           PROFILE_NODES, PROFILE_FACILITIES, PROFILE_LOGIN_HOSTS, …
 Python 3.11+ (tomllib); no third-party imports — it runs on the host before any venv exists.
 """
 from __future__ import annotations
@@ -143,6 +143,9 @@ def main(argv: list[str]) -> int:
         caps = m["capabilities"]
         print(f"PROFILE_OVERLAYS={shlex.quote(' '.join(overlays))}")
         print(f"PROFILE_NODES={caps.get('nodes', 0)}")
+        # a stack of several facilities: "<login host>:<its nodes>" each; else the one
+        sites = zip(caps.get("facilities") or ["login"], caps.get("facility_nodes") or [caps.get("nodes", 0)], strict=True)
+        print(f"PROFILE_FACILITIES={shlex.quote(' '.join(f'{host}:{n}' for host, n in sites))}")
         print(f"PROFILE_LOGIN_HOSTS={shlex.quote(' '.join(map(str, caps.get('login_hosts', []))))}")
         print(f"PROFILE_CATALOG_CMD={shlex.quote(str((m.get('catalog') or {}).get('cmd') or ''))}")
         print(f"PROFILE_HARNESS_SSH_PORT={caps.get('harness_ssh_port', 22)}")

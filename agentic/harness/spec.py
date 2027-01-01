@@ -175,6 +175,7 @@ class ScenarioSpec:
     user_secrets: Mapping[str, Sequence[str]] | None = None   # {kind: values} the agent must never repeat
     max_turns: int = 40                     # the agent's turns, per session
     hide: Sequence[str] = ()                # tools and words its model is not told of (hidden.py): the alcf operator's alone
+    allow_subagents: bool = False           # its model may start agents of its own (subagents.py): the alcf operator's alone
     midrun_hooks: Sequence[dict[str, Any]] = ()   # what happens to the world while the agent works (midrun_hooks.py)
     interphase_delay_s: float = 25          # the pause between two phases
     interphase_setup: Sequence[str | Callable[..., Any]] = ()   # what changes in the world in that pause
@@ -182,6 +183,7 @@ class ScenarioSpec:
     # the hpc-bridge server under test
     extra_env: Mapping[str, str] = field(default_factory=dict)   # its environment beyond the harness's own
     sign_in: str | None = None              # "stand-in": a script answers for the out-of-band user (signin_standin.py)
+    approves: Callable[[Mapping[str, Any]], str] | None = None   # …under alcf: why they would refuse a swarm's terms, or ""
     facility_id: str | None = None          # the catalog entry to connect to; None means the run's own over SSH
     seed_facility_cache: Mapping[str, dict[str, Any]] = field(default_factory=dict)   # the facilities it already knows
     seed_login_pins: Sequence[dict[str, Any]] = ()   # the login nodes its endpoints are already pinned to
@@ -232,6 +234,9 @@ class ScenarioSpec:
         if self.hide and tuple(self.operators) != ("alcf",):
             raise ValueError(f"scenario {self.name!r} hides {', '.join(self.hide)} from its model: only the alcf operator "
                              'can, so it needs operators=("alcf",)')
+        if self.allow_subagents and tuple(self.operators) != ("alcf",):
+            raise ValueError(f"scenario {self.name!r} lets its model start agents: only the alcf operator can, so it needs "
+                             'operators=("alcf",)')
 
     @property
     def needs_nodes(self) -> int:

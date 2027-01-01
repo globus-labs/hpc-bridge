@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Block until the fake cluster is usable: both compute nodes idle in `main`, `sacct` answers
+# Block until the fake cluster is usable: its compute nodes idle (each facility's, where it has several), `sacct` answers
 # (slurmdbd wired), and sshd on the login node accepts the test key. Exit non-zero after ~3 min.
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -30,19 +30,22 @@ if [ "${PROFILE_SCHEDULER:-slurm}" = pbs ]; then
   done
   say "queues: $("${COMPOSE[@]}" exec -T login bash -lc 'qstat -Q' | awk 'NR>2{printf "%s ", $1}')"
 else
-  say "waiting for $PROFILE_NODES idle compute nodes (profile $PROFILE)…"
-  until [ "$("${COMPOSE[@]}" exec -T login sinfo -h -N -o '%N %t' 2>/dev/null | sort -u | grep -c ' idle$' | tr -d '[:space:]')" = "$PROFILE_NODES" ]; do
-    [ "$(left)" -gt 0 ] || { say "TIMEOUT — sinfo:"; "${COMPOSE[@]}" exec -T login sinfo -N -l || true; "${COMPOSE[@]}" logs --tail=30 slurmctld c1 c2; exit 1; }
-    sleep 2
-  done
-  say "nodes: $("${COMPOSE[@]}" exec -T login sinfo -h -N -o '%N:%t:%P' | tr '\n' ' ')"
+  for site in $PROFILE_FACILITIES; do   # each facility by its own login node (one, but for the `tandem` profile)
+    login="${site%:*}" nodes="${site##*:}" of="${site%:*}" && of="${of#login}"
+    say "waiting for $nodes idle compute nodes (profile $PROFILE, $login)…"
+    until [ "$("${COMPOSE[@]}" exec -T "$login" sinfo -h -N -o '%N %t' 2>/dev/null | sort -u | grep -c ' idle$' | tr -d '[:space:]')" = "$nodes" ]; do
+      [ "$(left)" -gt 0 ] || { say "TIMEOUT — sinfo:"; "${COMPOSE[@]}" exec -T "$login" sinfo -N -l || true; "${COMPOSE[@]}" logs --tail=30 "slurmctld$of" c1 c2; exit 1; }
+      sleep 2
+    done
+    say "nodes: $("${COMPOSE[@]}" exec -T "$login" sinfo -h -N -o '%N:%t:%P' | tr '\n' ' ')"
 
-  say "waiting for accounting (sacct)…"
-  until "${COMPOSE[@]}" exec -T login sacct -n -X >/dev/null 2>&1; do
-    [ "$(left)" -gt 0 ] || { say "TIMEOUT — slurmdbd logs:"; "${COMPOSE[@]}" logs --tail=30 slurmdbd; exit 1; }
-    sleep 2
+    say "waiting for accounting (sacct, $login)…"
+    until "${COMPOSE[@]}" exec -T "$login" sacct -n -X >/dev/null 2>&1; do
+      [ "$(left)" -gt 0 ] || { say "TIMEOUT — slurmdbd logs:"; "${COMPOSE[@]}" logs --tail=30 "slurmdbd$of"; exit 1; }
+      sleep 2
+    done
+    say "sacct answers"
   done
-  say "sacct answers"
 fi
 
 say "waiting for sshd (port $PORT, user $USER_)…"

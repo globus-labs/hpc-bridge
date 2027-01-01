@@ -60,8 +60,11 @@ def test_a_node_on_two_networks_names_each_ones_interface():
             if len(on) > 1:
                 nodes[f"{f.parent.name}/{name}"] = {n: (on[n] or {}).get("interface_name") if isinstance(on, dict) else None
                                                     for n in on}
-    assert set(nodes) == {f"site/{n}" for n in ("c1", "c2", "c3", "login", "login02")}
-    assert all(nics == {"default": "eth0", "data": "eth1"} for nics in nodes.values()), nodes
+    tandem = {n: nics for n, nics in nodes.items() if n.startswith("tandem/")}   # two facilities, each with its own eth0
+    assert set(nodes) - set(tandem) == {f"site/{n}" for n in ("c1", "c2", "c3", "login", "login02")}
+    assert all(nics == {"default": "eth0", "data": "eth1"} for n, nics in nodes.items() if n not in tandem), nodes
+    assert tandem and all(nics in ({"default": "eth0", "data": "eth1"}, {"mgmt_b": "eth0", "data": "eth1"})
+                          for nics in tandem.values()), tandem
 
 
 def test_unknown_profile_and_cycles_are_refused():

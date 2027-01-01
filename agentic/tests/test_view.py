@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import re
-import shutil
 import subprocess
 import threading
 from collections.abc import Callable, Iterator
@@ -12,66 +11,16 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 from http.client import HTTPConnection
 from pathlib import Path
-from typing import Any
 
 import pytest
 
 from agentic import __main__ as commands
 from agentic.cli import view as cli
+from agentic.tests._support import ASSETS, HOSTILE, START, Bundle, block_up, js, needs_node
 from agentic.view import extract, render
 from agentic.view.tracks import Life
 from hpc_bridge import dashboard
 from live import status
-
-START = 1_800_000_000
-ASSETS = Path(render.__file__).parent / "assets"
-needs_node = pytest.mark.skipif(shutil.which("node") is None, reason="needs node to read the scripts")
-
-
-class Bundle:
-    """A made-up run, call by call: an agent's session with a time stamp on every message."""
-
-    def __init__(self, folder: Path, name: str = "a_run", n: int = 0, stamps: bool = True, **config: object) -> None:
-        self.path = folder / f"{START + n}-{n}-{name}"
-        self.stamps, self.rows, self.made, self.end = stamps, [], 0, 0.0
-        self.record: dict = {"written_at": "2027-01-15T08:10:00+00:00", "result": "OK", "grading": [],
-                             "config": {"scenario": name, "operator": "claude", "model": "a/model", "target": "facility:north:personal", **config},
-                             "server": {"processes": [{"started_at": START}]}}
-        self.add({"__type__": "SystemMessage", "subtype": "init", "data": {"session_id": "s1"}}, 0.0)
-
-    def add(self, row: dict, t: float) -> None:
-        self.rows.append({**row, "__t__": t} if self.stamps else row)
-        self.end = max(self.end, t)
-
-    def say(self, text: str, t: float) -> None:
-        self.add({"__type__": "AssistantMessage", "content": [{"__type__": "TextBlock", "text": text}]}, t)
-
-    def call(self, name: str, given: dict, answer: dict | str, t0: float, t1: float) -> int:
-        raw = name if name == "AskUserQuestion" else f"mcp__endpoint__{name}"
-        text = answer if isinstance(answer, str) else json.dumps(answer)
-        self.add({"__type__": "AssistantMessage", "content": [{"__type__": "ToolUseBlock", "id": f"u{self.made}", "name": raw, "input": given}]}, t0)
-        self.add({"__type__": "UserMessage", "content": [{"__type__": "ToolResultBlock", "tool_use_id": f"u{self.made}", "content": text, "is_error": False}]}, t1)
-        self.made += 1
-        return self.made - 1
-
-    def check(self, name: str, ok: bool, detail: str = "ok", gating: bool = True, **more: object) -> None:
-        self.record["grading"].append({"name": name, "ok": ok, "detail": detail, "gating": gating, **more})
-
-    def write(self) -> Path:
-        self.path.mkdir(parents=True)
-        self.record["server"].setdefault("run_ended_at", START + self.end)
-        (self.path / "record.json").write_text(json.dumps(self.record))
-        (self.path / "messages.jsonl").write_text("".join(json.dumps(r) + "\n" for r in self.rows))
-        return self.path
-
-    def read(self) -> dict:
-        return extract.run(self.write())
-
-
-def block_up(b: Bundle, t: float = 10.0) -> None:
-    """A compute block asked for at `t`, up 20 s later as job 7."""
-    b.call("ensure_endpoint_up", {"facility": "north", "confirm_spend": True}, {"status": "provisioning", "block_state": "provisioning"}, t, t + 5)
-    b.call("ensure_endpoint_up", {"facility": "north"}, {"status": "up", "block_state": "warm", "block_job_id": "7", "partition": "main"}, t + 15, t + 20)
 
 
 def tracks(run: dict, kind: str) -> list[dict]:
@@ -80,17 +29,6 @@ def tracks(run: dict, kind: str) -> list[dict]:
 
 def spans(track: dict) -> list[tuple]:
     return [(s["state"], s["t0"], s["t1"]) for s in track["stretches"]]
-
-
-NO_CANVAS = "const document = {createElement: () => ({getContext: () => ({})})};"   # timeline.js takes one to measure its labels with
-
-
-def js(expression: str, name: str, given: str = NO_CANVAS) -> Any:
-    """What `expression` is with that script's functions at hand, by node: `given` stands in for what they use of a browser."""
-    done = subprocess.run(["node", "-e", f"{given}\n{(ASSETS / name).read_text()}\nconsole.log(JSON.stringify({expression}))"],
-                          capture_output=True, text=True, timeout=60)
-    assert done.returncode == 0, done.stderr
-    return json.loads(done.stdout)
 
 
 # ---- what a run used -------------------------------------------------------------------------------------------------
@@ -543,9 +481,6 @@ def test_the_facilities_are_read_from_the_branch_and_then_from_its_worktree(tmp_
 
 
 # ---- the page --------------------------------------------------------------------------------------------------------
-
-HOSTILE = "</script><script>alert(1)</script><img src=x onerror=alert(2)> & \u2028 \u2029."
-
 
 def test_what_an_agent_wrote_cannot_end_the_data_or_become_a_tag(tmp_path: Path) -> None:
     b = Bundle(tmp_path / "runs", prompt=HOSTILE, scenario=HOSTILE, target=f"facility:{HOSTILE}:personal")

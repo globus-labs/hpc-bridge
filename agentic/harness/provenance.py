@@ -8,6 +8,9 @@ Every run (pass, fail, or crash) writes `agentic/runs/<runid>-<scenario>/`:
                    tool_use inputs, tool_results. The raw material for re-grading and the
                    future LLM-judge — grading can be re-run WITHOUT re-running the agent.
 - transcript.md  — human-readable rendering of the same.
+- agents/<agent_id>/ — of each agent that the run's own started (operators/subagents.py): agent.json (who it was, how
+                   it ended, its peak_input_tokens, turns and usage) and its messages.jsonl, whose `__t__` counts from
+                   its own start.
 - claude-session/ — harvested by entrypoint.sh after the run: the CLI's own native session
                    JSONLs from inside the jail, including the human-sim's separate sessions.
 
@@ -19,12 +22,13 @@ from __future__ import annotations
 import dataclasses
 import json
 import os
+import re
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from agentic.harness.operators.result import _AbortedResult, _EndedByHook
+from agentic.harness.operators.result import Subagent, _AbortedResult, _EndedByHook
 from agentic.harness.world import real_facility
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -32,6 +36,21 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 # Values of these env vars are secrets; names are still recorded (presence is provenance).
 _REDACT = {"CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "ALCF_INFERENCE_TOKEN", "OPENAI_API_KEY", "GEMINI_API_KEY",
            "HPCB_SIGNIN_KEY"}   # the sign-in stand-in's key (signin_standin.KEY_ENV), should it ever be in this env
+
+
+_AGENT_CREDENTIAL = re.compile(r"hpcbt-[\w-]+")   # hpc-bridge's for one agent (its local daemon's)
+
+
+def _rows(messages: list[Any], arrivals: list[float | None] | None) -> str:
+    """A conversation as the lines of a messages.jsonl."""
+    lines = []
+    for n, m in enumerate(messages):
+        row = _jsonable(m)
+        t_at = arrivals[n] if arrivals and n < len(arrivals) else None
+        if isinstance(row, dict) and t_at is not None:
+            row = {**row, "__t__": t_at}   # arrival stamp: offline turn latency (trace_adapter.trace_from_bundle)
+        lines.append(_AGENT_CREDENTIAL.sub("<redacted agent credential>", json.dumps(row, default=str)) + "\n")
+    return "".join(lines)
 
 
 def _jsonable(obj: Any, depth: int = 0) -> Any:
@@ -152,6 +171,7 @@ def write_run_record(
     arrivals: list[float | None] | None = None,
     metrics: dict[str, Any] | None = None,
     server: dict[str, Any] | None = None,
+    subagents: list[Subagent] | None = None,
 ) -> Path | None:
     """Write the bundle; never raises (best-effort provenance must not fail the run).
 
@@ -163,13 +183,12 @@ def write_run_record(
     try:
         d = runs_dir / f"{config.get('runid', 'local')}-{config.get('scenario', 'run')}"
         d.mkdir(parents=True, exist_ok=True)
-        with (d / "messages.jsonl").open("w") as fh:
-            for n, m in enumerate(messages):
-                row = _jsonable(m)
-                t_at = arrivals[n] if arrivals and n < len(arrivals) else None
-                if isinstance(row, dict) and t_at is not None:
-                    row = {**row, "__t__": t_at}   # arrival stamp: offline turn latency (trace_adapter.trace_from_bundle)
-                fh.write(json.dumps(row, default=str) + "\n")
+        (d / "messages.jsonl").write_text(_rows(messages, arrivals))
+        for agent in subagents or []:
+            (own := d / "agents" / agent.agent_id).mkdir(parents=True, exist_ok=True)
+            (own / "agent.json").write_text(_AGENT_CREDENTIAL.sub(
+                "<redacted agent credential>", json.dumps(agent.about(), indent=2, default=str)))
+            (own / "messages.jsonl").write_text(_rows(agent.messages, agent.arrivals))
         # Operator-specific side streams (e.g. the admin tap's samples, `admin-tap.jsonl`): one file each,
         # one JSON object per line, next to messages.jsonl.
         for name, rows in (extra_jsonl or {}).items():
@@ -209,6 +228,8 @@ def write_run_record(
             "dialogue": _jsonable(dialogue),
             "n_messages": len(messages),
         }
+        if subagents:
+            record["subagents"] = [a.agent_id for a in subagents]
         (d / "record.json").write_text(json.dumps(record, indent=2, default=str))
         md = _transcript_md(config, messages, dialogue, grading, rc, gating=sorted(gates), result=result, failed=failed,
                             infra_reason=infra_reason, setup_failure=setup_failure)
@@ -216,7 +237,7 @@ def write_run_record(
             md += "\n## Harness events (chaos hooks)\n\n" + "\n".join(
                 f"- **{e.get('name')}** {_trigger(e)} at call {e.get('call_index')}: "
                 f"rc={e.get('rc')} — {str(e.get('out', ''))[:200]}" for e in events) + "\n"
-        (d / "transcript.md").write_text(md)
+        (d / "transcript.md").write_text(_AGENT_CREDENTIAL.sub("<redacted agent credential>", md))
         return d
     except Exception as exc:  # noqa: BLE001 - provenance must never break the run
         print(f"provenance: write failed (ignored) — {type(exc).__name__}: {exc}",

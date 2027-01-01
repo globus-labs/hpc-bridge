@@ -64,12 +64,13 @@ def _without_sentences(block: str, named: str, left_out: list[str]) -> str | Non
 
 def tools_without(tools: Sequence[dict[str, Any]], names: Sequence[str]) -> tuple[list[dict[str, Any]], list[str]]:
     """The model's tools (a chat request's `tools`) without the hidden ones, and what the others say without a word of
-    them: in their descriptions, their parameters' and the values a parameter may have. And the passages left out."""
+    them: in their descriptions, their parameters' and the values a parameter may have. A parameter whose own name is
+    hidden is not there either. And the passages left out."""
     left_out: list[str] = []
 
     def clean(value: Any, key: str = "") -> Any:
         if isinstance(value, dict):
-            return {k: clean(v, k) for k, v in value.items()}
+            return {k: clean(v, k) for k, v in value.items() if not (key == "properties" and k in names)}
         if isinstance(value, list):
             return [clean(v) for v in value if not (key == "enum" and v in names)]
         if key == "description" and isinstance(value, str):

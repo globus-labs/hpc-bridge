@@ -4,10 +4,38 @@ Every operator returns a RunResult and every grader takes one, so it stands apar
 needs the agent SDK, and a run of any other operator must not."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+import time
+from dataclasses import dataclass, field
 from typing import Any
 
 from agentic.harness.checks.invariants import Trace
+
+
+@dataclass
+class Subagent:
+    """An agent that the run's agent, or one of its own, started (subagents.py). The bundle keeps it in
+    `agents/<agent_id>/`: `about()` in agent.json, its messages beside it."""
+    agent_id: str                   # its folder's name: `name`, with a number where that was used before
+    name: str                       # what hpc-bridge knows it by
+    role: str
+    swarm_id: str
+    parent_agent_id: str
+    handles: list[str] = field(default_factory=list)
+    outcome: str = "running"        # "success", or how else it ended
+    result: str = ""                # its last words, or what ended it
+    peak_input_tokens: int = 0      # the longest prompt that it sent
+    turns: int = 0                  # the model's replies
+    usage: dict[str, int] = field(default_factory=dict)
+    started_at: float = field(default_factory=time.time)
+    ended_at: float | None = None
+    messages: list[Any] = field(default_factory=list)
+    arrivals: list[float | None] = field(default_factory=list)   # parallel to them: seconds since `started_at`
+
+    def ended(self, outcome: str, result: str) -> None:
+        self.outcome, self.result, self.ended_at = outcome, result, time.time()
+
+    def about(self) -> dict[str, Any]:
+        return {k: v for k, v in vars(self).items() if k not in ("messages", "arrivals")}
 
 
 @dataclass
@@ -27,6 +55,9 @@ class RunResult:
     chain_failure: str | None = None  # a chain stopped on its premise or interphase (chain.py `run_chain`): SETUP FAILED
     started_at: float | None = None   # wall clock (epoch) when the agent session started — `arrivals` count from it
     ended_at: float | None = None     # wall clock when the session ended (the value study's metrics window)
+    subagents: list[Subagent] = field(default_factory=list)   # the agents that it started, and theirs
+    leaked_to: list[str] = field(default_factory=list)        # the agents whose record held an agent's credential
+    approvals: list[dict] = field(default_factory=list)       # what the user did about each swarm that was asked for
 
 
 @dataclass

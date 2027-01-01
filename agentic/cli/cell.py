@@ -501,7 +501,7 @@ def exchange_argv(cfg: CellConfig, name: str) -> list[str]:
     if cfg.spec.exchange_expiry:   # the same server, but it refuses hpc-bridge's test-only tokens once they expire
         mounts += ["-v", f"{fakecluster}/exchange_expiry.py:/run/hpcb/exchange_expiry.py:ro"]
         server = ["/run/hpcb/exchange_expiry.py"]
-    return ["docker", "run", "-d", "--rm", "--name", name, "--network", cfg.cluster_network,
+    return ["docker", "run", "-d", "--rm", "--name", name, "--network", cfg.cluster_network, *more_networks(cfg),
             "--label", f"hpcb.exchange-for={cfg.runid}", *mounts, "--entrypoint", JAIL_PYTHON, cfg.image,
             *server, "--config", "/run/hpcb/exchange.toml"]
 
@@ -544,10 +544,17 @@ def netns_argv(cfg: CellConfig, beside: Beside) -> list[str]:
             "-c", NETNS_SCRIPT, "_", beside.unreachable]
 
 
+def more_networks(cfg: CellConfig) -> list[str]:
+    """The stack's other networks that the jail and the exchange join: each further facility's own (the `tandem` profile's
+    `networks`)."""
+    return [word for name in cfg.target.capabilities.get("networks") or []
+            for word in ("--network", f"{targets.fake_project()}_{name}")]
+
+
 def client_network(cfg: CellConfig, beside: Beside) -> list[str]:
     """The `docker run` options of the client's network. They are the jail's own, or an isolated jail's holder's: Docker
     refuses an --add-host beside `--network container:`."""
-    options = ["--network", cfg.target.docker_network] if cfg.target.docker_network else []
+    options = ["--network", cfg.target.docker_network, *more_networks(cfg)] if cfg.target.docker_network else []
     if beside.exchange_ip:
         options.append(f"--add-host={beside.exchange}:{beside.exchange_ip}")
     options += (cfg.target.topology_plan or {}).get("docker_args") or []

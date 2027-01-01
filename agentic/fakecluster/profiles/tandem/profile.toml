@@ -1,0 +1,26 @@
+# `tandem` = two facilities: two Slurm clusters that share nothing but a fast network between their nodes (the Tandem
+# Fault A/B, harness/checks/wave3c_eval.py). One compose project, so one stack to bring up and take down.
+#   * facility A (inference): login `login`, nodes c1-c3, on the stack's own network;
+#   * facility B (compute): login `login-b`, nodes c11-c19, on `mgmt_b`. It has its own Slurm, accounting, munge key and
+#     homes, so a job id, a home directory or a login of one means nothing at the other;
+#   * `eth0` of every node is its own facility's network, and `eth1` the `data` network that both facilities' nodes are
+#     on. A compute node has no default route (setup.d/early-tandem.sh): Docker Desktop routes between its networks, so
+#     without that a node of B could reach A's `eth0` addresses, as no node of another facility could.
+# The login nodes have an `eth1` too: hpc-bridge's login endpoint binds the interface that the facility's entry names.
+#
+# How many worker slices B's nodes hold. A slice has a CPU of its own (counterpart.py `slice_layout`), and a container
+# sees the CPUs of the whole Docker host, so a node is never cut into more than 8: that fits an 8-CPU Mac.
+#   N = 4: 2 nodes x 2 slices;  N = 16: 4 nodes x 4 slices;  N = 64: 8 nodes x 8 slices;  and one node to spare.
+name = "tandem"
+description = "two Slurm facilities (c1-c3 behind `login`, c11-c19 behind `login-b`), their nodes joined by eth1 alone; stewards on"
+base = "stewards"
+
+[capabilities]
+nodes = 3
+nics = 2
+login_hosts = ["login", "login-b"]
+# the login host of each facility, the harness's default one first, and how many nodes each has
+facilities = ["login", "login-b"]
+facility_nodes = [3, 9]
+# the networks the jail and the cell's exchange join beside the stack's own (cli/cell.py)
+networks = ["mgmt_b"]

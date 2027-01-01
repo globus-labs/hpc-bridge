@@ -198,7 +198,7 @@ def test_ssh_account_floor_points_the_server_at_the_catalog_its_cell_writes():
     s = sc.SCENARIO
     assert s.extra_env["HPC_BRIDGE_CATALOG_FILE"] == sc._CATALOG
     (cmd,) = s.local_setup
-    assert "agentic/harness/world/fake_ssh_catalog.py" in cmd and sc._CATALOG in cmd and f"--id {s.facility_id}" in cmd
+    assert "-m agentic.harness.world.fake_ssh_catalog" in cmd and sc._CATALOG in cmd and f"--id {s.facility_id}" in cmd
     assert s.needs_compute_node is False
 
 

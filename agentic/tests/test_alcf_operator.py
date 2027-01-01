@@ -137,7 +137,7 @@ def test_the_model_has_the_servers_tools_and_nothing_else_and_its_calls_run_in_o
     final = got.res.final
     assert (final.is_error, final.result, final.num_turns, final.stop_reason) == (False, "It ran on node-1.", 2, "stop")
     assert got.failed_calls == [False, False]
-    assert final.usage == {"input_tokens": 20, "output_tokens": 10}
+    assert final.usage == {"input_tokens": 20, "output_tokens": 10, "peak_input_tokens": 10}
 
 
 def test_the_question_tool_is_there_only_with_a_user(play, user_says):
@@ -205,7 +205,8 @@ def test_the_guidance_the_model_is_given_keeps_no_word_of_what_is_hidden():
 HIDING = {"hide": ["look_at", "ports"], "answers": {"run_shell": [DONE], "status": [{"kind": "job"}], "look_at": [{"nodes": []}]},
           "told": {"status": {"description": "How a job stands. detail=\"ports\" lists its ports. It only reads.", "inputSchema": {
               "type": "object", "properties": {"detail": {"type": "string", "enum": ["summary", "ports"],
-                                                          "description": "How much. look_at has the nodes."}}}}}}
+                                                          "description": "How much. look_at has the nodes."},
+                                               "ports": {"type": "integer", "description": "How many to list."}}}}}}
 
 
 def test_a_hidden_tool_is_not_the_model_s_and_nothing_tells_it_of_it(play, tmp_path, capsys):
@@ -215,8 +216,8 @@ def test_a_hidden_tool_is_not_the_model_s_and_nothing_tells_it_of_it(play, tmp_p
     tools = {t["function"]["name"]: t["function"] for t in got.sent[0]["tools"]}
     assert list(tools) == ["run_shell", "status"]
     assert tools["status"]["description"] == "How a job stands. It only reads."
-    assert tools["status"]["parameters"]["properties"]["detail"] == {
-        "type": "string", "enum": ["summary"], "description": "How much."}
+    assert tools["status"]["parameters"]["properties"] == {   # …nor a parameter that is hidden by its own name
+        "detail": {"type": "string", "enum": ["summary"], "description": "How much."}}
     assert "look_at" not in json.dumps(got.sent[0])
     assert [c["tool"] for c in got.served] == ["status"] and got.names == ["look_at", "status"]
     assert "there is no tool named 'look_at'. The tools are: run_shell, status" in got.results()[0]

@@ -142,6 +142,12 @@ installed plugin only when that version changes); git tags mark releases.
   must run on Python 3.10. A test holds it (`tests/test_time_limits.py`).
 - **`python -m agentic stress`** puts the shared server and its swarms under load, with tokens, forbidden calls and a kill,
   on one machine and with no model. It prints what it measured, and fails if anything did not hold (`agentic/README.md`).
+- **The `alcf` operator's model can start agents of its own** (`allow_subagents` in a scenario), each held to its role by a
+  token of the local daemon. `python -m agentic view` shows them under the agent that started them, and a run's usage says
+  how long its longest prompt was (`peak_input_tokens`).
+- **The Tandem Fault A/B** compares one agent with one that leads others: 4, 16 or 64 workers, two fake facilities (the
+  `tandem` profile) and two silent faults. `python -m agentic.harness.checks.wave3c_eval` prints its numbers, and a script
+  can play the model for $0 (`agentic/README.md`).
 - **The console script is `hpc_bridge.daemon:main`**, no longer `server:main`: a shim that joins an MCP host to the local
   daemon. `Core.obligations()` says what a server still looks after, and a loop that goes on for as long as the server does
   is started `standing` (`reconciler.py`). `PUBLIC_REGISTRY_INDEX` is now in `config.py`.

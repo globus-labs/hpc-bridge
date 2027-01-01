@@ -145,6 +145,10 @@ body.on-run .runpage{flex:1;min-height:0;display:flex;flex-direction:column}
 .track.away .sub::after{content:" · none here"}
 .track.child{padding-left:14px}
 .track.child .name{font-weight:400}
+.fold{display:flex;gap:5px;min-width:0;border:0;background:none;padding:0;cursor:pointer;outline-offset:-1px}
+.fold::before{content:"▾";font-size:17px;line-height:1}
+.fold[aria-expanded="false"]::before{content:"▸"}
+.fold:hover span{text-decoration:underline}
 .plot{position:relative;touch-action:pan-y;cursor:crosshair;user-select:none;-webkit-user-select:none}
 .plot svg,.tl-axis svg,.legend svg{display:block}
 .plot svg text,.tl-axis svg text{font:12.5px system-ui,-apple-system,"Segoe UI",sans-serif;fill:var(--text-primary)}
@@ -158,6 +162,7 @@ body.on-run .runpage{flex:1;min-height:0;display:flex;flex-direction:column}
 .bar.work{fill:var(--work);stroke:var(--work-line)}
 .bar.free{fill:var(--free);stroke:var(--free-line)}
 .bar.call{fill:var(--surface-1);stroke:var(--control)}
+.bar.agent{fill:var(--grid);stroke:var(--text-secondary)}
 .bar.bad{stroke:var(--failure);stroke-width:2}
 .bar.draining,.bar.lost{fill:url(#hatch);stroke:var(--free-line)}
 .bar.count{stroke:none}
@@ -193,6 +198,7 @@ body.on-run .runpage{flex:1;min-height:0;display:flex;flex-direction:column}
 /* the story */
 .pane.story{overflow-y:auto;background:var(--page)}
 .steps{list-style:none;margin:0;padding:8px 20px 32px;max-width:1160px;--line:620px}   /* --line: as long as a line of prose gets, in 14px and in 13px alike */
+.steps .steps{padding:4px 0 0}
 .step{display:grid;grid-template-columns:64px minmax(0,1fr);gap:0 14px;padding:7px 12px 7px 4px;border-radius:8px;border:1px solid transparent}
 .step+.step{margin-top:2px}
 .step.hot{background:var(--wash)}

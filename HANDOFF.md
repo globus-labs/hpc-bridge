@@ -20,8 +20,9 @@ The vault (`docs/hpc-bridge-vault/`) holds the why. This file holds the now. His
   Then tokens for the daemon (Wave 3C-3b, #487): an agent that a program starts is held to one role in one swarm, and a
   socket of its own that can be mounted in a sandbox (`docs/hpc-bridge-vault/Modules/grants.md`).
 - **Next** is Wave 3C-4, the evaluation harness. Its first layer is there: `python -m agentic stress` measures the daemon
-  and its swarms under load and faults, with no model (`agentic/README.md`, "The stress run"). The second layer, a
-  comparison with models on the fake cluster (3C-4b), waits for the user's word.
+  and its swarms under load and faults, with no model (`agentic/README.md`, "The stress run"). The second layer (3C-4b) is
+  built and proven with a scripted model: one agent against one that leads others, on a task over two fake facilities with
+  two faults in it (`agentic/README.md`, "The Tandem Fault A/B"). Its runs with real models wait for the user's word.
 - **What 0.2.0 changed most:** on a personal route, compute blocks are now batch jobs of hpc-bridge's own. The Parsl pilot
   path, `export_handoff` and the two trial flags are gone.
 
@@ -109,7 +110,7 @@ scripts/fresh_user_session.sh                  # as a brand-new user (scratch to
 |---|---|
 | Unit tests | 12,403 collected: 11,455 not marked `slow`, 948 marked |
 | `agentic/tests` | 4,083 passed |
-| Live-agent tier (`agentic/scenarios/`) | 154 scenarios in eight folders by domain, of which 82 define a script (no model); `python -m agentic sweep --tier smoke` runs a dozen of them on two clusters |
+| Live-agent tier (`agentic/scenarios/`) | 160 scenarios in eight folders by domain, of which 82 define a script (no model); `python -m agentic sweep --tier smoke` runs a dozen of them on two clusters |
 | Fake cluster | 18 profiles (`agentic/fakecluster/profiles/`); 4 network topologies |
 
 The `returning` sweep profile also runs one scenario once for each of the 22 rows of

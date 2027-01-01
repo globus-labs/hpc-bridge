@@ -1,0 +1,129 @@
+# `tandem` overlay: facility A is the base stack with a third node, facility B the services below. Needs Compose 2.36 and
+# Docker Engine 28.1 (`interface_name`, as profiles/site says).
+#
+# Both facilities run the one image, whose entrypoint knows its peers as `mysql`, `slurmdbd` and `slurmctld`: on `mgmt_b`
+# those names are B's own.
+x-a-node: &a-node
+  cap_add: [NET_ADMIN]          # to drop its default route (setup.d/early-tandem.sh)
+  networks:
+    default: {interface_name: eth0}
+    data: {interface_name: eth1}
+x-b: &b
+  build: .
+  image: hpcb-fake:latest
+  platform: linux/arm64
+  environment:
+    SLURM_DB_PASS: ${SLURM_DB_PASS:-slurm-local-dev}
+    HPCB_FACILITY: b
+  restart: unless-stopped
+x-b-node: &b-node
+  <<: *b
+  command: [slurmd]
+  depends_on: [slurmctld-b]
+  cap_add: [NET_ADMIN]
+  volumes:
+    - munge-b:/etc/munge
+    - home-b:/home:nocopy
+    - ${HPCB_FAKE_PROFILE_DIR:-./profiles/default}:/etc/hpcb/profile:ro
+  networks:
+    mgmt_b: {interface_name: eth0}
+    data: {interface_name: eth1}
+
+services:
+  c1: *a-node
+  c2: *a-node
+  c3:
+    <<: *a-node
+    build: .
+    image: hpcb-fake:latest
+    platform: linux/arm64
+    hostname: c3
+    command: [slurmd]
+    environment:
+      SLURM_DB_PASS: ${SLURM_DB_PASS:-slurm-local-dev}
+    depends_on: [slurmctld]
+    volumes:
+      - munge:/etc/munge
+      - home:/home:nocopy
+      - ${HPCB_FAKE_PROFILE_DIR:-./profiles/default}:/etc/hpcb/profile:ro
+    restart: unless-stopped
+  login:
+    networks:
+      default: {interface_name: eth0}
+      data: {interface_name: eth1}
+
+  mysql-b:
+    image: mariadb:11.8
+    platform: linux/arm64
+    environment:
+      MARIADB_ROOT_PASSWORD: ${SLURM_DB_PASS:-slurm-local-dev}
+      MARIADB_DATABASE: slurm_acct_db
+      MARIADB_USER: slurm
+      MARIADB_PASSWORD: ${SLURM_DB_PASS:-slurm-local-dev}
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+    volumes:
+      - mysql-b:/var/lib/mysql
+    networks:
+      mgmt_b: {aliases: [mysql]}
+    restart: unless-stopped
+  slurmdbd-b:
+    <<: *b
+    hostname: slurmdbd           # its DbdHost must be its own name
+    command: [slurmdbd]
+    depends_on:
+      mysql-b:
+        condition: service_healthy
+    volumes:
+      - munge-b:/etc/munge
+      - ${HPCB_FAKE_PROFILE_DIR:-./profiles/default}:/etc/hpcb/profile:ro
+    networks:
+      mgmt_b: {aliases: [slurmdbd]}
+  slurmctld-b:
+    <<: *b
+    hostname: slurmctld-b
+    command: [slurmctld]
+    depends_on: [slurmdbd-b]
+    volumes:
+      - munge-b:/etc/munge
+      - slurmctld-state-b:/var/spool/slurmctld
+      - ${HPCB_FAKE_PROFILE_DIR:-./profiles/default}:/etc/hpcb/profile:ro
+    networks:
+      mgmt_b: {aliases: [slurmctld]}
+  login-b:
+    <<: *b
+    hostname: login-b
+    command: [login]
+    depends_on: [slurmctld-b]
+    ports:
+      - "${HPCB_FAKE_SSH_PORT2:-2223}:22"
+    volumes:
+      - munge-b:/etc/munge
+      - home-b:/home:nocopy
+      - ${HPCB_FAKE_KEY_PUB:-~/.ssh/hpcb-fake.pub}:/run/hpcb/authorized_keys:ro
+      - ${HPCB_FAKE_PROFILE_DIR:-./profiles/default}:/etc/hpcb/profile:ro
+    networks:
+      mgmt_b: {interface_name: eth0}
+      data: {interface_name: eth1}
+  c11: {<<: *b-node, hostname: c11}
+  c12: {<<: *b-node, hostname: c12}
+  c13: {<<: *b-node, hostname: c13}
+  c14: {<<: *b-node, hostname: c14}
+  c15: {<<: *b-node, hostname: c15}
+  c16: {<<: *b-node, hostname: c16}
+  c17: {<<: *b-node, hostname: c17}
+  c18: {<<: *b-node, hostname: c18}
+  c19: {<<: *b-node, hostname: c19}
+
+networks:
+  mgmt_b: {}
+  data: {}
+
+volumes:
+  munge-b:
+  home-b:
+  mysql-b:
+  slurmctld-state-b:

@@ -1,5 +1,5 @@
-/* timeline.js: what the run did and used, over its time. A row for the agent and the user, then a row for each thing the
-   run had on the cluster. One SVG unit is one CSS pixel, always: the width is measured, and everything is drawn again when
+/* timeline.js: what the run did and used, over its time. A row for the agent and the user, one for each agent that was
+   started in the run, then a row for each thing the run had on the cluster. One SVG unit is one CSS pixel, always: the width is measured, and everything is drawn again when
    it changes. A label goes in its bar where it fits, else beside it where nothing else is; the tooltip and the story have the
    words in any case. A bar that runs out of the drawing goes on: past the zoom, or past the end of the run. */
 
@@ -25,6 +25,7 @@ function waits(r) {
   const at = [0, r.wall];
   const life = (x) => { for (const s of x.stretches) at.push(s.t0, s.t1); x.nodes.forEach(life); for (const k of x.rows) at.push(k.t0, k.t1); };
   for (const c of r.calls) at.push(c.t0, c.t1);
+  for (const a of r.agents || []) { at.push(a.t0, a.t1); for (const c of a.calls) at.push(c.t0, c.t1); }
   r.tracks.forEach(life);
   for (const x of [...r.texts, ...r.marks, ...r.dialogue]) at.push(x.t);
   const times = at.filter((t) => t != null).sort((a, b) => a - b);
@@ -143,11 +144,37 @@ function callNames(c, checked) {
 /* Whether the test's script made a phase's calls: "script", or the script with a part of its own ("script@previous"). */
 function scripted(operator) { return String(operator || "").startsWith("script"); }
 
-function rowsOf(r) {
-  const checked = (k) => r.checks.some((g) => g.tier === "failed" && g.calls[0] === k);
-  const calls = r.calls.filter((c) => c.t0 != null && c.kind !== "said").map((c) => ({t0: c.t0, t1: c.t1 == null ? c.t0 : c.t1, cls: c.outcome === "failed" ? "call bad" : c.outcome === "not made" ? "call unmade" : "call", step: "c" + c.i,
-    first: checked(c.i) ? 0 : c.outcome === "failed" ? 1 : 2, labels: callNames(c, checked(c.i)), title: "Call " + c.i + ": " + c.name + (c.outcome === "failed" ? ", failed" : ""),
+/* An agent's calls. `of` goes before the name of each one's step, and `who` into its title, where the agent is not the run's own. */
+function callBars(calls, checked, of = "", who = "") {
+  return calls.filter((c) => c.t0 != null && c.kind !== "said").map((c) => ({t0: c.t0, t1: c.t1 == null ? c.t0 : c.t1, cls: c.outcome === "failed" ? "call bad" : c.outcome === "not made" ? "call unmade" : "call", step: of + "c" + c.i,
+    first: checked(c.i) ? 0 : c.outcome === "failed" ? 1 : 2, labels: callNames(c, checked(c.i)), title: (who ? who + ", call " : "Call ") + c.i + ": " + c.name + (c.outcome === "failed" ? ", failed" : ""),
     lines: [c.t1 == null ? "at " + clock(c.t0) + ", never answered" : clock(c.t0) + " to " + clock(c.t1) + " (" + span(c.t1 - c.t0) + ")", c.command ? firstLine(c.command) : null, c.summary]}));
+}
+
+/* What an agent used, as far as it is recorded: its turns, and its largest input. A row's label has room for that in short only. */
+function usedBy(a) { return [a.turns == null ? null : plural(a.turns, "turn"), a.peak_input_tokens == null ? null : "peak " + a.peak_input_tokens.toLocaleString() + " tokens"]; }
+function peakOf(a) { return a.peak_input_tokens == null ? null : "peak " + a.peak_input_tokens.toLocaleString("en", {notation: "compact"}); }
+function startedBy(a) { return [a.role, "started by " + (a.parent_agent_id || "an agent that is not recorded")].filter(Boolean).join(", "); }
+function failedAgent(a) { return !!a.outcome && a.outcome !== "success"; }
+/* The agents that were started in the run: each has its life, and under that its calls. One that is shut has its life alone,
+   and those that it started are not shown. */
+function agentRows(r) {
+  const out = [];
+  let deepest = Infinity;
+  for (const [k, a] of (r.agents || []).entries()) {
+    if (a.depth > deepest) continue;
+    deepest = a.shut ? a.depth : Infinity;
+    const calls = a.shut ? [] : callBars(a.calls, () => false, "a" + k, a.agent_id), n = calls.length ? lanes(calls) : 0, by = startedBy(a), bad = failedAgent(a);
+    for (const c of calls) c.lane++;
+    const long = a.t0 == null ? null : span(a.t1 - a.t0), sub = [bad ? "failed" : a.notes.length ? "incomplete" : null, peakOf(a), usedBy(a)[0]].filter(Boolean).join(" · ");
+    const life = a.t0 == null ? [] : [{t0: a.t0, t1: a.t1, cls: "agent", lane: 0, step: "a" + k, labels: [by + ", " + long, by, a.role, long], title: a.agent_id, lines: [by, clock(a.t0) + " to " + clock(a.t1) + " (" + long + ")", bad ? a.outcome : null]}];
+    out.push({name: a.agent_id, sub, icon: bad ? "failed" : a.notes.length ? "risk" : null, child: true, agent: a, title: [a.agent_id, by, ...usedBy(a), bad ? a.outcome : null, ...a.notes].filter(Boolean).join("\n"), items: [...life, ...calls], lanes: 1 + n});
+  }
+  return out;
+}
+
+function rowsOf(r) {
+  const checked = (k) => r.checks.some((g) => g.tier === "failed" && g.calls[0] === k), calls = callBars(r.calls, checked);
   const said = [];
   for (const d of r.dialogue) {
     const c = d.call == null ? null : r.calls[d.call], t = c ? c.t1 : d.t;
@@ -161,8 +188,9 @@ function rowsOf(r) {
     else trouble.push({t: r.calls[k].t0, end: r.calls[k].t1, step: "c" + k, tier: g.tier, n: 1, title: g.name + (g.tier === "failed" ? " failed here" : " is flagged here"), lines: [broken(g.detail)]});
   }
   const byScript = r.calls.filter((c) => r.phases[c.phase] && scripted(r.phases[c.phase].operator)).length, unmade = r.calls.filter((c) => c.outcome === "not made").length;
-  const rows = [{name: said.length ? "Agent and user" : "Agent", sub: [plural(r.calls.length - unmade, "call"), byScript && byScript < r.calls.length && byScript + " by the script", unmade && unmade + " not made", said.length && plural(said.length, "answer")].filter(Boolean).join(", "),
-    title: "Every call the agent made" + (said.length ? "; a diamond is where the user answered" : ""), items: calls, said, trouble, lanes: lanes(calls)}];
+  const top = r.agents ? "orchestrator" : "Agent", peak = r.agents ? peakOf(r) : null;
+  const rows = [{name: said.length ? top + " and user" : top, sub: [plural(r.calls.length - unmade, "call"), peak, byScript && byScript < r.calls.length && byScript + " by the script", unmade && unmade + " not made", said.length && plural(said.length, "answer")].filter(Boolean).join(", "),
+    title: "Every call the agent made" + (said.length ? "; a diamond is where the user answered" : ""), items: calls, said, trouble, lanes: lanes(calls)}, ...agentRows(r)];
 
   const commands = r.tracks.filter((x) => x.kind === "command" && x.stretches.length);
   const works = commands.map((x) => ({t0: x.stretches[0].t0, t1: x.stretches[0].t1, open: !x.end, cls: "work", step: "c" + x.facts.calls[0], labels: [firstLine(x.facts.command), (room) => cutTo(firstLine(x.facts.command), room), firstLine(x.facts.command).split(" ")[0] + " …"],
@@ -195,7 +223,7 @@ function rowsOf(r) {
 }
 
 /* ---------- the legend: what is on the screen, and nothing else ---------- */
-const LEGEND = [["call", "call"], ["call bad", "failed call"], ["call unmade", "call not made"], ["queued", "queued or starting"], ["running", "up: it bills"], ["work", "command, task or worker"], ["free", "login node: free"],
+const LEGEND = [["call", "call"], ["call bad", "failed call"], ["call unmade", "call not made"], ["agent", "an agent it started"], ["queued", "queued or starting"], ["running", "up: it bills"], ["work", "command, task or worker"], ["free", "login node: free"],
   ["draining", "stop not confirmed"], ["lost", "lost"]];
 function legend(rows, seen) {
   const at = (m) => seen(m.t, m.end == null ? m.t : m.end);
@@ -219,13 +247,26 @@ function banner(r) {
 }
 
 function timeline(r) {
-  const rows = rowsOf(r), quiet = waits(r), height = rows.reduce((n, w) => n + w.height, 0);
+  const quiet = waits(r);
   const key = el("div", {class: "key"}), axis = el("div"), plot = el("div", {class: "plot"}), labels = el("div"), zoomNote = el("span");
   const spots = [];        // what the pointer can be over: {step, t0, t1, title, lines, node}
-  let scale = null, picked = S.step, cross = null;
+  let rows = [], height = 0, scale = null, picked = S.step, cross = null;
 
-  for (const w of rows) labels.append(el("div", {class: "track" + (w.child ? " child" : ""), style: "height:" + w.height + "px;padding-top:" + (w.height - (w.sub ? 34 : 17)) / 2 + "px", title: w.title},
-    el("div", {class: "name"}, w.icon ? icon(w.icon) : null, el("span", null, w.name)), w.sub ? el("span", {class: "sub"}, w.subIcon ? [icon(w.subIcon), " "] : null, w.sub) : null));
+  /* An agent's name opens and shuts its row, and the button that did it keeps the focus. */
+  function fold(a) {
+    a.shut = !a.shut;
+    lay();
+    draw();
+    labels.children[rows.findIndex((w) => w.agent === a)].querySelector("button").focus({preventScroll: true});
+  }
+  function lay() {
+    rows = rowsOf(r);
+    height = rows.reduce((n, w) => n + w.height, 0);
+    labels.replaceChildren(...rows.map((w) => el("div", {class: "track" + (w.child ? " child" : ""), style: "height:" + w.height + "px;padding-top:" + (w.height - (w.sub ? 34 : 17)) / 2 + "px" + (w.agent ? ";padding-left:" + 14 * Math.min(w.agent.depth + 1, 5) + "px" : ""), title: w.title},
+      el("div", {class: "name"}, w.agent ? el("button", {class: "fold", type: "button", "aria-expanded": String(!w.agent.shut), onclick: () => fold(w.agent)}, el("span", null, w.name)) : null, w.icon ? icon(w.icon) : null, w.agent ? null : el("span", null, w.name)),
+      w.sub ? el("span", {class: "sub"}, w.subIcon ? [icon(w.subIcon), " "] : null, w.sub) : null)));
+  }
+  lay();
 
   function drawAxis(marks) {
     const upper = r.phases.length > 1 || scale.pieces.some((p) => p.gap), h = upper ? 38 : 22, taken = [], out = [];

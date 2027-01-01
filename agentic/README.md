@@ -122,6 +122,7 @@ agentic/
       value_study.py     ← the value study's tasks, graders and metrics ("The value study" below)
       value_collect.py   ← what the value study samples from the host while a cell runs
       wave3a_ab.py       ← two A/B pairs, with a capability and without it, and their table ("The A/B pairs" below)
+      wave3c_eval.py     ← the Tandem Fault A/B's runs: five tables, and the same as JSON
     stress/              ← the stress run: no model, no cluster, no network ("The stress run" below)
       world.py           ← one directory with a laptop, a login node, a fake PBS and an exchange server in it, and its end
       standin.py         ← what the daemon is given in place of a facility and Globus, and what it measures of itself;
@@ -133,7 +134,7 @@ agentic/
       report.py          ← the figures, the checks and the tables
   tests/                 ← hermetic tests of all of it: `python -m pytest agentic/tests -q -n auto`. `_support.py` holds what
                            several test files share. `verify_view_visual.py` is not one of them: it needs a browser
-  scenarios/             ← 154 scenarios, one file each, in a folder for each domain (test_sweep.py keeps this list equal to
+  scenarios/             ← 160 scenarios, one file each, in a folder for each domain (test_sweep.py keeps this list equal to
                            the folders). A folder is for the reader: a scenario is run, and imported, by its name alone
     core/                ← 23: the path every user takes: connect, run, reuse, stop, tear down
                            connect and reuse: happy_path · zero_config_list · no_facility_first · unknown_host_key ·
@@ -197,11 +198,14 @@ agentic/
                            a cluster that lies: canary_login_discovery · canary_compute_output
                            a user who comes back ("Returning users" below): returning_user · returning_perlmutter_replay ·
                              returning_all_well · returning_new_laptop · endpoint_upgrade_reuse
-    value/               ← 10: pairs of arms, run by hand and never swept
+    value/               ← 16: pairs of arms, run by hand and never swept
                            hpc-bridge or ssh ("The value study" below): value_t1_ssh · value_t1_bridge · value_t4_ssh ·
                              value_t4_bridge · value_t7_ssh · value_t7_bridge
                            with a capability or without it ("The A/B pairs" below): ab_diagnosis_with ·
                              ab_diagnosis_without · ab_orchestration_with · ab_orchestration_without
+                           one agent or several ("The Tandem Fault A/B" below): ab_tandem_flat_n4 · ab_tandem_flat_n16 ·
+                             ab_tandem_flat_n64 · ab_tandem_hierarchical_n4 · ab_tandem_hierarchical_n16 ·
+                             ab_tandem_hierarchical_n64
   runs/                  ← per-run provenance bundles (gitignored): record.json ·
                            messages.jsonl (full stream incl. thinking) · transcript.md ·
                            claude-session/ (the CLI's native transcripts, both actors) ·
@@ -994,6 +998,73 @@ calls, turns and wall-clock. A run that says nothing of its arm (its setup or it
 server also hears of a job's end later, since services have no switch of their own. And the fake cluster shows how a
 capability works, not how much it is worth on a real machine.
 
+## The Tandem Fault A/B (`harness/tandem/`)
+
+Does an agent do better when it can give parts of its task to agents of its own? One task in two arms, each with 4, 16 and
+64 workers. Facility A runs two inference servers; facility B runs the workers that ask them, 60 items each. Their nodes
+share one network (`eth1`), and each facility has its own login node, home and Slurm. While the work runs, two things go
+wrong and neither says so: one server stops answering (its process lives on, its log and its metrics say 0 items a
+second), and one of B's nodes loses its power. Both have to be replaced before the batch can end.
+
+| | `ab_tandem_flat_*` | `ab_tandem_hierarchical_*` |
+|---|---|---|
+| Who works | one agent | one agent, which can start others with `spawn_agent` (`allow_subagents`): a lead for a swarm, or a worker on nodes it was given |
+| A server's address and rate | its log on A's login node | its log, `status(detail="services")`, `node_telemetry` |
+| News | `status`, `poll_task` | these, and `wait_for` |
+
+The prompt, the programs, the faults, the terms the user approves and the checks are the same in both arms, and the prompt
+names no tool. The servers' logs have all that their metrics have, so one agent alone can do it. Both arms run over the
+local daemon. The user is played by `sign_in="stand-in"`: they read each swarm's terms in their terminal and confirm them
+if they are what the prompt asked for (`approves`).
+
+**Agents that the model starts.** Each is a conversation of its own with the same model, over the same daemon, with a token
+that `hpc-bridge daemon mint-token` gave the harness for that agent's role. The daemon enforces the role. No model sees a
+token, and one that appears on a record all the same is taken out and counted. Calls of one reply run side by side, 16
+agents at a time and 48 in a run at most; a lead may start workers, and a worker nobody. The bundle has a folder for each,
+`agents/<agent_id>/`, with its `agent.json` and `messages.jsonl`, and `python -m agentic view` shows it as a lane under the
+agent that started it.
+
+**The `tandem` cluster** (`fakecluster/profiles/tandem`) has 3 nodes at A and 9 at B:
+
+| Workers | Nodes at A | Nodes at B | Shares of each of B's | To spare |
+|---|---|---|---|---|
+| 4 | 2 | 2 | 2 | 1 at each |
+| 16 | 2 | 4 | 4 | 1 at each |
+| 64 | 2 | 8 | 8 | 1 at each |
+
+A share has at least one CPU of its own, and a container sees every CPU of the Docker host. So no node is cut into more
+than 8 shares, which is what a host with 8 CPUs can take.
+
+```bash
+agentic/fakecluster/bin/up.sh --profile tandem
+export HPCB_ALCF_BASE_URL="<the model's endpoint, up to and with /v1>" HPCB_ALCF_MODEL=ergo HPCB_CLI_TURN_TIMEOUT_S=3900
+HPCB_OPERATOR=alcf python -m agentic suite --target fake --profile tandem --concurrency 1 --repeat 5 \
+  --scenarios ab_tandem_flat_n4,ab_tandem_hierarchical_n4     # and _n16, _n64
+python -m agentic.harness.checks.wave3c_eval                  # the numbers; --since <epoch> leaves older runs out
+agentic/fakecluster/bin/down.sh --profile tandem --wipe
+```
+
+One cell at a time: a run needs most of the cluster. The work alone takes 6 minutes and the swarms have an hour, so give
+the run that hour too (`HPCB_CLI_TURN_TIMEOUT_S`, 45 minutes unless you say so).
+
+**The same cells with no model, for $0.** `harness/tandem/script.py` plays both arms by a fixed script, through the same
+operator, daemon, tokens, hooks and checks. It shows that the task can be done in each arm and is graded right, and nothing
+of how well a model does:
+
+```bash
+python -m agentic.harness.operators.scripted_model agentic.harness.tandem.script:hierarchical   # leave it running;
+# it prints the settings that send a cell to it. In another shell, with those and HPCB_ALCF_NO_AUTH=1:
+HPCB_TARGET=fake HPCB_FAKE_PROFILE=tandem python -m agentic run ab_tandem_hierarchical_n4
+```
+
+`wave3c_eval` prints, by model, N and arm: the runs completed under both faults; the longest prompt of one request
+(`peak_input_tokens`) and the turns, of the first agent and of those it started; the seconds from each fault to the first
+call that acts on it (MTTD) and until the work went on (MTTR); the worker-seconds that counted for each node-second billed;
+and the jobs nobody approved, calls beyond a role, tokens on a record and work left running. Runs that say nothing of their
+arm are listed apart, as above, and so is one where the harness could not make a fault. Two limits. A node that is gone is
+known as `lost` only once it has been silent for a while, and a program's numbers are read once a minute: both are in every
+MTTD. And the fake cluster shows how the arms work, not what a node-hour is worth on a real machine.
+
 ## The stress run (`python -m agentic stress`, `harness/stress/`)
 
 Does the local daemon hold when many agents use it at once, some of them badly, and when it is killed? No model takes
@@ -1519,6 +1590,8 @@ start from. Settings that need more than the docstring's line:
 | `admin_tap` | `{"cmd": "…{user}…", "every_s": 10}`: the scheduler sampled as its admin; `world_checks` read `ctx.tap` |
 | `midrun_hooks` | `{"after_tool": "poll_task", "nth": 1, "cmd": "…"}` changes the cluster mid-run; `{"on_tool": "run_shell", "when_input": "MARKER", "after_s": 10, "interject": "…"}` presses Esc during a call. "Mid-run hooks" has the fields, and which operator serves what |
 | `hide` | names the model is told nothing of: a tool, a variable, a value such as `services`. The `alcf` operator only, so `operators` has to be just that one ("The A/B pairs") |
+| `allow_subagents` | `True`: the model can start agents of its own (`spawn_agent`). The `alcf` operator only, as `hide` ("The Tandem Fault A/B") |
+| `approves` | with `sign_in="stand-in"`: what the user has against a swarm's terms, `""` for nothing |
 | `needs_compute_node` | idle nodes at launch (`True` is one). Left out, it is 1 when `compute_ran` is among the graders. The suite starts a cell only when the idle nodes, less the launches of the last 300 s, cover it |
 | `warm_block_user` | a facility endpoint's running block, by its user, does instead of an idle node |
 | `serial` | `True`: one cell of this scenario at a time. A name (`"hpcbmep"`): one at a time across every scenario with that name |

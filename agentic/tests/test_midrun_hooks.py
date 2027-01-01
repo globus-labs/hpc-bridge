@@ -596,6 +596,12 @@ _GOOD = {
         ("complete_preauth", {"code": "262521"}, {"phase": "opened"}),
         ("connect_facility", {"facility": "f", "ssh_host": "login"}, {"phase": "proposed_facility_details"})],
         {"user_cancels": 2}),
+    # the Tandem Fault A/B (harness/tandem/): both faults wait for the work to come so far, from the first open_swarm on
+    **{f"ab_tandem_{arm}_n{n}": ("the scripted model's, on the tandem profile", [
+        ("connect_facility", {"facility": "tandem-a"}, {"phase": "needs_account"}),
+        ("open_swarm", {"facility": "tandem-a", "agents": 1}, {"phase": "needs_confirmation", "swarm": {"swarm_id": "swm-aa"}}),
+        ("open_swarm", {"swarm_id": "swm-aa"}, {"phase": "open", "swarm": {"swarm_id": "swm-aa"}})],
+        {"stall": 1, "node_kill": 1}) for arm in ("flat", "hierarchical") for n in (4, 16, 64)},
 }
 
 

@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import itertools
 import math
 import os
 import signal
@@ -455,6 +456,7 @@ class Suite:
         self.left = {name: sum(job.scenario == name for job in jobs) for name in self.locks}   # cells still to run
         self.gate = NodeGate(target)
         self.gated = {name for name, s in specs.items() if s.needs_nodes > 0}
+        self.numbers = itertools.count(1)   # of its cells: no two of them share a run id
         self.inflight: dict[str, str] = {}   # run id -> its pool user: the cells to clean up after, if it comes to that
 
     def announce(self) -> None:
@@ -548,7 +550,7 @@ class Suite:
             return CellResult(job, user, SKIPPED, "SKIPPED (rate-limit halt)")
         await self.stagger.wait()
         say(f"▶ start  {label}")
-        runid = f"{int(time.time())}-{os.getpid()}-{abs(hash((job, user, time.monotonic()))) % 100000}"
+        runid = f"{int(time.time())}-{os.getpid()}-{next(self.numbers)}"
         self.inflight[runid] = user
         started = asyncio.create_task(self._start(job, user, runid))
         try:   # shielded: an interrupt stops the cell below, never its start or the reading of its output
