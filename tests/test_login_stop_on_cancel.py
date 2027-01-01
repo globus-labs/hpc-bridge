@@ -360,6 +360,10 @@ def test_the_stop_survives_a_term_ignoring_child(tmp_path):
         _reap(target)
 
 
+BIG_ENV_S = 180.0   # a command after `_big_env`'s 20,000 variables starts within this: 5 s as a rule, 68 s seen on a
+#                     machine with six times the work it has CPUs for
+
+
 def _big_env(root: Path, session_id: str, n: int) -> Path:
     """`session_id`'s persisted env as an earlier command left it: n exported variables."""
     sd = Path(session_shell.Session(session_id, str(root)).state_dir)
@@ -380,7 +384,7 @@ def test_a_stop_while_the_wrapper_persists_never_wipes_the_session_env(tmp_path)
     marker = tmp_path / "cmd-done"
     p = _start(root, "watch", k, f": > {marker}")
     try:
-        _wait_file(marker)
+        _wait_file(marker, BIG_ENV_S)
         time.sleep(0.05)
         assert _stop(root, "watch", k) == ("ended", "")
         assert p.wait(timeout=120) == 0
@@ -403,7 +407,7 @@ def test_a_wrapper_killed_mid_persist_leaves_the_env_whole(tmp_path):
         p = subprocess.Popen(payload, shell=True, executable="/bin/bash",  # noqa: S602 - as ShellFunction runs it
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
-            _wait_file(marker)
+            _wait_file(marker, BIG_ENV_S)
             time.sleep(delay)
             p.kill()
             p.wait()

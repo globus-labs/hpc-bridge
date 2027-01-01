@@ -560,7 +560,9 @@ sys.exit(suite.main(sys.argv[2:]))
 # test that fails before it knows its cells leaves none.
 _CELL = """
 import os, signal, sys, time
-def note(what): open(os.environ["HPCB_TEST_LOG"], "a").write(f"{what} {os.getpid()}\\n")
+def note(what):
+    with open(os.environ["HPCB_TEST_LOG"], "a") as log:   # left to Python to close, it can swallow the handler's sys.exit
+        log.write(f"{what} {os.getpid()}\\n")
 def stopped(*_):
     note("told")
     if os.environ["HPCB_TEST_CELL_ENDS"] == "yes":

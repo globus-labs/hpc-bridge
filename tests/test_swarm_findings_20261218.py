@@ -143,8 +143,9 @@ async def test_the_status_names_both_spend_figures_each_with_its_source(tmp_path
         # its job says the same figure, at the same instant (red on c6fdee72: the accounting's 0.15, "scheduler")
         assert (sw.job.billed, sw.job.billed_basis) == (pytest.approx(e.spent, abs=1e-4), "clock"), (sw.job, e)
         said = _flat(st.notice)
-        assert (f"{sw.clock_node_hours:.3g} node-hours billed by its own clock since the job started (its nodes × the "
-                "time since the scheduler's start)") in said, said
+        by_clock = re.search(r"([\d.]+) node-hours billed by its own clock since the job started \(its nodes × the time "
+                             r"since the scheduler's start\)", said)   # (3 digits of the figure that the field has 6 of)
+        assert by_clock and float(by_clock[1]) == pytest.approx(sw.clock_node_hours, abs=0.00051), said
         assert f"the scheduler's accounting, read {_hhmm(read_at)}, says 0.15 so far" in said, said
         assert "the two agree once the job ends, and the billed figure is the larger (its envelope's `spent`" in said
         worker = (await _as(w.app, W1, "status", id=sid)).swarm
