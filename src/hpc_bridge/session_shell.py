@@ -422,14 +422,18 @@ _RESULT_READ = ("__hb_nap() {\n"
 # (One with an EXIT trap of its own that calls `exit` as well leaves no status; what started it waits for its `tee`:
 # `output_wait`.)
 # From there on they are `:`, not ignored: what an EXIT trap starts would ignore them too, `timeout`'s TERM included.
+# Only the command's own shell writes, by its pid (`BASHPID`; bash 3.2 has none, and writes as before). From 5.1 on, a
+# child it has just forked (`prog &`) still has the EXIT trap, and a signal that comes before the child drops it runs it
+# there, with a `$?` of 0. Until 2026-12-31 that 0 landed on the shell's 143 (a TERM to the whole group), or was there
+# while the command still ran (`prog & kill $!`).
 _ENDED_BY = {"TERM": 143, "HUP": 129, "PIPE": 141}
 _ENDS = " ".join(_ENDED_BY)
 # The exit codes of a command that a signal ended (137: a KILL). 141 is also what `... | head -1` ends with under
 # `pipefail`, with nothing wrong and everything saved: whoever words one must allow for that.
 SIGNALLED = (137, *_ENDED_BY.values())
-_RESULT_RC = ("__hb_rcf=@@SD@@/results/@@KEY@@/rc\n" + _RESULT_READ +
-              "trap 'printf \"%s\\n\" \"$?\" >| \"$__hb_rcf\" 2>/dev/null || :; "
-              "{ exec >&-; __hb_read; } 2>/dev/null || :' EXIT\n"
+_RESULT_RC = ("__hb_rcf=@@SD@@/results/@@KEY@@/rc\n__hb_me=${BASHPID:-$$}\n" + _RESULT_READ +
+              "trap '{ case \"${BASHPID:-$$}\" in \"$__hb_me\") printf \"%s\\n\" \"$?\" >| \"$__hb_rcf\"; exec >&-; "
+              "__hb_read;; esac; } 2>/dev/null || :' EXIT\n"
               + "".join(f"trap '__hb_tp=; trap : {_ENDS}; printf \"{rc}\\n\" >| \"$__hb_rcf\" 2>/dev/null || :; "
                         f"exit {rc}' {sig}\n" for sig, rc in _ENDED_BY.items()))
 # The command has ended by itself: its status before the persist, which no signal but a KILL cuts short then (nor its

@@ -1504,9 +1504,11 @@ async def release(app: AppCtx, rows: list[dict[str, Any]], drivers: Iterable[Blo
         await governance.tick(app, envelope_ids=envs, within_s=max(1.0, end - time.monotonic()))
 
     async def in_time(work: Coroutine[Any, Any, Any], otherwise: Any = None) -> Any:
-        """`work` on the login channel, given up (it may have run) when the stop's own time is over."""
+        """`work` on the login channel, given up (it may have run) when the stop's own time is over. (Not `wait_for`:
+        Python 3.11's drops a cancel that comes just as `work` ends, and a stop whose caller went then went on.)"""
         try:
-            return await asyncio.wait_for(work, max(0.1, end - time.monotonic()))
+            async with asyncio.timeout(max(0.1, end - time.monotonic())):
+                return await work
         except TimeoutError:
             return otherwise
 
