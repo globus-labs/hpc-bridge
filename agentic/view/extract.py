@@ -22,7 +22,7 @@ from typing import Any
 from agentic.harness import regrade
 from agentic.harness.checks.invariants import NOT_MADE, ToolCall, Trace, _billed_start_idxs, is_mcp_name
 from agentic.harness.operators.trace_adapter import insert_interjections, trace_from_rows
-from agentic.view.tracks import Used, number, shape
+from agentic.view.tracks import Step, Used, number, shape
 
 NEWEST = 100         # runs on the page when the command names none
 LONGEST = 8000       # characters kept of one text of a call's answer: the rest stays in the bundle
@@ -253,6 +253,7 @@ def _agent(folder: Path, bundle: Path, session: Session) -> dict[str, Any]:
     folder's name, whatever its agent.json calls it: no other agent has that one, and nothing is opened by the other."""
     notes: list[str] = []
     said: dict[str, Any] = {}
+    made: list[ToolCall] = []
     calls: list[dict[str, Any]] = []
     try:
         read = json.loads(_in_bundle(folder / "agent.json", bundle).read_text())
@@ -285,7 +286,7 @@ def _agent(folder: Path, bundle: Path, session: Session) -> dict[str, Any]:
             notes.append("Its calls have no time stamps.")
         for c in trace.calls:
             c.t_call, c.t_result = _moved(c.t_call, start), _moved(c.t_result, start)
-        calls = _calls(trace)
+        calls, made = _calls(trace), trace.calls
     except Exception as exc:  # noqa: BLE001 - as above
         notes.append(f"Its messages.jsonl could not be read ({exc}).")
     if start is not None and end is None:
@@ -294,7 +295,7 @@ def _agent(folder: Path, bundle: Path, session: Session) -> dict[str, Any]:
     return {"agent_id": folder.name, "parent_agent_id": _named(said.get("parent_agent_id")), "role": _named(said.get("role")),
             "outcome": _named(said.get("outcome")), "result": None if said.get("result") is None else _clip(str(said["result"])),
             "peak_input_tokens": number(said.get("peak_input_tokens")), "turns": number(said.get("turns")), "t0": start, "t1": end,
-            "calls": calls, "notes": notes}
+            "calls": calls, "made": made, "notes": notes}
 
 
 def _agents(bundle: Path, session: Session) -> list[dict[str, Any]]:
@@ -536,9 +537,14 @@ def _told(bundle: Path, rec: dict[str, Any]) -> dict[str, Any]:
     def seen(raw: int) -> int:
         return raw + sum(k < raw for k in after)
 
+    agents = _agents(bundle, session)
+    calls: list[tuple[Step, ToolCall]] = list(enumerate(trace.calls))
+    theirs = [(f"a{k}c{i}", c) for k, a in enumerate(agents) for i, c in enumerate(a.pop("made")) if session.timed and c.t_call is not None]
+    if theirs:   # they worked at once: what the cluster had is told by each answer in its turn
+        calls = sorted([*calls, *theirs], key=lambda x: x[1].t_call or 0.0 if x[1].t_result is None else x[1].t_result)
     used = Used(session.clock)
-    for i, c in enumerate(trace.calls):
-        used.read(i, c)
+    for step, c in calls:
+        used.read(step, c)
     marks = _marks(bundle, session)
     used.settle([m["t"] for m in marks if not m.get("job")], {m["job"]: m["t"] for m in reversed(marks) if m.get("job")})
     compute = used.compute(_looked_after(rec))
@@ -550,8 +556,7 @@ def _told(bundle: Path, rec: dict[str, Any]) -> dict[str, Any]:
             x["t"] = max((t for t in answered if t is not None), default=None)
     phases = [{"phase": k, "operator": m.get("operator"), "prompt": m.get("prompt"), "t": session.starts[k] if session.timed else None}
               for k, (m, _) in enumerate(session.segments) if m]
-    agents = _agents(bundle, session)
-    if agents and compute["state"] == "none":   # `used` has read the run's own calls alone: one of theirs may have started some
+    if agents and not theirs and compute["state"] == "none":   # `used` has read the run's own calls alone: one of theirs may have started some
         compute = {**compute, "state": "unknown", "label": f"None by the {TOP}"}
     peak = _object(_object(rec.get("final")).get("usage")).get("peak_input_tokens")
     started = {"agents": agents, "peak_input_tokens": number(peak)} if agents else {}

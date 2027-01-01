@@ -92,7 +92,7 @@ function lifeBars(x) {
     const cls = x.kind === "login" && s.state === "running" ? "free" : (x.kind === "batch" || x.kind === "node") && s.state === "running" ? "work" : s.state === "idle" ? "running" : s.state;
     const ended = s === x.stretches[x.stretches.length - 1] && x.end && x.end !== "replaced" ? named + ", " + long + ", then " + x.end : null;
     const still = s.open && s.state === "running" ? "still " + named + ", " + long : null;
-    return {t0: s.t0, t1: s.t1, open: s.open, cls, lane: 0, step: "c" + s.call, long, tail: ended && "then " + x.end, labels: [s.open ? named + ", " + long + ", to the end of the run" : ended, x.kind === "login" ? null : still, named + ", " + long, named],
+    return {t0: s.t0, t1: s.t1, open: s.open, cls, lane: 0, step: stepAt(s.call), long, tail: ended && "then " + x.end, labels: [s.open ? named + ", " + long + ", to the end of the run" : ended, x.kind === "login" ? null : still, named + ", " + long, named],
       title: trackName(x) + ": " + named, lines: [clock(s.t0) + " to " + (s.open ? "the end of the run" : clock(s.t1)) + " (" + long + ")", s.state === "draining" ? firstLine(s.words) : null,
         x.end === "replaced" && s === x.stretches[x.stretches.length - 1] ? "its end was not stated: another block was up by then" : null]};
   });
@@ -144,6 +144,8 @@ function callNames(c, checked) {
 /* Whether the test's script made a phase's calls: "script", or the script with a part of its own ("script@previous"). */
 function scripted(operator) { return String(operator || "").startsWith("script"); }
 
+/* The step of a call that a track names: the run's own by its number, one of an agent that was started by the step itself. */
+function stepAt(call) { return typeof call === "number" ? "c" + call : call; }
 /* An agent's calls. `of` goes before the name of each one's step, and `who` into its title, where the agent is not the run's own. */
 function callBars(calls, checked, of = "", who = "") {
   return calls.filter((c) => c.t0 != null && c.kind !== "said").map((c) => ({t0: c.t0, t1: c.t1 == null ? c.t0 : c.t1, cls: c.outcome === "failed" ? "call bad" : c.outcome === "not made" ? "call unmade" : "call", step: of + "c" + c.i,
@@ -193,7 +195,7 @@ function rowsOf(r) {
     title: "Every call the agent made" + (said.length ? "; a diamond is where the user answered" : ""), items: calls, said, trouble, lanes: lanes(calls)}, ...agentRows(r)];
 
   const commands = r.tracks.filter((x) => x.kind === "command" && x.stretches.length);
-  const works = commands.map((x) => ({t0: x.stretches[0].t0, t1: x.stretches[0].t1, open: !x.end, cls: "work", step: "c" + x.facts.calls[0], labels: [firstLine(x.facts.command), (room) => cutTo(firstLine(x.facts.command), room), firstLine(x.facts.command).split(" ")[0] + " …"],
+  const works = commands.map((x) => ({t0: x.stretches[0].t0, t1: x.stretches[0].t1, open: !x.end, cls: "work", step: stepAt(x.facts.calls[0]), labels: [firstLine(x.facts.command), (room) => cutTo(firstLine(x.facts.command), room), firstLine(x.facts.command).split(" ")[0] + " …"],
     title: firstLine(x.facts.command) || "A command", lines: [clock(x.stretches[0].t0) + " to " + (x.end ? clock(x.stretches[0].t1) : "the end of the run, not collected") + " (" + span(x.stretches[0].t1 - x.stretches[0].t0) + ")",
       x.facts.on ? "on " + x.facts.on : null, x.facts.exit_code == null ? null : "exit " + x.facts.exit_code, x.facts.calls.length > 1 ? "run_shell, then " + plural(x.facts.calls.length - 1, "poll_task call") : null]}));
   const failed = commands.filter((x) => x.facts.exit_code).length;
@@ -206,7 +208,7 @@ function rowsOf(r) {
     rows.push(lifeRow(r, x));
     if (x.nodes.length > FEW) rows.push(countRow(plural(x.nodes.length, "node"), "nodes by state", x.nodes.map((n) => n.stretches)));
     else for (const n of x.nodes) if (n.stretches.length) rows.push(lifeRow(r, n));
-    const tasks = x.rows.filter((k) => k.t0 != null).map((k) => ({t0: k.t0, t1: k.t1 == null ? k.t0 : k.t1, cls: "work", step: "c" + x.stretches[0].call, state: "work",
+    const tasks = x.rows.filter((k) => k.t0 != null).map((k) => ({t0: k.t0, t1: k.t1 == null ? k.t0 : k.t1, cls: "work", step: stepAt(x.stretches[0].call), state: "work",
       labels: ["task " + k.index + (k.exit_code ? ", exit " + k.exit_code : ""), String(k.index)], title: "Task " + k.index + ": " + k.state, lines: [clock(k.t0) + ", " + (k.wall_s == null ? "still running" : span(k.wall_s)), k.host ? "on " + k.host : null, k.exit_code == null ? null : "exit " + k.exit_code]}));
     if (tasks.length) {
       const n = lanes(tasks, 0.1 /* a start is kept to the tenth of a second */), at = "at most " + n + " at once";

@@ -95,10 +95,32 @@ def test_each_agent_is_on_the_runs_clock_under_the_one_that_started_it(tmp_path:
     assert r["peak_input_tokens"] == 83120 and r["wall"] == 200 and [c["name"] for c in r["calls"]] == ["spawn_agent"]
 
 
+def test_what_the_agents_were_told_of_the_cluster_is_on_the_runs_tracks(tmp_path: Path) -> None:
+    """The run's own agent asked for the swarm, and only the agents that it started saw it run."""
+    def swarm(state: str, node: str, worker: str | None = None) -> dict[str, Any]:
+        return {"swarm": {"swarm_id": "swm-1", "state": state, "nodes": [{"node": 0, "host": "n1", "state": node, "worker": worker}]}}
+    b = Bundle(tmp_path, "a_run")
+    b.call("open_swarm", {"swarm_id": "swm-1"}, {"phase": "open", **swarm("open", "starting")}, 1, 2)
+    b.call("spawn_agent", {"name": "lead", "role": "swarm_lead", "task": "Sweep it."}, "Done.", 10, 190)
+    b.call("cancel", {"id": "swm-1"}, {"status": "down", "id": "swm-1"}, 191, 195)
+    run = b.write()
+    for name, at, state in (("lead", 10, "assigned"), ("second", 60, "lost")):   # (its `at`; the calls are 2 to 5 s on)
+        c = Child(run, name, at)
+        c.call("status", {"id": "swm-1"}, swarm("open", state, name), 2, 5)
+        c.write()
+    r = extract.run(run)
+    [x] = r["tracks"]
+    assert [(s["state"], s["t0"], s["t1"], s["call"]) for s in x["stretches"]] == [("queued", 1, 15, 0), ("running", 15, 195, "a0c0")]
+    assert [(s["state"], s["t0"], s["t1"], s["call"]) for s in x["nodes"][0]["stretches"]] == [
+        ("queued", 2, 15, 0), ("running", 15, 65, "a0c0"), ("lost", 65, 195, "a1c0")]
+    assert (r["compute"]["state"], r["compute"]["lost"]) == ("stopped", 1)
+
+
 def test_a_run_whose_agents_may_have_used_compute_is_not_said_to_have_used_none(tmp_path: Path) -> None:
+    """Calls with no place on the run's clock are on no track."""
     run = orchestrated(tmp_path)
     assert extract.run(run)["compute"]["state"] == "none"
-    worker(run, "lead")
+    worker(run, "lead", started_at=None)
     assert extract.run(run)["compute"] == {"state": "unknown", "label": "None by the orchestrator", "lost": 0}
 
 
@@ -282,12 +304,13 @@ def test_a_lane_says_who_the_agent_is_and_its_marks_open_its_calls(tmp_path: Pat
     run = orchestrated(tmp_path)
     worker(run, "lead", 11, role="swarm_lead")
     worker(run, "hand", 30, "lead", outcome="error_max_turns")
-    top, lead, hand = laid_out(run)
+    top, lead, hand, commands = laid_out(run)
     assert top["name"] == "orchestrator" and top["sub"] == "1 call, peak 83K"
     assert lead["name"] == "lead" and lead["sub"] == "peak 41K · 17 turns" and "swarm_lead, started by orchestrator\n17 turns\npeak 41,234 tokens" in lead["title"]
     assert [(i["step"], i["t0"], i["t1"], i["lane"]) for i in lead["items"]] == [("a0", 11, 20.5, 0), ("a0c0", 13, 16, 1), ("a0c1", 17, 20.5, 1)]
     assert lead["items"][1]["title"] == "lead, call 0: run_shell"
     assert hand["icon"] == "failed" and hand["sub"].startswith("failed · ") and "error_max_turns" in hand["title"] and hand["items"][1]["step"] == "a1c0"
+    assert commands["name"] == "Commands" and [i["step"] for i in commands["items"]] == ["a0c0", "a0c1", "a1c0", "a1c1"]
 
 
 @needs_node
@@ -296,9 +319,9 @@ def test_a_lane_that_is_shut_has_its_agents_life_alone_and_hides_those_it_starte
     worker(run, "lead", 11)
     worker(run, "hand", 30, "lead")
     worker(run, "second", 40)
-    assert [w["name"] for w in laid_out(run)] == ["orchestrator", "lead", "hand", "second"]
+    assert [w["name"] for w in laid_out(run)] == ["orchestrator", "lead", "hand", "second", "Commands"]
     rows = laid_out(run, "lead")
-    assert [(w["name"], len(w["items"]), w["lanes"]) for w in rows] == [("orchestrator", 1, 1), ("lead", 1, 1), ("second", 3, 2)]
+    assert [(w["name"], len(w["items"]), w["lanes"]) for w in rows[:-1]] == [("orchestrator", 1, 1), ("lead", 1, 1), ("second", 3, 2)]
     assert rows[2]["items"][1]["step"] == "a2c0"   # a step keeps its name, whatever is shut
 
 
