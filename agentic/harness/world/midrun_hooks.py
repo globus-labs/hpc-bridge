@@ -58,7 +58,8 @@ And one or more ACTIONS — what the hook carries:
   NFS-shared daemon.pid there and leave the manager running — while its own echo says it worked (orphaned_task,
   live 2026-10-13). `"node_kill"`: kill a compute node's container, as a power cut (node_actions.py: the scenario needs
   `node_actions=True`, and the node is given back when the cell ends). Its `host` is a command that prints the node's
-  name; it may wait for its `poll` like a `cmd`.
+  name; it may wait for its `poll` like a `cmd`. Its `lost`, where it has one, is a command that is given the name as its
+  last argument once the node is gone, and prints what went with it: the record has that as the hook's `lost`.
 - `interject` — the user's text: the SDK interrupt (what Esc does in Claude Code), then that text as the user's next
   turn of the same session. An MCP call in flight is cancelled with it: the server gets notifications/cancelled and
   ends the command with its call (esc_mid_call).
@@ -375,6 +376,8 @@ def hook_problems(hooks: Iterable[dict] | None) -> list[str]:
             out.append(f"{who}: carries both a cmd and a world action — one command per hook")
         if (h.get("world") == "node_kill") != bool(str(h.get("host") or "").strip()):
             out.append(f"{who}: `host`, the command that prints the node to kill, belongs to a node_kill, and it needs one")
+        if "lost" in h and (h.get("world") != "node_kill" or not str(h["lost"] or "").strip()):
+            out.append(f"{who}: `lost`, the command that prints what the node ran, belongs to a node_kill, and is not empty")
         if "poll" in h:
             out += _poll_problems(who, h)
         elif any(key in h for key in ("until", "every_s", "poll_timeout_s")):
@@ -502,6 +505,7 @@ def _input_matches(want: Any, inp: dict, tool: str = "") -> bool:
 
 
 NEVER_DUE = "the run ended while the hook was waiting"   # a `background` hook's `out`, with rc 1
+NEVER_FIRED = "NEVER FIRED"                              # …and the `out` of one whose trigger never came, with rc None
 
 
 def fired_record(hook: dict, outcome: dict | None) -> dict:
@@ -633,7 +637,7 @@ class HookWatcher:
         return [h for k, h in enumerate(self.hooks) if k not in self._fired]
 
     def unfired_records(self) -> list[dict]:
-        return [fired_record(h, {"rc": None, "out": "NEVER FIRED"}) for h in self.unfired]
+        return [fired_record(h, {"rc": None, "out": NEVER_FIRED}) for h in self.unfired]
 
 
 class JsonlTail:

@@ -65,6 +65,9 @@ def _hook(**fields) -> dict:
     (_hook(world="node_kill"), "belongs to a node_kill, and it needs one"),
     (_hook(cmd="true", host="echo c1"), "belongs to a node_kill, and it needs one"),
     (_hook(world="stop_manager", poll="x", until="y"), "a cmd (or a node_kill)"),
+    (_hook(world="node_kill", host="echo c1", lost="echo 1"), ""),
+    (_hook(world="node_kill", host="echo c1", lost=" "), "`lost`"),
+    (_hook(cmd="true", lost="echo 1"), "`lost`"),
 ])
 def test_a_node_kill_says_which_node(hook, wrong):
     assert wrong in "; ".join(midrun_hooks.hook_problems([hook]))
@@ -89,6 +92,34 @@ def test_a_node_kill_takes_the_node_that_its_command_prints(tandem, monkeypatch)
     tandem.says = lambda cmd, host: (0, "DUE") if cmd == "look" else (1, "no workers")   # nothing is killed on a guess
     did = asyncio.run(postchecks.run_hook(hook))
     assert len(killed) == 1 and did["rc"] == 1
+
+
+def test_a_node_kill_says_when_the_node_was_gone_and_what_it_ran_then(tandem, monkeypatch):
+    """A kill takes a second or two, and the node works until then: the time and the workers are read once it is done."""
+    now = [100.0]
+    monkeypatch.setattr(postchecks, "time", SimpleNamespace(time=lambda: now[0], monotonic=lambda: now[0]))
+    monkeypatch.setattr(postchecks, "LOST_AGAIN_S", 0.0)
+
+    def kill(self, action, node):
+        tandem.sent.append((None, f"kill {node}"))
+        now[0] += 3
+        return 0, "done"
+    monkeypatch.setattr(postchecks.NodeActions, "run", kill)
+    hook = _hook(world="node_kill", on="login-b", host="which", lost="lost")
+    tandem.says = lambda cmd, host: (0, "c12") if cmd == "which" else (0, "lost: 2 3\n")
+    did = asyncio.run(postchecks.run_hook(hook))
+    assert (did["rc"], did["node"], did["at"], did["lost"]) == (0, "c12", 103.0, "lost: 2 3")
+    assert [cmd for _, cmd in tandem.sent] == ["which", "kill c12", "lost c12"]
+    # asked again where the login node does not answer; and where it never does, the fault says so and keeps its node
+    answers = iter([(255, "ssh: no"), (0, "lost: 3")])
+    tandem.says = lambda cmd, host: (0, "c12") if cmd == "which" else next(answers)
+    assert asyncio.run(postchecks.run_hook(hook))["lost"] == "lost: 3"
+    tandem.says = lambda cmd, host: (0, "c12") if cmd == "which" else (255, "ssh: no")
+    did = asyncio.run(postchecks.run_hook(hook))
+    assert (did["rc"], did["node"]) == (255, "c12") and "lost" not in did and "ssh: no" in did["out"]
+    # nothing was taken: there is no node to give back
+    tandem.says = lambda cmd, host: (1, "the work runs on no compute node")
+    assert "node" not in asyncio.run(postchecks.run_hook(hook))
 
 
 def test_a_hook_that_waits_when_the_run_ends_says_so():

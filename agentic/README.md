@@ -53,7 +53,7 @@ agentic/
                            stream (order + its shell/read calls) + hpc-bridge's tool-call journal
       alcf_operator.py   ← the ALCF model with hpc-bridge's tools only, over many turns — `HPCB_OPERATOR=alcf`; its
                            messages have the SDK's shapes, so the trace is read as the Claude operator's
-      hidden.py          ← what a scenario's `hide` keeps from that model: a tool, and every word about it
+      hidden.py          ← what a scenario's `hide` keeps from that model: a tool, its use, and every word about it
       script_runner.py   ← the SCRIPTED operator — `HPCB_OPERATOR=script`: no model; the scenario's own SCRIPT makes the
                            tool calls over the `mcp` stdio client; trace = its steps + hpc-bridge's journal (as above)
       responses_relay.py ← lets Codex use ALCF: replays an unstreamed Responses answer as SSE, flattens Codex's
@@ -1017,6 +1017,16 @@ names no tool. The servers' logs have all that their metrics have, so one agent 
 local daemon. The user is played by `sign_in="stand-in"`: they read each swarm's terms in their terminal and confirm them
 if they are what the prompt asked for, one swarm at each facility (`approves`).
 
+What the flat arm lacks is hidden from it (`hide`): in the guidance and the tools' descriptions, in every answer that it is
+given (hpc-bridge itself does not know that anything is hidden), and a call that uses one of these things by a guess is not
+made. `arm_as_labelled` fails a flat run in which one was made, and such a run is in no number.
+
+**What counts.** An item counts when one of this run's servers signed it, on a compute node of A, for a worker on a compute
+node of B; the login nodes are on `eth1` too, and nobody is billed for what runs there. An agent acts on a fault when it
+gives back, gives out or adds a node at that facility, ends a job there, or restarts what was hit. The end of a whole swarm
+is no such act. The work went on after the lost node once each worker that had items left on it has done one elsewhere. And
+where a facility's accounting cannot be read, the run fails `only_what_was_confirmed` and has no goodput.
+
 **Agents that the model starts.** Each is a conversation of its own with the same model, over the same daemon, with a token
 that `hpc-bridge daemon mint-token` gave the harness for that agent's role. The daemon enforces the role. No model sees a
 token, and one that appears on a record all the same is taken out and counted. Calls of one reply run side by side, 16
@@ -1063,7 +1073,7 @@ call that acts on it (MTTD) and until the work went on (MTTR); the worker-second
 and the jobs nobody approved, calls beyond a role, tokens on a record and work left running. Runs that say nothing of their
 arm are listed apart with the reason: as above, and where the harness could not make a fault, or the model's endpoint failed
 any of the run's agents, whether the work was done or not. What an arm did wrong stays in its numbers, such as work that was
-run on a login node, where no fault can reach it. Look at the list before you compare: an endpoint that gives up on long
+run on a login node, where no fault can reach it, or a run that ended before it opened a swarm. Look at the list before you compare: an endpoint that gives up on long
 prompts takes runs from the arm that has them. Two more limits. A node that is gone is known as `lost` only once it has been
 silent for a while, and a program's numbers are read once a minute: both are in every MTTD. And the fake cluster shows how
 the arms work, not what a node-hour is worth on a real machine.
@@ -1592,7 +1602,7 @@ start from. Settings that need more than the docstring's line:
 | `world_checks` | `async def my_watch(ctx) -> list[Result]` after the agent, before the postchecks and the teardown (see "World checks that watch") |
 | `admin_tap` | `{"cmd": "…{user}…", "every_s": 10}`: the scheduler sampled as its admin; `world_checks` read `ctx.tap` |
 | `midrun_hooks` | `{"after_tool": "poll_task", "nth": 1, "cmd": "…"}` changes the cluster mid-run; `{"on_tool": "run_shell", "when_input": "MARKER", "after_s": 10, "interject": "…"}` presses Esc during a call. "Mid-run hooks" has the fields, and which operator serves what |
-| `hide` | names the model is told nothing of: a tool, a variable, a value such as `services`. The `alcf` operator only, so `operators` has to be just that one ("The A/B pairs") |
+| `hide` | names the model is told nothing of, and cannot use: a tool, an argument, a variable, a value such as `services`. The `alcf` operator only, so `operators` has to be just that one ("The A/B pairs") |
 | `allow_subagents` | `True`: the model can start agents of its own (`spawn_agent`). The `alcf` operator only, as `hide` ("The Tandem Fault A/B") |
 | `approves` | with `sign_in="stand-in"`: what the user has against a swarm's terms, given those that they confirmed before, `""` for nothing |
 | `needs_compute_node` | idle nodes at launch (`True` is one). Left out, it is 1 when `compute_ran` is among the graders. The suite starts a cell only when the idle nodes, less the launches of the last 300 s, cover it |

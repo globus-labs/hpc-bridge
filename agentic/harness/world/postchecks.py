@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import os
 import re
+import shlex
 import subprocess
 import sys
 import time
@@ -471,7 +472,8 @@ async def run_hook(hook: dict) -> dict:
     REAL outcome (rc 0 only when it did what it is for — `harness:midrun_hooks` gates on it). A `cmd`: `{endpoint_name}`
     is this run's endpoint, `{eid}` the latest endpoint uuid the agent's tool results have shown; `expect_any_host`
     fails it unless some node printed that text. `world: "stop_manager"`: stop this run's manager where it runs;
-    `"node_kill"`: take away the compute node that its `host` command prints. `at`: when it acted (the epoch)."""
+    `"node_kill"`: take away the compute node that its `host` command prints. `at`: when it acted (the epoch); of a
+    node_kill, when the node was gone."""
     name = setup.endpoint_name()
     if hook.get("world") == "node_kill":
         return await _node_kill(hook, name)
@@ -522,17 +524,38 @@ async def run_hook(hook: dict) -> dict:
     return {"rc": rc, "out": out[:400], "cmd": cmd[:300], "hosts": [h for h in hosts if h], "at": at}
 
 
+LOST_TRIES, LOST_AGAIN_S = 3, 2.0   # a node_kill's `lost`: the node is gone by then, so the question is asked again
+
+
 async def _node_kill(hook: dict, name: str) -> dict:
+    """Take the node away, then say when it was gone (`at`) and what went with it (`lost`): the kill takes seconds, and the
+    node works until it is done. A `node` is in the record once its kill was tried, whatever came of it: the power is then
+    given back."""
     hosts = setup.on_hosts(hook.get("on"))
     if "poll" in hook and (polled := await _poll_until(hook, name, hosts)) is not None:
         return polled
+
+    async def ask(cmd: str) -> tuple[int, str]:
+        return await asyncio.to_thread(setup.ssh_run, cmd, timeout=int(hook.get("timeout", 120)), host=hosts[0])
     which = hook_text(hook, hook["host"], endpoint_name=name)
-    rc, out = await asyncio.to_thread(setup.ssh_run, which, timeout=int(hook.get("timeout", 120)), host=hosts[0])
-    node, at = (out.split() or [""])[-1], time.time()
+    rc, out = await ask(which)
+    did: dict[str, Any] = {}
     if rc == 0:
-        rc, out = await asyncio.to_thread(NodeActions.from_env().run, "node_kill", node)
-    print(f"  💥 hook {hook_label(hook)}: node {node!r} rc={rc} — {out.strip()[:160]}", file=sys.stderr, flush=True)
-    return {"rc": rc, "out": out.strip()[:400], "cmd": which[:300], "hosts": [h for h in hosts if h], "at": at, "node": node}
+        did["node"] = (out.split() or [""])[-1]
+        rc, out = await asyncio.to_thread(NodeActions.from_env().run, "node_kill", did["node"])
+    did["at"] = time.time()
+    if rc == 0 and "lost" in hook:
+        for left in reversed(range(LOST_TRIES)):
+            rc, said = await ask(f"{hook_text(hook, hook['lost'], endpoint_name=name)} {shlex.quote(did['node'])}")
+            if rc == 0:
+                did["lost"] = said.strip()[:400]
+                break
+            if left:
+                await asyncio.sleep(LOST_AGAIN_S)
+        else:
+            out = f"the node is gone, and what it ran could not be read: {said.strip()}"
+    print(f"  💥 hook {hook_label(hook)}: node {did.get('node')!r} rc={rc} — {out.strip()[:160]}", file=sys.stderr, flush=True)
+    return {"rc": rc, "out": out.strip()[:400], "cmd": which[:300], "hosts": [h for h in hosts if h], **did}
 
 
 async def _poll_until(hook: dict, name: str, hosts: Sequence[str | None] = (None,)) -> dict | None:
