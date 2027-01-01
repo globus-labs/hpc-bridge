@@ -15,6 +15,7 @@
 - **A batch or a campaign that no hpc-bridge server runs any more** (its own is gone: a restart) ends a wait at once: nothing happens to it until its status takes it over, and its `note` says to call that. It is looked for every `SERVER_S` (5 s) while another server's is waited for (`_Queued`, [[work_queue]] `left_behind`).
 - **`endpoint_changed`:** the facility's endpoint is not the one the wait began on (a `connect_facility`, a `teardown_endpoint`). It ends the wait at once, which may be before the teardown is over: `status` then keeps this reason, though its own read is held off (`call_in_flight`), and its notice says both.
 - **A cancelled wait ends**, also when something changes in that moment: `_rest` uses `asyncio.timeout`, because Python 3.11's `asyncio.wait_for` loses such a cancel, and the wait then ran on to its end.
+- **Every limit in hpc-bridge is an `asyncio.timeout`**, for the same reason: a stop whose caller had gone read on and released the block. `tests/test_time_limits.py` allows `wait_for` in [[counterpart]] alone, which must run on Python 3.10. Two things to know when you write one. With no time left `wait_for` never started the call, while `timeout(0)` runs it to its first pause, so a step that must not start then says so itself (`work_queue._one_pass`, `earlier._set_up`). And a `gather` whose calls each have a limit takes each one's in a small function of its own (`stewards._close`): one limit around the whole would let a slow call cut the others short.
 
 ## How it waits
 

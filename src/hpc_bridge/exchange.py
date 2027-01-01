@@ -170,7 +170,8 @@ async def one_session(ex: Any, *, open_s: float = 10.0) -> AsyncIterator[None]:
     say. The session stays open for the next pass."""
     if callable(opener := getattr(ex, "open_session", None)):
         with contextlib.suppress(Exception):
-            await asyncio.wait_for(opener(), max(0.1, open_s))
+            async with asyncio.timeout(max(0.1, open_s)):
+                await opener()
     yield
 
 
@@ -585,7 +586,8 @@ async def _close_client(client: Any) -> None:
     from .swarm_sched import CALL_TIMEOUT_S
 
     try:
-        await asyncio.wait_for(client.close(), CALL_TIMEOUT_S)
+        async with asyncio.timeout(CALL_TIMEOUT_S):
+            await client.close()
     except Exception:  # noqa: BLE001 - closing what is being replaced: its session is closed below all the same
         pass
     session = getattr(getattr(client, "_transport", None), "_session", None)

@@ -1628,9 +1628,9 @@ async def read_box(app: AppCtx, row: dict[str, Any], *, budget_s: float) -> str:
     spend = max(0.1, budget_s)
     try:
         try:
-            await asyncio.wait_for(_maybe(exchange_of(app).read_events(
-                str(row["mailbox"]), _box_keep(app, led, row, _now(), samples), budget_s=max(0.1, spend - 1.0))),
-                spend)
+            async with asyncio.timeout(spend):
+                await _maybe(exchange_of(app).read_events(
+                    str(row["mailbox"]), _box_keep(app, led, row, _now(), samples), budget_s=max(0.1, spend - 1.0)))
         finally:
             _keep_samples(led, samples)
     except Exception as exc:  # noqa: BLE001 - a read that failed: tried again, backed off by the pass

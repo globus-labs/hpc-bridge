@@ -1038,7 +1038,8 @@ class GlobusRunner:
         self._looked = {k: v for k, v in self._looked.items() if now - v < 3600.0}
         self._looked[id(fut)] = now
         try:
-            look = await asyncio.wait_for(asyncio.to_thread(_look_one, client, tid), _LOOK_TIMEOUT_S)
+            async with asyncio.timeout(_LOOK_TIMEOUT_S):
+                look = await asyncio.to_thread(_look_one, client, tid)
         except Exception:  # noqa: BLE001 - the service unreachable (or slow): nothing learnt, try again later
             return None
         if look is None or look.state == "pending":

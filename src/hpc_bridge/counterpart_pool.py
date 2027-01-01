@@ -881,7 +881,8 @@ class CounterpartPoolBackend(PoolBackend):
     async def _end_box(app: AppCtx, mailbox: str) -> None:
         """A mailbox no job writes to any more, ended on the exchange. Best effort: an old one costs nothing."""
         try:
-            await asyncio.wait_for(stewards._maybe(exchange.exchange_of(app).end_mailbox(mailbox)), stewards.DISCARD_S)
+            async with asyncio.timeout(stewards.DISCARD_S):
+                await stewards._maybe(exchange.exchange_of(app).end_mailbox(mailbox))
         except Exception:  # noqa: BLE001
             pass
 

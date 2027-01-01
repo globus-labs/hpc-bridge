@@ -444,7 +444,8 @@ async def _run_ssh(argv: list[str], *, stdin: str | None, timeout: float) -> tup
     )
     payload = stdin.encode() if stdin is not None else None
     try:
-        out, err = await asyncio.wait_for(proc.communicate(payload), timeout)
+        async with asyncio.timeout(timeout):
+            out, err = await proc.communicate(payload)
     except BaseException:
         # ssh child still running; kill + reap it so we don't leak the process and its 3 pipe
         # FDs (bites when a *connected* session wedges mid-command past `timeout`). Then re-raise.

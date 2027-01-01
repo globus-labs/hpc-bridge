@@ -301,7 +301,8 @@ async def _swarms_for_stop(app: AppCtx, swarms: str | None, op: str, agent: Agen
             ended.append(r)
             room = None if deadline is None else max(0.5, deadline - time.monotonic())
             try:
-                await asyncio.wait_for(swarm_sched.until_gone(app, r["id"], why), room)
+                async with asyncio.timeout(room):
+                    await swarm_sched.until_gone(app, r["id"], why)
             except TimeoutError:
                 pass   # still listed: said so (`_after_swarms`)
             continue
@@ -309,7 +310,8 @@ async def _swarms_for_stop(app: AppCtx, swarms: str | None, op: str, agent: Agen
         try:
             if room is not None and room <= 0.5:
                 raise TimeoutError
-            await asyncio.wait_for(swarm_sched.end_job(app, r["id"], why), room)
+            async with asyncio.timeout(room):
+                await swarm_sched.end_job(app, r["id"], why)
         except TimeoutError:
             short.append(r)   # not ended in the stop's time: named so (`_after_swarms`)
             continue
@@ -543,9 +545,10 @@ async def _jobs_question(app: AppCtx, op: Literal["stop", "teardown"], *,
             if sched_jobs.cancellable(app, live) or n:
                 return sched_jobs.stop_question(app, live, op=op, open_hands=n)
             return None
-        hands = await asyncio.wait_for(sched_jobs.hand_results(app, budget_s=min(20.0, room(20.0)), adopt=False),
-                                       room(25.0))
-        live = await asyncio.wait_for(sched_jobs.billing_jobs(app, reconcile=False), room(40.0))
+        async with asyncio.timeout(room(25.0)):
+            hands = await sched_jobs.hand_results(app, budget_s=min(20.0, room(20.0)), adopt=False)
+        async with asyncio.timeout(room(40.0)):
+            live = await sched_jobs.billing_jobs(app, reconcile=False)
     except Exception as exc:  # noqa: BLE001 - asked nothing: the stop's own read answers it
         print(f"hpc-bridge: the {op}'s ask could not read the Jobs-mode ledger ({type(exc).__name__}: {exc})",
               file=sys.stderr)
@@ -894,9 +897,10 @@ async def _stop_jobs(app: AppCtx, jobs: str | None = None, *, t0: float | None =
 
     # 1. read only: a stop that ASKS changes nothing — no adoption, no admission closed (review r3)
     try:
-        hands = await asyncio.wait_for(sched_jobs.hand_results(app, budget_s=min(20.0, left(20.0)), adopt=False),
-                                       left(25.0))
-        live = await asyncio.wait_for(sched_jobs.billing_jobs(app, reconcile=False), left(40.0))
+        async with asyncio.timeout(left(25.0)):
+            hands = await sched_jobs.hand_results(app, budget_s=min(20.0, left(20.0)), adopt=False)
+        async with asyncio.timeout(left(40.0)):
+            live = await sched_jobs.billing_jobs(app, reconcile=False)
     except TimeoutError:
         return sched_jobs.unconfirmed(await release(), "what of ours can still bill was not read")
     except NoLedgerHere:   # no ledger can be kept here, so no job of ours was ever submitted: as with none live
@@ -919,9 +923,10 @@ async def _stop_jobs(app: AppCtx, jobs: str | None = None, *, t0: float | None =
     cancel: sched_jobs.StopCancel | None = None
     try:
         if hands:   # what appeared while approved commands ran is adopted — then read again what can bill
-            notes = await asyncio.wait_for(sched_jobs.reconcile_pending(app, budget_s=min(20.0, left(20.0))),
-                                           left(25.0))
-            live = await asyncio.wait_for(sched_jobs.billing_jobs(app, reconcile=False), left(30.0))
+            async with asyncio.timeout(left(25.0)):
+                notes = await sched_jobs.reconcile_pending(app, budget_s=min(20.0, left(20.0)))
+            async with asyncio.timeout(left(30.0)):
+                live = await sched_jobs.billing_jobs(app, reconcile=False)
     except TimeoutError:
         return sched_jobs.unconfirmed(await release(), "what of ours can still bill was not read again after the "
                                                     "approved commands' jobs were adopted")
@@ -929,7 +934,8 @@ async def _stop_jobs(app: AppCtx, jobs: str | None = None, *, t0: float | None =
         return moved
     if live and choice == "cancel":
         try:
-            cancel = await asyncio.wait_for(sched_jobs.cancel_for_stop(app, live), left(25.0))
+            async with asyncio.timeout(left(25.0)):
+                cancel = await sched_jobs.cancel_for_stop(app, live)
         except TimeoutError:   # each named, with how it ends: never down (the branch's review rounds 3 and 4)
             return sched_jobs.cancel_cut_short(app, await release(), live)
     elif live:   # kept: what the user kept, or what a cancel from here reaches (the rest is not this stop's)
@@ -1275,7 +1281,8 @@ def _lock_busy_status(app: AppCtx, eid: str, *, released: str | None) -> Endpoin
 async def _gone_within(app: AppCtx, deadline: float) -> bool:
     """`_endpoint_gone`, within the stop's budget (out of time: not known gone — the honest `draining` follows)."""
     try:
-        return await asyncio.wait_for(_endpoint_gone(app), timeout=max(0.01, deadline - time.monotonic()))
+        async with asyncio.timeout(max(0.01, deadline - time.monotonic())):
+            return await _endpoint_gone(app)
     except TimeoutError:
         return False
 
@@ -1651,7 +1658,9 @@ async def _teardown_end_untied(app: AppCtx, act: _Act, camp: dict) -> CancelResu
             await asyncio.sleep(max(0.0, min(JOBS_GONE_POLL_S, end - time.monotonic())))
             if act.moved(app):
                 break
-            if not await asyncio.wait_for(work_queue.blocks_listed(app, camp), act.left(40.0)):
+            async with asyncio.timeout(act.left(40.0)):
+                listed = await work_queue.blocks_listed(app, camp)
+            if not listed:
                 out = await abort() or out   # gone: its rows are settled on that, and it is closed
                 break
     except Exception as exc:  # noqa: BLE001 - what was sent before it stands; what it leaves up is read below
@@ -1685,7 +1694,8 @@ async def _teardown_keep_untied(app: AppCtx, act: _Act) -> None:
                        "had not started")
         try:
             with sched_channel.bound_call(app, facility=act.facility, endpoint=act.eid, given=True):
-                await asyncio.wait_for(work_queue.keep_untied(app, c), act.left(60.0))
+                async with asyncio.timeout(act.left(60.0)):
+                    await work_queue.keep_untied(app, c)
         except Exception as exc:  # noqa: BLE001 - what is still up is named in the answer
             print(f"hpc-bridge: the teardown's cancel of the queued blocks of campaign {c['id']} failed "
                   f"({type(exc).__name__}: {exc})", file=sys.stderr)
@@ -1772,12 +1782,15 @@ async def _teardown_cancel(app: AppCtx, act: _Act) -> sched_jobs.StopCancel:
     live: list[dict] = []
     try:
         governance.close_admission(app)
-        await asyncio.wait_for(sched_jobs.reconcile_pending(app, budget_s=min(20.0, left(20.0))), left(25.0))
-        live = await asyncio.wait_for(sched_jobs.billing_jobs(app, reconcile=False), left(40.0))
+        async with asyncio.timeout(left(25.0)):
+            await sched_jobs.reconcile_pending(app, budget_s=min(20.0, left(20.0)))
+        async with asyncio.timeout(left(40.0)):
+            live = await sched_jobs.billing_jobs(app, reconcile=False)
         act.check(app)   # re-bound during these reads: no cancel goes to what they read (review round 2)
         if not live:
             return sched_jobs.StopCancel()
-        out = await asyncio.wait_for(sched_jobs.cancel_for_stop(app, live), left(25.0))
+        async with asyncio.timeout(left(25.0)):
+            out = await sched_jobs.cancel_for_stop(app, live)
     except _Rebound:
         raise
     except Exception as exc:  # noqa: BLE001 - a timeout too: no cancel is said to have gone, and nothing is torn down
@@ -1791,12 +1804,13 @@ async def _teardown_cancel(app: AppCtx, act: _Act) -> sched_jobs.StopCancel:
     try:
         while out.sent and not out.failed and time.monotonic() < end and not act.moved(app):   # refused: no teardown
             if not first:   # the listing read again each pass: a job still exiting at the cancel ends once unlisted
-                await asyncio.wait_for(sched_jobs.relist(app, out), max(0.5, min(20.0, end - time.monotonic())))
+                async with asyncio.timeout(max(0.5, min(20.0, end - time.monotonic()))):
+                    await sched_jobs.relist(app, out)
                 if act.moved(app):   # re-bound during it: what it listed is not this endpoint's
                     break
             first = False
-            still = await asyncio.wait_for(sched_jobs.billing_jobs(app, reconcile=False),
-                                           max(0.5, min(40.0, end - time.monotonic())))
+            async with asyncio.timeout(max(0.5, min(40.0, end - time.monotonic()))):
+                still = await sched_jobs.billing_jobs(app, reconcile=False)
             still = sched_jobs.unlisted_ended(app, out, still)   # one the cancel's (or a pass's) listing lists no more
             if not {j["id"] for j in still} & set(out.sent):
                 break
@@ -1840,7 +1854,8 @@ async def _teardown_jobs(app: AppCtx, ledger_: tuple[bool, str | None]) -> tuple
     if not there or why is not None:
         return [], why
     try:
-        live = await asyncio.wait_for(sched_jobs.billing_jobs(app, reconcile=False, fresh=False), 40.0)
+        async with asyncio.timeout(40.0):
+            live = await sched_jobs.billing_jobs(app, reconcile=False, fresh=False)
     except TimeoutError:
         return [], "the read did not finish in time"
     except Exception as exc:  # noqa: BLE001 - said in the answer, which is then never `down`

@@ -104,8 +104,9 @@ installed plugin only when that version changes); git tags mark releases.
   waiting for a program it had just started in the background (`prog & wait`) could leave exit code 0 when its block ended.
 - **A command that starts a program and ends it at once (`prog & kill $!`) no longer reads as finished while it still runs.**
   `poll_task` could say that it was complete, with exit code 0, and a `cancel` then left it running.
-- **A `stop_endpoint` that you cancel no longer goes on, where hpc-bridge runs on Python 3.11.** Now and then it went on for
-  up to 45 seconds and let go of the session's block.
+- **A call that you cancel no longer goes on, where hpc-bridge runs on Python 3.11.** Now and then the cancel was lost. A
+  cancelled `stop_endpoint` could then go on for up to 45 seconds and let go of the session's block, and a cancelled
+  `teardown_endpoint(jobs="cancel")` could go on to cancel your jobs.
 
 ### Batches
 
@@ -137,6 +138,8 @@ installed plugin only when that version changes); git tags mark releases.
   (`swarm_slice`), and splits an earlier ledger when it opens it. `swarm.job_id` is still the first job;
   `Ledger.swarm_jobs` lists them all, and `Ledger.swarm_of_job` finds the swarm of any of them.
 - **The node program's `status` names the job it runs for**, so a node is taken only for its own job.
+- **A limit on a wait is `async with asyncio.timeout(…)`, never `asyncio.wait_for`**, in all but the node program, which
+  must run on Python 3.10. A test holds it (`tests/test_time_limits.py`).
 - **`python -m agentic stress`** puts the shared server and its swarms under load, with tokens, forbidden calls and a kill,
   on one machine and with no model. It prints what it measured, and fails if anything did not hold (`agentic/README.md`).
 - **The console script is `hpc_bridge.daemon:main`**, no longer `server:main`: a shim that joins an MCP host to the local

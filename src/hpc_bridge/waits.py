@@ -838,7 +838,7 @@ def _queue_pass(on: AppCtx, qid: str) -> Callable[[], Awaitable[str | None]]:
 async def _rest(news: asyncio.Event, s: float) -> None:
     """`s` seconds, or until a read came back or something changed. (By name: a test acts once a wait rests.)"""
     with contextlib.suppress(TimeoutError):
-        async with asyncio.timeout(s):   # (3.11's wait_for loses a cancel that comes as `news` is set)
+        async with asyncio.timeout(s):
             await news.wait()
     news.clear()
 

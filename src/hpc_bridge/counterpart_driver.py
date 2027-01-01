@@ -199,7 +199,8 @@ def _perhaps_a_job(j: Mapping[str, Any]) -> bool:
 async def _end_unused(app: AppCtx, mailbox: str) -> None:
     """A mailbox no job was given: ended, so none is left open on the exchange."""
     try:
-        await asyncio.wait_for(stewards._maybe(exchange.exchange_of(app).end_mailbox(mailbox)), stewards.DISCARD_S)
+        async with asyncio.timeout(stewards.DISCARD_S):
+            await stewards._maybe(exchange.exchange_of(app).end_mailbox(mailbox))
     except Exception:  # noqa: BLE001 - an empty registration left on the exchange: nothing depends on it
         pass
 
@@ -1504,8 +1505,7 @@ async def release(app: AppCtx, rows: list[dict[str, Any]], drivers: Iterable[Blo
         await governance.tick(app, envelope_ids=envs, within_s=max(1.0, end - time.monotonic()))
 
     async def in_time(work: Coroutine[Any, Any, Any], otherwise: Any = None) -> Any:
-        """`work` on the login channel, given up (it may have run) when the stop's own time is over. (Not `wait_for`:
-        Python 3.11's drops a cancel that comes just as `work` ends, and a stop whose caller went then went on.)"""
+        """`work` on the login channel, given up (it may have run) when the stop's own time is over."""
         try:
             async with asyncio.timeout(max(0.1, end - time.monotonic())):
                 return await work

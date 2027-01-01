@@ -606,7 +606,8 @@ class CounterpartSessionBlock(RowBackend):
                         session=f"mark-{secrets.token_hex(4)}", key=None, ceiling=MARK_WAIT_S, least_s=0.0)
         budget = MARK_WAIT_S if deadline is None else max(0.0, min(MARK_WAIT_S, deadline - time.monotonic()))
         try:
-            got = await asyncio.wait_for(asyncio.shield(asyncio.wrap_future(s)), budget)
+            async with asyncio.timeout(budget):
+                got = await asyncio.shield(asyncio.wrap_future(s))
         except (TimeoutError, CommandLost, LedgerError):
             driver.cancel(s)
             return why
