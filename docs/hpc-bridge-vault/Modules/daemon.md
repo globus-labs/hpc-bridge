@@ -81,6 +81,9 @@ docker run --user "$(id -u)" -v /tmp/hpcb-501/…/worker.sock:/run/hpcb.sock \
 
 `cli`: about every daemon of the state directory (`--state-dir`), one for each set of settings. `status` shows the pid, the sockets, the clients, the work, the code and whether an upgrade waits. `stop` is refused while the daemon is in use, unless `--force` is given: the clients then lose their server, and what runs on a facility runs on until hpc-bridge starts again and takes it over. `mint-token --role worker|swarm_lead --swarm ID --agent NAME [--root ID] [--handle HANDLE]… [--ttl SECONDS]` prints a token and nothing else on stdout, and what it is good for on stderr. `revoke-token TOKEN` ends one now, for a client that is connected with it too. Both ask each daemon in turn, and the one that looks after the swarm answers. All of them ask over `d.sock`, with `control` in the hello, whatever the version of either side. A notice that tells the user to run one gives the whole command ([[config]] `daemon_command`), since a plugin's script is on no PATH.
 
+> [!note] How it holds up
+> `python -m agentic stress` runs this daemon with up to 200 agents, each on a shim of its own, while slices change hands, agents try what they may not, and the daemon is killed (`agentic/README.md`, "The stress run"). A small one is in CI. Its tables are in the PR that added it (Wave 3C-4a).
+
 > [!warning] The shim must stay light, and the daemon must never wait before it counts a client
 > A hundred shims start at once, so nothing at this module's top may import MCP, pydantic or [[server]] (`test_the_shim_loads_nothing_heavy`). And `_connected` counts a client in before its first await: a daemon that decided to end in between would drop it.
 

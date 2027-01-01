@@ -29,6 +29,7 @@ agentic/
     host_cell.py         ← `run --target facility:<id>`: one scenario on a real facility, as a process of this machine
     facility_plan.py     ← what such a run may do, read from the maintainer's settings, and every reason to refuse it
     view.py              ← `view`: the stored runs as one web page (see "Reading runs in a browser" below)
+    stress.py            ← `stress`: the local daemon and its swarms under load and faults (see "The stress run" below)
   view/                  ← that page: `extract.py` reads the bundles, `tracks.py` what each run used and when, `render.py`
                            joins the data and `assets/` into one HTML file
   sweep_endpoints.py     ← sweep the harness' Globus Compute residue: orphan managers in the fake login containers +
@@ -121,6 +122,15 @@ agentic/
       value_study.py     ← the value study's tasks, graders and metrics ("The value study" below)
       value_collect.py   ← what the value study samples from the host while a cell runs
       wave3a_ab.py       ← two A/B pairs, with a capability and without it, and their table ("The A/B pairs" below)
+    stress/              ← the stress run: no model, no cluster, no network ("The stress run" below)
+      world.py           ← one directory with a laptop, a login node, a fake PBS and an exchange server in it, and its end
+      standin.py         ← what the daemon is given in place of a facility and Globus, and what it measures of itself;
+                           site/sitecustomize.py puts it into the daemon that hpc-bridge itself starts
+      client.py          ← an MCP client over a real shim, which times its calls
+      load.py            ← who takes part, what each does, what is done to them, and what must hold
+      attacks.py         ← every call that must be refused
+      ticker.py          ← the long command that each worker keeps running, and that counts how it went
+      report.py          ← the figures, the checks and the tables
   tests/                 ← hermetic tests of all of it: `python -m pytest agentic/tests -q -n auto`. `_support.py` holds what
                            several test files share. `verify_view_visual.py` is not one of them: it needs a browser
   scenarios/             ← 154 scenarios, one file each, in a folder for each domain (test_sweep.py keeps this list equal to
@@ -983,6 +993,51 @@ calls, turns and wall-clock. A run that says nothing of its arm (its setup or it
 `world:arm_as_labelled` found the wrong tools) is listed apart and is in no number. Two limits. Without stewards the
 server also hears of a job's end later, since services have no switch of their own. And the fake cluster shows how a
 capability works, not how much it is worth on a real machine.
+
+## The stress run (`python -m agentic stress`, `harness/stress/`)
+
+Does the local daemon hold when many agents use it at once, some of them badly, and when it is killed? No model takes
+part, nothing leaves the machine and nothing is billed. The numbers are the substrate's own.
+
+```bash
+uv sync --extra dev
+python -m agentic stress                                        # 20 workers, half a minute: what CI runs too
+python -m agentic stress --preset paper --out results/n100      # 100 workers, about 2 minutes
+python -m agentic stress --preset paper --workers 200 --out results/n200
+```
+
+`--workers` is an even number, 4 or more: each of two swarms has half of them.
+
+It prints two tables. `--out` keeps them (`stress.md`) with every figure behind them (`stress.json`), and neither names the
+machine or its user. The exit code is 0 only if every check held. The checks that go by the clock (event-loop lag under
+100 ms at the 99th percentile, no command held up for 5 s) need a machine with nothing else to do; the test in CI leaves
+those two out.
+
+**Who takes part.** One coordinator on `d.sock`, with two sibling swarms. Each has a lead, replaced once in the run, and
+half of the workers; leads and workers connect to `worker.sock`, each with a token of its own. Another conversation has a
+swarm of its own, which the rest must never see. Each node is cut into four slices.
+
+**What is real.** The daemon, started by the first client as for any user. One shim process for each agent. The tokens,
+the ledger, the job script, one `counterpart.py` for each node, and Academy's own exchange server between them.
+
+**What is stood in for.** The facility (whole nodes behind a fake PBS, whose jobs run here), the login node (this
+machine's bash, in a home of its own), and Globus (who is signed in, and what a sign-in proves). So the latencies leave
+out a facility's network and the hosted exchange. They show what hpc-bridge itself adds.
+
+**What each does,** drawn from `--seed`: a worker runs commands on its slice, polls its long command, reads its status, its
+telemetry and the other swarm's services, with a pause between. A lead and the coordinator look after their swarms.
+
+**What is done to them meanwhile:**
+
+| | |
+|---|---|
+| A slice changes hands, over and over | The first slice of some nodes is given out, used, left in a mess and given back. The next holder must find nothing of the last one's. The slices beside it must not notice, and no service of a slice that was given back may be listed. |
+| Agents try what they may not | Every call in `attacks.py`, as themselves, with the coordinator's name in `_meta`, and with it in the hook's reserved arguments: another's node, the swarm's end, its last job, `delegate`, a stranger's swarm. Then with tokens that ran out, were revoked, or belonged to a lead that was replaced, and control commands on `worker.sock`. Anything but a refusal is an escape, and a daemon that hangs up without an answer has refused nothing. A round of these that the kill cuts short is made again in full. `stress.json` has how often each was tried (`of_each_kind`). |
+| The daemon is killed | `SIGKILL` once half of the workers' calls are done. The next client starts another daemon, which must take over every swarm and renew every node. Each worker's long command, begun before the kill, must end with nothing lost. |
+| The run ends | Every swarm is closed and the daemon is stopped. A process still there is a fault. |
+
+A run ends all that it started, on a Ctrl-C or a SIGTERM too. The time until all agents are connected again is mostly the
+harness's own: it starts 12 at a time, each with a token from the command line.
 
 ## Concurrency & isolation (pool users)
 

@@ -673,8 +673,8 @@ async def test_poll_task_by_uuid_falls_back_to_the_session_dir_once_rest_cannot_
     s = session_shell.Session("default", str(root))
     subprocess.run([_BASH, "-c", session_shell.wrap("echo out; exit 5", s, result_key="k1")], capture_output=True,
                    text=True, timeout=30)
-    for _ in range(40):
-        if (root / "sessions/default/results/k1/tail").exists():
+    for _ in range(40):   # (the file is there from the start, and empty until `tail` writes it)
+        if "out" in (root / "sessions/default/results/k1/tail").read_text():
             break
         time.sleep(0.05)
     _login_through(monkeypatch, _local_login(tmp_path))

@@ -38,6 +38,9 @@ installed plugin only when that version changes); git tags mark releases.
 - The server writes its log to `daemon.log` in hpc-bridge's state directory, no longer to your MCP host's.
 - **Only your own programs can connect to it.** It asks the system whose process each client is, and hangs up on another
   user's.
+- **Many sessions at once no longer slow each other down.** hpc-bridge checked its own answers a second time before sending
+  them, which held up every session of the shared server for up to 60 ms a call. With 100 agents at work, a short command
+  on a node took 2.7 s. It now takes about 30 ms.
 - **`HPC_BRIDGE_DAEMON_ENVELOPE_MAX`** sets one ceiling on open budgets for every session of a shared server. A session's
   own `HPC_BRIDGE_ENVELOPE_MAX` can lower it and never raise it. If the two count different units, what they bound is
   refused. Set it for every MCP host you use: a session started without it is not held to it.
@@ -92,6 +95,8 @@ installed plugin only when that version changes); git tags mark releases.
 - **A swarm whose submit got no answer no longer stays open for good when nobody can ask the scheduler**, after an expired
   sign-in for instance. It closes once its deadline and its walltime have passed, and says how to check for the job.
 - **`node_telemetry` gives a swarm's node the number that `status` and `assign_node` give it.**
+- **The services of a node that was given back are no longer listed.** For a few seconds, and up to a minute after a `drain`,
+  `status(detail="services")` still showed them as ready, though they had been ended.
 
 ### Commands
 
@@ -132,6 +137,8 @@ installed plugin only when that version changes); git tags mark releases.
   (`swarm_slice`), and splits an earlier ledger when it opens it. `swarm.job_id` is still the first job;
   `Ledger.swarm_jobs` lists them all, and `Ledger.swarm_of_job` finds the swarm of any of them.
 - **The node program's `status` names the job it runs for**, so a node is taken only for its own job.
+- **`python -m agentic stress`** puts the shared server and its swarms under load, with tokens, forbidden calls and a kill,
+  on one machine and with no model. It prints what it measured, and fails if anything did not hold (`agentic/README.md`).
 - **The console script is `hpc_bridge.daemon:main`**, no longer `server:main`: a shim that joins an MCP host to the local
   daemon. `Core.obligations()` says what a server still looks after, and a loop that goes on for as long as the server does
   is started `standing` (`reconciler.py`). `PUBLIC_REGISTRY_INDEX` is now in `config.py`.

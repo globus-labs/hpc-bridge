@@ -860,7 +860,9 @@ async def test_r1_a_a_ride_whose_master_is_gone_ends_at_once_and_connects_nowher
     t0 = time.monotonic()
     rc, _out, err = await mux_exec(t, "/nonexistent/hpcb-gone", "echo SHOULD-NOT-RUN", timeout=20)
     assert rc == 255 and time.monotonic() - t0 < 5.0, (rc, err)
-    assert "Connection closed" in err and "hpcb-probe.invalid" not in err   # ProxyCommand=false: no lookup, no login
+    # ProxyCommand=false: no lookup, no login ("Connection closed by …", or "Connection to …: Broken pipe" where ssh was
+    # still writing as it ended)
+    assert "UNKNOWN port 65535" in err and "hpcb-probe.invalid" not in err, err
 
 
 def test_r1_g_a_ride_without_a_socket_is_refused_never_a_plain_ssh():

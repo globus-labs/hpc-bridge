@@ -3607,11 +3607,6 @@ class Ledger:
                       "and not exists (select 1 from swarm_request where handle = ?2 and ticket = ?1)",
                       (ticket, handle, session))
 
-    def first_sent(self, handle: str) -> float | None:
-        """When the first command was sent with `handle`. None: none was."""
-        at = self._con.execute("select min(sent_at) from swarm_request where handle = ?", (handle,)).fetchone()[0]
-        return None if at is None else float(at)
-
     def request_by_ticket(self, handle: str, ticket: str) -> dict[str, Any] | None:
         r = self._con.execute("select * from swarm_request where handle = ? and ticket = ? order by sent_at desc "
                               "limit 1", (handle, ticket)).fetchone()

@@ -643,10 +643,11 @@ class _Running:
 @pytest.mark.parametrize("to", ["its shell", "its shell, twice", "its whole group"])
 @pytest.mark.parametrize("sig, rc", _ENDS)
 @pytest.mark.parametrize("does", ["true; touch MARK; bash -c 'WAIT'; true", "touch MARK; until false; do sleep 0.05; done",
-                                  "sleep 60 & touch MARK; wait", "touch MARK; x=$(WAIT)",
+                                  "sleep 60 & touch MARK; wait", "x=$(touch MARK; WAIT)",
                                   "trap 'echo tidied >&2' EXIT; touch MARK; bash -c 'WAIT'"])
 def test_a_command_a_signal_ended_leaves_the_signal_s_status(tmp_path, does, sig, rc, to):
     """Not that of the last thing it had run, a 0 as a rule. And nothing of a cut command is kept in the session."""
+    # (the mark is inside the `$(…)`: bash 5.2 loses a signal that comes while it parses one, and the command runs on)
     r = _Running(f"cd /usr; export HB_CUT=1; {does}", tmp_path / "root")
     r.send(sig, to)
     assert r.ended() == str(rc)
@@ -878,19 +879,19 @@ def test_a_command_waits_for_its_own_jobs_and_not_for_the_wrapper_s(tmp_path, mo
         pytest.skip("this bash has no wait -n")
     if tee == "late":
         _reads_late(tmp_path / "bin", monkeypatch)
-    out, err = tmp_path / "stdout", tmp_path / "stderr"
+    out, err, tail = tmp_path / "stdout", tmp_path / "stderr", tmp_path / "sessions/default/results/k1/tail"
+    kept = says.replace("tidied\n", "")  # a trap of its own runs when the shell ends, past the wrapper's `tee`
     with open(out, "w") as fh, open(err, "w") as efh:
         p = subprocess.Popen(["bash", "-c", wrap(does, Session("default", str(tmp_path)), result_key="k1")], stdout=fh,
                              stderr=efh, start_new_session=True)
         try:
             assert p.wait(timeout=20) == rc
-            said = out.read_text()
+            assert (out.read_text(), err.read_text()) == (says, "")
+            # (before the kill: the shell waits for its `tee`, and not for the `tail` that writes this a moment later)
+            _Running.until(lambda: tail.exists() and tail.read_text() == kept)
         finally:
             with contextlib.suppress(ProcessLookupError, PermissionError):
                 os.killpg(p.pid, signal.SIGKILL)
-    assert (said, err.read_text()) == (says, "")
-    kept = says.replace("tidied\n", "")  # a trap of its own runs when the shell ends, past the wrapper's `tee`
-    _Running.until(lambda: (tmp_path / "sessions/default/results/k1/tail").read_text() == kept)
 
 
 @bash_only

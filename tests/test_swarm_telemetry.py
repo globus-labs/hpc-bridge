@@ -70,9 +70,10 @@ def _post(w, node: cp.Node, body: dict, *, minute: int = 0) -> dict:
 def _advertise(w, node: cp.Node, *names: str, **over) -> dict:
     """Counterpart `node`'s `services`, on its own counter, into the swarm's mailbox: what programs on it advertise."""
     ev = {k: v for k, v in node.sample_event({}).items() if k != "period_s"}
+    whose = {} if node.slices[0].fence is None else {"fence": node.slices[0].fence}
     ev |= {"kind": "services", "fabric_host": f"10.20.0.{node.node + 1}", "services": [
         {"name": n, "port": 8000 + i, "protocol": "http", "ready": True, "listening": True, "loopback_only": False,
-         "meta": {}} for i, n in enumerate(names)], **over}
+         "meta": {}, **whose} for i, n in enumerate(names)], **over}
     w.exchange.post(node.mailbox, ev)
     return ev
 
@@ -926,6 +927,41 @@ async def test_a_worker_whose_swarm_closes_while_the_mailbox_is_read_is_shown_no
     monkeypatch.setattr(telemetry, "read_now", closed)
     out = await _services(w, WORKER1)
     assert not any(x in json.dumps(out) for x in ("infer", "store", "10.20.0.", sid, _job_of(sid), "bob", *HOSTS)), out
+
+
+@pytest.mark.parametrize("behind_s", [0, 600, -600], ids=["same clock", "node 10 min behind", "node 10 min ahead"])
+async def test_a_service_ends_with_the_share_its_program_ran_on(tmp_path, monkeypatch, behind_s):
+    """A node given back is reset at once, and its program with it, but the node's last list is kept until it sends the
+    next. That list is the last holder's: nobody, of a sibling swarm either, is sent to a port where nothing listens,
+    nor, once the node is another worker's, to whatever that one starts there. The next holder's are listed at once,
+    whatever the node's clock says."""
+    w, sid, handles = await _advertised(tmp_path, monkeypatch)
+    led, node = _ledger(), next(n for n in w.exchange.nodes.values() if n.node == 1)
+    sibling = "conv-at-" + another_swarm(led, sid, coordinator=COORD, root="elsewhere", serves="model", now=w.clock.t)
+    held = led.swarm_slices(sibling.removeprefix("conv-at-"))[0]["slice_id"]
+    assert led.assign_swarm_slice(sibling.removeprefix("conv-at-"), sibling, "hnd-51b11e000000", per_agent=1, agents=99,
+                                  now=w.clock.t)[1]["slice_id"] == held
+    assert led.bind_handle("hnd-51b11e000000", sibling, per_agent=1) == "ok"
+
+    async def listed() -> list[list[str]]:
+        said = [_names(await _services(w, agent, id=sid)) for agent in (COORD, WORKER1, sibling)]
+        [holder] = (await _asked(w, COORD, id=sid))["holders"]
+        of_status = json.loads((await _as(w.app, COORD, "status", id=sid)).model_dump_json())
+        return [*said, _names(holder), _names(of_status)]
+
+    assert await listed() == [["infer", "store", "free"]] * 5
+    assert (await _as(w.app, COORD, "cancel", id=handles["bob"], mode="abort")).status == "down"
+    assert await listed() == [["infer", "free"]] * 5
+    assert _names(await _services(w, COORD, id=handles["bob"])) == []
+    dave = (await _assign(w, sid, "dave")).handle
+    assert await listed() == [["infer", "free"]] * 5            # it is dave's now, who has started nothing yet
+    assert (await _on(w, "conv-worker-dave", dave, "true")).exit_code == 0
+    assert await listed() == [["infer", "free"]] * 5
+    _advertise(w, node, "of-dave", t=w.clock.t - behind_s)
+    w.clock.advance(3)
+    assert await listed() == [["infer", "of-dave", "free"]] * 5
+    for agent in (COORD, WORKER1, sibling):                     # a handle is its holder's alone: no answer names it
+        assert "fence" not in json.dumps(got := await _services(w, agent, id=sid)) and dave not in json.dumps(got)
 
 
 async def test_a_service_said_by_an_agent_that_is_no_node_s_counterpart_is_never_shown(tmp_path, monkeypatch):
