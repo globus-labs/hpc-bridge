@@ -656,6 +656,18 @@ def test_a_command_a_signal_ended_leaves_the_signal_s_status(tmp_path, does, sig
 
 
 @bash_only
+@pytest.mark.parametrize("does, rc", [("sleep 0.2 & kill -TERM 0; wait", "143"),
+                                      ('sleep 0.2 & kill $!; wait $!; [ ! -e "$__hb_rcf" ] || touch EARLY; (exit 5)', "5")])
+def test_a_signal_to_a_child_just_started_writes_no_status_for_the_command(tmp_path, does, rc):
+    """From bash 5.1 on, such a child still has the shell's EXIT trap, and runs it with a status of 0: over the shell's
+    own 143 where the whole group got the signal (one run in two), or while the command still ran (nearly every run)."""
+    for i in range(12):
+        early = tmp_path / f"early{i}"
+        r = _Running("touch MARK; " + does.replace("EARLY", str(early)), tmp_path / f"run{i}")
+        assert r.ended() == rc and not early.exists()
+
+
+@bash_only
 @pytest.mark.parametrize("sig, rc", _ENDS)
 def test_a_child_that_ignores_the_signal_is_waited_for(tmp_path, sig, rc):
     """bash runs a trap once the child in front has ended: the status is the signal's then too, and a KILL before that

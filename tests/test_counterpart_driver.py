@@ -3216,6 +3216,26 @@ async def test_a_command_hpc_bridge_s_own_cancel_cut_says_so(w, monkeypatch, tmp
     assert "block" in (got.notice or ""), got
 
 
+@pytest.mark.slow
+async def test_a_stop_whose_caller_goes_just_as_a_look_ends_does_not_go_on(w, monkeypatch):
+    monkeypatch.setattr(counterpart_driver, "RELEASE_S", 3)
+    await _up(w)
+    w.sched.knob(cancel_lag=10_000)
+    real, looks = sched_jobs.listing, []
+
+    async def listing(app, ids):
+        got = await real(app, ids)
+        if not looks:
+            stop.cancel()
+        looks.append(got)
+        return got
+
+    monkeypatch.setattr(sched_jobs, "listing", listing)
+    stop = asyncio.create_task(stopping._stop_endpoint(w.app))
+    await asyncio.wait({stop})
+    assert stop.cancelled() and len(looks) == 1
+
+
 async def test_no_command_is_started_on_a_block_about_to_reach_its_deadline(w, tmp_path):
     """A block that waited long in the queue: its deadline comes before its walltime is over."""
     await _up(w)
