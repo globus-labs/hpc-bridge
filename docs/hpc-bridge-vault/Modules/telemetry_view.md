@@ -34,7 +34,7 @@ An answer gives each block the first of those names that shows that block and no
 **A worker of an open swarm** (as `swarm_nodes.status` tells one: [[swarm_nodes]]) sees the nodes it holds now, whatever its id, and nothing else. Of a node cut into slices it sees its own slices' worker, state, numbers and services, never another's; what is measured (CPU, memory, GPUs) is the whole node's:
 - every other id — another worker's handle, the swarm's job, another job of the session, one that does not exist — gets the same `unknown_id` answer, word for word, and no mailbox is read for it; so no answer tells it that something exists. The tool passes no id to `ToolCall._on` for the same reason ([[core]]): that would answer "that id is on another facility".
 - it sees nothing of the job (its id, its scheduler id, its bill), and of its node only what was sampled since the node was given to it: OOM kills counted before, and numbers a program wrote before, are the previous holder's (`_since`). A kill counted between the last sample before the hand-over and the first after it may be either's: it is shown, and, where the node had another holder before, the notice says so (`_killed_around`).
-- a node is its own from its first command on it (`Ledger.bind_handle`); the answer says so.
+- a node is its own from its first command on it (`Ledger.bind_handle`), and the answer says so; one that its token names, from the minting on ([[grants]]).
 
 **A swarm's lead** ([[swarm]]) is shown its swarm, one of its jobs or one of its nodes, and nothing else; without an id, the swarm.
 

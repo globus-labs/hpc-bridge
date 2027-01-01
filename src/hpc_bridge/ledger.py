@@ -3484,6 +3484,27 @@ class Ledger:
             c.execute("update swarm_handle set agent_id = ? where handle = ?", (agent_id, handle))
             return "ok"
 
+    def bind_handles(self, swarm_id: str, handles: Iterable[str], agent_id: str, *, per_agent: int) -> tuple[str, str]:
+        """Each of these handles bound to an agent before it uses any (its token names them: `grants.mint`), or none of
+        them, in ONE BEGIN IMMEDIATE transaction: ("ok", ""), or why not, as `bind_handle` says it, and the first handle
+        in the way. One that is not the swarm's is "released" too."""
+        with self._tx(immediate=True) as c:
+            live = {h["handle"]: h["agent_id"] for h in c.execute(
+                "select handle, agent_id from swarm_handle where swarm_id = ? and released_at is null", (swarm_id,))}
+            held, new = sum(a == agent_id for a in live.values()), list[str]()
+            for handle in dict.fromkeys(handles):
+                if handle not in live:
+                    return "released", handle
+                if live[handle] == agent_id:
+                    continue
+                if live[handle]:
+                    return "other", handle
+                if held + len(new) >= per_agent:
+                    return "per_agent_max", handle
+                new.append(handle)
+            c.executemany("update swarm_handle set agent_id = ? where handle = ?", [(agent_id, h) for h in new])
+            return "ok", ""
+
     # a handle, and where the slice it is for is: which job's node, and which of that node's slices
     _HANDLE = ("select h.*, s.job_id, s.node_idx, s.slice_idx from swarm_handle h left join swarm_slice s on "
                "s.swarm_id = h.swarm_id and s.slice_id = h.idx")

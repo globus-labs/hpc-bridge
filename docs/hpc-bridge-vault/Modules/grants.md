@@ -41,7 +41,10 @@ The token itself is opaque: `hpcbt-` and 32 random characters. The daemon keeps 
 - for a name that no agent can have, and for the coordinator of any swarm;
 - for another conversation than the swarm's;
 - for a node that is not the swarm's, was given back, or is another agent's;
+- for more nodes than one agent of the swarm may hold (`nodes_per_agent`, which the user confirmed);
 - for a lead, where the coordinator has not named one. A lead's token takes the role that `open_swarm(delegate=…)` gave out, as the agent itself would with its handle ([[swarm]] `_claim`). So the coordinator still decides who leads, and `delegate=""` still takes it back.
+
+**The nodes that a worker's token names are its own from the minting on** ([[ledger]] `bind_handles`): all of them in one transaction, or none and no token. Any other node is its worker's from the first command on it. Were a named one too, a lead that tried the node out after it had the token made would take it, and the worker would be refused its own node. The same agent can be given another token for the same nodes, so a program can start it anew. A token that ends leaves them that agent's: for another agent, give the node back (`cancel("hnd-…")`) and assign one.
 
 ## Every call (`standing`, `covered`)
 

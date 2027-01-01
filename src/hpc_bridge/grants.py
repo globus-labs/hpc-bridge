@@ -122,7 +122,8 @@ def mint(app: AppCtx, *, role: Any, swarm_id: Any, agent: Any, root: Any = None,
          ttl_s: Any = None) -> Grant:
     """What a token for `agent` is to let it do in the open swarm `swarm_id`, which this process looks after. A lead's
     takes the role that the coordinator has given out (`open_swarm(delegate=…)`), as the agent itself would by its
-    handle. Raises NotGranted."""
+    handle. The nodes that a worker's names are its own from now on, as by its first command on each. Raises
+    NotGranted."""
     if role not in ROLES:
         raise NotGranted(f"a token's role is {' or '.join(ROLES)}, not {str(role)[:40]!r}")
     who, chat = named(agent), None if root is None else named(root)
@@ -160,11 +161,18 @@ def mint(app: AppCtx, *, role: Any, swarm_id: Any, agent: Any, root: Any = None,
             raise NotGranted(str(took.notice).rstrip("."))
         grant.lead_gen = int((led.swarm(sid) or row)["lead_gen"])
         return grant
-    for handle in handles:   # each of a node of the swarm that is the agent's, or nobody's yet
-        h = led.swarm_handle(handle) if swarm_nodes.HANDLE.match(str(handle)) else None
-        if h is None or not grant.covers(h) or h["released_at"] is not None or h["agent_id"] not in (None, who):
-            raise NotGranted(f"{str(handle)[:40]!r} is no node of swarm {sid} that {who!r} may use")
-    grant.handles = frozenset(handles)
+    if handles:   # its own from now on: all of them, or none of them and no token
+        nodes, most = [str(h) for h in handles], swarm_nodes._terms(row).nodes_per_agent
+        why, handle = led.bind_handles(sid, nodes, who, per_agent=most)
+        if why == "other":
+            raise NotGranted(f"node {handle} is another agent's already, so it cannot be {who!r}'s: give it back with "
+                             f"cancel(\"{handle}\") and assign another (assign_node)")
+        if why == "per_agent_max":
+            raise NotGranted(f"an agent of swarm {sid} may hold {most} node(s) at once, and {handle} would be one more "
+                             f"for {who!r}")
+        if why != "ok":
+            raise NotGranted(f"{handle[:40]!r} is no node of swarm {sid} that {who!r} may use")
+        grant.handles = frozenset(nodes)
     return grant
 
 
