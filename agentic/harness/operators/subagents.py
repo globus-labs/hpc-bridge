@@ -78,6 +78,16 @@ class _Refused(Exception):
 Converse = Callable[[Subagent, str, dict[str, str], float], Awaitable[None]]
 
 
+async def _to_its_end(work: Awaitable[None]) -> None:
+    """Do `work` to its end, though the one who waits is cancelled meanwhile. They are, once it is done."""
+    task = asyncio.ensure_future(work)
+    try:
+        await asyncio.shield(task)
+    except asyncio.CancelledError:
+        await asyncio.wait({task})
+        raise
+
+
 class Subagents:
     """The agents started in one run."""
 
@@ -94,11 +104,12 @@ class Subagents:
             agent = self._admit(by, wanted)
         except _Refused as exc:
             return f"Not started: {exc}.", True
-        token, seconds = "", self.ends_at - LAST_S - time.monotonic()
+        token = ""
         try:
             token = await self.daemon.mint(role=agent.role, swarm=agent.swarm_id, agent=agent.name, root=self.root,
-                                           handles=agent.handles, ttl_s=seconds + LAST_S)
-            await self._converse(agent, str(wanted["task"]), self.daemon.bearer_env(token), seconds)
+                                           handles=agent.handles, ttl_s=self.ends_at - time.monotonic())
+            await self._converse(agent, str(wanted["task"]), self.daemon.bearer_env(token),
+                                 self.ends_at - LAST_S - time.monotonic())   # (the daemon may have taken a while)
         except NotMinted as exc:
             agent.ended("not_started", str(exc))
             return f"Not started: {exc}", True
@@ -110,7 +121,7 @@ class Subagents:
         finally:
             self._running.discard(agent.name)
             if token:
-                await asyncio.shield(self.daemon.revoke(token))
+                await _to_its_end(self.daemon.revoke(token))
         return (json.dumps({"agent": agent.agent_id, "outcome": agent.outcome, "said": agent.result}, ensure_ascii=False),
                 agent.outcome != "success")
 

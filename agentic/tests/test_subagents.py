@@ -3,6 +3,7 @@ tokens, a swarm and a fake PBS (the stress run's world), and what bounds such a 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import itertools
 import json
 import os
@@ -15,8 +16,10 @@ from typing import ClassVar
 import pytest
 
 from agentic.harness import provenance
+from agentic.harness.checks.invariants import Result
 from agentic.harness.operators import alcf_inference, alcf_operator, subagents
-from agentic.harness.operators.local_daemon import NotMinted
+from agentic.harness.operators.local_daemon import LocalDaemon, NotMinted
+from agentic.harness.operators.result import _AbortedResult
 from agentic.harness.operators.scripted_model import completion
 from agentic.harness.spec import ScenarioSpec
 from agentic.harness.stress.world import SHIM, World
@@ -176,18 +179,23 @@ class Stub:
     minted: ClassVar[list[dict]] = []
     revoked: ClassVar[list[str]] = []
     closed = 0
+    still_held = 0       # the credentials not taken back when it was closed: agents that were still at work, or ending
+    REVOKE_S = 0.0       # the n-th credential takes n times as long to take back
 
     def __init__(self, cmd, env, cwd, **_user):
         self.cmd, self.env, self.cwd, self.approvals = list(cmd), dict(env), cwd, []
-        Stub.minted, Stub.revoked, Stub.closed = [], [], 0
+        Stub.minted, Stub.revoked, Stub.closed, Stub.still_held = [], [], 0, 0
 
     async def mint(self, **asked):
         if asked["agent"] == "nobody":
             raise NotMinted("No token was minted: nobody is no agent")
+        if asked["agent"] == "blabbed":
+            raise NotMinted("No token was minted, and here it is: hpcbt-9")
         Stub.minted.append(asked)
         return f"hpcbt-{len(Stub.minted)}"
 
     async def revoke(self, credential):
+        await asyncio.sleep(self.REVOKE_S * int(credential.partition("-")[2]))
         Stub.revoked.append(credential)
 
     def bearer_env(self, credential):
@@ -201,6 +209,7 @@ class Stub:
 
     async def close(self):
         Stub.closed += 1
+        Stub.still_held = len(Stub.minted) - len(Stub.revoked)
 
 
 @pytest.fixture
@@ -211,7 +220,7 @@ def run(tmp_path, monkeypatch):
     def go(scripts, answers=None, **kw):
         program = stub_server(tmp_path / "server", answers or {"run_shell": [{"phase": "complete"}] * 50})
         res, sent = drive(scripts, server_cmd=[str(program)], extra_env={"HPC_BRIDGE_DAEMON": "1"}, **kw)
-        assert Stub.closed == 1 and len(Stub.revoked) == len(Stub.minted)
+        assert (Stub.closed, Stub.still_held) == (1, 0) and len(Stub.revoked) == len(Stub.minted)
         return res, sent, stub_calls(program)
     return go
 
@@ -303,6 +312,107 @@ def test_the_time_limit_of_the_run_ends_its_agents_too(run, monkeypatch):
                      "stuck": _starts([], ("connect_facility", {"facility": "fake-1"}))},
                     answers={"connect_facility": ["HANG"]})
     assert res.final.subtype == "error_time_limit" and [a.outcome for a in res.subagents] == ["cancelled"]
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("ends", ["at its time limit", "on an error"])
+def test_however_a_run_ends_every_agent_has_ended_before_the_daemon_does(run, monkeypatch, ends):
+    """Three agents at work side by side, each of which takes another while to end: all are ended, and their credentials
+    taken back, before the daemon is closed; and the record of each says how it ended."""
+    monkeypatch.setattr(Stub, "REVOKE_S", 0.4)
+    names, breaks_too = ["one", "two", "three"], ends == "on an error"
+    if breaks_too:   # the harness's own error, in one of the calls of the reply
+        start = subagents.Subagents.start
+
+        async def breaks(self, by, wanted):
+            if wanted["name"] != "bad":
+                return await start(self, by, wanted)
+            while len([a for a in self.all if len(a.messages) > 1]) < len(names):   # (each has made its call)
+                await asyncio.sleep(0.05)
+            raise RuntimeError("the harness broke")
+        monkeypatch.setattr(subagents.Subagents, "start", breaks)
+    else:
+        monkeypatch.setattr(alcf_operator, "RUN_TIMEOUT_S", 15.0)
+        monkeypatch.setattr(subagents, "LAST_S", -60.0)   # (an agent's own limit would come after the run's)
+    hangs = _starts([], ("connect_facility", {"facility": "fake-1"}))
+    calls = [spawn(n, handles=["hnd-1.1"]) for n in (*names, *(["bad"] if breaks_too else []))]
+    res, _, _ = run({"orchestrator": _starts([], *calls), **dict.fromkeys(names, hangs)}, answers={"connect_facility": ["HANG"]})
+    assert res.final.subtype == ("error_during_execution" if breaks_too else "error_time_limit")
+    assert not breaks_too or res.final.result == "RuntimeError: the harness broke"
+    assert {a.name: a.outcome for a in res.subagents} == dict.fromkeys(names, "cancelled")
+    assert all(a.ended_at is not None and a.ended_at >= a.started_at and a.turns == 1 for a in res.subagents)
+
+
+def test_a_run_that_breaks_before_it_begins_closes_its_daemon(run, monkeypatch):
+    def breaks(*args, **kw):
+        raise RuntimeError("no guidance here")
+    monkeypatch.setattr(alcf_operator, "system_prompt", breaks)
+    with pytest.raises(RuntimeError, match="no guidance here"):
+        run({"orchestrator": _says("Never.")})
+    assert Stub.closed == 1
+
+
+def test_an_agents_time_is_what_is_left_once_it_has_its_credential():
+    """The daemon can take a while to give one out, and the agent ends when the others do all the same."""
+    class Slow(Stub):
+        async def mint(self, **asked):
+            await asyncio.sleep(0.5)
+            return await super().mint(**asked)
+    had: list[tuple[float, float]] = []
+
+    async def converse(agent, task, env, seconds):
+        had.append((seconds, time.monotonic()))
+        agent.ended("success", "Done.")
+
+    async def main():
+        ends_at = time.monotonic() + 1000
+        agents = subagents.Subagents(Slow([], {"HOME": "/"}, "/"), converse, "root", ends_at)
+        await agents.start(None, spawn("a", handles=["hnd-1.1"])[1])
+        return ends_at
+    ends_at = asyncio.run(main())
+    (seconds, at), = had
+    assert at + seconds == pytest.approx(ends_at - subagents.LAST_S, abs=0.2)
+
+
+def test_what_ended_an_agent_is_looked_through_for_a_credential_too(run):
+    res, _, _ = run({"orchestrator": _starts([], spawn("blabbed", handles=["hnd-1.1"]), spawn("a", handles=["hnd-1.1"])),
+                     "a": _says("Done.")})
+    assert res.leaked_to == ["orchestrator", "blabbed"]
+
+
+def test_the_daemons_commands_tell_no_credential(tmp_path):
+    """What a command says on its way out is for the model, or the record: without the credentials it names."""
+    says = ("import sys; given = 'hpcbt-' + 'abc123'; minting = 'mint' + '-token' in sys.argv; "
+            "bad = 'w-bad' in sys.argv or 'swm-1' == sys.argv[-1]; print(given if minting else ''); "
+            "print('it broke with ' + given if bad else '', file=sys.stderr); sys.exit(bad)")
+    command = [sys.executable, "-c", says]
+    daemon = LocalDaemon(command, {"HOME": str(tmp_path), "HPC_BRIDGE_DAEMON_DIR": str(tmp_path)}, str(tmp_path), confirm=command)
+
+    async def main():
+        for agent in ("w-good", "w-bad"):
+            with contextlib.suppress(NotMinted) if agent == "w-good" else pytest.raises(NotMinted) as refused:
+                await daemon.mint(role="worker", swarm="swm-1", agent=agent, root="r", handles=["hnd-1.1"], ttl_s=60)
+        return str(refused.value), await daemon.user_reads({"phase": "needs_confirmation", "swarm": {"swarm_id": "swm-1"}})
+    why, did = asyncio.run(main())
+    assert why.startswith("it broke with ") and "hpcbt-" not in why
+    assert did is not None and not did["ok"] and did["why"].startswith("it broke with ") and "hpcbt-" not in did["why"]
+
+
+def test_no_file_of_the_bundle_has_a_credential_whatever_part_of_the_run_said_it(tmp_path):
+    """The checks' words, the hooks' output, the run's last words, the talk with the user and the side streams too."""
+    said = "it printed hpcbt-Abc_12-3 there"
+    bundle = provenance.write_run_record(
+        tmp_path, config={"runid": "r", "scenario": "s", "note": said}, messages=[], rc=1,
+        dialogue=[{"questions": [], "answers": {"q": said}}], grading=[Result("world:x", False, said)],
+        final=_AbortedResult(said), failed=["world:x"], infra_reason=said, setup_failure=said,
+        events=[{"name": "h", "after_tool": "status", "nth": 1, "rc": 1, "out": said}], metrics={"m": [said]},
+        server={"stderr": said}, extra_jsonl={"side": [{"line": said}]})
+    assert bundle is not None
+    files = {f.name: f.read_text() for f in bundle.iterdir()}
+    assert {"record.json", "side.jsonl", "transcript.md"} <= set(files)
+    assert [name for name, text in files.items() if "hpcbt-" in text] == []
+    record = json.loads(files["record.json"])
+    assert record["grading"][0]["detail"] == record["events"][0]["out"] == "it printed <redacted agent credential> there"
 
 
 def test_the_bundle_keeps_each_agent_and_no_credential(run, tmp_path):

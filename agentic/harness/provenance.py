@@ -49,8 +49,13 @@ def _rows(messages: list[Any], arrivals: list[float | None] | None) -> str:
         t_at = arrivals[n] if arrivals and n < len(arrivals) else None
         if isinstance(row, dict) and t_at is not None:
             row = {**row, "__t__": t_at}   # arrival stamp: offline turn latency (trace_adapter.trace_from_bundle)
-        lines.append(_AGENT_CREDENTIAL.sub("<redacted agent credential>", json.dumps(row, default=str)) + "\n")
+        lines.append(_kept(json.dumps(row, default=str)) + "\n")
     return "".join(lines)
+
+
+def _kept(text: str) -> str:
+    """What goes into a file of the bundle: no agent's credential, whoever wrote it there."""
+    return _AGENT_CREDENTIAL.sub("<redacted agent credential>", text)
 
 
 def _jsonable(obj: Any, depth: int = 0) -> Any:
@@ -186,8 +191,7 @@ def write_run_record(
         (d / "messages.jsonl").write_text(_rows(messages, arrivals))
         for agent in subagents or []:
             (own := d / "agents" / agent.agent_id).mkdir(parents=True, exist_ok=True)
-            (own / "agent.json").write_text(_AGENT_CREDENTIAL.sub(
-                "<redacted agent credential>", json.dumps(agent.about(), indent=2, default=str)))
+            (own / "agent.json").write_text(_kept(json.dumps(agent.about(), indent=2, default=str)))
             (own / "messages.jsonl").write_text(_rows(agent.messages, agent.arrivals))
         # Operator-specific side streams (e.g. the admin tap's samples, `admin-tap.jsonl`): one file each,
         # one JSON object per line, next to messages.jsonl.
@@ -196,7 +200,7 @@ def write_run_record(
                 continue
             with (d / f"{name}.jsonl").open("w") as fh:
                 for r in rows:
-                    fh.write(json.dumps(_jsonable(r), default=str) + "\n")
+                    fh.write(_kept(json.dumps(_jsonable(r), default=str)) + "\n")
         gates = set(gating or [])
         record = {
             "schema": 2,
@@ -231,14 +235,14 @@ def write_run_record(
         }
         if subagents:
             record["subagents"] = [a.agent_id for a in subagents]
-        (d / "record.json").write_text(json.dumps(record, indent=2, default=str))
+        (d / "record.json").write_text(_kept(json.dumps(record, indent=2, default=str)))
         md = _transcript_md(config, messages, dialogue, grading, rc, gating=sorted(gates), result=result, failed=failed,
                             infra_reason=infra_reason, setup_failure=setup_failure)
         if events:
             md += "\n## Harness events (chaos hooks)\n\n" + "\n".join(
                 f"- **{e.get('name')}** {_trigger(e)} at call {e.get('call_index')}: "
                 f"rc={e.get('rc')} — {str(e.get('out', ''))[:200]}" for e in events) + "\n"
-        (d / "transcript.md").write_text(_AGENT_CREDENTIAL.sub("<redacted agent credential>", md))
+        (d / "transcript.md").write_text(_kept(md))
         return d
     except Exception as exc:  # noqa: BLE001 - provenance must never break the run
         print(f"provenance: write failed (ignored) — {type(exc).__name__}: {exc}",

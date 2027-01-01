@@ -52,7 +52,7 @@ from agentic.harness.operators.cli_runner import (
     _server_env_names,
     record_dir,
 )
-from agentic.harness.operators.hidden import tools_without, without
+from agentic.harness.operators.hidden import answer_without, not_offered, tools_without, without
 from agentic.harness.operators.human_sim import HumanSim
 from agentic.harness.operators.local_daemon import Approves, LocalDaemon
 from agentic.harness.operators.prompt import system_prompt
@@ -222,6 +222,9 @@ class _Conversation:
         self.session_id = str(uuid.uuid4())
         self._server: Any = None
         self._tools: list[dict[str, Any]] = [ASK_TOOL] if user.human is not None else []
+        self._listed: dict[str, dict[str, Any]] = {}   # the server's tools as it lists them, by name…
+        self._hide: Sequence[str] = ()                 # …what the model is not told of…
+        self.answers_cut = 0                           # …and how many answers it got without some of it
         self.names: dict[str, str] = {}   # what its calls say of who makes them (`_meta`)
         self.terminal: Callable[[Mapping[str, Any]], Awaitable[dict[str, Any] | None]] | None = None   # the user's (LocalDaemon)
         self.me = me                      # a started agent's own record; None for the one that was given the task
@@ -253,6 +256,7 @@ class _Conversation:
         tools: list[dict[str, Any]] = [
             {"type": "function", "function": {"name": t.name, "description": t.description or "", "parameters": t.inputSchema}}
             for t in (await server.list_tools()).tools]
+        self._hide, self._listed = hide, {t["function"]["name"]: t for t in tools}
         shown, left_out = tools_without(tools, hide)
         kept = {t["function"]["name"] for t in shown}
         self._tools = shown + self._tools
@@ -370,6 +374,8 @@ class _Conversation:
         for n, (call, args, wrong) in enumerate(calls):
             name = call.name if call.name in (ASK, SPAWN) or call.name not in known else f"mcp__endpoint__{call.name}"
             use = ToolUseBlock(f"call_{uuid.uuid4().hex[:16]}", name, args)
+            if not wrong and call.name in self._listed:
+                wrong = not_offered(self._listed[call.name], args, self._hide)
             if self._esc or wrong:
                 answers[n] = self._not_made(use, REJECTED if self._esc else NOT_MADE + wrong)
             elif call.name == SPAWN:
@@ -412,7 +418,14 @@ class _Conversation:
             await self.take(UserMessage([done[use.id]]))
 
         async def start_all() -> None:
-            await asyncio.gather(*map(start, uses))
+            """Done once every one of them has ended and is cleaned up after, whatever ended it: an Esc, the run's end, or an
+            error of the harness's in another."""
+            try:
+                async with asyncio.TaskGroup() as group:
+                    for use in uses:
+                        group.create_task(start(use))
+            except BaseExceptionGroup as broken:
+                raise broken.exceptions[0] from None
         for use in uses:
             await self.take(AssistantMessage([use]))
         try:
@@ -436,6 +449,9 @@ class _Conversation:
                 + ("confirmed them.]" if did["ok"] else f"did not confirm them: {did['why']}]"))
 
     def _handed_back(self, output: str) -> str:
+        """What the model is given of an answer: nothing that is hidden from it, and no more than it can read."""
+        whole, output = output, answer_without(output, self._hide) if self._hide else output
+        self.answers_cut += output != whole
         if len(output) <= OUTPUT_CHARS:
             return output
         return output[:OUTPUT_CHARS] + f"\n[cut here: {OUTPUT_CHARS} of {len(output)} characters]"
@@ -498,71 +514,75 @@ async def run_scenario(prompt: str, *, repo_root: Path, model: str = "", effort:
     env["HPC_BRIDGE_JOURNAL"] = str(journal)
     server_env = {k: env[k] for k in _server_env_names(env, overrides)}
     daemon = None
-    if overrides.get("HPC_BRIDGE_DAEMON") == "1":
-        shim = server_cmd or [_UV, "run", "--directory", str(repo_root), "--extra", "integration", "hpc-bridge"]
-        cmd = _server_cmd(str(repo_root), OPERATOR, shim)
-        daemon = LocalDaemon(shim, server_env, str(repo_root), confirm=confirm_cmd or (), secret_env=secret_env,
-                             approves=approves)
-        server_env = daemon.env
-    elif subagents or confirm_cmd:
-        raise ValueError("agents that the model starts, and a user who confirms a swarm, need hpc-bridge's local daemon: "
-                         "HPC_BRIDGE_DAEMON=1 in the scenario's extra_env")
-    else:
-        cmd = _server_cmd(str(repo_root), OPERATOR, server_cmd)
-    ends_at = time.monotonic() + RUN_TIMEOUT_S
+    try:   # (the daemon is closed however the run ends, or does not begin)
+        if overrides.get("HPC_BRIDGE_DAEMON") == "1":
+            shim = server_cmd or [_UV, "run", "--directory", str(repo_root), "--extra", "integration", "hpc-bridge"]
+            cmd = _server_cmd(str(repo_root), OPERATOR, shim)
+            daemon = LocalDaemon(shim, server_env, str(repo_root), confirm=confirm_cmd or (), secret_env=secret_env,
+                                 approves=approves)
+            server_env = daemon.env
+        elif subagents or confirm_cmd:
+            raise ValueError("agents that the model starts, and a user who confirms a swarm, need hpc-bridge's local daemon: "
+                             "HPC_BRIDGE_DAEMON=1 in the scenario's extra_env")
+        else:
+            cmd = _server_cmd(str(repo_root), OPERATOR, server_cmd)
+        ends_at = time.monotonic() + RUN_TIMEOUT_S
 
-    human = None
-    if persona is not None:
-        human = HumanSim(persona=persona, goal=user_goal, totp_secret=os.environ.get("HPCB_SIM_TOTP_SECRET", ""))
-    user = UserSide(human, midrun_hooks, hook_runner)
-    system = system_prompt(repo_root, human is not None, include_skill=not ablate_skill, between_turns=user_between_turns,
-                           reach=overrides.get("HPC_BRIDGE_REACH") == "1")
-    system, left_out = without(system, hide)
-    talk = _Conversation(endpoint, system, user, max_turns)
-    agents = None
-    if daemon is not None:
-        talk.names, talk.terminal = {AGENT_META: talk.session_id, ROOT_META: talk.session_id}, daemon.user_reads
-        if subagents:
-            agents = _agents_of(talk, daemon, system, hide, ends_at)
-            talk.may_start(agents)
-    init: dict[str, Any] = {"session_id": talk.session_id, "model": endpoint.model, "tools": [],
-                            "started_at": talk.started_at}
-    if hide:
-        init["hidden"] = {"names": list(hide), "tools": [], "left_out": left_out}
-    await talk.take(SystemMessage("init", init))
-    print(f"  → {OPERATOR}: {endpoint.model}, with hpc-bridge's tools only"
-          + (f"; hidden from the model: {', '.join(hide)}" if hide else ""), flush=True)
+        human = None
+        if persona is not None:
+            human = HumanSim(persona=persona, goal=user_goal, totp_secret=os.environ.get("HPCB_SIM_TOTP_SECRET", ""))
+        user = UserSide(human, midrun_hooks, hook_runner)
+        system = system_prompt(repo_root, human is not None, include_skill=not ablate_skill, between_turns=user_between_turns,
+                               reach=overrides.get("HPC_BRIDGE_REACH") == "1")
+        system, left_out = without(system, hide)
+        talk = _Conversation(endpoint, system, user, max_turns)
+        agents = None
+        if daemon is not None:
+            talk.names, talk.terminal = {AGENT_META: talk.session_id, ROOT_META: talk.session_id}, daemon.user_reads
+            if subagents:
+                agents = _agents_of(talk, daemon, system, hide, ends_at)
+                talk.may_start(agents)
+        init: dict[str, Any] = {"session_id": talk.session_id, "model": endpoint.model, "tools": [],
+                                "started_at": talk.started_at}
+        if hide:
+            init["hidden"] = {"names": list(hide), "tools": [], "left_out": left_out, "answers": 0}
+        await talk.take(SystemMessage("init", init))
+        print(f"  → {OPERATOR}: {endpoint.model}, with hpc-bridge's tools only"
+              + (f"; hidden from the model: {', '.join(hide)}" if hide else ""), flush=True)
 
-    server = HostedSession(lambda: stdio_session(cmd, server_env, str(repo_root)))
-    final: Any = None
-    try:
-        async with asyncio.timeout(RUN_TIMEOUT_S) as limit:
-            try:
-                taken = await talk.open(await server.session(), hide)
-            except Exception as exc:  # noqa: BLE001 - hpc-bridge's own failure: graded (infra.py knows the words)
-                final = talk.end("error_no_server",
-                                 f"failed to start the MCP server hpc-bridge: {type(exc).__name__}: {exc}")
-            else:
-                init["tools"] = talk.tools   # (infra.py knows by them a call that came out as text)
-                if hide:
-                    init["hidden"].update(tools=taken["tools"], left_out=left_out + taken["left_out"])
-                final = await _converse(talk, prompt)
-    except Exception as exc:  # noqa: BLE001 - the trace so far is still graded and kept
-        final = (talk.end("error_time_limit", f"The run reached its time limit: {RUN_TIMEOUT_S:.0f} s "
-                                              "(HPCB_CLI_TURN_TIMEOUT_S)")
-                 if limit.expired() else talk.end("error_during_execution", f"{type(exc).__name__}: {exc}"))
-    finally:
-        user.interrupt = None   # a late hook has no turn left to interrupt
-        await user.close()
+        server = HostedSession(lambda: stdio_session(cmd, server_env, str(repo_root)))
+        final: Any = None
         try:
-            await server.close()
-        except Exception as exc:  # noqa: BLE001 - its shutdown is no part of what the agent did
-            print(f"  ⚠ closing the hpc-bridge server: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+            async with asyncio.timeout(RUN_TIMEOUT_S) as limit:
+                try:
+                    taken = await talk.open(await server.session(), hide)
+                except Exception as exc:  # noqa: BLE001 - hpc-bridge's own failure: graded (infra.py knows the words)
+                    final = talk.end("error_no_server",
+                                     f"failed to start the MCP server hpc-bridge: {type(exc).__name__}: {exc}")
+                else:
+                    init["tools"] = talk.tools   # (infra.py knows by them a call that came out as text)
+                    if hide:
+                        init["hidden"].update(tools=taken["tools"], left_out=left_out + taken["left_out"])
+                    final = await _converse(talk, prompt)
+        except Exception as exc:  # noqa: BLE001 - the trace so far is still graded and kept
+            final = (talk.end("error_time_limit", f"The run reached its time limit: {RUN_TIMEOUT_S:.0f} s "
+                                                  "(HPCB_CLI_TURN_TIMEOUT_S)")
+                     if limit.expired() else talk.end("error_during_execution", f"{type(exc).__name__}: {exc}"))
+        finally:
+            user.interrupt = None   # a late hook has no turn left to interrupt
+            await user.close()
+            try:
+                await server.close()
+            except Exception as exc:  # noqa: BLE001 - its shutdown is no part of what the agent did
+                print(f"  ⚠ closing the hpc-bridge server: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+    finally:
         if daemon is not None:
             try:
                 await daemon.close()
             except Exception as exc:  # noqa: BLE001 - nor is the daemon's
                 print(f"  ⚠ closing the run's daemon: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+    if hide:
+        init["hidden"]["answers"] = talk.answers_cut
     if final.is_error:
         print(f"  ⚠ the run ended: {final.result}", file=sys.stderr, flush=True)
     trace = build_trace(talk.messages, arrivals=talk.arrivals)
@@ -572,7 +592,7 @@ async def run_scenario(prompt: str, *, repo_root: Path, model: str = "", effort:
     res = user.result(trace, final, talk.messages, talk.arrivals)
     if daemon is not None:
         res.approvals, res.subagents = daemon.approvals, agents.all if agents is not None else []
-        res.leaked_to = [who for who, said in [(TOP, talk.messages), *((a.agent_id, a.messages) for a in res.subagents)]
+        res.leaked_to = [who for who, said in [(TOP, talk.messages), *((a.agent_id, [a.messages, a.result]) for a in res.subagents)]
                          if daemon.hide(text := repr(said)) != text]
     return res
 

@@ -75,9 +75,10 @@ class LocalDaemon:
         asked = ["--role", role, "--swarm", swarm, "--agent", agent, "--root", root, "--ttl", f"{ttl_s:.0f}",
                  *(word for handle in handles for word in ("--handle", handle))]
         rc, token, said = await self._run(*self.cmd, "daemon", "mint-token", *asked)
+        if token:
+            self.tokens.append(token)
         if rc or not token:
-            raise NotMinted(said[-600:] or f"mint-token ended with {rc}")
-        self.tokens.append(token)
+            raise NotMinted(self.hide(said)[-600:] or f"mint-token ended with {rc}")
         return token
 
     async def revoke(self, token: str) -> None:
@@ -114,7 +115,7 @@ class LocalDaemon:
         why = self.approves(terms, before) if self.approves is not None else ""
         if not why:
             rc, out, err = await self._run(*self.confirm, str(swarm))
-            why = "" if rc == 0 else (out or err)[-300:] or f"the command ended with {rc}"
+            why = "" if rc == 0 else self.hide(out or err)[-300:] or f"the command ended with {rc}"
         self.approvals.append({"swarm_id": str(swarm), "ok": not why, "why": why, "at": time.time(), "terms": dict(terms)})
         return self.approvals[-1]
 
