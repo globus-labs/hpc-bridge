@@ -29,7 +29,8 @@ from agentic.harness.operators.server_stderr import LOG_ENV
 SITE = Path(__file__).resolve().parents[1] / "world" / "daemon_site"
 COMMAND_S = 120.0       # one `hpc-bridge …` in the terminal
 
-Approves = Callable[[Mapping[str, Any]], str]   # why the user would not confirm a swarm on these terms; "" where they would
+# why the user would not confirm a swarm on these terms, given the terms of those that they confirmed;
+Approves = Callable[[Mapping[str, Any], Sequence[Mapping[str, Any]]], str]   # "" where they would
 
 
 class NotMinted(Exception):
@@ -109,7 +110,8 @@ class LocalDaemon:
         swarm, terms = (asked.get("swarm") or {}).get("swarm_id"), asked.get("terms") or {}
         if not self.confirm or not swarm or asked.get("phase") != "needs_confirmation":
             return None
-        why = self.approves(terms) if self.approves is not None else ""
+        before = [a["terms"] for a in self.approvals if a["ok"] and a["swarm_id"] != str(swarm)]
+        why = self.approves(terms, before) if self.approves is not None else ""
         if not why:
             rc, out, err = await self._run(*self.confirm, str(swarm))
             why = "" if rc == 0 else (out or err)[-300:] or f"the command ended with {rc}"

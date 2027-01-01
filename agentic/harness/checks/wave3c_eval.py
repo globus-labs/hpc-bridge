@@ -16,8 +16,9 @@ of workers and the arm, then the same numbers and each run's own as JSON:
                     and what was left running; tries that were refused stand beside them, and count against nobody
 
 A number is the median, with [least–most]. A run that says nothing about its arm is listed apart and is in no number: its
-setup or its model's endpoint failed, its model's tools were not the arm's, or the harness could not make a fault. A run
-whose work never came so far that a fault was due is one that failed."""
+setup failed, the model's endpoint failed any of its agents (done or not), its model's tools were not the arm's, or the
+harness could not make a fault. A run whose work never came so far that a fault was due, or ran on no compute node, is one
+that failed."""
 from __future__ import annotations
 
 import argparse
@@ -30,7 +31,7 @@ from pathlib import Path
 from typing import Any
 
 from agentic.harness.provenance import REPO_ROOT
-from agentic.harness.tandem.cell import ARM_ROW, ARMS, LAYOUT, SERVERS
+from agentic.harness.tandem.cell import ARM_ROW, ARMS, LAYOUT, OFF_THE_NODES, SERVERS
 from agentic.harness.world.midrun_hooks import NEVER_DUE
 from agentic.value_report import cell
 
@@ -96,27 +97,31 @@ def load(root: Path, since: float = 0.0) -> list[Run]:
     return runs
 
 
-def _why_not(record: dict[str, Any]) -> str:
+def _why_not(record: dict[str, Any], agents: list[dict[str, Any]]) -> str:
     """Why a run is in no number."""
     result = str(record.get("result"))
     if result not in ("OK", "FAILED"):
         return " — ".join(str(x) for x in (result, record.get("infra_reason") or record.get("setup_failure")) if x)
     if f"world:{ARM_ROW}" in (record.get("failed") or []):
         return next(f"not the arm it says: {r['detail']}" for r in record["grading"] if r["name"] == f"world:{ARM_ROW}")
+    ends = {"the orchestrator": (record.get("final") or {}).get("subtype"), **{str(a["agent_id"]): a.get("outcome") for a in agents}}
+    if down := [who for who, end in ends.items() if end == "error_endpoint_down"]:
+        return f"the model's endpoint failed {', '.join(down)}"
     for event in record.get("events") or []:
-        if event.get("name") in FAULTS and event.get("rc") != 0 and event.get("out") != NEVER_DUE:
-            return f"the harness could not make the fault {event['name']}: {str(event.get('out'))[-200:]}"
+        said = str(event.get("out"))
+        if event.get("name") in FAULTS and event.get("rc") != 0 and said != NEVER_DUE and OFF_THE_NODES not in said:
+            return f"the harness could not make the fault {event['name']}: {said[-200:]}"
     return "" if (record.get("metrics") or {}).get("tandem") else "nothing was measured"
 
 
 def _run(bundle: Path, record: dict[str, Any], arm: str, n: int) -> Run:
     config, final = record["config"], record.get("final") or {}
+    agents = [a for i in record.get("subagents") or [] if (a := _read(bundle / "agents" / str(i) / "agent.json"))]
     run = Run(bundle.name, str(config.get("model")), arm, n, str(config.get("git_sha")), str(record.get("result")),
-              list(record.get("failed") or []), _why_not(record))
+              list(record.get("failed") or []), _why_not(record, agents))
     if run.why:
         return run
     seen, usage = record["metrics"]["tandem"], final.get("usage") or {}
-    agents = [a for i in record.get("subagents") or [] if (a := _read(bundle / "agents" / str(i) / "agent.json"))]
     at_work = [a for a in agents if a.get("turns")]
     run.agents = len(at_work)
     run.peak, run.turns = usage.get("peak_input_tokens"), final.get("num_turns")

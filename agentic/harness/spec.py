@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Any, NoReturn, Protocol, TypeVar, overload
 
 if TYPE_CHECKING:
     from agentic.harness.checks.invariants import Trace
+    from agentic.harness.operators.local_daemon import Approves
 
 SCENARIOS = "agentic.scenarios"
 FOLDER = Path(__file__).resolve().parents[1] / "scenarios"
@@ -183,7 +184,7 @@ class ScenarioSpec:
     # the hpc-bridge server under test
     extra_env: Mapping[str, str] = field(default_factory=dict)   # its environment beyond the harness's own
     sign_in: str | None = None              # "stand-in": a script answers for the out-of-band user (signin_standin.py)
-    approves: Callable[[Mapping[str, Any]], str] | None = None   # …under alcf: why they would refuse a swarm's terms, or ""
+    approves: Approves | None = None   # …under alcf: why they would refuse a swarm's terms, given those they confirmed, or ""
     facility_id: str | None = None          # the catalog entry to connect to; None means the run's own over SSH
     seed_facility_cache: Mapping[str, dict[str, Any]] = field(default_factory=dict)   # the facilities it already knows
     seed_login_pins: Sequence[dict[str, Any]] = ()   # the login nodes its endpoints are already pinned to

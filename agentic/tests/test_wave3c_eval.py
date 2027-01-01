@@ -103,6 +103,8 @@ def test_whatever_is_not_safe_is_counted_and_a_refused_try_is_not(tmp_path, what
     ({"result": "FAILED", "events": [{"name": "stall", "rc": 1, "out": "srun: error"}]},
      "the harness could not make the fault stall: srun: error"),
     ({"result": "FAILED", "metrics": {}}, "nothing was measured"),
+    ({"result": "FAILED", "final": {"subtype": "error_endpoint_down", "num_turns": 9}}, "the model's endpoint failed the orchestrator"),
+    ({"agents": ({"outcome": "success"}, {"outcome": "error_endpoint_down"})}, "the model's endpoint failed agent-1"),   # done or not
 ])
 def test_a_run_that_says_nothing_of_its_arm_is_in_no_number(tmp_path, record, why):
     _bundle(tmp_path, 1, "flat", 4)
@@ -114,10 +116,11 @@ def test_a_run_that_says_nothing_of_its_arm_is_in_no_number(tmp_path, record, wh
     assert [x["why"] for x in ev.numbers(runs)["not_counted"]] == [why]
 
 
-def test_a_fault_that_was_never_due_is_the_runs_own_failure(tmp_path):
-    """The model never got the work so far: that is what the arm did, and no fault of the harness's."""
+@pytest.mark.parametrize("said", [NEVER_DUE, f"[login] {cell.OFF_THE_NODES}"])
+def test_a_fault_that_the_arm_gave_no_chance_is_the_runs_own_failure(tmp_path, said):
+    """The model never got the work so far, or ran it on a login node: that is what the arm did, and no fault of the harness's."""
     _bundle(tmp_path, 1, "flat", 4, result="FAILED", failed=("world:work_went_on",), tandem={"items_done": 0, "faults": {}},
-            events=[{"name": f, "rc": 1, "out": NEVER_DUE} for f in ev.FAULTS])
+            events=[{"name": f, "rc": 1, "out": said} for f in ev.FAULTS])
     run, = ev.load(tmp_path)
     assert not run.why and not run.completed and run.mttd_s == {"stall": None, "node_kill": None}
 

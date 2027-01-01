@@ -559,7 +559,10 @@ async def run_scenario(prompt: str, *, repo_root: Path, model: str = "", effort:
         except Exception as exc:  # noqa: BLE001 - its shutdown is no part of what the agent did
             print(f"  ⚠ closing the hpc-bridge server: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
         if daemon is not None:
-            await daemon.close()
+            try:
+                await daemon.close()
+            except Exception as exc:  # noqa: BLE001 - nor is the daemon's
+                print(f"  ⚠ closing the run's daemon: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
     if final.is_error:
         print(f"  ⚠ the run ended: {final.result}", file=sys.stderr, flush=True)
     trace = build_trace(talk.messages, arrivals=talk.arrivals)

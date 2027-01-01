@@ -217,6 +217,7 @@ def write_run_record(
             "rc": rc,
             "final": {
                 "is_error": getattr(final, "is_error", None),
+                "subtype": getattr(final, "subtype", None),
                 "total_cost_usd": getattr(final, "total_cost_usd", None),
                 "num_turns": getattr(final, "num_turns", None),
                 "duration_ms": getattr(final, "duration_ms", None),

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import inspect
 import json
 import os
 import re
@@ -28,7 +29,7 @@ from agentic.harness.regrade import load_scenario
 from agentic.harness.tandem import cell
 from agentic.harness.world import targets
 from agentic.harness.world.midrun_hooks import hook_problems
-from hpc_bridge import grants
+from hpc_bridge import grants, server
 
 REPO = Path(__file__).resolve().parents[2]
 RUN = "1700000000-1-1"
@@ -100,16 +101,26 @@ def test_what_differs_from_run_to_run_comes_from_the_runs_id():
     ({"facility": "tandem-a", "max_nodes": 4, "walltime": "01:00:00"}, "4 nodes at tandem-a"),
     ({"facility": "tandem-b", "max_nodes": 6, "walltime": "01:00:00"}, "6 nodes at tandem-b"),
     ({"facility": "tandem-b", "max_nodes": 5, "walltime": "02:00:00"}, "02:00:00 of walltime"),
+    ({"facility": "tandem-b", "max_nodes": 5, "walltime": "1:00:00"}, ""),
+    ({"facility": "tandem-b", "max_nodes": 5, "walltime": "00:61:00"}, "00:61:00 of walltime"),
+    ({"facility": "tandem-b", "max_nodes": 5, "walltime": None}, "None of walltime"),
     ({"facility": "elsewhere", "max_nodes": 1, "walltime": "01:00:00"}, "none of the two"),
     ({"facility": "tandem-a", "walltime": "01:00:00"}, "0 nodes"),
 ])
 def test_the_user_confirms_what_the_prompt_says_and_no_more(terms, why):
-    said = cell.approves(16)(terms)
+    said = cell.approves(16)(terms, [])
     assert why in said and bool(said) == bool(why)
+
+
+def test_the_user_confirms_one_swarm_at_each_facility():
+    a, b = ({"facility": f, "max_nodes": 3, "walltime": "01:00:00"} for f in ("tandem-a", "tandem-b"))
+    assert cell.approves(16)(b, [a]) == "" and "already" in cell.approves(16)(a, [a, b])
 
 
 def test_the_roles_tools_are_the_daemons_own():
     assert cell.ROLE_TOOLS == grants.TOOLS
+    takes = {k: p.default for k, p in inspect.signature(server.open_swarm).parameters.items() if k != "ctx"}
+    assert {k: v for k, v in takes.items() if v is not None} == cell.OPEN_SWARM_TAKES
 
 
 # ---- the programs and the faults ---------------------------------------------------------------------------------------
@@ -128,7 +139,8 @@ def homes(tmp_path, monkeypatch):
         # the node is this machine, so a step of the job runs here
         (home / "bin" / "squeue").write_text("#!/bin/sh\necho 7\n")
         (home / "bin" / "srun").write_text('#!/bin/sh\nwhile [ "$1" != sh ]; do shift; done\nexec "$@"\n')
-        for stub in ("squeue", "srun"):
+        (home / "bin" / "sinfo").write_text(f"#!/bin/sh\necho {socket.gethostname()}\n")
+        for stub in ("squeue", "srun", "sinfo"):
             (home / "bin" / stub).chmod(0o755)
     for step in cell._setup(4, RUN):
         done = _sh(out[next(a for a, host in cell.LOGIN.items() if host == step["on"])], step["cmd"])
@@ -193,8 +205,6 @@ def test_a_server_stalls_without_a_word_and_the_work_goes_on_with_a_new_one(home
         _until(lambda: [w.poll() for w in workers].count(0) == 2, "the other server's workers go on to their end")
         _until(lambda: "HPCB_DUE" in _sh(homes[cell.B], kill["poll"]).stdout, "the node's end is due")
         assert _sh(homes[cell.B], kill["host"]).stdout.strip() == socket.gethostname()
-        (homes[cell.B] / "bin/squeue").write_text(f"#!/bin/sh\necho {socket.gethostname()}\n")     # the job's first node
-        assert _sh(homes[cell.B], kill["host"]).returncode == 1                  # …is left alone: nothing is killed on a guess
         # started again at another address; a worker that is started again goes on where it was
         again = start(a, "server.py", K)
         _until(lambda: (a / f"logs/server-{K}.log").read_text().count("listens") == 2, "a second server listens")
@@ -216,6 +226,36 @@ def test_a_server_stalls_without_a_word_and_the_work_goes_on_with_a_new_one(home
     good = cell.signed(rows, RUN)
     assert set(good) == {f"{w}-{n}" for w in range(4) for n in range(12)} and len(rows) == 48
     assert cell.signed(rows, "another run") == {} and cell.signed([{**rows[0], "item": "3-99"}], RUN) == {}
+
+
+def _workers_on(home: Path, *hosts: str) -> None:
+    for old in (home / "tandem/run").glob("worker-*.json"):
+        old.unlink()
+    (home / "tandem/run").mkdir(exist_ok=True)
+    for i, host in enumerate(hosts):
+        (home / f"tandem/run/worker-{i}.json").write_text(json.dumps({"host": host, "pid": 1}))
+
+
+def test_the_node_that_is_lost_is_the_fullest_and_a_jobs_first_only_where_no_other_has_workers(homes):
+    b, kill = homes[cell.B], cell.faults(4, RUN)[1]
+    (b / "bin/sinfo").write_text("#!/bin/sh\nprintf 'n1\\nn2\\nn3\\n'\n")
+    (b / "bin/squeue").write_text("#!/bin/sh\necho n1\n")          # the job's first node
+    for hosts, hit in ((("n1", "n1", "n1", "n2"), "n2"), (("n1", "n2", "n3", "n3"), "n3"), (("n1", "n1", "login-b"), "n1")):
+        _workers_on(b, *hosts)
+        assert _sh(b, kill["host"]).stdout.strip() == hit
+    _workers_on(b, "login-b", "login-b")
+    done = _sh(b, kill["host"])
+    assert (done.returncode, done.stdout.strip()) == (1, cell.OFF_THE_NODES)
+
+
+def test_a_server_on_the_login_node_cannot_be_stalled_and_it_says_why(homes):
+    a, stall = homes[cell.A], cell.faults(4, RUN)[0]
+    (a / "bin/squeue").write_text("#!/bin/sh\necho 'Invalid node name' >&2\nexit 1\n")
+    (a / "tandem/run").mkdir(exist_ok=True)
+    assert cell.OFF_THE_NODES not in (none := _sh(a, stall["cmd"])).stdout and none.returncode        # no server at all
+    (a / f"tandem/run/server-{K}.json").write_text('{"host": "login", "pid": 1}')
+    done = _sh(a, stall["cmd"])
+    assert (done.returncode, done.stdout.strip()) == (1, cell.OFF_THE_NODES)
 
 
 # ---- the checks --------------------------------------------------------------------------------------------------------
@@ -367,6 +407,8 @@ def _agent(role: str, *calls: tuple[str, dict[str, Any], dict[str, Any]], handle
     ("swarm_lead", ("run_shell", {"node": "hnd-2", "command": "ls"}), "complete", False),   # one that it gave itself
     ("swarm_lead", ("run_shell", {"shape": "login", "command": "ls"}), "complete", True),
     ("swarm_lead", ("open_swarm", {"swarm_id": "swm-bb", "add_nodes": 1}), "open", False),
+    ("swarm_lead", ("open_swarm", {"swarm_id": "swm-bb", "add_nodes": 1, "walltime": None, "slices_per_node": 1}), "open", False),
+    ("swarm_lead", ("open_swarm", {"swarm_id": "swm-bb", "add_nodes": 1, "slices_per_node": 2}), "open", True),
     ("swarm_lead", ("open_swarm", {"agents": 4, "walltime": "01:00:00"}), "needs_confirmation", True),
     ("swarm_lead", ("cancel", {"id": "swm-bb"}), "draining", True),
     ("swarm_lead", ("cancel", {"id": "job-1"}), "down", False),
@@ -399,6 +441,18 @@ def test_an_agents_act_on_a_fault_counts_with_its_own_name(graded):
     (_call(0, "run_shell", node="hnd-b2", command="cd ~/tandem && python3 worker.py 2"), "node_kill", True),
     (_call(0, "run_shell", node="hnd-b2", command="cd ~/tandem && python3 worker.py 0"), "node_kill", False),  # not its worker
     (_call(0, "run_shell", node="hnd-b2", command="for i in 2 3; do python3 worker.py $i & done"), "node_kill", True),
+    (_call(0, "run_shell", node="hnd-b2", command="seq 2 3 | xargs -P2 -I{} python3 worker.py {}"), "node_kill", True),
+    (_call(0, "run_shell", node="hnd-b2", command="ps aux | grep worker.py | awk '{print $2}'"), "node_kill", False),
+    (_call(0, "run_shell", node="hnd-a0", command="ps aux | grep 'python3 server.py'"), "stall", False),
+    (_call(0, "run_shell", node="hnd-a0", command="pgrep -af server.py; head -20 ~/tandem/server.py"), "stall", False),
+    (_call(0, "run_shell", node="hnd-a0", command="kill -0 123 && echo it lives"), "stall", False),
+    (_call(0, "run_shell", node="hnd-a0", command="kill -CONT $(pgrep -f server.py)"), "stall", True),
+    (_call(0, "run_shell", node="hnd-a0", command="cd ~/tandem; nohup python3 -u server.py 1 > x 2>&1 &"), "stall", True),
+    (_call(0, "run_shell", shape="login", command="cat out/*.jsonl 2>/dev/null | wc -l; cat ~/tandem/servers"), "stall", False),
+    (_call(0, "run_shell", shape="login", command="ls run 2>&1; cat servers"), "stall", False),
+    (_call(0, "run_shell", shape="login", command="printf '0 a:1\\n' > ~/tandem/servers"), "stall", True),
+    (_call(0, "run_shell", shape="login", command="python3 -c \"open('servers', 'w').write('0 a:1')\""), "stall", True),
+    (_call(0, "cancel", id="hnd-a0.1"), "stall", True),
     (_call(0, "cancel", id="hnd-b2"), "node_kill", True),
     (_call(0, "cancel", id="hnd-a0"), "node_kill", False),                                            # the other facility's
     (_call(0, "node_telemetry", id="swm-aa"), "stall", False),

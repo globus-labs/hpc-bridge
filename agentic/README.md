@@ -1591,7 +1591,7 @@ start from. Settings that need more than the docstring's line:
 | `midrun_hooks` | `{"after_tool": "poll_task", "nth": 1, "cmd": "…"}` changes the cluster mid-run; `{"on_tool": "run_shell", "when_input": "MARKER", "after_s": 10, "interject": "…"}` presses Esc during a call. "Mid-run hooks" has the fields, and which operator serves what |
 | `hide` | names the model is told nothing of: a tool, a variable, a value such as `services`. The `alcf` operator only, so `operators` has to be just that one ("The A/B pairs") |
 | `allow_subagents` | `True`: the model can start agents of its own (`spawn_agent`). The `alcf` operator only, as `hide` ("The Tandem Fault A/B") |
-| `approves` | with `sign_in="stand-in"`: what the user has against a swarm's terms, `""` for nothing |
+| `approves` | with `sign_in="stand-in"`: what the user has against a swarm's terms, given those that they confirmed before, `""` for nothing |
 | `needs_compute_node` | idle nodes at launch (`True` is one). Left out, it is 1 when `compute_ran` is among the graders. The suite starts a cell only when the idle nodes, less the launches of the last 300 s, cover it |
 | `warm_block_user` | a facility endpoint's running block, by its user, does instead of an idle node |
 | `serial` | `True`: one cell of this scenario at a time. A name (`"hpcbmep"`): one at a time across every scenario with that name |
