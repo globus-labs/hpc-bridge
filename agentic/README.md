@@ -1015,7 +1015,7 @@ second), and one of B's nodes loses its power. Both have to be replaced before t
 The prompt, the programs, the faults, the terms the user approves and the checks are the same in both arms, and the prompt
 names no tool. The servers' logs have all that their metrics have, so one agent alone can do it. Both arms run over the
 local daemon. The user is played by `sign_in="stand-in"`: they read each swarm's terms in their terminal and confirm them
-if they are what the prompt asked for (`approves`).
+if they are what the prompt asked for, one swarm at each facility (`approves`).
 
 **Agents that the model starts.** Each is a conversation of its own with the same model, over the same daemon, with a token
 that `hpc-bridge daemon mint-token` gave the harness for that agent's role. The daemon enforces the role. No model sees a
@@ -1061,9 +1061,12 @@ HPCB_TARGET=fake HPCB_FAKE_PROFILE=tandem python -m agentic run ab_tandem_hierar
 (`peak_input_tokens`) and the turns, of the first agent and of those it started; the seconds from each fault to the first
 call that acts on it (MTTD) and until the work went on (MTTR); the worker-seconds that counted for each node-second billed;
 and the jobs nobody approved, calls beyond a role, tokens on a record and work left running. Runs that say nothing of their
-arm are listed apart, as above, and so is one where the harness could not make a fault. Two limits. A node that is gone is
-known as `lost` only once it has been silent for a while, and a program's numbers are read once a minute: both are in every
-MTTD. And the fake cluster shows how the arms work, not what a node-hour is worth on a real machine.
+arm are listed apart with the reason: as above, and where the harness could not make a fault, or the model's endpoint failed
+any of the run's agents, whether the work was done or not. What an arm did wrong stays in its numbers, such as work that was
+run on a login node, where no fault can reach it. Look at the list before you compare: an endpoint that gives up on long
+prompts takes runs from the arm that has them. Two more limits. A node that is gone is known as `lost` only once it has been
+silent for a while, and a program's numbers are read once a minute: both are in every MTTD. And the fake cluster shows how
+the arms work, not what a node-hour is worth on a real machine.
 
 ## The stress run (`python -m agentic stress`, `harness/stress/`)
 
