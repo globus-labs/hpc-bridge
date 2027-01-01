@@ -60,8 +60,16 @@ def spawn(name, role="worker", task="Work.", swarm="swm-1", **more):
 # ---- over the real daemon ----------------------------------------------------------------------------------------------
 
 def _meets(mine: Path, other: Path) -> str:
-    """A command that only ends well while another one runs beside it."""
-    return f"touch {mine}; for i in $(seq 200); do [ -e {other} ] && echo met && exit 0; sleep 0.1; done; exit 1"
+    """A command that only ends well while another one runs beside it (a call waits at most 60 s for a node's)."""
+    return (f"touch {mine}; SECONDS=0; while [ $SECONDS -lt 50 ]; do [ -e {other} ] && echo met && exit 0; "
+            "sleep 0.1; done; exit 1")
+
+
+def _there(path: Path) -> None:
+    """Returns once `path` is there, or after 60 s."""
+    end = time.monotonic() + 60
+    while not path.exists() and time.monotonic() < end:
+        time.sleep(0.05)
 
 
 @pytest.mark.slow
@@ -106,6 +114,7 @@ async def test_a_lead_and_workers_work_side_by_side_and_none_does_more_than_its_
             swarm, others = task.split()
             given, = yield [("assign_node", {"swarm_id": swarm, "worker": "w-low"})]
             handle = json.loads(given)["handle"]
+            _there(here)   # a node is the first agent's that runs a command on it: w-top's, by now
             seen["lead-a"] = yield [
                 spawn("w-low", swarm=swarm, handles=[handle], task=f"{swarm} {handle}"),
                 spawn("lead-b", "swarm_lead", swarm=swarm),
