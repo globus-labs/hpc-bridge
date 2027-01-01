@@ -10,7 +10,7 @@ from typing import Any
 
 import pytest
 
-from agentic.tests._support import HOSTILE, START, Bundle, block_up, js, needs_node
+from agentic.tests._support import ASSETS, HOSTILE, START, Bundle, block_up, js, needs_node
 from agentic.view import extract, render
 
 WORDS = "const own = (o, k) => Object.hasOwn(o, k), clock = String, span = (s) => s + ' s', plural = (n, one) => n + ' ' + one + (n === 1 ? '' : 's'), S = {};"
@@ -93,6 +93,34 @@ def test_each_agent_is_on_the_runs_clock_under_the_one_that_started_it(tmp_path:
         (0, "run_shell", 32, 35, "make check", "ok"), (1, "run_shell", 36, 39.5, "make bench", "ok")]
     assert early["calls"][1]["result"]["exit_code"] == 2 and not any(a["notes"] for a in r["agents"])
     assert r["peak_input_tokens"] == 83120 and r["wall"] == 200 and [c["name"] for c in r["calls"]] == ["spawn_agent"]
+
+
+def ended_turn(b: Bundle, t: float, **usage: object) -> None:
+    b.add({"__type__": "ResultMessage", "subtype": "success", "result": "Done.", "usage": usage}, t)
+
+
+def test_a_record_with_no_peak_has_the_largest_of_the_turns_own(tmp_path: Path) -> None:
+    """A run that was stopped has no usage in its `final`, and its messages have that of each turn that ended."""
+    b = Bundle(tmp_path)
+    b.call("spawn_agent", {"name": "lead"}, "Done.", 1, 30)
+    for t, usage in ((31, {"peak_input_tokens": 700}), (40, {"peak_input_tokens": 5200, "input_tokens": 9000}), (50, {"peak_input_tokens": 900}), (60, {"input_tokens": 99})):
+        ended_turn(b, t, **usage)
+    b.record["final"] = {"usage": None}
+    run = b.write()
+    worker(run, "lead")
+    assert extract.run(run)["peak_input_tokens"] == 5200
+    (run / "record.json").write_text(json.dumps({**b.record, "final": {"usage": {"peak_input_tokens": 0}}}))
+    assert extract.run(run)["peak_input_tokens"] == 0   # what the record says stands
+
+
+def test_an_agent_whose_agent_json_cannot_be_read_has_its_peak_from_its_messages(tmp_path: Path) -> None:
+    run = orchestrated(tmp_path)
+    c = Child(run, "lead")
+    c.call("run_shell", {"command": "ls"}, {"phase": "complete", "exit_code": 0}, 1, 2)
+    ended_turn(c, 3, peak_input_tokens=4100)
+    (c.write() / "agent.json").write_text('{"agent_id": "lead", "peak')
+    [a] = extract.run(run)["agents"]
+    assert a["peak_input_tokens"] == 4100 and a["turns"] is None
 
 
 def test_what_the_agents_were_told_of_the_cluster_is_on_the_runs_tracks(tmp_path: Path) -> None:
@@ -198,10 +226,32 @@ def test_a_start_that_cannot_be_right_gives_no_time(tmp_path: Path, started: obj
     assert a["t0"] is a["t1"] is a["calls"][0]["t0"] is None and a["turns"] == 4 and why in a["notes"][0]
 
 
-def test_an_end_that_is_not_recorded_is_the_last_call(tmp_path: Path) -> None:
-    for k, ended in enumerate((None, START - 5)):
-        a = broken(orchestrated(tmp_path / str(k)), "bad", json.dumps({"started_at": START + 10, "ended_at": ended}))
-        assert (a["t0"], a["t1"], a["notes"]) == (10, 19.5, ["When it ended is not recorded: it is shown up to its last call."])
+WRONG_END = "Its agent.json has it end before it started or after the run did"
+
+
+@pytest.mark.parametrize(("ended", "why"), [(None, "When it ended is not recorded"), (START - 5, WRONG_END), (START + 8, WRONG_END), (START + 260, WRONG_END),
+                                            (START * 1000, WRONG_END)])
+def test_an_end_that_is_not_recorded_or_cannot_be_right_is_the_last_call(tmp_path: Path, ended: object, why: str) -> None:
+    a = broken(orchestrated(tmp_path), "bad", json.dumps({"started_at": START + 10, "ended_at": ended}))
+    assert (a["t0"], a["t1"], a["notes"]) == (10, 19.5, [f"{why}: it is shown up to its last call."])
+
+
+@pytest.mark.parametrize(("started", "ended", "shown"), [(150, 200.04, (150, 200)), (30, 29.98, (30, 30)), (-0.04, 20, (0, 20)), (200.02, 200.05, (200, 200))])
+def test_a_time_that_rounding_put_outside_of_the_run_is_moved_to_its_edge(tmp_path: Path, started: float, ended: float, shown: tuple[float, float]) -> None:
+    """record.json keeps tenths of a second of when the run began and ended, and agent.json has the whole of it."""
+    run = orchestrated(tmp_path)
+    Child(run, "lead", started, ended_at=START + ended).write()
+    [a] = extract.run(run)["agents"]
+    assert ((a["t0"], a["t1"]), a["notes"]) == (shown, [])
+
+
+@pytest.mark.parametrize("ended", [START + 200.04, None])
+def test_no_call_of_an_agent_goes_past_the_runs_end_by_rounding(tmp_path: Path, ended: float | None) -> None:
+    run = orchestrated(tmp_path)
+    worker(run, "lead", 190.54, ended_at=ended)
+    r = extract.run(run)
+    [a] = r["agents"]
+    assert (r["wall"], a["t1"], a["calls"][1]["t0"], a["calls"][1]["t1"]) == (200, 200, 196.54, 200)
 
 
 def test_a_run_whose_own_beginning_is_not_known_gives_its_agents_no_time(tmp_path: Path) -> None:
@@ -332,6 +382,40 @@ def test_an_agent_with_no_time_has_a_lane_with_nothing_drawn(tmp_path: Path) -> 
     [_, lead] = laid_out(run)
     assert lead["items"] == [] and lead["icon"] == "risk" and lead["sub"] == "incomplete · peak 41K · 17 turns"
     assert "does not say when it started" in lead["title"]
+
+
+# As much of a page's elements as the story needs to be made of: what each is in, and whether it is open or hidden.
+ELEMENTS = """
+class Element {
+  constructor(tag, attrs, kids) { Object.assign(this, {tagName: tag.toUpperCase(), hidden: false, open: false, scrollTop: 0, parentElement: null, ...attrs, classList: {add() {}, remove() {}}}); this.append(kids); }
+  append(...kids) { for (const k of kids.flat(Infinity)) if (k instanceof Element) k.parentElement = this; }
+  closest(tag) { return this.tagName === tag.toUpperCase() ? this : this.parentElement && this.parentElement.closest(tag); }
+  getBoundingClientRect() { return {top: 0}; }
+  replaceChildren() {}
+}
+const made = [], el = (tag, attrs, ...kids) => { made.push(new Element(tag, attrs, kids)); return made[made.length - 1]; };
+const icon = () => "", chip = icon, broken = icon, DATA = {runsDir: "runs"};
+let stretch = null;
+const zoomed = () => stretch;
+"""
+
+
+@needs_node
+def test_a_call_that_is_picked_is_in_sight_with_the_agent_it_is_of(tmp_path: Path) -> None:
+    """The story is zoomed to a time when the agent was at work no more, and one of its calls is picked in the timeline."""
+    run = orchestrated(tmp_path)
+    worker(run, "lead", 11)
+    worker(run, "second", 30)
+    shown = """(() => {
+      const s = story(RUN), by = (id) => made.find((x) => x.id === "step-" + id), seen = [];
+      const look = () => seen.push(["a0", "a0c1", "a0c0", "a1"].map((id) => !by(id).hidden).concat(by("a0c1").parentElement.closest("details").open));
+      stretch = [100, 150]; s.zoom(); look();
+      s.pick("a0c1", true); look();
+      return seen;
+    })()""".replace("RUN", json.dumps(extract.run(run)))
+    away, picked = js(shown, "story.js", f"{NO_BROWSER}\n{ELEMENTS}\n{(ASSETS / 'timeline.js').read_text()}")
+    assert away == [False, False, False, False, False]
+    assert picked == [True, True, False, False, True]   # the agent and that call alone, and the list of its calls is open
 
 
 BEFORE: dict[str, Any] = {

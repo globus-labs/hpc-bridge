@@ -685,6 +685,47 @@ def test_the_clean_up_goes_on_to_the_next_cell_when_one_fails(monkeypatch, capsy
     assert f"hpc-bridge-fake-{BEGAN}-1-2" in ran[1][-1] and "uep.11111111-2222-3333-4444-555555555555" in ran[-1][-1]
 
 
+@pytest.mark.parametrize("port2", [None, "2273"])
+def test_a_cell_on_two_facilities_is_cleaned_up_at_the_second_too_though_the_first_is_dead(monkeypatch, capsys, port2):
+    # each has its own login node and its own Slurm: the second's jobs were left to run
+    monkeypatch.setenv("HPCB_FAKE_SSH_PORT", "2272")
+    monkeypatch.delenv("HPCB_FAKE_SSH_PORT2", raising=False)
+    if port2:
+        monkeypatch.setenv("HPCB_FAKE_SSH_PORT2", port2)
+    ran: dict[str, list[str]] = {}
+
+    def run(argv, **kw):
+        assert argv[0] == "ssh" and argv[-2] == "hpcbridge-test-00@localhost" and argv.count("-p") == 1
+        port = argv[argv.index("-p") + 1]
+        ran.setdefault(port, []).append(argv[-1])
+        if port == "2272":
+            raise subprocess.TimeoutExpired(argv, kw["timeout"])
+        return subprocess.CompletedProcess(argv, 0, f"HPCB_SAID\n{BEGAN}\n11111111-2222-3333-4444-555555555555\n", "")
+
+    monkeypatch.setattr(suite.subprocess, "run", run)
+    monkeypatch.setattr(suite, "stop_admin_tap", lambda runid: "no tap")
+    suite.emergency_cleanup({f"{BEGAN}-1-1": "hpcbridge-test-00"}, _fake(monkeypatch, "tandem"))
+    first, second = ran["2272"], ran.get(port2 or "2223", [])
+    there = f"hpc-bridge-fake-{BEGAN}-1-1-login-b"   # as the run calls its endpoint there (`setup.sites`)
+    assert len(ran) == 2 and len(first) == 1 and "login-b" not in first[0]
+    assert len(second) == 4 and there in second[0] and "scancel" in second[1] and there in second[2]
+    said = capsys.readouterr().out
+    assert said.index("cleanup failed: TimeoutExpired") < said.index(f"endpoint {there} + its blocks")
+
+
+def test_at_the_second_facility_only_that_cells_jobs_of_that_user_go(monkeypatch, tmp_path, capsys):
+    me = "hpcbridge-test-00"
+    log = _login_node(monkeypatch, tmp_path, ("41", "R", _own(1), me, BEGAN + 60), ("45", "R", _own(2), me, BEGAN - 60),
+                      ("46", "R", _own(3), "hpcbridge-test-01", BEGAN + 60), ("48", "R", "my-analysis", me, BEGAN + 60))
+    on_login_node = suite.subprocess.run
+    second = os.environ.get("HPCB_FAKE_SSH_PORT2", "2223")
+    monkeypatch.setattr(suite.subprocess, "run", lambda argv, **kw: on_login_node(argv, **kw) if second in argv
+                        else subprocess.CompletedProcess(argv, 255, "", "no route"))
+    suite.emergency_cleanup({f"{BEGAN}-77-1": me}, _fake(monkeypatch, "tandem"))
+    assert log.exists() and log.read_text() == "41\n"
+    assert "own jobs — left: 45" in capsys.readouterr().out
+
+
 def test_the_clean_up_signs_in_with_the_key_the_cells_used(monkeypatch, tmp_path):
     ran = []
     monkeypatch.setattr(suite.subprocess, "run", lambda argv, **_kw: ran.append(argv) or subprocess.CompletedProcess(argv, 0, "", ""))

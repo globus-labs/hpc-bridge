@@ -65,9 +65,11 @@ if [ "$(echo "$PROFILE_LOGIN_HOSTS" | wc -w | tr -d ' ')" -ge 2 ]; then
   SSH2=("${SSH[@]/-p $PORT/-p $PORT2}")
   SSH2=(ssh -p "$PORT2" -i "$KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=3
         -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR "$USER_@localhost")
+  read -r _ second _ <<<"$PROFILE_LOGIN_HOSTS"
+  second="${second%%.*}"   # its compose service has the host's short name (login02, login-b)
   say "waiting for the second login node (port $PORT2)…"
   until "${SSH2[@]}" true 2>/dev/null; do
-    [ "$(left)" -gt 0 ] || { say "TIMEOUT — login02 logs:"; "${COMPOSE[@]}" logs --tail=30 login02; exit 1; }
+    [ "$(left)" -gt 0 ] || { say "TIMEOUT — $second logs:"; "${COMPOSE[@]}" logs --tail=30 "$second"; exit 1; }
     sleep 2
   done
   say "ssh OK: $("${SSH2[@]}" 'echo "$(whoami)@$(hostname -f)"')  (round-robin name: login)"

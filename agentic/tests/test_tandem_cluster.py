@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -135,12 +137,54 @@ def test_the_jail_and_the_exchange_join_every_facilitys_network(monkeypatch):
         assert cli_cell.more_networks(SimpleNamespace(target=targets.get("fake"))) == more
 
 
+def _built(profile: str, out: Path) -> dict[str, str]:
+    """What `profile.py` tells the cluster's scripts of a profile (PROFILE_…)."""
+    said = subprocess.run([sys.executable, FC / "bin/profile.py", "build", profile, out / profile],
+                          capture_output=True, text=True, check=True)
+    return {name: value.strip("'") for name, _, value in (ln.partition("=") for ln in said.stdout.splitlines())}
+
+
 def test_the_cluster_is_waited_for_at_both_facilities(tmp_path):
-    def facilities(profile: str) -> str:
-        said = subprocess.run([sys.executable, FC / "bin/profile.py", "build", profile, tmp_path / profile],
-                              capture_output=True, text=True, check=True)
-        return next(ln.partition("=")[2].strip("'") for ln in said.stdout.splitlines() if ln.startswith("PROFILE_FACILITIES"))
-    assert facilities("tandem") == "login:3 login-b:9" and facilities("default") == "login:2"
+    assert _built("tandem", tmp_path)["PROFILE_FACILITIES"] == "login:3 login-b:9"
+    assert _built("default", tmp_path)["PROFILE_FACILITIES"] == "login:2"
+
+
+# `docker compose`, where every node is idle, and `ssh`, which gets no answer from the second login node
+_DOCKER = """#!/bin/bash
+for site in $SITES; do
+  case "$*" in *" -T ${site%:*} sinfo "*) for n in $(seq "${site#*:}"); do echo "c$n idle"; done ;; esac
+done
+case "$*" in *" logs "*) echo "the logs of ${@: -1}" ;; esac
+"""
+_SSH = """#!/bin/bash
+case "$*" in "-p 2273 "*) exit 255 ;; esac
+"""
+
+
+@pytest.mark.parametrize(("profile", "service"), [("tandem", "login-b"), ("site", "login02")])
+def test_a_second_login_node_that_does_not_answer_is_named_and_its_logs_are_shown(tmp_path, profile, service):
+    shutil.copytree(FC, tmp_path / "agentic/fakecluster", ignore=shutil.ignore_patterns(".*"))
+    (tmp_path / "bin").mkdir()
+    for name, body in (("docker", _DOCKER), ("ssh", _SSH)):
+        (tmp_path / "bin" / name).write_text(body)
+        (tmp_path / "bin" / name).chmod(0o755)
+    env = {"PATH": f"{tmp_path / 'bin'}:{os.environ['PATH']}", "HOME": str(tmp_path), "HPCB_FAKE_WAIT_S": "0",
+           "HPCB_FAKE_SSH_PORT": "2272", "HPCB_FAKE_SSH_PORT2": "2273", "HPCB_MEP_GCE_VERSION": "0",
+           "SITES": _built(profile, tmp_path)["PROFILE_FACILITIES"]}
+    r = subprocess.run(["bash", tmp_path / "agentic/fakecluster/bin/wait-for-cluster.sh", "--profile", profile],
+                       capture_output=True, text=True, env=env, timeout=120)
+    assert r.returncode == 1 and r.stdout.endswith(
+        f"wait-for-cluster: TIMEOUT — {service} logs:\nthe logs of {service}\n"), r.stdout[-600:] + r.stderr[-600:]
+
+
+def test_a_second_login_node_is_a_service_of_its_hosts_short_name(tmp_path):
+    seconds = {}
+    for profile in sorted(d.name for d in (FC / "profiles").iterdir() if (d / "profile.toml").exists()):
+        built = _built(profile, tmp_path)
+        if len(hosts := built["PROFILE_LOGIN_HOSTS"].split()) > 1:
+            seconds[profile] = service = hosts[1].partition(".")[0]
+            assert any(f"\n  {service}:\n" in Path(ov).read_text() for ov in built["PROFILE_OVERLAYS"].split()), profile
+    assert seconds["tandem"] == "login-b" and seconds["site"] == "login02"
 
 
 def test_the_local_catalog_has_an_entry_for_each_facility(tandem, tmp_path, monkeypatch):

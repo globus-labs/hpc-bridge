@@ -151,9 +151,11 @@ function story(r) {
       sel = find(id) || null;
       if (!sel) return;
       sel.node.classList.add("sel");
-      const within = sel.node.parentElement.closest("details");
-      if (within) within.open = true;
-      if (scroll) { sel.node.hidden = false; node.scrollTop += sel.node.getBoundingClientRect().top - node.getBoundingClientRect().top - 12; }
+      for (let up = sel.node; up !== node; up = up.parentElement) {   // a call of a started agent is in that agent's own step
+        if (up.tagName === "DETAILS") up.open = true;
+        if (scroll) up.hidden = false;
+      }
+      if (scroll) node.scrollTop += sel.node.getBoundingClientRect().top - node.getBoundingClientRect().top - 12;
     },
     hover(id) { if (hot) hot.node.classList.remove("hot"); hot = find(id) || null; if (hot) hot.node.classList.add("hot"); },
     at(t) { let last = null; for (const s of steps) if (s.t0 != null && s.t0 <= t && s.id[0] !== "a") last = s; return last && last.id; },   // the run's own step that was under way at `t`

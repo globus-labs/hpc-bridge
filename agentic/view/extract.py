@@ -79,6 +79,13 @@ def _blocks(row: Any) -> list[dict[str, Any]]:
     return [b for b in content if isinstance(b, dict)] if isinstance(content, list) else []
 
 
+def _peak(said: Any, rows: Iterable[Any]) -> float | None:
+    """The longest prompt of one request, as the agent's own file has it (`said`); where it has none, the largest that the
+    results of its turns say."""
+    turns = (_object(m.get("usage")).get("peak_input_tokens") for m in rows if isinstance(m, dict) and m.get("__type__") == "ResultMessage")
+    return peak if (peak := number(said)) is not None else max((n for x in turns if (n := number(x)) is not None), default=None)
+
+
 # ---- a run's trace, on one clock -------------------------------------------------------------------------------------
 
 def aligned(rows: list[Any]) -> list[Any]:
@@ -139,6 +146,14 @@ class Session:
     def clock(self, epoch: Any) -> float | None:
         at = number(epoch)
         return None if at is None or self.epoch is None else round(at - self.epoch, 3)
+
+    def outside(self, t: float) -> bool:
+        """Whether `t` is further out of the run than rounding can put it: record.json keeps tenths of a second."""
+        return not -1 <= t <= (math.inf if self.wall is None else self.wall + 1)
+
+    def inside(self, t: float) -> float:
+        """`t`, moved to the run's start or end where rounding put it past that; one further out is left as it is."""
+        return t if self.outside(t) else max(0.0, t if self.wall is None else min(t, self.wall))
 
     @staticmethod
     def _journal_start(rows: list[Any]) -> float | None:
@@ -255,6 +270,7 @@ def _agent(folder: Path, bundle: Path, session: Session) -> dict[str, Any]:
     said: dict[str, Any] = {}
     made: list[ToolCall] = []
     calls: list[dict[str, Any]] = []
+    rows: list[Any] = []
     try:
         read = json.loads(_in_bundle(folder / "agent.json", bundle).read_text())
         if not isinstance(read, dict):
@@ -268,13 +284,14 @@ def _agent(folder: Path, bundle: Path, session: Session) -> dict[str, Any]:
     start, end = session.clock(said.get("started_at")), session.clock(said.get("ended_at"))
     missing = ("its agent.json does not say when it started" if number(said.get("started_at")) is None
                else "when the run itself began is not recorded" if start is None
-               else "its agent.json has it start outside of the run's time" if not -1 <= start <= (math.inf if session.wall is None else session.wall + 1)
+               else "its agent.json has it start outside of the run's time" if session.outside(start)
                else None)
     if missing:
         notes.append(f"It has no place on the run's clock: {missing}.")
         start = None
-    if start is None or (end is not None and end < start):
-        end = None
+    start = None if start is None else session.inside(start)
+    wrong = start is not None and end is not None and (session.outside(end) or end < start - 1)
+    end = None if start is None or end is None or wrong else max(start, session.inside(end))
 
     try:
         lines = _in_bundle(folder / "messages.jsonl", bundle).read_text().splitlines()
@@ -285,16 +302,17 @@ def _agent(folder: Path, bundle: Path, session: Session) -> dict[str, Any]:
         if start is not None and trace.calls and all(c.t_call is None for c in trace.calls):
             notes.append("Its calls have no time stamps.")
         for c in trace.calls:
-            c.t_call, c.t_result = _moved(c.t_call, start), _moved(c.t_result, start)
+            c.t_call, c.t_result = (None if t is None else session.inside(t) for t in (_moved(c.t_call, start), _moved(c.t_result, start)))
         calls, made = _calls(trace), trace.calls
     except Exception as exc:  # noqa: BLE001 - as above
         notes.append(f"Its messages.jsonl could not be read ({exc}).")
     if start is not None and end is None:
-        end = max([start, *(t for c in calls for t in (c["t0"], c["t1"]) if t is not None)])
-        notes.append("When it ended is not recorded: it is shown up to its last call.")
+        last = max([start, *(t for c in calls for t in (c["t0"], c["t1"]) if t is not None)])
+        end = last if session.wall is None else min(last, session.wall)
+        notes.append(("Its agent.json has it end before it started or after the run did" if wrong else "When it ended is not recorded") + ": it is shown up to its last call.")
     return {"agent_id": folder.name, "parent_agent_id": _named(said.get("parent_agent_id")), "role": _named(said.get("role")),
             "outcome": _named(said.get("outcome")), "result": None if said.get("result") is None else _clip(str(said["result"])),
-            "peak_input_tokens": number(said.get("peak_input_tokens")), "turns": number(said.get("turns")), "t0": start, "t1": end,
+            "peak_input_tokens": _peak(said.get("peak_input_tokens"), rows), "turns": number(said.get("turns")), "t0": start, "t1": end,
             "calls": calls, "made": made, "notes": notes}
 
 
@@ -559,7 +577,7 @@ def _told(bundle: Path, rec: dict[str, Any]) -> dict[str, Any]:
     if agents and not theirs and compute["state"] == "none":   # `used` has read the run's own calls alone: one of theirs may have started some
         compute = {**compute, "state": "unknown", "label": f"None by the {TOP}"}
     peak = _object(_object(rec.get("final")).get("usage")).get("peak_input_tokens")
-    started = {"agents": agents, "peak_input_tokens": number(peak)} if agents else {}
+    started = {"agents": agents, "peak_input_tokens": _peak(peak, session.rows)} if agents else {}
     return {**_where(rec.get("config") or {}, trace), "timed": session.timed, "wall": session.wall if session.timed else None, "phases": phases,
             "calls": _calls(trace),
             "texts": [{"text": _clip(x), "t": t, "after": trace.text_at[k] if k < len(trace.text_at) else None,

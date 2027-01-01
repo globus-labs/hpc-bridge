@@ -578,17 +578,22 @@ class Suite:
 
 def emergency_cleanup(inflight: Mapping[str, str], target: Target) -> None:
     """Clean up after the cells that did not end by themselves: cancel each one's jobs, and stop and delete its endpoint, as
-    its pool user. Never anything else of the user's, and never an exception."""
+    its pool user, at each facility of the target. Never anything else of the user's, and never an exception."""
     key = setting("HPCB_TEST_SSH_KEY") or target.default_key
+    others = list(target.capabilities.get("facilities") or [])[1:]   # each by its login node (the `tandem` profile's second)
     for runid, user in inflight.items():
-        name = f"{target.endpoint_prefix}-{runid}"
-        say(f"🧹 cleanup {user}: endpoint {name} + its blocks (abandoned cell {runid})")
         stop_admin_tap(runid)
-        try:
-            clean_up_cell(target.cleanup_argv(user, key), name, started=int(runid.split("-")[0]),
-                          scheduler=str(target.capabilities.get("scheduler", "slurm")))
-        except Exception as exc:  # noqa: BLE001 - the other cells' clean-up must still run
-            say(f"   cleanup failed: {type(exc).__name__}: {exc}")
+        for host in [None, *others]:
+            name = f"{target.endpoint_prefix}-{runid}" + (f"-{host}" if host else "")   # as `setup.sites` names them
+            say(f"🧹 cleanup {user}: endpoint {name} + its blocks (abandoned cell {runid})")
+            try:
+                ssh = target.cleanup_argv(user, key)
+                if host:   # the port its login node has on this machine
+                    ssh[ssh.index("-p") + 1] = os.environ.get("HPCB_FAKE_SSH_PORT2", "2223")
+                clean_up_cell(ssh, name, started=int(runid.split("-")[0]),
+                              scheduler=str(target.capabilities.get("scheduler", "slurm")))
+            except Exception as exc:  # noqa: BLE001 - the other clean-ups must still run
+                say(f"   cleanup failed: {type(exc).__name__}: {exc}")
 
 
 def clean_up_cell(ssh: list[str], name: str, started: int, scheduler: str) -> None:
