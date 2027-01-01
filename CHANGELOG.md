@@ -99,6 +99,8 @@ installed plugin only when that version changes); git tags mark releases.
   waiting for a program it had just started in the background (`prog & wait`) could leave exit code 0 when its block ended.
 - **A command that starts a program and ends it at once (`prog & kill $!`) no longer reads as finished while it still runs.**
   `poll_task` could say that it was complete, with exit code 0, and a `cancel` then left it running.
+- **A `stop_endpoint` that you cancel no longer goes on, where hpc-bridge runs on Python 3.11.** Now and then it went on for
+  up to 45 seconds and let go of the session's block.
 
 ### Batches
 
