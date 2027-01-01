@@ -499,7 +499,8 @@ async def _on_the_login_node(app: AppCtx, agent: Agent, fn: Any, args: tuple[Any
 async def _registered(runner: Any, fn: Any) -> None:
     """`fn` known to Globus Compute: a web call, made off app.lock and off the event loop."""
     try:
-        await asyncio.wait_for(asyncio.to_thread(runner.prepare_function, fn), REGISTER_S)
+        async with asyncio.timeout(REGISTER_S):
+            await asyncio.to_thread(runner.prepare_function, fn)
     except Exception as exc:
         raise _NotDone("failed", "not_sent", (
             f"Nothing was sent: Globus Compute did not take the transfer ({type(exc).__name__}). Call again.")) from exc

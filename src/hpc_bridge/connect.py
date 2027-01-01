@@ -1682,7 +1682,8 @@ async def _probe_through_endpoint(app: AppCtx, facility: str, host: str
             await _sleep(min(pause, max(0.0, deadline - _monotonic())))
         left = _REATTACH_BUDGET_S - (_monotonic() - t0)
         try:
-            res = await asyncio.wait_for(runner.run(f"bash -lc {shlex.quote(_probe_script())}"), max(1.0, left))
+            async with asyncio.timeout(max(1.0, left)):
+                res = await runner.run(f"bash -lc {shlex.quote(_probe_script())}")
         except TimeoutError:
             return (f"your endpoint {name} ({eid}) answered, but the probe through it did not finish within "
                     f"{max(1.0, left):.0f} s: probed over SSH instead. ")

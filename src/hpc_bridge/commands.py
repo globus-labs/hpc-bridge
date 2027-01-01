@@ -584,11 +584,12 @@ async def _stop_cancelled(app: AppCtx, handle: TaskHandle, session_id: str, key:
         # its own sync-wait, a third of its bound (the login runner's is 120 s, past the stop's 60 s: review round 3 of
         # #386, item 1): a slow login node hands back a poll handle in time, polled for its verdict within the bound —
         # never lost as "unknown" while it still runs
-        out = await asyncio.wait_for(
-            _run_shell(app, script, session_id=calls._CONTROL_SESSION, shape="login", read=_Read(eid, False),
-                       sync_wait=STOP_WAIT_S / 3), STOP_WAIT_S)
+        async with asyncio.timeout(STOP_WAIT_S):
+            out = await _run_shell(app, script, session_id=calls._CONTROL_SESSION, shape="login",
+                                   read=_Read(eid, False), sync_wait=STOP_WAIT_S / 3)
         while out.phase == "running" and out.task_id and (left := deadline - time.monotonic()) > 0:
-            out = await asyncio.wait_for(_poll_task(app, out.task_id, wait=min(left, 30.0)), left + 5.0)
+            async with asyncio.timeout(left + 5.0):
+                out = await _poll_task(app, out.task_id, wait=min(left, 30.0))
     except TimeoutError:
         handle.stop = f"unknown: hpc-bridge's stop did not answer within {STOP_WAIT_S:.0f} s"
         return
@@ -661,8 +662,9 @@ async def _login_footprint(app: AppCtx, *, fresh: bool = False, bound: float | N
     got: LoginFootprint | None = None
     if bound >= 0.5:
         try:
-            out = await asyncio.wait_for(_run_shell(app, footprint.script(eid), session_id=calls._CONTROL_SESSION,
-                                                    shape="login", read=_Read(eid, False, True)), bound)
+            async with asyncio.timeout(bound):
+                out = await _run_shell(app, footprint.script(eid), session_id=calls._CONTROL_SESSION, shape="login",
+                                       read=_Read(eid, False, True))
             got = footprint.parse(getattr(out, "stdout", None))
         except Exception:  # noqa: BLE001 - a footprint is said only as read: a failed or slow read says nothing
             got = None

@@ -1943,7 +1943,10 @@ _BUSY_NOTE = (" A pass of its background loop is still running (a block being co
 async def _one_pass(q: Queue, wait_s: float | None) -> AsyncIterator[None]:
     """`q.passing`, waited for at most `wait_s` (None: as long as it takes). Raises PassBusy."""
     try:
-        await asyncio.wait_for(q.passing.acquire(), timeout=wait_s)
+        if wait_s is not None and wait_s <= 0:   # (its time is over: no pass is started, though none may be running)
+            raise TimeoutError
+        async with asyncio.timeout(wait_s):
+            await q.passing.acquire()
     except TimeoutError:
         raise PassBusy(q.id) from None
     try:
@@ -1979,7 +1982,8 @@ async def _loop(app: AppCtx, qid: str) -> None:
             return
         q.wake.clear()
         try:
-            await asyncio.wait_for(q.wake.wait(), timeout=rest)
+            async with asyncio.timeout(rest):
+                await q.wake.wait()
         except TimeoutError:
             pass
 
@@ -3959,7 +3963,8 @@ async def stop_cancel(app: AppCtx, camps: list[dict[str, Any]], *,
         try:
             if (room := _time_left(deadline)) == 0.0:
                 raise TimeoutError
-            out.append(await asyncio.wait_for(cancel_campaign(app, c["id"], "abort"), room))
+            async with asyncio.timeout(room):
+                out.append(await cancel_campaign(app, c["id"], "abort"))
         except TimeoutError:
             stop_keep(app, [_led(app).campaign(c["id"]) or c])
     return out

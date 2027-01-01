@@ -53,8 +53,8 @@ The classifiers of `CanaryResult.error` (a dispatch error's text) live here, bes
 > [!warning] `close()` must `shutdown(wait=False)` — the real stop hang
 > `Executor.shutdown()` **defaults to `wait=True`**, which "will not return until all pending futures have received results" — it **blocks on the AMQP connection drain**. Since `_stop_endpoint` / `_runner_for` / `connect_facility` call `close()` synchronously on the event loop, the default blocked the whole tool for *minutes* **after** the work was done (the multi-minute "stop hang": the `scancel` ran fast, then `close()` hung). Fix: `shutdown(wait=False, cancel_futures=True)` — we never need pending results at teardown ([#17](https://github.com/globus-labs/hpc-bridge/issues/17)).
 
-> [!warning] Bound dispatch at `fut.result(timeout)`, NOT `asyncio.wait_for`
-> A related gotcha: `run` does `await asyncio.to_thread(fut.result, self.timeout)`. A **running thread can't be cancelled**, so an `asyncio.wait_for` *around* a dispatch does **nothing** — it waits for the thread anyway. Dispatch is bounded only by `self.timeout` (the arg to `fut.result`, which `concurrent.futures` honors). Don't reach for `wait_for` to shorten a dispatch; it won't.
+> [!warning] Wait on a dispatch with `wait_result`, never in a thread
+> A **running thread can't be cancelled**. A limit around `asyncio.to_thread(fut.result, …)` ends the wait, but the thread stays busy until the future is done or its own timeout is over, and enough of them starve every other `to_thread` in the server. `wait_result(fut, timeout)` waits on the event loop and holds no thread.
 
 ## See also
 [[Two-channel architecture]] · [[Warmth, the canary & cold-start]] · [[server]] · [[dispatch]] · [[block_runner]]

@@ -252,7 +252,8 @@ async def _read(run_login: LoginRunner, cmd: str, *, queued: bool) -> Estimate |
     """One read over the login shape, capped at ESTIMATE_TIMEOUT_S: never raises (a timeout, a failed dispatch, an
     answer that does not read are all None) — only a cancellation of the caller passes."""
     try:
-        out = await asyncio.wait_for(run_login(cmd), ESTIMATE_TIMEOUT_S)
+        async with asyncio.timeout(ESTIMATE_TIMEOUT_S):
+            out = await run_login(cmd)
     except Exception:  # noqa: BLE001 - an estimate is optional: never fails the answer it would join
         return None
     if getattr(out, "phase", None) != "complete":

@@ -1087,8 +1087,8 @@ async def _finish_driven(app: AppCtx, shape: str, rt: ShapeRuntime, applied: _Ap
     if not watching and driver.landed() and _still_watchable(app, shape, pending.watch):
         marker = warmth.WATCH.set(pending.watch)
         try:
-            last = await asyncio.wait_for(_ensure_endpoint_up(app, shape, agent=agent, say_env=False),
-                                          timeout=_WAIT_MARGIN_S)
+            async with asyncio.timeout(_WAIT_MARGIN_S):
+                last = await _ensure_endpoint_up(app, shape, agent=agent, say_env=False)
         except (warmth.WatchMoved, TimeoutError):   # another call has it: the next one says where it stands
             pass
         else:
@@ -1282,8 +1282,8 @@ async def _wait_for_block(app: AppCtx, shape: str, first: EndpointStatus, *, sta
                                 now=cold.words if cold is not None else None)
     token = warmth.WATCH.set(watch)
     try:
-        last = await asyncio.wait_for(_ensure_endpoint_up(app, shape, agent=agent, say_env=False),
-                                      timeout=max(until - time.monotonic(), 0.0) + _WAIT_MARGIN_S)
+        async with asyncio.timeout(max(until - time.monotonic(), 0.0) + _WAIT_MARGIN_S):
+            last = await _ensure_endpoint_up(app, shape, agent=agent, say_env=False)
     except warmth.WatchMoved as moved:
         return _stopped_waiting(first, time.monotonic() - started, shape, moved.args[0] if moved.args else "moved")
     except TimeoutError:   # the look could not be made in time (a busy session, a slow service): said, not waited out

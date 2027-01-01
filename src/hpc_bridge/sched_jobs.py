@@ -2990,7 +2990,8 @@ async def after_stop(app: AppCtx, st: EndpointStatus, choice: str | None, cancel
     spend_view.write_clocks(app)   # the block just released: its row says so, and names its job, before the read
     unread: set[str] = set()       # the budgets whose blocks that read was to settle, when it did not come back
     try:   # always read again: a job admitted while the stop ran is one that can bill
-        still = await asyncio.wait_for(billing_jobs(app, blocks=True), within)
+        async with asyncio.timeout(within):
+            still = await billing_jobs(app, blocks=True)
     except TimeoutError:
         blocks = _blocks_alone(app, st.endpoint_id)
         if st.status != "down" or call_changed(app) is not None or blocks is None:

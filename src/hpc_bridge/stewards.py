@@ -276,7 +276,8 @@ async def _token(app: AppCtx, cover_s: float, *, wait_s: float) -> tuple[str | N
                                                       awaited=True)
                 loc.refreshing.add_done_callback(lambda f: _keep_refreshed(loc, f))
             try:
-                got = await asyncio.wait_for(asyncio.shield(loc.refreshing), max(0.1, wait_s))
+                async with asyncio.timeout(max(0.1, wait_s)):
+                    got = await asyncio.shield(loc.refreshing)
             except Exception:  # noqa: BLE001 - no fresh token in time: the one held, if any, decides
                 got = None
         if got is not None and (loc.token is None or not _short(got, float(loc.token[1] or 0.0))):
@@ -419,8 +420,8 @@ async def _placed(app: AppCtx, kind: str, *, walltime_s: float, footprint_ok: bo
     """`_place` within PLACE_BUDGET_S. Out of time, or a step that raised: no mailbox, and why is the step it was on."""
     step = ["unreachable"]
     try:
-        return await asyncio.wait_for(_place(app, kind, walltime_s=walltime_s, footprint_ok=footprint_ok, step=step,
-                                             **rules), PLACE_BUDGET_S)
+        async with asyncio.timeout(PLACE_BUDGET_S):
+            return await _place(app, kind, walltime_s=walltime_s, footprint_ok=footprint_ok, step=step, **rules)
     except Exception:  # noqa: BLE001 - said by its step
         return Placement(None, step[0])
 
@@ -484,7 +485,8 @@ async def _no_consent(app: AppCtx) -> Ready:
         return Ready("failed", why="Globus Auth has not given the exchange token yet")
     if app.exchange_flow is not None:
         try:
-            state, _ = await asyncio.wait_for(login_gate.consent_state(app.exchange_flow), CALL_TIMEOUT_S)
+            async with asyncio.timeout(CALL_TIMEOUT_S):
+                state, _ = await login_gate.consent_state(app.exchange_flow)
         except Exception:  # noqa: BLE001 - it could not be looked at
             state = "unchecked"
         if state in ("works", "unchecked"):
@@ -516,7 +518,8 @@ async def _new_mailbox(app: AppCtx, kind: str, wait_s: float, *, beside: Awaitab
     not, its own failure is raised."""
     loc = local(app)
     try:
-        box = str(uuid.UUID(str(await asyncio.wait_for(_maybe(exchange.exchange_of(app).new_mailbox(kind)), wait_s))))
+        async with asyncio.timeout(wait_s):
+            box = str(uuid.UUID(str(await _maybe(exchange.exchange_of(app).new_mailbox(kind)))))
     except Exception as exc:
         if beside is not None:
             await beside
@@ -657,7 +660,9 @@ async def _credential(app: AppCtx, tok: str, *, wait_s: float) -> None:
     home's credential is now good is what the rotation's clock counts from (`wrote`)."""
     held = local(app).token
     exp = held[1] if held is not None and held[0] == tok else None
-    wrote(app, await asyncio.wait_for(node_install.write_credential(app, tok, exp), wait_s) or exp)
+    async with asyncio.timeout(wait_s):
+        until = await node_install.write_credential(app, tok, exp)
+    wrote(app, until or exp)
 
 
 def wrote(app: AppCtx, until: float | None) -> None:
@@ -784,11 +789,11 @@ async def rotate(app: AppCtx) -> str:
 
 
 def cancel_requested() -> bool:
-    """Whether the running task was asked to stop. Python 3.11's `asyncio.wait_for` (and `shield` under it) can swallow
-    a cancel that lands just as the future it waits on finishes — it returns that result instead (3.12 rebuilt it on
-    `asyncio.timeout`) — and a shutdown cancels each task once. So each background loop here asks this before it waits
-    again: otherwise, on 3.11, a stopping server (or a test's event loop) waits out the loop's next tick — up to
-    ROTATE_TICK_S — before it can exit."""
+    """Whether the running task was asked to stop. Python 3.11's `asyncio.wait_for` can swallow a cancel that lands just
+    as the future it waits on finishes — it returns that result instead (3.12 rebuilt it on `asyncio.timeout`). Nothing
+    here calls it (tests/test_time_limits.py), but Academy's client does, and a shutdown cancels each task once. So each
+    background loop here asks this before it waits again: otherwise a stopping server (or a test's event loop) waits out
+    the loop's next tick — up to ROTATE_TICK_S — before it can exit."""
     task = asyncio.current_task()
     return task is not None and task.cancelling() > 0
 
@@ -875,7 +880,8 @@ async def _rotate_facility(app: AppCtx, shape: str, rt: Any, eid: str, job: str,
     if fut is None:
         return "not_sent"
     try:
-        got = await asyncio.wait_for(asyncio.to_thread(fut.result, ROTATE_SEND_S), ROTATE_SEND_S + 5.0)
+        async with asyncio.timeout(ROTATE_SEND_S + 5.0):
+            got = await asyncio.to_thread(fut.result, ROTATE_SEND_S)
     except (TimeoutError, concurrent.futures.TimeoutError):
         return "pending"
     except Exception:  # noqa: BLE001 - the task failed: it is done, nothing of it is out
@@ -1080,7 +1086,8 @@ async def prepare_block(app: AppCtx, shape: str, uec: Mapping[str, Any], *, conf
     load = facility_uep(app).load_template
     if load is not None:
         try:
-            await asyncio.wait_for(_maybe(load()), FACILITY_TEMPLATE_S)
+            async with asyncio.timeout(FACILITY_TEMPLATE_S):
+                await _maybe(load())
         except Exception:  # noqa: BLE001 - not read: `not_rendered`
             pass
     rendered = await asyncio.to_thread(facility_renders, app, dict(uec))
@@ -1126,7 +1133,8 @@ async def discard(app: AppCtx, prep: Prepared | None) -> None:
     if prep is None or prep.used or not prep.placement.mailbox:
         return
     try:
-        await asyncio.wait_for(_maybe(exchange.exchange_of(app).end_mailbox(prep.placement.mailbox)), DISCARD_S)
+        async with asyncio.timeout(DISCARD_S):
+            await _maybe(exchange.exchange_of(app).end_mailbox(prep.placement.mailbox))
     except Exception:  # noqa: BLE001 - an empty registration left on the exchange: nothing depends on it
         pass
 
@@ -1481,7 +1489,8 @@ async def _send_when_idle(app: AppCtx, shape: str, rt: Any, job: str, fn: Any, a
         prepare = getattr(runner, "prepare_function", None)
         if callable(prepare):
             try:
-                await asyncio.wait_for(asyncio.to_thread(prepare, fn), LAY_DOWN_SEND_S)
+                async with asyncio.timeout(LAY_DOWN_SEND_S):
+                    await asyncio.to_thread(prepare, fn)
             except Exception:  # noqa: BLE001 - not registered now (the service, the timeout): tried again
                 await asyncio.sleep(LAY_DOWN_RETRY_S)
                 continue
@@ -1529,7 +1538,8 @@ async def _lay_down(app: AppCtx, shape: str, rt: Any, eid: str, job: str, wallti
     if fut is None:
         return "not_sent"
     try:
-        got = await asyncio.wait_for(asyncio.to_thread(fut.result, LAY_DOWN_S), LAY_DOWN_S + 5.0)
+        async with asyncio.timeout(LAY_DOWN_S + 5.0):
+            got = await asyncio.to_thread(fut.result, LAY_DOWN_S)
     except (TimeoutError, concurrent.futures.TimeoutError):
         return "pending"   # no answer in time: the task may still be queued — `lay_down_done` stays False
     except Exception:  # noqa: BLE001 - the task failed: it is done, nothing of it is out
@@ -1641,8 +1651,8 @@ async def _end_calls(app: AppCtx, kind: str, refs: Iterable[str], *, budget_s: f
     deadline = time.monotonic() + budget_s
     read_s = max(0.1, min(STOP_READ_S, budget_s / 3))
     try:
-        await asyncio.wait_for(asyncio.gather(*(read(app, kind, r, budget_s=read_s) for r in open_refs),
-                                              return_exceptions=True), read_s + 0.5)
+        async with asyncio.timeout(read_s + 0.5):
+            await asyncio.gather(*(read(app, kind, r, budget_s=read_s) for r in open_refs), return_exceptions=True)
     except Exception:  # noqa: BLE001 - reads cut off: what was kept is kept; the stewards heard before are called
         pass
     loc = local(app)
@@ -1656,11 +1666,13 @@ async def _end_calls(app: AppCtx, kind: str, refs: Iterable[str], *, budget_s: f
     async def one(agent: str) -> tuple[Any, float]:
         async with gate:
             bound = max(0.1, deadline - time.monotonic())
-            said = await asyncio.wait_for(_maybe(ex.call(agent, "end", {}, timeout=bound)), bound)
+            async with asyncio.timeout(bound):
+                said = await _maybe(ex.call(agent, "end", {}, timeout=bound))
             return said, _now()
 
     try:
-        got = await asyncio.wait_for(asyncio.gather(*(one(a) for a in agents), return_exceptions=True), left + 0.5)
+        async with asyncio.timeout(left + 0.5):
+            got = await asyncio.gather(*(one(a) for a in agents), return_exceptions=True)
     except Exception:  # noqa: BLE001 - out of time: whatever was sent stands; nothing is concluded from it
         return []
     out = [(a, g[0], g[1]) for a, g in zip(agents, got, strict=True)
@@ -1779,8 +1791,8 @@ async def _read(app: AppCtx, kind: str, ref: str, *, budget_s: float) -> str:
     spend = max(0.1, deadline - time.monotonic())   # what is left of the budget: the read's hard bound
     try:   # its own budget a second short of that, so a read that ends on time is never cut
         try:
-            await asyncio.wait_for(_maybe(ex.read_events(str(box["mailbox"]), keep, budget_s=max(0.1, spend - 1.0))),
-                                   spend)
+            async with asyncio.timeout(spend):
+                await _maybe(ex.read_events(str(box["mailbox"]), keep, budget_s=max(0.1, spend - 1.0)))
         finally:   # taken off the exchange: kept, however the read ended (a cancel included)
             telemetry.keep_samples(led, kind, ref, samples)
     except Exception as exc:  # noqa: BLE001 - a read that failed is no evidence of silence: said, and tried again
@@ -1829,7 +1841,8 @@ async def ask(app: AppCtx, kind: str, ref: str, *, budget_s: float | None = None
     if left <= 0.1:
         return {}
     try:
-        got = await asyncio.wait_for(_maybe(ex.call(newest, "status", {}, timeout=left)), left)
+        async with asyncio.timeout(left):
+            got = await _maybe(ex.call(newest, "status", {}, timeout=left))
     except Exception:  # noqa: BLE001 - no answer in time, or an error: no live answer, nothing more
         return {}
     return {newest: (got, _now())} if isinstance(got, dict) else {}
@@ -2085,12 +2098,14 @@ async def look(app: AppCtx, kind: str, ref: str, *, live: bool, running: bool, b
     led = ledger_session.ledger_if_it_opens(app)
     if app.stewards and live and led is not None and led.steward_box(kind, ref) is not None:
         try:
-            await asyncio.wait_for(read(app, kind, ref, budget_s=min(READ_S, left())), max(0.1, left()))
+            async with asyncio.timeout(max(0.1, left())):
+                await read(app, kind, ref, budget_s=min(READ_S, left()))
         except Exception:  # noqa: BLE001 - a read cut off: no evidence of anything, read again next time
             pass
         if running and left() > 0.1:
             try:
-                answers = await asyncio.wait_for(ask(app, kind, ref, budget_s=min(ASK_S, left())), max(0.1, left()))
+                async with asyncio.timeout(max(0.1, left())):
+                    answers = await ask(app, kind, ref, budget_s=min(ASK_S, left()))
             except Exception:  # noqa: BLE001 - no answer in time: no live answer
                 answers = {}
     if left() > 0.1:
@@ -2118,7 +2133,8 @@ async def close_ended(app: AppCtx, *, budget_s: float = CLOSE_BUDGET_S) -> int:
         return 0
     deadline, closed = time.monotonic() + budget_s, [0]
     try:
-        await asyncio.wait_for(_close_all(app, led, boxes, deadline, closed), budget_s)
+        async with asyncio.timeout(budget_s):
+            await _close_all(app, led, boxes, deadline, closed)
     except TimeoutError:
         pass   # cut off at the deadline: what is left waits for the next sweep
     return closed[0]
@@ -2148,8 +2164,12 @@ async def _close(app: AppCtx, led: Ledger, b: dict[str, Any], deadline: float) -
     ex = exchange.exchange_of(app)
     ids = [s["agent"] for s in led.stewards_of(b["kind"], b["ref"])] + [str(b["mailbox"])]
     bound = max(0.1, min(CALL_TIMEOUT_S, deadline - time.monotonic()))
-    got = await asyncio.gather(*(asyncio.wait_for(_maybe(ex.end_mailbox(i)), bound) for i in ids),
-                               return_exceptions=True)
+
+    async def end(mailbox: str) -> None:   # (a limit of its own: a slow one never cuts the others short)
+        async with asyncio.timeout(bound):
+            await _maybe(ex.end_mailbox(mailbox))
+
+    got = await asyncio.gather(*(end(i) for i in ids), return_exceptions=True)
     if any(isinstance(g, BaseException) for g in got):
         return False
     led.close_box(b["kind"], b["ref"], now=_now())

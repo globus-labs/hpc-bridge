@@ -1826,7 +1826,8 @@ async def end_mailbox(app: AppCtx, sid: str) -> str | None:
         return None
     box = str(row["mailbox"])
     try:
-        await asyncio.wait_for(_maybe(exchange_of(app).end_mailbox(box)), CALL_TIMEOUT_S)
+        async with asyncio.timeout(CALL_TIMEOUT_S):
+            await _maybe(exchange_of(app).end_mailbox(box))
     except Exception as exc:  # noqa: BLE001 - left on the exchange: named, and tried again
         return f"Its mailbox on the exchange ({box}) was not removed yet ({type(exc).__name__}: {exc})."
     led.update_swarm(sid, mailbox=None)

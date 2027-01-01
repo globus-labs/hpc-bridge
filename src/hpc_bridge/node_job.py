@@ -415,8 +415,8 @@ async def read_box(app: AppCtx, row: Mapping[str, Any], *, budget_s: float) -> s
         if said.lead and row.get("heard_at") is None:
             led.update_job(str(row["id"]), heard_at=sched_channel._now())
     try:
-        await asyncio.wait_for(hear(app, str(row["mailbox"]), job_id=origin_of(row), keep=heard,
-                                    budget_s=max(0.1, budget_s - 1.0)), budget_s)
+        async with asyncio.timeout(budget_s):
+            await hear(app, str(row["mailbox"]), job_id=origin_of(row), keep=heard, budget_s=max(0.1, budget_s - 1.0))
     except MailboxGone:
         return "gone"
     except TimeoutError:
@@ -539,7 +539,7 @@ class NodeStatus:
 
 async def _call(app: AppCtx, agent: str, action: str, args: dict[str, Any], timeout_s: float) -> dict[str, Any]:
     try:
-        async with asyncio.timeout(timeout_s + LATE_S):   # 3.11's wait_for drops a cancel that meets the answer
+        async with asyncio.timeout(timeout_s + LATE_S):
             got = await exchange.exchange_of(app).call(agent, action, args, timeout=timeout_s)
     except Exception as exc:
         raise _unheard(exc) from exc

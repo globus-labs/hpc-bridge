@@ -77,7 +77,7 @@ a ghost. Now:
   confirm, over SSH: the repair needs it anyway.
 - **Every pass sleeps**, so the event loop and the MCP heartbeat run. `_monotonic` and `_sleep` are indirections a
   test drives.
-- **The whole path is bounded:** the wait (`_REATTACH_WAIT_S`, 60 s) and the probe's run (`asyncio.wait_for`) fit
+- **The whole path is bounded:** the wait (`_REATTACH_WAIT_S`, 60 s) and the probe's run (`asyncio.timeout`) fit
   `_REATTACH_BUDGET_S` (120 s), so the SSH fallback still ends inside a client's ~300 s tool call.
 - **Every fallback is said.** `_online_for_host` returns (name, id, why): nothing online, or the web service's own
   error (`remote.online_endpoint_named` returns it instead of swallowing it).

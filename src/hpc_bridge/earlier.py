@@ -470,7 +470,8 @@ async def verify(app: AppCtx, eid: str, run_login: LoginRunner) -> EarlierView:
 async def _read_login(run_login: LoginRunner, cmd: str) -> tuple[str, str | None]:
     """One read over the login endpoint: what it printed, and why it cannot be used (None: it can)."""
     try:
-        out = await asyncio.wait_for(run_login(cmd), VERIFY_WAIT_S)
+        async with asyncio.timeout(VERIFY_WAIT_S):
+            out = await run_login(cmd)
     except TimeoutError:
         return "", f"the login endpoint did not answer within {VERIFY_WAIT_S:.0f} s"
     except Exception as exc:  # noqa: BLE001 - a read that failed names the records unverified
@@ -1122,8 +1123,12 @@ async def _set_up(app: AppCtx, t: _Target, whose: dict, login_of: Callable[[AppC
     """One recorded endpoint's setup (`_target`) within what is left of the setup's time; past it, or raised, named as
     not reached (`_not_reached`) — never a tool error that leaves the others unsaid, as a stop that raises is not
     (`_guarded`). A scratch it had bound is closed with the others, once the stop is done."""
+    left = _setup_left(until)
     try:
-        await asyncio.wait_for(_target(app, t, whose, login_of), _setup_left(until))
+        if left is not None and left <= 0:   # (`asyncio.timeout` would start it, and run it to its first pause)
+            raise TimeoutError
+        async with asyncio.timeout(left):
+            await _target(app, t, whose, login_of)
         return
     except TimeoutError:
         why = _SETUP_OUT

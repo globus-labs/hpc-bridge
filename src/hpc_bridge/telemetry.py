@@ -458,7 +458,8 @@ async def _read_boxes(app: AppCtx, boxes: Mapping[_Key, _Box], claims: Mapping[_
 
     try:
         async with exchange.one_session(exchange.exchange_of(app), open_s=budget_s):
-            await asyncio.wait_for(asyncio.gather(*(one(k, b) for k, b in boxes.items())), budget_s + 2.0)
+            async with asyncio.timeout(budget_s + 2.0):
+                await asyncio.gather(*(one(k, b) for k, b in boxes.items()))
     except Exception:  # noqa: BLE001 - a pass cut off: what it read is kept; the next pass reads the rest
         pass
     return read
@@ -566,7 +567,7 @@ def ensure_reads(app: AppCtx) -> None:
                         return   # telemetry off, every sample and service gone: nothing left to do
             except Exception:  # noqa: BLE001 - a failed pass is the next one's
                 pass
-            if stewards.cancel_requested():   # a cancel Python 3.11's wait_for swallowed: stop, never wait again
+            if stewards.cancel_requested():   # a cancel that a library swallowed: stop, never wait again
                 return
             await asyncio.sleep(READ_EVERY_S)
 
