@@ -303,13 +303,18 @@ def _run_and_checkpoint(tmp_path: Path, payload: str, sig: str = "USR1") -> tupl
             proc.kill()
 
 
+# how a python payload that handles the signal says it is up: a file left to Python to close can swallow the sys.exit of a
+# handler that runs as it is written (a `with` has to start a line of its own)
+_READY = "\nwith open('ready','w') as f: f.write('y')\n"
+
+
 @pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
 def test_checkpoint_reaches_a_payload_behind_job_shs_subshell_and_its_exit_is_its_own(tmp_path):
     """The review's probe: a payload that checkpoints on USR1, behind a command (`cd …; python …`), so job.sh's
     subshell stays its parent. Signalled, the subshell would die (job.sh records 158) and orphan the payload."""
     payload = (f"cd {tmp_path / 'job'}; {sys.executable} -c \"import signal,sys,time; "
                "signal.signal(signal.SIGUSR1, lambda *a: (open('checkpointed','w').write('y'), sys.exit(5))); "
-               "open('ready','w').write('y'); time.sleep(20)\"")
+               f"{_READY}time.sleep(20)\"")
     got, rc, job = _run_and_checkpoint(tmp_path, payload)
     assert (job / "checkpointed").exists(), (got, rc)
     assert rc == "5", (got, rc)                                        # the payload's own exit, not 158
@@ -333,7 +338,7 @@ _MAIN = ("cd {job}; {py} -c \"import signal,subprocess,sys,time; "
          "ws=[subprocess.Popen(['sleep','30']) for _ in range(2)]; "
          "open('workers','w').write(' '.join(str(w.pid) for w in ws)); "
          "signal.signal(signal.SIG{sig}, lambda *a: (open('got','w').write('y'), time.sleep(1), "
-         "[w.kill() for w in ws], sys.exit(5))); open('ready','w').write('y'); time.sleep(30)\"")
+         "[w.kill() for w in ws], sys.exit(5))); " + _READY + "time.sleep(30)\"")
 # (its handler waits 1 s before it ends its workers: the steward signals in pid order, and a worker the main already
 # ended is no longer there to be signalled — CI, Linux: the INT case lost its second worker that way)
 

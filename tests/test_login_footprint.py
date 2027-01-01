@@ -172,7 +172,7 @@ def test_a_login_worker_that_outlived_its_endpoint_is_ended_and_nothing_else_is(
             theirs.append(subprocess.Popen(["bash", "-c", f'exec -a "{what}" sleep 300']))
         _wait(lambda: _count(eid).processes == left.processes + len(theirs))
         assert _on_node(end).split() == [footprint.ENDED_MARK]
-        assert worker.wait(5) and _count(eid).processes == len(theirs)
+        assert worker.wait(5) is not None and _count(eid).processes == len(theirs)   # (0 if its children ended first)
         assert _on_node(end) == ""                                    # none is there: nothing is said
         assert all(p.poll() is None for p in (*beside[:2], *theirs)) and _count(other).worker_pools == 1
     finally:
