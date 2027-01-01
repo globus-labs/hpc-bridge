@@ -86,6 +86,13 @@ def install() -> None:
     at = world()
     login, probe = _login(at["login_env"]), Probe(Path(at["probe"]))
 
+    class Measured(core.Core):
+        async def close(self) -> None:
+            try:
+                await super().close()
+            finally:
+                probe.write()   # (the process ends right after this, and waits for no thread)
+
     async def start(*, reach: bool, stewards: bool, telemetry: bool) -> core.Core:
         f: Any = FakeFacility()
         f.workers = 1
@@ -99,7 +106,7 @@ def install() -> None:
                      machine=FACILITY)
         app.runner_factory = lambda eid, user_endpoint_config=None, **kw: login
         probe.begin()   # (from here on: what the daemon imports as it starts holds its loop up, and serves nobody yet)
-        return core.Core(app)
+        return Measured(app)
 
     the_core: Any = core.Core
     the_core.start = start
@@ -170,6 +177,7 @@ class Probe:
     def __init__(self, folder: Path) -> None:
         self._out = folder / f"{os.getpid()}.jsonl"
         self._now = self._nothing()
+        self._writing = threading.Lock()
 
     @staticmethod
     def _nothing() -> dict[str, Any]:
@@ -179,7 +187,6 @@ class Probe:
         from hpc_bridge import exchange, ledger
 
         tx: Any = ledger._Tx
-        the_ledger: Any = ledger
         book: Any = ledger.Ledger
         client: Any = exchange.AcademyExchange
         enter, busy, call, take = tx.__enter__, ledger._busy, client.call, book.take_swarm
@@ -211,7 +218,11 @@ class Probe:
                 self._now["took"].append((swarm_id, time.time()))
             return got
 
-        tx.__enter__, the_ledger._busy, client.call, book.take_swarm = entered, is_busy, called, took
+        tx.__enter__, client.call, book.take_swarm = entered, called, took
+        for name, module in list(sys.modules.items()):   # (a module that imported `_busy` by its name has its own)
+            if name.startswith("hpc_bridge."):
+                for its in [its for its, value in vars(module).items() if value is busy]:
+                    setattr(module, its, is_busy)
         self._now["began"] = time.time()
         threading.Thread(target=self._keep, name="stress-probe", daemon=True).start()
         self._task = asyncio.get_running_loop().create_task(self._time())
@@ -223,9 +234,14 @@ class Probe:
             self._now["lag_ms"].append(_ms(due))
 
     def _keep(self) -> None:
-        me = psutil.Process()
         while True:
             time.sleep(FLUSH_S)
+            self.write()
+
+    def write(self) -> None:
+        """What was measured since the last time, to the disk."""
+        me = psutil.Process()
+        with self._writing:
             had, self._now = self._now, self._nothing()
             time.sleep(0.01)   # (a thread that read the old one just before still adds to it)
             with open(self._out, "a") as f:

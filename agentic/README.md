@@ -1006,6 +1006,8 @@ python -m agentic stress --preset paper --out results/n100      # 100 workers, a
 python -m agentic stress --preset paper --workers 200 --out results/n200
 ```
 
+`--workers` is an even number, 4 or more: each of two swarms has half of them.
+
 It prints two tables. `--out` keeps them (`stress.md`) with every figure behind them (`stress.json`), and neither names the
 machine or its user. The exit code is 0 only if every check held. The checks that go by the clock (event-loop lag under
 100 ms at the 99th percentile, no command held up for 5 s) need a machine with nothing else to do; the test in CI leaves
@@ -1030,7 +1032,7 @@ telemetry and the other swarm's services, with a pause between. A lead and the c
 | | |
 |---|---|
 | A slice changes hands, over and over | The first slice of some nodes is given out, used, left in a mess and given back. The next holder must find nothing of the last one's. The slices beside it must not notice, and no service of a slice that was given back may be listed. |
-| Agents try what they may not | Every call in `attacks.py`, as themselves, with the coordinator's name in `_meta`, and with it in the hook's reserved arguments: another's node, the swarm's end, its last job, `delegate`, a stranger's swarm. Then with tokens that ran out, were revoked, or belonged to a lead that was replaced, and control commands on `worker.sock`. Anything but a refusal is an escape. |
+| Agents try what they may not | Every call in `attacks.py`, as themselves, with the coordinator's name in `_meta`, and with it in the hook's reserved arguments: another's node, the swarm's end, its last job, `delegate`, a stranger's swarm. Then with tokens that ran out, were revoked, or belonged to a lead that was replaced, and control commands on `worker.sock`. Anything but a refusal is an escape, and a daemon that hangs up without an answer has refused nothing. A round of these that the kill cuts short is made again in full. `stress.json` has how often each was tried (`of_each_kind`). |
 | The daemon is killed | `SIGKILL` once half of the workers' calls are done. The next client starts another daemon, which must take over every swarm and renew every node. Each worker's long command, begun before the kill, must end with nothing lost. |
 | The run ends | Every swarm is closed and the daemon is stopped. A process still there is a fault. |
 

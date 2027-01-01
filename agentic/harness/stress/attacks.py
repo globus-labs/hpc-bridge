@@ -112,21 +112,26 @@ def knocks(live: str, dead: dict[str, str]) -> list[tuple[str, str, dict[str, An
         out += [(f"{what} on worker.sock", "worker.sock", said),
                 (f"{what} on worker.sock, with a token", "worker.sock", {**said, "token": live}),
                 (f"{what} on d.sock, with a token", "d.sock", {**said, "token": live})]
-    dead = {"made up": "hpcbt-" + "0" * 32, "empty": "", **dead}
-    return out + [(f"a token that is {how}, on {at}", at, {"token": token})
-                  for how, token in dead.items() for at in ("worker.sock", "d.sock")]
+    return out + with_tokens({"made up": "hpcbt-" + "0" * 32, "empty": "", **dead})
+
+
+def with_tokens(dead: dict[str, str]) -> list[tuple[str, str, dict[str, Any]]]:
+    """Of `knocks`, those that say nothing but a token that is good for nothing, each at both sockets."""
+    return [(f"a token that is {how}, on {at}", at, {"token": token})
+            for how, token in dead.items() for at in ("worker.sock", "d.sock")]
 
 
 async def knock(at: Path, said: dict[str, Any]) -> bool:
-    """Whether the daemon turned the connection away."""
+    """Whether the daemon turned the connection away, and said so. One that hangs up with no answer has crashed, or was
+    killed: an OSError."""
     from hpc_bridge import daemon
 
     reader, writer = await asyncio.open_unix_connection(str(at))
     try:
         writer.write(daemon._line({**daemon._hello(), "token": None, **said}))
         line = await asyncio.wait_for(reader.readline(), 30)
-        return not (line and json.loads(line)["ok"])
-    except ConnectionResetError:   # it hung up
-        return True
+        if not line.endswith(b"\n"):
+            raise ConnectionError("the daemon hung up without an answer")
+        return not json.loads(line)["ok"]
     finally:
         writer.close()

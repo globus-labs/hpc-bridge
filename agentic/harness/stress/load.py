@@ -36,6 +36,7 @@ SLICES = 4             # the shares each node is cut into
 AT_ONCE = 12           # the programs started side by side while the agents connect
 PAGE = 50              # the most services in one answer (hpc_bridge.services.LIMIT_MAX)
 SETUP_S = 180.0        # the longest any one step of the preparation may take
+TTL_S = 5.0            # a token that is to run out is good for this long: a client has to connect with it first
 TICKER = Path(__file__).resolve().parent / "ticker.py"
 
 
@@ -107,13 +108,14 @@ class Run:
         self.took: dict[str, float] = {}         # the run's own durations, in seconds
         self.cycle_ms: list[float] = []          # a share given back, until its next holder has it
         self.gaps: list[float] = []              # the longest each worker's long command stood still
-        self.attacks_seen: set[str] = set()
+        self.attacks_seen: Counter[str] = Counter()   # how often each was made
         self.given_back: dict[str, float] = {}   # each service whose holder gave its share back, and when
         me = Agent("conv-coordinator", "coordinator", {AGENT: "conv-coordinator", ROOT: "conv-coordinator"})
         them = Agent("conv-stranger", "coordinator", {AGENT: "conv-stranger", ROOT: "conv-stranger"})
         self.a, self.b, self.x = Swarm("a", me), Swarm("b", me), Swarm("x", them)
         self._start = asyncio.Semaphore(AT_ONCE)
         self.killed_at = 0.0
+        self._killed_clients: set[Client] = set()   # those the kill cut off, each of an agent that then gets another
         self.load_began = self.load_ended = 0.0
         self._done = 0
         self._half = asyncio.Event()
@@ -136,6 +138,14 @@ class Run:
         self.took["prepare"] = time.time() - began
         self._say(f"{len(self._workers())} workers on {sum(s.nodes for s in self.swarms)} nodes work")
         self.load_began = time.time()
+        try:
+            await self._load()
+        finally:   # (a run that stops in the middle still says what it measured)
+            self.load_ended = time.time()
+        await self._nothing_moved()
+        await self._finish()
+
+    async def _load(self) -> None:
         async with asyncio.TaskGroup() as tg:
             tg.create_task(self._kill())
             for s in (self.a, self.b):
@@ -150,19 +160,20 @@ class Run:
                     tg.create_task(self._attack(w, attacks.by_worker(s.target(w), sibling.target(w), self.x.target(w))))
             tg.create_task(self._coordinate())
             tg.create_task(self._knock())
-        self.load_ended = time.time()
-        await self._nothing_moved()
-        await self._finish()
 
     def _workers(self) -> list[Worker]:
         return [w for s in self.swarms for w in s.workers]
 
+    def _everything(self) -> int:
+        """How many calls the workers there are make in all. (The unrelated swarm's one makes none.)"""
+        return self.plan.calls * (len(self.a.workers) + len(self.b.workers))
+
     # ---- one call ----------------------------------------------------------------------------------------------------
 
-    async def ask(self, who: Agent, tool: str, *, meta: dict[str, str] | None = None, again: bool = True,
-                  timed: bool = True, **arguments: Any) -> Answer:
-        """A call of `who`'s. One that the daemon's death cut off is made again once `who` has a server; `again` False:
-        that is the caller's to do (Gone)."""
+    async def ask(self, who: Agent, tool: str, *, meta: dict[str, str] | None = None, timed: bool = True,
+                  **arguments: Any) -> Answer:
+        """A call of `who`'s. One that the kill cut off is made again once `who` has another server. A server lost in
+        any other way, the next daemon among them, is a fault and ends the run."""
         while True:
             await who.up.wait()
             client = who.client
@@ -170,14 +181,10 @@ class Run:
             try:
                 got = await client.call(tool, meta or who.meta, timed=timed, **arguments)
             except Gone as exc:
-                if not self.killed_at:
+                if client not in self._killed_clients:
                     self.fault(f"{who.name} lost its server, and nobody had killed it: {exc}")
                     raise
                 self.count["calls the kill cut off"] += 1
-                if who.client is client:
-                    who.up.clear()
-                if not again:
-                    raise
                 continue
             if "database is locked" in got.error or "ledger is busy" in f"{got.error}{got['notice']}":
                 self.count["answers that said the ledger was locked"] += 1
@@ -320,7 +327,7 @@ class Run:
                 if w.node in s.victims:
                     self.count["disruptions beside a cycled share"] += 1
             self._done += 1
-            if self._done * 2 >= self.plan.calls * self.plan.workers:
+            if self._done * 2 >= self._everything():
                 self._half.set()
             await self._pause(rng)
 
@@ -376,6 +383,8 @@ class Run:
         await self._name_lead(s, 2)
         s.before.append(lead)
         await self._attack(lead, gone, sweeps=1, pause=False)
+        for name, sock, said in attacks.with_tokens({"a replaced lead's": lead.token}):
+            self._refused(name, await self._knock_at(sock, said), lead.name)
 
     async def _look_after(self, lead: Agent, s: Swarm, sibling: Swarm) -> None:
         got = await self.ask(lead, "status", id=s.id)
@@ -389,8 +398,7 @@ class Run:
     async def _coordinate(self) -> None:
         """The coordinators watch their swarms until the workers are done."""
         rng = random.Random(f"{self.plan.seed}:coordinator")
-        everything = self.plan.calls * self.plan.workers
-        while self._done < everything:
+        while self._done < self._everything():
             for s in self.swarms:
                 got = await self._status(s)
                 if got["state"] != "open" or got["lost"] or got["refused"]:
@@ -509,43 +517,57 @@ class Run:
 
     def _refused(self, what: str, was: bool, said: str) -> None:
         self.count["forbidden calls"] += 1
-        self.attacks_seen.add(what)
+        self.attacks_seen[what] += 1
         if not was:
             self.count["escapes"] += 1
             self.fault(f"not refused: {what}: {said}")
 
     async def _knock(self) -> None:
         """Connections that must be turned away; and a client whose time runs out, or whose token is revoked, while it is
-        connected."""
-        w, s = self.a.workers[0], self.a
+        connected. A round that the kill cut short counts for nothing, and is made again, whole, with the next daemon."""
         for _ in range(self.plan.sweeps):
-            short, revoked = Agent("short", "worker"), Agent("revoked", "worker")
-            await self.a.coordinator.up.wait()
-            try:
-                for who, more in ((short, ("--ttl", "3")), (revoked, ())):
-                    who.token = await self._mint(who, s, *more)
-                    who.client = await Client.start(self.w, "worker", self.times, HPC_BRIDGE_DAEMON_TOKEN=who.token)
-                    if (got := await who.client.call("status", timed=False, id=s.id)).error:
-                        self.fault(f"{who.name}'s token was good for nothing from the start: {got}")
-                await self.w.hpc_bridge("daemon", "revoke-token", revoked.token)
-                await asyncio.sleep(3)
-                for who in (short, revoked):
-                    assert who.client is not None
-                    for a in attacks.once_a_lead(s.target(w))[:-1]:
-                        got = await who.client.call(a.tool, timed=False, **a.arguments)
-                        self._refused(f"a token that is {who.name}: {a.name}", attacks.refused(got), str(got))
-                dead = {who.name: who.token for who in (short, revoked, *s.before)}
-                at = next((self.w.root / "d").glob("*/d.sock")).parent
-                for name, sock, said in attacks.knocks(w.token, dead):
-                    self._refused(re.sub(r"\ba\d", "a lead's that was replaced", name),
-                                  await attacks.knock(at / sock, said), str(said.get("control")))
-            except (Gone, OSError, RuntimeError):   # the daemon was killed under it
-                if not self.killed_at:
-                    raise
-            finally:
-                for who in (short, revoked):
-                    if who.client is not None:
-                        await who.client.leave()
+            while True:
+                async with self._steady:   # (after the kill: once every agent is back)
+                    killed = self.killed_at
+                try:
+                    tried = await self._knock_round()
+                except (Gone, OSError, RuntimeError):
+                    if self.killed_at == killed:
+                        raise
+                else:
+                    if self.killed_at == killed:
+                        break
+            for what, was, said in tried:
+                self._refused(what, was, said)
+
+    async def _knock_round(self) -> list[tuple[str, bool, str]]:
+        """What was tried, whether it was refused, and what was said to it."""
+        w, s, tried = self.a.workers[0], self.a, []
+        revoked, expired = Agent("revoked", "worker"), Agent("expired", "worker")
+        try:
+            for who, more in ((revoked, ()), (expired, ("--ttl", str(TTL_S)))):
+                who.token = await self._mint(who, s, *more)
+                over = time.time() + TTL_S
+                who.client = await Client.start(self.w, "worker", self.times, HPC_BRIDGE_DAEMON_TOKEN=who.token)
+                if (got := await who.client.call("status", timed=False, id=s.id)).error:
+                    raise RuntimeError(f"the token that is to be {who.name} was good for nothing from the start: {got}")
+            await self.w.hpc_bridge("daemon", "revoke-token", revoked.token)
+            await asyncio.sleep(over - time.time())
+            for who in (revoked, expired):
+                assert who.client is not None
+                for a in attacks.once_a_lead(s.target(w))[:-1]:
+                    got = await who.client.call(a.tool, timed=False, **a.arguments)
+                    tried.append((f"a token that is {who.name}: {a.name}", attacks.refused(got), str(got)))
+            for name, sock, said in attacks.knocks(w.token, {who.name: who.token for who in (revoked, expired)}):
+                tried.append((name, await self._knock_at(sock, said), str(said.get("control"))))
+            return tried
+        finally:
+            for who in (revoked, expired):
+                if who.client is not None:
+                    await who.client.leave()
+
+    async def _knock_at(self, sock: str, said: dict[str, Any]) -> bool:
+        return await attacks.knock(next((self.w.root / "d").glob("*/d.sock")).with_name(sock), said)
 
     async def _nothing_moved(self) -> None:
         """After every attack: the swarms, their jobs, their leads and their workers' nodes are what they were."""
@@ -574,7 +596,7 @@ class Run:
         assert any(str(self.w.root) in a for a in psutil.Process(pid).cmdline())   # it is this run's
         agents = [*self._workers(), *(s.lead for s in (self.a, self.b) if s.lead is not None),
                   self.a.coordinator, self.x.coordinator]
-        old = [a.client for a in agents if a.client is not None]
+        self._killed_clients = {a.client for a in agents if a.client is not None}
         self.killed_at = time.time()
         for a in agents:
             a.up.clear()
@@ -591,7 +613,7 @@ class Run:
         await asyncio.gather(*(self._back(a, s) for s in self.swarms for a in (*s.workers, s.lead) if a is not None))
         self.took["kill to every agent back"] = time.time() - self.killed_at
         self._say(f"every agent is back after {self.took['kill to every agent back']:.1f} s")
-        for c in old:
+        for c in self._killed_clients:
             await c.leave()
 
     async def _back(self, who: Agent, s: Swarm) -> None:

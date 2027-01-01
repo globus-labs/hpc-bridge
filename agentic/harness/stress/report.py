@@ -118,7 +118,8 @@ def figures(run: Run, daemons: list[dict[str, Any]]) -> dict[str, Any]:
                          "stale_services_seen": n["stale services seen"]},
         "discovery": {"lookups": n["discoveries"], "missed": n["discoveries that missed a service"],
                       "read_again": n["lists that moved between pages"]},
-        "forbidden_calls": {"made": n["forbidden calls"], "escapes": n["escapes"], "kinds": len(run.attacks_seen)},
+        "forbidden_calls": {"made": n["forbidden calls"], "escapes": n["escapes"], "kinds": len(run.attacks_seen),
+                            "of_each_kind": dict(sorted(run.attacks_seen.items()))},
         "recovery": {
             "to_next_answer_s": _s(run.took.get("kill to the first answer")),
             "to_a_workers_first_command_s": _s(run.took.get("kill to a worker's first command")),

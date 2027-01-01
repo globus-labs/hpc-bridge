@@ -35,15 +35,15 @@ def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(prog="python -m agentic stress", description=text,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--preset", choices=PRESETS, default="ci")
-    ap.add_argument("--workers", type=int, help="how many workers, in place of the preset's (4 or more)")
+    ap.add_argument("--workers", type=int, help="how many workers, in place of the preset's (even, 4 or more)")
     ap.add_argument("--seed", type=int, default=1, help="what every agent's choices are drawn from")
     ap.add_argument("--out", type=Path, help="a folder for stress.json and stress.md")
     given = ap.parse_args(argv)
     plan = replace(PRESETS[given.preset], seed=given.seed)
     if given.workers is not None:
         plan = replace(plan, workers=given.workers)
-    if plan.workers < 4:
-        ap.error("--workers: 4 or more")
+    if plan.workers < 4 or plan.workers % 2:
+        ap.error(f"--workers {plan.workers}: an even number, 4 or more (each of the two swarms has half of them)")
     try:
         report = asyncio.run(_until_told(plan))
     except (KeyboardInterrupt, asyncio.CancelledError):

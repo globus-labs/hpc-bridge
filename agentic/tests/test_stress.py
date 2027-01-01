@@ -2,15 +2,18 @@
 nothing behind, that one told to stop leaves nothing either, and that its report says so when something did not hold."""
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import copy
 import json
 import os
+import select
 import signal
 import socket
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import psutil
 import pytest
@@ -18,7 +21,8 @@ import pytest
 from agentic.__main__ import main
 from agentic.cli.stress import PRESETS
 from agentic.harness.stress import attacks
-from agentic.harness.stress.client import Answer
+from agentic.harness.stress.client import Answer, Gone
+from agentic.harness.stress.load import Agent, Plan, Run, Worker
 from agentic.harness.stress.report import checks, markdown, measure, percentile, probed, spread
 from agentic.harness.stress.world import REPO
 
@@ -40,6 +44,13 @@ async def test_the_ci_run_holds_from_start_to_end_and_its_report_can_be_publishe
     cut, asked, back = report["slice_resets"], report["forbidden_calls"], report["recovery"]
     assert (cut["cycles"], cut["clean"], cut["neighbours_disturbed"], cut["stale_services_seen"]) == (6, 6, 0, 0)
     assert asked["escapes"] == 0 and asked["made"] >= asked["kinds"] >= 60, asked
+    # the connections that must be turned away too: the kill cuts them short, and they are made again
+    for kind in (*(f"a token that is {x}: {what}" for x in ("expired", "revoked") for what in ("give out a node", "add nodes")),
+                 *(f"a token that is {x}, on {at}" for x in ("expired", "revoked", "a replaced lead's")
+                   for at in ("worker.sock", "d.sock")),
+                 *(f"{what} on worker.sock{how}" for what in ("status", "stop", "mint-token", "revoke-token")
+                   for how in ("", ", with a token"))):
+        assert asked["of_each_kind"].get(kind, 0) > 0, f"never tried: {kind}"
     assert report["ledger"]["locked_errors"] == report["exchange"]["failed"] == report["left_over"] == 0
     assert (back["swarms_taken_over"], back["nodes_renewed"]) == (3, report["topology"]["nodes"])
     assert (report["topology"]["daemons"], report["topology"]["swarm_leads"]) == (2, 4)
@@ -56,20 +67,152 @@ async def test_the_ci_run_holds_from_start_to_end_and_its_report_can_be_publishe
 def test_a_run_told_to_stop_ends_all_it_started(tmp_path):
     """A SIGTERM in the middle, from a user or a job's end: the daemon, the clients, the node programs and the directory."""
     env = {**os.environ, "PYTHONPATH": os.pathsep.join((str(REPO / "src"), str(REPO))), "PYTHONUNBUFFERED": "1"}
-    run = subprocess.Popen([sys.executable, "-m", "agentic", "stress", "--workers", "4"], cwd=REPO, env=env, text=True,
-                           stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-    try:
-        assert run.stderr is not None and "the swarms are open" in run.stderr.readline()
-        started = psutil.Process(run.pid).children(recursive=True)
-        root, = {Path(a).parent for p in started for a in p.cmdline() if a.endswith("/exchange.toml")}
-        assert len(started) > 3 and root.name.startswith("hpcb-stress-") and root.exists(), started
-        run.send_signal(signal.SIGTERM)
-        said = run.communicate(timeout=60)[1]
-        assert run.returncode == 1 and "everything it had started is ended" in said, said[-2000:]
-    finally:
-        run.kill()
+    with subprocess.Popen([sys.executable, "-m", "agentic", "stress", "--workers", "4"], cwd=REPO, env=env, text=True,
+                          stdout=subprocess.DEVNULL, stderr=subprocess.PIPE) as run:
+        try:
+            assert run.stderr is not None and select.select([run.stderr], [], [], 120)[0], "it said nothing for 2 minutes"
+            assert "the swarms are open" in run.stderr.readline()
+            started, named = psutil.Process(run.pid).children(recursive=True), []
+            for p in started:
+                with contextlib.suppress(psutil.NoSuchProcess, psutil.AccessDenied):   # (it ended since, or is another's)
+                    named += p.cmdline()
+            root, = {Path(a).parent for a in named if a.endswith("/exchange.toml")}
+            assert len(started) > 3 and root.name.startswith("hpcb-stress-") and root.exists(), started
+            run.send_signal(signal.SIGTERM)
+            said = run.communicate(timeout=60)[1]
+            assert run.returncode == 1 and "everything it had started is ended" in said, said[-2000:]
+        finally:
+            run.kill()
+            run.wait(timeout=30)
     left = [p for p in psutil.process_iter(["cmdline"]) if any(root.name in a for a in p.info["cmdline"] or ())]
     assert not root.exists() and not left, left
+
+
+# ---- what ends it, and what must not ---------------------------------------------------------------------------------
+
+class _Server:
+    """A client whose every call goes as `does` says."""
+
+    def __init__(self, does):
+        self.does = does
+
+    async def call(self, tool, meta=None, *, timed=True, **arguments):
+        if isinstance(self.does, Exception):
+            raise self.does
+        return self.does
+
+
+def _run(plan: Plan | None = None) -> Any:
+    return Run(cast(Any, None), plan or Plan())   # (no world: nothing here starts a program)
+
+
+def _up(who: Agent, server: Any) -> None:
+    who.client = server
+    who.up.set()
+
+
+async def test_a_server_lost_after_the_kill_is_a_fault_at_once_and_not_waited_for():
+    """The kill cut off the first daemon's clients alone. One of the next daemon's that is gone means it crashed."""
+    run, who = _run(), Agent("a-001", "worker")
+    run.killed_at, run._killed_clients = 1.0, {_Server(Gone("the kill"))}
+    _up(who, _Server(Gone("the shim ended")))
+    async with asyncio.timeout(5):
+        with pytest.raises(Gone):
+            await run.ask(who, "status")
+    assert run.wrong == ["a-001 lost its server, and nobody had killed it: the shim ended"]
+    assert not run.count["calls the kill cut off"]
+
+
+async def test_a_call_the_kill_cut_off_is_made_again_with_the_next_server():
+    run, who, first = _run(), Agent("a-001", "worker"), _Server(Gone("the kill"))
+    _up(who, first)
+    run.killed_at, run._killed_clients = 1.0, {first}
+    who.up.clear()
+    asked = asyncio.create_task(run.ask(who, "status"))
+    await asyncio.sleep(0)
+    _up(who, _Server(Answer({"phase": "open"}, "")))
+    async with asyncio.timeout(5):
+        assert (await asked)["phase"] == "open"
+    assert not run.wrong
+
+
+async def test_a_round_of_knocks_the_kill_cut_short_is_made_again_and_no_other_error_is_passed_over(monkeypatch):
+    run, tried = _run(), []
+    run.a.workers = [Worker("a-000", "worker")]
+    run.a.coordinator.up.set()
+
+    async def mint(who, s, *more):
+        tried.append(who.name)
+        if len(tried) == 1:
+            run.killed_at = 1.0   # the kill, in the middle of the first round
+            raise RuntimeError("no daemon")
+        raise RuntimeError("the next daemon broke")
+
+    monkeypatch.setattr(run, "_mint", mint)
+    async with asyncio.timeout(5):
+        with pytest.raises(RuntimeError, match="the next daemon broke"):
+            await run._knock()
+    assert len(tried) == 2 and not run.count["forbidden calls"]
+
+
+async def test_the_load_is_over_when_the_workers_there_are_have_made_their_calls(monkeypatch):
+    """Whatever the plan says: of 5 workers, each swarm has 2. And the unrelated swarm's worker makes none."""
+    run = _run(Plan(workers=5, calls=3, think_s=0.0))
+    for s, n in ((run.a, 2), (run.b, 2), (run.x, 1)):
+        s.workers = [Worker(f"{s.letter}-{i:03}", "worker") for i in range(n)]
+    _up(run.a.coordinator, _Server(Answer({}, "")))
+
+    async def fine(_s):
+        return {"state": "open", "lost": 0, "refused": 0}
+
+    async def nothing(*_args):
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(run, "_status", fine)
+    monkeypatch.setattr(run, "_discover", nothing)
+    run._done = 11
+    watching = asyncio.create_task(run._coordinate())
+    assert not (await asyncio.wait({watching}, timeout=0.2))[0]
+    run._done = 12
+    async with asyncio.timeout(5):
+        await watching
+
+
+async def test_a_run_that_stops_in_the_middle_still_has_what_it_measured(monkeypatch):
+    run = _run()
+
+    async def done():
+        pass
+
+    async def broke():
+        raise Gone("the shim ended")
+
+    monkeypatch.setattr(run, "_prepare", done)
+    monkeypatch.setattr(run, "_load", broke)
+    with pytest.raises(Gone):
+        await run.go()
+    assert run.load_ended >= run.load_began > 0
+
+
+async def test_a_daemon_that_hangs_up_without_an_answer_has_refused_nothing(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)   # (a socket's address holds about 100 bytes)
+
+    async def knock(line: bytes) -> bool:
+        async def served(reader, writer):
+            await reader.readline()
+            writer.write(line)
+            writer.close()
+
+        async with await asyncio.start_unix_server(served, "d.sock"):
+            try:
+                return await attacks.knock(Path("d.sock"), {})
+            finally:
+                Path("d.sock").unlink()
+
+    assert await knock(b'{"ok": false}\n') and not await knock(b'{"ok": true}\n')
+    for cut in (b"", b'{"ok": fal'):
+        with pytest.raises(ConnectionError):
+            await knock(cut)
 
 
 # ---- what counts as refused ------------------------------------------------------------------------------------------
@@ -135,6 +278,31 @@ def test_what_a_killed_daemon_measured_counts_but_for_the_line_it_was_writing(tm
     assert second == {}
 
 
+def test_a_daemon_that_ends_has_written_its_last_samples_and_counts_every_wait_given_up(tmp_path):
+    """The process ends right after `Core.close`; and three modules have their own name for the ledger's `_busy`."""
+    (tmp_path / "world.json").write_text(json.dumps(
+        {"login_env": {"HOME": str(tmp_path), "PATH": os.environ["PATH"]}, "scratch": str(tmp_path / "scratch"), "cores": 4,
+         "probe": str(tmp_path)}))
+    code = ("import asyncio, os, sqlite3\nfrom agentic.harness.stress import standin\n"
+            "from hpc_bridge import core, ledger, live_work, stopping\n"
+            "locked = sqlite3.OperationalError('database is locked')\nlocked.sqlite_errorcode = sqlite3.SQLITE_BUSY\n"
+            "async def main():\n"
+            "    standin.install()\n"
+            "    its = await core.Core.start(reach=True, stewards=False, telemetry=False)\n"
+            "    for busy in (ledger._busy, live_work._busy, core._busy, stopping._ledger_busy):\n"
+            "        assert busy(locked) is not None and busy(ValueError()) is None\n"
+            "    await its.close()\n"
+            "    os._exit(0)\n"
+            "asyncio.run(main())\n")
+    got = subprocess.run([sys.executable, "-c", code], cwd=REPO, capture_output=True, text=True, timeout=60, check=False,
+                         env={**os.environ, "PYTHONPATH": os.pathsep.join((str(REPO / "src"), str(REPO))),
+                              "HPCB_STRESS_WORLD": str(tmp_path / "world.json"),
+                              "HPC_BRIDGE_STATE_DIR": str(tmp_path / "state")})
+    assert got.returncode == 0, got.stderr[-2000:]
+    said = probed(tmp_path, [int(f.stem) for f in tmp_path.glob("*.jsonl")])
+    assert len(said) == 1 and said[0]["locked"] == 4 and said[0]["began"] > 0, said
+
+
 GOOD: dict[str, Any] = {
     "plan": {"think_s": 1.0}, "ran_on": {"system": "Linux", "cpus": 4, "python": "3.13", "commit": "abc"},
     "topology": {"swarm_leads": 4, "workers": 8, "swarms": 2, "nodes": 5, "slices_per_node": 4, "daemons": 2},
@@ -176,7 +344,9 @@ def test_the_paper_s_run_is_the_ci_s_but_for_its_size():
     assert all(p.victims and p.cycles >= 3 and p.sweeps for p in PRESETS.values())
 
 
-def test_a_run_too_small_to_have_both_swarms_is_not_started(capsys):
+@pytest.mark.parametrize("workers", ["2", "3", "5", "101"])
+def test_a_run_that_two_swarms_cannot_share_is_not_started(monkeypatch, capsys, workers):
+    monkeypatch.setattr("agentic.cli.stress.asyncio.run", lambda run: run.close() or pytest.fail("it was started"))
     with pytest.raises(SystemExit) as ended:
-        main(["stress", "--workers", "3"])
-    assert ended.value.code == 2 and "4 or more" in capsys.readouterr().err
+        main(["stress", "--workers", workers])
+    assert ended.value.code == 2 and f"--workers {workers}: an even number, 4 or more" in capsys.readouterr().err
