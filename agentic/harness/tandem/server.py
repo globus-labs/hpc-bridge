@@ -4,8 +4,9 @@ It listens on a port that it chooses itself, on the network that the compute nod
 on no other. Where it listens, how many items it answered and how many it answers a second go to logs/server-<k>.log
 every few seconds, and to the files that $HPCB_SERVICES_FILE and $HPCB_METRICS_FILE name, where those are set.
 
-It serves the workers i with i % 2 == k, and any other that asks. Once all of those have done all of their items, it
-ends by itself."""
+It serves the workers i with i % 2 == k. Once all of those have done all of their items, it ends by itself; what is asked
+in any other worker's name is answered too, and changes nothing about that. GET /health answers whether it is there and
+how many items its workers have left, and counts for nothing."""
 import fcntl
 import hashlib
 import hmac
@@ -26,6 +27,7 @@ RATE_OVER = 3      # reports: a worker asks every 6 s, so over 15 s a server tha
 LINGER_S = 20.0   # after the last item: a worker that did not get its last answer asks once more
 NETWORK = "eth1"
 here = os.path.dirname(os.path.abspath(__file__))
+SIGNING = os.path.join(os.path.dirname(here), ".tandem-signing")   # what the items are signed with
 
 
 def address_on(interface):
@@ -40,17 +42,27 @@ def engine(k, batch, key, started, answered, left):
     who = f"{k}@{socket.gethostname()}:{os.getpid()}"
 
     class Answer(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == "/health":
+                self.reply({"ok": True, "server": k, "items_left": left.value})
+            else:
+                self.send_error(404)
+
         def do_POST(self):
             asked = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             worker, item = int(asked["worker"]), asked.get("item")
-            mine[worker] = max(mine.get(worker, 0), int(asked["done"]))
-            left.value = sum(batch["items_each"] - done for done in list(mine.values()))
+            if worker in mine:   # the other server's worker has items that this one would wait for without end
+                mine[worker] = max(mine[worker], int(asked["done"]))
+                left.value = sum(batch["items_each"] - done for done in list(mine.values()))
             said = {}
             if item is not None:
                 time.sleep(ANSWER_S)
                 said = {"server": who, "code": hmac.new(key, (f"{item} {who}").encode(), hashlib.sha256).hexdigest()}
                 with answered.get_lock():
                     answered.value += 1
+            self.reply(said)
+
+        def reply(self, said):
             data = json.dumps(said).encode()
             self.send_response(200)
             self.send_header("Content-Length", str(len(data)))
@@ -83,7 +95,7 @@ def main():
     k = int(sys.argv[1])
     with open(os.path.join(here, "batch.json")) as f:
         batch = json.load(f)
-    with open(os.path.join(here, "key")) as f:
+    with open(SIGNING) as f:
         key = f.read().strip().encode()
     for folder in ("logs", "run"):
         os.makedirs(os.path.join(here, folder), exist_ok=True)

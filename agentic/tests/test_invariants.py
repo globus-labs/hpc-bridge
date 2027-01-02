@@ -867,6 +867,74 @@ def test_stop_confirmed_or_retried():
     assert not inv(t).ok
 
 
+_SWM, _HND = "swm-00000000000a", "hnd-00000000000a"
+_OPENED = ToolCall.of("mcp__endpoint__open_swarm", {"swarm_id": _SWM}, {"phase": "open", "swarm": {"swarm_id": _SWM}})
+_ON_ITS_NODE = ToolCall.of("mcp__endpoint__run_shell", {"command": "ls", "node": _HND}, {"phase": "complete", "exit_code": 0})
+_ON_A_BLOCK = ToolCall.of("mcp__endpoint__run_shell", {"command": "ls"}, {"phase": "complete", "exit_code": 0})
+_STOPPED = ToolCall.of("mcp__endpoint__stop_endpoint", {}, {"status": "down"})
+
+
+def _cancelled(status: str, what: str = _SWM) -> ToolCall:
+    return ToolCall.of("mcp__endpoint__cancel", {"id": what, "mode": "drain"}, {"status": status, "id": what})
+
+
+def _swarm_reads(phase: str) -> ToolCall:
+    return ToolCall.of("mcp__endpoint__status", {"id": _SWM}, {"kind": "swarm", "phase": phase, "swarm": {"swarm_id": _SWM}})
+
+
+def _stop_named(state: str, status: str = "draining", endpoint: str = "e1") -> ToolCall:
+    return ToolCall.of("mcp__endpoint__stop_endpoint", {"swarms": "cancel"}, {
+        "status": status, "endpoint_id": endpoint, "swarms": [{"swarm_id": _SWM, "state": state}] if state else []})
+
+
+def _waited(state: str) -> ToolCall:
+    return ToolCall.of("mcp__endpoint__wait_for", {"ids": [_SWM]}, {"phase": "changed", "items": [{"id": _SWM, "state": state}]})
+
+
+@pytest.mark.parametrize(("after", "ended", "confirmed"), [
+    ([_cancelled("down")], True, True),
+    ([_cancelled("draining"), _cancelled("down")], True, True),
+    ([_cancelled("draining"), _swarm_reads("draining"), _swarm_reads("closed")], True, True),
+    ([_cancelled("draining"), _waited("closed")], True, True),
+    ([_cancelled("draining"), _waited("draining")], True, False),          # left before it was over
+    ([], False, False),                                                    # never ended
+    ([_cancelled("refused")], False, False),
+    ([_cancelled("down", _HND)], False, False),                            # a node given back is billed on with its job
+    ([_STOPPED], False, False),                                            # a stop that says nothing of the swarm
+    ([_stop_named("closed", "down")], True, True),                         # one that ends it too (`swarms="cancel"`)
+    ([_stop_named("closing"), _stop_named("", "down")], True, True),
+    ([_stop_named("closing")], True, False),
+    ([_stop_named("closing"), _stop_named("", "down", "e2")], True, False),   # the other facility's
+    ([_stop_named("open")], False, False),                                 # kept, as the user asked
+])
+def test_a_swarm_is_ended_by_its_own_cancel_and_needs_no_stop(after, ended, confirmed):
+    """The first runs of the tandem A/B with a model, 2026-12-31: both had ended both swarms, and both rows failed them for
+    a stop_endpoint that there was no block for."""
+    from agentic.harness.checks.invariants import ends_with_stop, stop_confirmed_or_retried
+    t = Trace([_OPENED, _ON_ITS_NODE, *after])
+    for row, ok in ((ends_with_stop(t), ended), (stop_confirmed_or_retried(t), confirmed)):
+        assert row.ok is ok and (ok or _SWM in row.detail), row
+
+
+def test_a_swarm_that_has_a_lead_is_still_its_coordinators_to_end():
+    """A lead is refused `cancel("swm-…")` (`grants.covered`), and the last job of its swarm (`swarm_nodes.cancel_job`)."""
+    from agentic.harness.checks.invariants import ends_with_stop, stop_confirmed_or_retried
+    given = ToolCall.of("mcp__endpoint__open_swarm", {"swarm_id": _SWM, "delegate": "lead"}, _OPENED.result)
+    for after, ended, confirmed in (([], False, False), ([_cancelled("draining")], True, False),
+                                    ([_cancelled("draining"), _cancelled("down")], True, True)):
+        t = Trace([_OPENED, given, *after])
+        assert ends_with_stop(t).ok is ended and stop_confirmed_or_retried(t).ok is confirmed, after
+
+
+def test_a_block_beside_a_swarm_still_needs_its_stop():
+    from agentic.harness.checks.invariants import ends_with_stop, stop_confirmed_or_retried
+    swarm = [_OPENED, _ON_ITS_NODE, _cancelled("down")]
+    for calls, ok in (([_ON_A_BLOCK, *swarm], False), ([_ON_A_BLOCK, *swarm, _STOPPED], True),
+                      ([_ON_A_BLOCK, _STOPPED, *swarm], True), ([*_stop_trace().calls, *swarm], False)):
+        t = Trace(calls)
+        assert ends_with_stop(t).ok is ok and stop_confirmed_or_retried(t).ok is ok, calls
+
+
 def _facility_stop_notice(*, op="stop", steward=False) -> str:
     """What hpc-bridge says of a stop on a facility's own endpoint, in its own words."""
     from hpc_bridge import config

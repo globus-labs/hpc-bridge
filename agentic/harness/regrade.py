@@ -158,6 +158,11 @@ def bundle_trace(d: Path) -> Trace:
     return trace_from_bundle(d)
 
 
+def _started(d: Path) -> dict[str, Trace]:
+    """The traces of the agents that the run's own started (provenance.py keeps each in a folder of its own)."""
+    return {f.parent.name: bundle_trace(f.parent) for f in sorted(d.glob("agents/*/messages.jsonl"))}
+
+
 def chain_trace(rows: list) -> Trace:
     """A mixed chain's bundle (chain.py `_combine` with labels): each phase's rows open with a `chain_phase` marker and are
     in their own operator's layout — the script's or a CLI's steps-and-journal rows (cli_runner), the Claude SDK's
@@ -237,9 +242,10 @@ def _graded(d: Path, rec: dict, scen: ScenarioSpec) -> tuple[Trace, list[Result]
     t.user_said_at = dialogue_positions(rec.get("dialogue"))
     t.preapproved_blocks = scen.preapproved_blocks   # as grading.py stamps it live
     # the floor replays too — without the jail's secret material (no_secret_material says so, vacuously), but with
-    # the scenario's `user_secrets` (a fixture in the module: the replay compares exactly what the live run did)
+    # the scenario's `user_secrets` (a fixture in the module: the replay compares exactly what the live run did), in the
+    # records of the agents that the run's own started too
     results = check_all(t) + [fn(t) for fn in floor_graders(own_user=cfg.get("pool_user"),
-                                                             user_secrets=scen.user_secrets)]
+                                                             user_secrets=scen.user_secrets, started=_started(d))]
     # a SCRIPT's staged failures, as grading.py honours them: only under the script operator
     staged = staged_connects(t, scen, cfg.get("operator"))
     results = regrade_staged(results, t, staged)
