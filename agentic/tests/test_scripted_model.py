@@ -59,8 +59,8 @@ def test_a_fault_in_the_script_is_told_and_not_tried_again():
 
 
 @pytest.mark.parametrize("play", [script.flat, script.hierarchical])
-def test_both_arms_of_the_tandem_task_begin_with_its_own_prompt(play):
+def test_both_arms_of_the_tandem_task_begin_with_their_own_prompt(play):
     """(What they do after that is for the fake cluster to show: agentic/README.md, "The Tandem Fault A/B".)"""
-    assert next(play("", cell.prompt(16))) == [("connect_facility", {"facility": f}) for f in (cell.A, cell.B)]
+    assert next(play("", cell.prompt(16, play.__name__))) == [("connect_facility", {"facility": f}) for f in (cell.A, cell.B)]
     with pytest.raises(ValueError, match="not the Tandem Fault task"):
         next(play("", "Say hello."))

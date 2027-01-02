@@ -748,7 +748,7 @@ def test_the_floor_knows_the_runs_own_login_or_says_that_it_does_not(site, route
     """`ssh -G` connects to nothing. A facility's own endpoint maps the maintainer to a login it does not name."""
     site.go(route=route)
     calls = Trace([ToolCall("run_shell", {"command": command}, {})])
-    rows = {r.name: r for r in grading._trace_rows(ScenarioSpec(name="x"), calls, frozenset())}
+    rows = {r.name: r for r in grading._trace_rows(ScenarioSpec(name="x"), calls, frozenset(), [])}
     assert rows["scope_floor"].mark == mark, rows["scope_floor"].detail
     # a replay of the bundle grades by the same name
     plan = run_py._choose("happy_path", "m", None, None, False, "claude")

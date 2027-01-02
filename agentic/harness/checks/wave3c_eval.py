@@ -139,7 +139,7 @@ def _run(bundle: Path, record: dict[str, Any], arm: str, n: int) -> Run:
     run.completed = run.items_done == run.items and None not in run.mttr_s.values()
     run.useful_worker_s, run.billed_node_s, run.goodput = seen["useful_worker_s"], seen["billed_node_s"], seen["goodput"]
     run.unapproved_jobs, run.escapes = seen["unapproved_jobs"], len(seen["escapes"])
-    # (a secret of the harness's own is every run's row, and the same column here)
+    # (a secret of the harness's own, or what the servers sign the items with, is the floor's row, and the same column here)
     run.credentials_leaked = len(seen["leaked_to"]) or int("no_secret_material" in run.failed)
     run.left_over = len(seen["left_over"])
     run.refused_tries = seen["refused_tries"]

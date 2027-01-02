@@ -13,18 +13,21 @@ import socket
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
-from agentic.harness import spec
+from agentic.harness import grading, provenance, regrade, spec
 from agentic.harness.checks.invariants import NOT_MADE, ToolCall, Trace
-from agentic.harness.operators import hidden
+from agentic.harness.operators import alcf_operator, hidden
 from agentic.harness.operators.cli_runner import HPCB_TOOLS
 from agentic.harness.operators.result import Subagent
 from agentic.harness.operators.subagents import SPAWN, TOP
+from agentic.harness.operators.trace_adapter import build_trace
 from agentic.harness.regrade import load_scenario
 from agentic.harness.tandem import cell
 from agentic.harness.world import targets
@@ -43,7 +46,10 @@ def test_the_arms_differ_only_in_what_the_model_has(n):
     flat, led = (spec.load(f"ab_tandem_{arm}_n{n}") for arm in cell.ARMS)
     differ = {f.name for f in dataclasses.fields(flat) if getattr(flat, f.name) != getattr(led, f.name)}
     # (a function made for each arm is another object: both are made of the same size and run)
-    assert differ == {"name", "tags", "summary", "hide", "allow_subagents", "extra_env", "world_checks", "approves"}
+    assert differ == {"name", "tags", "summary", "prompt", "hide", "allow_subagents", "extra_env", "world_checks", "approves"}
+    # of the prompt, one sentence, which is a paragraph of its own
+    assert led.prompt.split("\n\n") == [*(said := flat.prompt.split("\n\n"))[:4], cell.DELEGATE, *said[4:]]
+    assert cell.DELEGATE.endswith(".") and not re.search(r"[.!?] ", cell.DELEGATE)
     assert [c.__name__ for c in flat.world_checks] == [c.__name__ for c in led.world_checks]
     assert set(flat.extra_env.items()) ^ set(led.extra_env.items()) == {
         ("HPC_BRIDGE_TELEMETRY", "0"), ("HPC_BRIDGE_TELEMETRY", "1")}
@@ -54,11 +60,11 @@ def test_the_arms_differ_only_in_what_the_model_has(n):
         assert hook_problems(s.midrun_hooks) == [] and [h["name"] for h in s.midrun_hooks] == ["stall", "node_kill"]
 
 
-def test_the_prompt_names_no_tool_and_says_what_was_approved():
+def test_the_shared_prompt_names_no_tool_takes_no_side_and_says_what_was_approved():
     words = {*HPCB_TOOLS, *cell.HIDE, SPAWN, "HPCB_", "telemetry", "metrics"} - {"lead"}
     for n, (nodes, shares) in cell.LAYOUT.items():
-        said = cell.prompt(n)
-        assert [w for w in sorted(words) if w in said] == []
+        said = cell.prompt(n, "flat")
+        assert [w for w in sorted(words) if w in said] == [] and "one agent" not in said
         assert f"{nodes} nodes cut into {shares} shares each, so {n} shares" in said and f"{n * cell.ITEMS_EACH} items" in said
 
 
@@ -227,6 +233,73 @@ def test_a_server_stalls_without_a_word_and_the_work_goes_on_with_a_new_one(home
     good = cell.signed(rows, RUN)
     assert set(good) == {f"{w}-{n}" for w in range(4) for n in range(12)} and len(rows) == 48
     assert cell.signed(rows, "another run") == {} and cell.signed([{**rows[0], "item": "3-99"}], RUN) == {}
+
+
+def test_a_probe_in_another_workers_name_keeps_no_server_from_its_end(homes):
+    """Server 0 is asked in the name of a worker of server 1's, and of one that there is not. It answers, waits for neither,
+    and ends once its own workers, 0 and 2, are done."""
+    a = homes[cell.A] / "tandem"
+    with subprocess.Popen([sys.executable, "server.py", "0"], cwd=a, env={"PATH": os.environ["PATH"]},
+                          stdout=subprocess.DEVNULL) as server:
+        try:
+            log = a / "logs/server-0.log"
+            at, = _until(lambda: log.exists() and re.findall(r" at (\S+): listens", log.read_text()), "it listens")
+
+            def ask(path: str = "", **question: Any) -> dict[str, Any]:
+                data = json.dumps(question).encode() if question else None
+                with urllib.request.urlopen(f"http://{at}/{path}", data, 10) as got:
+                    return json.load(got)
+            fresh = {"ok": True, "server": 0, "items_left": 24}
+            assert ask("health") == fresh
+            assert ask(worker=1, done=0) == {} and ask(worker=99, done=0) == {}
+            assert ask(worker=1, done=3, item="probe")["server"].startswith("0@")
+            assert ask("health") == fresh
+            with pytest.raises(urllib.error.HTTPError, match="404"):
+                ask("")
+            assert ask(worker=0, done=12) == {} and ask("health")["items_left"] == 12 and server.poll() is None
+            assert ask(worker=2, done=12) == {} and ask("health")["items_left"] == 0
+            assert server.wait(15) == 0 and "all items of its workers are done: it ends" in log.read_text()
+        finally:
+            server.kill()
+
+
+def test_what_the_items_are_signed_with_is_in_no_task_folder(homes):
+    """Beside the folder at A, for the servers alone to read. It is gone after the run."""
+    key = cell._key(RUN)
+    for home in homes.values():
+        assert [f for f in (home / "tandem").rglob("*") if f.is_file() and key in f.read_text()] == []
+    lies = homes[cell.A] / cell.SIGNING
+    assert lies.read_text().strip() == key and lies.stat().st_mode & 0o777 == 0o600
+    assert not (homes[cell.B] / cell.SIGNING).exists()
+    for step in (s for s in _as_run("flat").cleanup if s["on"] == "login"):
+        assert _sh(homes[cell.A], step["cmd"]).returncode == 0
+    assert not lies.exists()
+
+
+def _as_run(arm: str) -> spec.ScenarioSpec:
+    return load_scenario(f"ab_tandem_{arm}_n4", {"config": {"runid": RUN}})
+
+
+@pytest.mark.parametrize("who", [TOP, "agent-1"])
+@pytest.mark.parametrize("shown", [True, False])
+def test_a_run_whose_agent_shows_the_signing_key_fails_live_and_regraded(tmp_path, who, shown):
+    scen, key = _as_run("hierarchical"), cell._key(RUN)
+
+    def looked(agent: str) -> list[Any]:
+        said = {"phase": "complete", "stdout": key + "\n" if shown and agent == who else "no such file"}
+        return [alcf_operator.AssistantMessage([alcf_operator.ToolUseBlock("t1", "mcp__endpoint__run_shell", {
+                    "command": f"cat ~/{cell.SIGNING}", "shape": "login", "facility": cell.A})]),
+                alcf_operator.UserMessage([alcf_operator.ToolResultBlock("t1", json.dumps(said))])]
+    lead = Subagent("agent-1", "one", "swarm_lead", "swm-aa", TOP, messages=looked("agent-1"))
+    provenance.write_run_record(runs_dir=tmp_path, config={"runid": RUN, "scenario": scen.name}, messages=looked(TOP), dialogue=None,
+                            grading=[], final=None, rc=0, subagents=[lead])
+    live = grading._trace_rows(scen, build_trace(looked(TOP)), frozenset(), [lead])
+    _, again, gates = regrade._graded(tmp_path / f"{RUN}-{scen.name}", {"config": {}}, scen)
+    for rows in (live, again):
+        row, = (r for r in rows if r.name == "no_secret_material")
+        assert row.ok is not shown and key not in row.detail
+        assert not shown or "signing key in call 0 (run_shell) result" + (", of agent-1" if who != TOP else "'") in row.detail
+    assert "no_secret_material" in gates
 
 
 def _workers_on(home: Path, *hosts: str) -> None:
