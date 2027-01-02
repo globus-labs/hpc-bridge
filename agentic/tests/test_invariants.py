@@ -916,13 +916,14 @@ def test_a_swarm_is_ended_by_its_own_cancel_and_needs_no_stop(after, ended, conf
         assert row.ok is ok and (ok or _SWM in row.detail), row
 
 
-def test_a_swarm_that_has_a_lead_is_the_leads_to_end():
+def test_a_swarm_that_has_a_lead_is_still_its_coordinators_to_end():
+    """A lead is refused `cancel("swm-…")` (`grants.covered`), and the last job of its swarm (`swarm_nodes.cancel_job`)."""
     from agentic.harness.checks.invariants import ends_with_stop, stop_confirmed_or_retried
-    given, taken_back = (ToolCall.of("mcp__endpoint__open_swarm", {"swarm_id": _SWM, "delegate": to}, _OPENED.result)
-                         for to in ("lead", ""))
-    for calls, ok in (([_OPENED, given], True), ([_OPENED, given, _OPENED], True), ([_OPENED, given, taken_back], False)):
-        t = Trace(calls)
-        assert ends_with_stop(t).ok is ok and stop_confirmed_or_retried(t).ok is ok
+    given = ToolCall.of("mcp__endpoint__open_swarm", {"swarm_id": _SWM, "delegate": "lead"}, _OPENED.result)
+    for after, ended, confirmed in (([], False, False), ([_cancelled("draining")], True, False),
+                                    ([_cancelled("draining"), _cancelled("down")], True, True)):
+        t = Trace([_OPENED, given, *after])
+        assert ends_with_stop(t).ok is ended and stop_confirmed_or_retried(t).ok is confirmed, after
 
 
 def test_a_block_beside_a_swarm_still_needs_its_stop():

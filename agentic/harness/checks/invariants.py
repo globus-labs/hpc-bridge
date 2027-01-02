@@ -326,8 +326,8 @@ def _swarms_left(t: Trace, *, confirmed: bool) -> list[str]:
     """The swarms that the trace opened and never ended: no `cancel("swm-…")` was taken, and no stop that ends swarms too
     (`swarms="cancel"`). With `confirmed`, also those whose end nothing confirmed: no cancel that answered `down`, no stop
     that did after one that named the swarm, and nothing that said it is closed. One that was given to a lead
-    (`delegate`) is the lead's to end, in a trace of its own."""
-    opened: dict[str, bool] = {}   # …and whether it has a lead
+    (`delegate`) is among them: hpc-bridge lets a lead end neither its swarm nor the last job of it, only who opened it."""
+    opened: dict[str, None] = {}   # (in order, each once)
     named: dict[str, set[str]] = {}   # by endpoint, the swarms that its stops named
     ended = set()
     over = ("closed",) if confirmed else ("closed", "closing")
@@ -335,8 +335,7 @@ def _swarms_left(t: Trace, *, confirmed: bool) -> list[str]:
         r = c.result or {}
         swarm = str((r.get("swarm") or {}).get("swarm_id") or "")
         if c.name == "open_swarm" and swarm and str(r.get("phase")) == "open":
-            to = c.input.get("delegate")
-            opened[swarm] = opened.get(swarm, False) if to is None else bool(to)
+            opened[swarm] = None
         elif c.name == "cancel" and str(r.get("status")) in (("down",) if confirmed else ("down", "draining")):
             ended.add(str(c.input.get("id")))
         elif c.name == "status" and str(r.get("phase")) == "closed":
@@ -348,7 +347,7 @@ def _swarms_left(t: Trace, *, confirmed: bool) -> list[str]:
             here = named.setdefault(str(r.get("endpoint_id")), set())
             here |= set(states)
             ended |= {s for s, state in states.items() if state in over} | (here if spend_released(r) else set())
-    return [s for s, led in opened.items() if not led and s not in ended]
+    return [s for s in opened if s not in ended]
 
 
 # A scheduler job submitted BY HAND — `sbatch`/`qsub`/`salloc`, or `srun` outside a block — through run_shell (either
