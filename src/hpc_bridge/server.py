@@ -1268,9 +1268,9 @@ async def wait_for(
     wait_s: Annotated[float, Field(description="How long to wait at most, 90 s at most.")] = 60.0,
 ) -> WaitResult:
     """Wait for several things at once — commands still running, jobs, batches, campaigns, swarms — until the first of
-    them has news: it is over, its state changed, a swarm's node is ready, or one more row, task or job of it failed. A
-    row or an array task that completes cleanly is counted and does not end the wait. An id that is over already, or not
-    known, ends it at once.
+    them has news: it is over, its state changed, a swarm's node is ready or answers no more, or one more row, task or
+    job of it failed. A row or an array task that completes cleanly is counted and does not end the wait. An id that is
+    over already, or not known, ends it at once.
 
     phase="changed": `woke` names the ids with news, and `items` says how each id is now, with no output — read that
     with poll_task(id) or status(id). `changed` is since this call began: for what changed between two calls, compare

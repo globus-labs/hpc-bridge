@@ -876,6 +876,7 @@ create table if not exists swarm_node (
   began real,
   timings text,
   last_seen real,
+  unanswered_at real,
   said text,
   refused text,
   primary key (job_id, node_idx)
@@ -1188,7 +1189,8 @@ _ADDED_COLUMNS = {"batch": [("owner_start", "text"), ("want_at", "real"),
                   # confirmed (JSON [{counterpart, host, lead, began, timings, read_at}]): a read takes a message off
                   # the exchange, so what it read is kept here until its counterpart answers (`swarm_nodes._adopt`);
                   # and why the node program could not start on it (state `refused`: `swarm_nodes._mark_refused`)
-                  "swarm_node": [("said", "text"), ("refused", "text")],
+                  # …; and when a call to it got no answer, until one does (`swarm_sched.call_node`)
+                  "swarm_node": [("said", "text"), ("refused", "text"), ("unanswered_at", "real")],
                   # (the Aurora pilot, 2026-12-08) when a command still recorded on a node — its outcome never reached
                   # its agent — was settled as ended with its swarm's job (`finish_swarm`): its poll says so, no result
                   "swarm_request": [("ended_at", "real")],
@@ -3344,8 +3346,8 @@ class Ledger:
     _SHOWN = "case when n.state = 'up' then s.state else n.state end"
     _SLICE = (f"select s.swarm_id, s.slice_id, s.job_id, s.node_idx, s.slice_idx, {_SHOWN} as state, s.handle, "
               "s.worker, s.fence, s.running, s.acct_at, s.busy_s, s.held_s, s.free_s, s.starting_s, s.lost_s, "
-              "n.slices, n.counterpart, n.host, n.last_seen, n.refused from swarm_slice s join swarm_node n on "
-              "n.job_id = s.job_id and n.node_idx = s.node_idx")
+              "n.slices, n.counterpart, n.host, n.last_seen, n.unanswered_at, n.refused from swarm_slice s join "
+              "swarm_node n on n.job_id = s.job_id and n.node_idx = s.node_idx")
 
     def swarm_slices(self, swarm_id: str) -> list[dict[str, Any]]:
         """What the swarm gives out, by number."""
@@ -3360,7 +3362,14 @@ class Ledger:
         """How many of a swarm's slices are in each state; with `agent`, of those it was given, and where `only` names
         handles, of those among them. (Every wait on the swarm reads this at each look: not a row of its own for each of
         200 nodes.)"""
-        q, of = (f"select {self._SHOWN}, count(*) from swarm_slice s join swarm_node n on n.job_id = s.job_id and "
+        return self._count_slices(self._SHOWN, swarm_id, agent, only)
+
+    def swarm_slices_silent(self, swarm_id: str, agent: str | None = None, only: Collection[str] = ()) -> int:
+        """How many of those slices are on a node that is up and gave the last call to it no answer."""
+        return self._count_slices("n.state = 'up' and n.unanswered_at is not null", swarm_id, agent, only).get(1, 0)
+
+    def _count_slices(self, by: str, swarm_id: str, agent: str | None, only: Collection[str]) -> dict[Any, int]:
+        q, of = (f"select {by}, count(*) from swarm_slice s join swarm_node n on n.job_id = s.job_id and "
                  "n.node_idx = s.node_idx where s.swarm_id = ?"), [swarm_id]
         if agent is not None:
             q += " and s.handle in (select handle from swarm_handle where swarm_id = ? and agent_id = ?)"

@@ -398,7 +398,8 @@ def _batch(st: BatchStatus, call: Call) -> str:
         sw = st.swarm   # (its counts, never the length of `nodes`: a large swarm's are a page, or left out)
         size = f"{sw.nodes_total} node{'s' if sw.nodes_total != 1 else ''}"
         cut = f"{sw.slices_total} shares" if sw.slices_total != sw.nodes_total else None
-        return _join(_our_id(sw.swarm_id), sw.state, size, cut, f"{sw.lost} lost" if sw.lost else None,
+        return _join(_our_id(sw.swarm_id), sw.state, size, cut, f"{sw.silent} not answering" if sw.silent else None,
+                     f"{sw.lost} lost" if sw.lost else None,
                      f"{sw.refused} not started" if sw.refused else None)
     more = _reason(st.reason) if st.phase in ("refused", "needs_confirmation", "needs_sizing") else _counts(st.counts)
     return _join(rid or call.tool, phase, more or (f"{st.tasks} rows" if st.tasks else None), _spend(st))

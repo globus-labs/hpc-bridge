@@ -1893,13 +1893,16 @@ class SwarmNode(BaseModel):
     job runs | refused — the node program could not start on it, `reason` says why: it takes no command, and bills with
     its job | ended), the worker it is assigned to and its handle, and its billed node-hours by what they were: busy (a
     command running), held (assigned, nothing running), free, starting, lost (refused too). Every billed node-hour is in
-    exactly one. A share's are its part of its node's: of a node cut in four, a quarter of a node-hour each hour."""
+    exactly one. A share's are its part of its node's: of a node cut in four, a quarter of a node-hour each hour.
+    `silent_s`: how many seconds ago its counterpart was last heard, where it gave the last call to it no answer; its
+    `state` stands until it has been silent for 180 s, and is `lost` then. None while it answers."""
 
     node: int
     host: str | None = None
     job_id: str | None = None
     slice: int | None = None
     state: Literal["starting", "free", "assigned", "draining", "lost", "refused", "ended"]
+    silent_s: float | None = None
     reason: str | None = None
     worker: str | None = None
     handle: str | None = None
@@ -1927,7 +1930,8 @@ class SwarmStatus(BaseModel):
 
     The counts are of what agents hold: nodes, or shares of nodes (`slices_total`: as many as the nodes where they are
     not cut), those of its jobs that are over among them (`ended`). `ready` are free to be given, `busy` are a worker's.
-    `anomalies`: the first 16 that are lost or could not start (`lost` and `refused` count them all). `nodes` and
+    `silent`: how many of those that are up gave the last call to them no answer, and may be gone.
+    `anomalies`: the first 16 that are lost, could not start or are silent (each is counted whole). `nodes` and
     `workers` are listed whole for a swarm of 16 or fewer, and left out of a larger one's summary (`nodes_omitted`,
     `workers_omitted`: how many are not here): detail="nodes" lists them a page at a time. A worker sees the nodes it
     holds, always, and no other's (they are counted in `nodes_omitted`). `jobs`: those that are not over, and the last
@@ -1950,6 +1954,7 @@ class SwarmStatus(BaseModel):
     busy: int = 0
     starting: int = 0
     draining: int = 0
+    silent: int = 0
     lost: int = 0
     refused: int = 0
     ended: int = 0

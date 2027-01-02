@@ -79,6 +79,18 @@ installed plugin only when that version changes); git tags mark releases.
 - **The status of a large swarm is short.** It always has the totals and the nodes in trouble. Above 16 nodes or shares it
   leaves the full list out, and `status(id, detail="nodes", offset=…, limit=…)` reads it in pages. A `detail` that this
   kind of id does not have is refused (`bad_detail`).
+- **A node that stops answering is shown within about a minute, not after three.** `status` counts such nodes (`silent`), lists
+  them under `anomalies` and says how long each has been silent (`silent_s`). A node is still called lost only after 180
+  seconds. `wait_for` returns when a node it depends on stops answering or is lost. It no longer says "Nothing changed"
+  where it could not read a command.
+- **A refusal because an agent holds as many nodes as it may names the nodes that do not answer**, and the `cancel("hnd-…")`
+  that gives each one back.
+- **A drain ends as soon as nothing runs any more.** `cancel("swm-…")` and `cancel("job-…")` waited about three minutes, even
+  when every command had ended or the only one left was on a lost node. They now end the job within seconds of the last
+  command. A command that is still saving its work has its full 120 seconds, as before. The output of a command that ends in
+  a drain can be read for only those few seconds, so let it write what matters to a file.
+- **A drain no longer ends a command that has just started without a warning.** In a command's first 20 seconds a drain could
+  find nothing running and end the job at once. The command now gets its TERM and its time to save.
 - **A node given to another worker is cleared once more at that worker's first command**, by name: what the last one left
   running is ended, and its metrics and service files are taken away. A call that the last worker sent and that arrives late
   is refused. The first command on a node takes one more message for it.
