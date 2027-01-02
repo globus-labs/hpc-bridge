@@ -549,7 +549,9 @@ async def test_a_job_cancelled_again_is_stopped_once(tmp_path, monkeypatch):
     w, sid = await _swarm(tmp_path, monkeypatch)
     j2 = await _add(w, sid)
     held = await _given(w, sid, W1, W2, W3)
-    await _on(w, W3, held[W3], "sleep 300", session_id="long", wait_s=0)
+    # (it goes on after its TERM: a drain ends the job as soon as nothing runs, and an abort then has nothing to stop)
+    on = await _on(w, W3, held[W3], "trap '' TERM; echo up; while :; do sleep 0.1; done", wait_s=1)
+    assert on.phase == "running", on
     w.sched.knob(cancel_lag=4)
     for mode in ("drain", "drain", "abort", "abort", "abort"):
         await _as(w.app, COORD, "cancel", id=j2, mode=mode)

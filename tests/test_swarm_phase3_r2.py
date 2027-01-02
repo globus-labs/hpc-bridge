@@ -144,7 +144,7 @@ async def test_a_token_that_would_not_outlive_the_swarm_is_refused_at_its_submit
 
 async def test_a_big_swarms_renewals_go_a_bounded_number_at_a_time(tmp_path, monkeypatch):
     """Every client of the server shares the one exchange: 200 nodes renewed all at once would be 200 requests at it."""
-    from hpc_bridge import swarm_nodes
+    from hpc_bridge import swarm_nodes, swarm_sched
 
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
@@ -152,7 +152,7 @@ async def test_a_big_swarms_renewals_go_a_bounded_number_at_a_time(tmp_path, mon
     _node_env(w, monkeypatch)
     sid = (await _open(w, g)).swarm.swarm_id
     led, now = _ledger(), w.clock()
-    n = 3 * swarm_nodes.RENEW_AT_ONCE + 1
+    n = 3 * swarm_sched.RENEW_AT_ONCE + 1
     renew_nodes(led, sid, n)
     for i in range(n):
         set_node(led, sid, i, counterpart=str(uuid.uuid4()), state="free", last_seen=now)
@@ -171,7 +171,7 @@ async def test_a_big_swarms_renewals_go_a_bounded_number_at_a_time(tmp_path, mon
     ex = Counting()
     monkeypatch.setattr(swarm_nodes, "exchange_of", lambda app: ex)
     await swarm_nodes._renew(w.app, led.swarm(sid), now + 60)
-    assert len(flight) == n and max(flight) == swarm_nodes.RENEW_AT_ONCE
+    assert len(flight) == n and max(flight) == swarm_sched.RENEW_AT_ONCE
     assert [r["last_seen"] for r in led.swarm_slices(sid)] == [now + 60] * n    # and every one of them renewed
 
 

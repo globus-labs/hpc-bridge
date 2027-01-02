@@ -31,7 +31,7 @@ import re
 import secrets
 import shlex
 import time
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from typing import Any, NamedTuple, assert_never
 
 from . import (
@@ -67,7 +67,8 @@ START_UP_WORDS = (f"each node's counterpart takes about {START_UP_MIN[0]}–{STA
 
 # Where the stop of a swarm's job is (its row's `stop`; "none" while it goes on). `run_stops` takes it a step a look:
 #   drain_due  a drain is owed (D15), counted from `stop_at`: TERM every command once — or, nothing running, qdel_due
-#   draining   the TERM went out (`stop_step_at`); after the grace the lead is asked to exit
+#   draining   the TERM went out (`stop_step_at`); once nothing runs on its nodes, or after the grace, the lead is asked
+#              to exit
 #   lead_exit  the lead was asked to exit: the job ends with it (read until the scheduler lists it no more)
 #   qdel_due   `qdel <its id>` is owed: sent again on each look until the scheduler took it (`after_end`)
 #   qdel_sent  the scheduler took it — the qdel exited 0, or its listing shows the job ending or gone
@@ -1499,14 +1500,101 @@ def _unconfirmed(led: Ledger, row: dict[str, Any], j: dict[str, Any]) -> None:
     _finished(led, led.swarm(row["id"]) or row, j)
 
 
+async def call_node(app: AppCtx, n: Mapping[str, Any], action: str, args: dict[str, Any] | None = None, *,
+                    wait_s: float = 0.0) -> dict[str, Any]:
+    """A call to the counterpart of `n`, a node of a swarm's job or a slice of one, bounded by CALL_TIMEOUT_S beside
+    what the call itself waits there (`wait_s`). Raises when it does not answer. Whether it did is kept on its node's
+    row, written only as that changes: a node that gives no answer is seen from then on (`swarm_nodes.silent_s`), long
+    before it is `lost`."""
+    led, at = _led(app), (str(n["job_id"]), int(n["node_idx"]))
+
+    def note(unanswered_at: float | None, **more: Any) -> None:
+        if ((led.swarm_node(*at) or {}).get("unanswered_at") is None) != (unanswered_at is None):
+            led.update_swarm_nodes(str(n["swarm_id"]), {at: {"unanswered_at": unanswered_at, **more}})
+
+    try:
+        got = await exchange_of(app).call(str(n["counterpart"]), action, args or {}, timeout=wait_s + CALL_TIMEOUT_S)
+    except Exception:
+        note(_now())
+        raise
+    note(None, last_seen=_now())
+    return dict(got)
+
+
+def _slice_said(got: Mapping[str, Any], slice_idx: int) -> Mapping[str, Any]:
+    """What a counterpart's answer says of one of its slices: that slice's part of it, or the answer itself where it has
+    none (it is of one slice only, or its node is whole)."""
+    parts = got.get("slices")
+    return next((p for p in parts if isinstance(p, dict) and p.get("slice") == slice_idx),
+                got) if isinstance(parts, list) else got
+
+
+def _work(got: Mapping[str, Any], slice_idx: int) -> int:
+    """What may run on a slice, by its counterpart's answer: its `running` count plus the node's `unread` — processes
+    it could not read in time (counterpart.SCAN_S), which may be any slice's. Either may be its holder's work, so a
+    node with any is never called idle, reset in place of a TERM, freed or ended at once (review round 1 of #405: a
+    give-back whose only work was a detached process behind a hung /proc read freed its node while that work still
+    ran)."""
+    return int(_slice_said(got, slice_idx).get("running") or 0) + int(got.get("unread") or 0)
+
+
+RENEW_AT_ONCE = 32   # calls in flight at once: 200 nodes, all silent, take 7 x CALL_TIMEOUT_S, well inside STALE_S
+
+
+async def _each(of: Iterable[dict[str, Any]], ask: Callable[[dict[str, Any]], Any]) -> list[Any]:
+    """Each one's answer to `ask`, RENEW_AT_ONCE of them at once, in their order: the exception where it raised."""
+    at_once = asyncio.Semaphore(RENEW_AT_ONCE)
+
+    async def one(n: dict[str, Any]) -> Any:
+        async with at_once:
+            return await ask(n)
+
+    return await asyncio.gather(*(one(n) for n in of), return_exceptions=True)
+
+
 async def _term_all(app: AppCtx, row: dict[str, Any], j: dict[str, Any]) -> None:
     """Every command on the job's nodes told TERM, whoever's it is: each slice of each node, by no holder's name."""
-    ex = exchange_of(app)
-    to = [(str(n["counterpart"]), {"slice": i} if n["slices"] > 1 else {})
+    to = [(n, {"slice": i} if n["slices"] > 1 else {})
           for n in _led(app).swarm_nodes(row["id"]) if n["job_id"] == j["id"] and n.get("counterpart")
           for i in range(n["slices"])]
-    await asyncio.gather(*(ex.call(cp, "signal", {"sig": "TERM", **which}, timeout=CALL_TIMEOUT_S)
-                           for cp, which in to), return_exceptions=True)
+    await asyncio.gather(*(call_node(app, n, "signal", {"sig": "TERM", **which}) for n, which in to),
+                         return_exceptions=True)
+
+
+def _at_work(led: Ledger, row: dict[str, Any], j: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """The slices of a job that may still run something, by what their nodes said last. None of a lost node: what it
+    said is old, and nobody can hear whether it still holds. One that is silent and not lost yet counts."""
+    return [s for s in led.swarm_slices(row["id"])
+            if s["job_id"] == j["id"] and int(s.get("running") or 0) > 0 and s["state"] not in ("lost", "ended")]
+
+
+async def _still_at_work(app: AppCtx, row: dict[str, Any], j: Mapping[str, Any]) -> bool:
+    """Whether anything still runs on a draining job's nodes: those that had work when they last spoke are asked again.
+    The others are not: no command starts there any more."""
+    led = _led(app)
+    nodes = list({(s["job_id"], s["node_idx"]): s for s in _at_work(led, row, j)}.values())
+    answers = await _each(nodes, lambda n: call_node(app, n, "status"))
+    said = {n["node_idx"]: got for n, got in zip(nodes, answers, strict=True)
+            if isinstance(got, dict) and "refused" not in got}
+    led.update_swarm_nodes(row["id"], {}, {
+        s["slice_id"]: {"running": left} for s in _at_work(led, row, j)   # (as it is now: its job may have ended)
+        if s["node_idx"] in said and (left := _work(said[s["node_idx"]], s["slice_idx"])) != s["running"]})
+    return bool(_at_work(led, row, j))
+
+
+_DRAIN_LOOK = "look at a swarm's drain"   # its kind among the server's background work (reconciler)
+
+
+def look_at_drains(app: AppCtx) -> None:
+    """The loop's, between two of its ticks: each swarm with a job that is draining is looked at again, so that the job
+    ends within seconds of its last command. Beside the loop, which waits for none of it; one look at a time for each
+    swarm."""
+    led = _led(app)
+    for row in led.swarms(states=("open", "closing")):
+        jobs = [j for j in led.swarm_jobs(row["id"], left=True) if j.get("stop") == "draining"]
+        if jobs and not app.reconciler.running(_DRAIN_LOOK, row["id"]):
+            app.reconciler.start(_DRAIN_LOOK, _stop_steps(app, row, jobs), key=row["id"],
+                                 context=sched_channel.detached_context())
 
 
 async def _drain(app: AppCtx, row: dict[str, Any], why: str, *, at: float | None = None) -> None:
@@ -1521,11 +1609,12 @@ async def _drain(app: AppCtx, row: dict[str, Any], why: str, *, at: float | None
 
 async def _drain_step(app: AppCtx, row: dict[str, Any], j: dict[str, Any]) -> None:
     """A job's drain, one step a look (D15): nothing running on it — the job ends now (nothing to checkpoint); else
-    every command TERM once; after the grace (from the drain's start or the TERM, the later), the lead exits
-    (`_finish_drain`)."""
+    every command TERM once; as soon as none of them runs any more (`_still_at_work`), or after the grace (from the
+    drain's start or the TERM, the later), the lead exits (`_finish_drain`). The first look at what still runs is the
+    step after the TERM's, never the same one: an agent that waits for its command has its outcome by then."""
     led = _led(app)
     if j.get("stop") == "drain_due":
-        if not any(int(s.get("running") or 0) > 0 for s in led.swarm_slices(row["id"]) if s["job_id"] == j["id"]):
+        if not _at_work(led, row, j):
             if (end := _ending(led, row, j)) is not None:
                 await _end_one(app, row["id"], end)
             return
@@ -1533,25 +1622,25 @@ async def _drain_step(app: AppCtx, row: dict[str, Any], j: dict[str, Any]) -> No
         led.step_stop(j["id"], "drain_due", "draining", _now())
         return
     since = max(float(j.get("stop_at") or 0.0), float(j.get("stop_step_at") or 0.0))
-    if j.get("stop") == "draining" and _now() - since >= _grace():
+    if j.get("stop") == "draining" and (_now() - since >= _grace() or not await _still_at_work(app, row, j)):
         await _finish_drain(app, row, j)
 
 
 async def _finish_drain(app: AppCtx, row: dict[str, Any], j: dict[str, Any]) -> None:
-    """The grace is over: the job's lead counterpart exits (the job with it); with no answer, the job is cancelled."""
+    """The drain is over: the job's lead counterpart exits (the job with it); with no answer, or where it is lost, the
+    job is cancelled."""
     led = _led(app)
     lead = led.swarm_node(j["id"], 0) or {}
     ended = False
-    if lead.get("counterpart"):
+    if lead.get("counterpart") and lead["state"] != "lost":
         try:
-            got = await exchange_of(app).call(str(lead["counterpart"]), "end", {}, timeout=CALL_TIMEOUT_S)
-            ended = "ending" in got
+            ended = "ending" in await call_node(app, lead, "end")
         except Exception:  # noqa: BLE001 - no answer, whatever the reason
             ended = False
     if ended:
         led.step_stop(j["id"], "draining", "lead_exit", _now())
-    elif (end := _ending(led, row, j)) is not None:
-        await _end_one(app, row["id"], end)
+    elif (led.job(j["id"]) or {}).get("stop") == "draining" and (end := _ending(led, row, j)) is not None:
+        await _end_one(app, row["id"], end)   # (else another look ended it meanwhile, and the lead answers no more)
 
 
 async def _read_gone(app: AppCtx, row: dict[str, Any], *, only: str | None = None) -> None:

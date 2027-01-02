@@ -6,7 +6,8 @@ elsewhere — a facility's scheduler, a queue's pass, a swarm's mailbox or node 
 each, so that a slow or failed one never holds up the news of another. A facility's scheduler has one for all the waits
 of the session (`_SchedulerReads`). The wait ends as soon as one id has news:
 
-- it changed, against what it was when the call began: its state, one more error, a swarm's node ready. A row or an
+- it changed, against what it was when the call began: its state, one more error, a swarm's node ready, a node that
+  answers no more (that one is back is no news). A row or an
   array task that ends cleanly is counted and never ends a wait (the demo of 2026-11-03 spent one status call, and one
   agent turn, per row of a 20-row batch), nor does an error taken back;
 - nothing more happens to it: it is over, waits for the user, or is run by no hpc-bridge server any more;
@@ -115,6 +116,11 @@ class _Watch:
 
     def said(self) -> _Said:
         raise NotImplementedError
+
+    @property
+    def silent(self) -> bool:
+        """Whether a node it is about does not answer: that nothing changed is then not known."""
+        return False
 
     def refresh(self) -> None:
         self.now = self.look()
@@ -388,24 +394,30 @@ class _Swarm(_Watch):
         and where another process looks after the swarm."""
         await swarm_nodes.hear_starting(self.app, self.ident)
 
-    def _nodes(self) -> tuple[int, int, int]:
-        """(what it has to give out: its nodes, or their slices; the ready ones; the lost ones)"""
-        only = self.agent.grant.handles if self.agent.grant is not None else ()
-        n = self.led.swarm_slice_states(self.ident, self.holder, only)
+    def _nodes(self) -> tuple[int, int, int, int]:
+        """(what it has to give out: its nodes, or their slices; the ready ones; those of them that do not answer; the
+        lost ones)"""
+        of = self.ident, self.holder, self.agent.grant.handles if self.agent.grant is not None else ()
+        n = self.led.swarm_slice_states(*of)
         return (sum(n.values()), sum(n.get(s, 0) for s in ("free", "assigned", "draining")),
-                n.get("lost", 0) + n.get("refused", 0))
+                self.led.swarm_slices_silent(*of), n.get("lost", 0) + n.get("refused", 0))
+
+    @property
+    def silent(self) -> bool:
+        return self._nodes()[2] > 0
 
     def look(self) -> _Look:
         state = str((self.led.swarm(self.ident) or {})["state"])
-        _n, ready, lost = self._nodes()
-        return _Look((state, ready), (lost,), over=state == "closed")
+        _n, ready, silent, lost = self._nodes()
+        return _Look((state, ready), (silent, lost), over=state == "closed")
 
     def said(self) -> _Said:
         state = str((self.led.swarm(self.ident) or {})["state"])
-        n, ready, lost = self._nodes()
+        n, ready, silent, lost = self._nodes()
         whose = "nodes" if self.holder is None else "of your nodes"
         return _Said(swarm_nodes.PHASES[state], state == "closed",
-                     f"{ready} of {n} {whose} ready" + (f", {lost} lost" if lost else ""))
+                     f"{ready} of {n} {whose} ready" + (f", {silent} of them not answering" if silent else "")
+                     + (f", {lost} lost" if lost else ""))
 
 
 class _Task(_Watch):
@@ -472,9 +484,19 @@ class _Command(_Watch):
             return _Said("complete", True, f"it was killed: {read} reads what it wrote")
         if (self.led.swarm_handle(self.handle) or {}).get("released_at") is not None:
             return _Said("refused", True, "its node was given back")
-        if (node := self._node().get("state")) in ("lost", "refused", "ended"):
-            return _Said("no_answer", node != "lost", f"its node is {node}: {read} says what is known")
+        if (state := (node := self._node()).get("state")) in ("lost", "refused", "ended"):
+            return _Said("no_answer", state != "lost", f"its node is {state}: {read} says what is known")
+        if (s := swarm_nodes.silent_s(node)) is not None:
+            return _Said("no_answer", False, f"its node has not answered for {s:.0f} s, and the command may still run "
+                                             f"there: {read} says what is known")
         return _Said("running")
+
+    @property
+    def silent(self) -> bool:
+        return self.unread is not None or self._now().state == "no_answer"
+
+    def _not_read(self) -> str | None:   # (a node that does not answer is said already)
+        return None if self._now().state == "no_answer" else super()._not_read()
 
     async def ask(self) -> str | None:
         node = self._node()
@@ -489,8 +511,10 @@ class _Command(_Watch):
         return None
 
     def look(self) -> _Look:
-        now = self._now()
-        return _Look((now.state,), over=now.done)
+        """A node that goes silent is one more error, and no change of state: that it answers again ends no wait."""
+        now, node = self._now(), self._node()
+        silent = not now.done and node.get("state") != "lost" and swarm_nodes.silent_s(node) is not None
+        return _Look(("running" if silent else now.state,), (int(silent),), over=now.done)
 
     def said(self) -> _Said:
         return self._now()
@@ -900,7 +924,11 @@ async def _waited_for(app: AppCtx, agent: Agent, asked: list[str], wait_s: Any, 
     woke = [w for w in watches if w.news]
     items = [w.item() for w in watches]
     left = [w for w in watches if not w.news]
-    if not woke:
+    if not woke and (silent := [_echo(w.ident) for w in watches if w.silent]):
+        notice = (f"No news in {waited:.0f} s, which says little of {', '.join(silent)}: a node does not answer "
+                  "(`note` says more). It may answer again, or be gone: wait again, or give it back with "
+                  "cancel(\"hnd-…\").")
+    elif not woke:
         notice = f"Nothing changed in {waited:.0f} s. Wait again, or do other work first."
     elif left and all((w.now.over and not w.left) or w.error for w in woke):
         notice = "Leave the ids in `woke` out of the next wait: nothing more happens to them."

@@ -908,11 +908,12 @@ async def test_a_node_tasks_poll_waits_a_bounded_time(monkeypatch, wait):
             seen.update(timeout=timeout, wait_s=args["wait_s"])
             return {"refused": "no such ticket"}
 
-    monkeypatch.setattr(swarm_nodes, "exchange_of", lambda app: _Exchange())
+    monkeypatch.setattr(swarm_sched, "exchange_of", lambda app: _Exchange())
     monkeypatch.setattr(swarm_nodes, "ensure_loop", lambda app: None)
     monkeypatch.setattr(swarm_nodes, "_check_handle",
                         lambda app, agent, h: ({"handle": h, "slice_idx": 0}, {"id": "swm-0123456789ab"}, {
-                            "counterpart": "cp", "fence": None, "slices": 1, "slice_idx": 0}))
+                            "counterpart": "cp", "fence": None, "slices": 1, "slice_idx": 0, "slice_id": 0,
+                            "swarm_id": "swm-0123456789ab", "job_id": "job-0123456789ab", "node_idx": 0}))
     app = AppCtx(facility=FakeFacility(), profile=Profile())
     led = swarm_nodes._led(app)
     led.add_request("r1", handle="hnd-0123456789ab", session="default", command="hostname", now=1.0)
